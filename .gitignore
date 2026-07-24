@@ -1,33 +1,22 @@
 # macOS
 .DS_Store
 
-# Environment
-.env
-.env.*
-!.env.example
-
-# Logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-
-# Node
-node_modules/
-dist/
-build/
-.vite/
-
-# Rust / Tauri
-target/
-src-tauri/target/
-src-tauri/gen/
+# Swift / SwiftPM
+.build/
+.swiftpm/
+Packages/
+DerivedData/
+*.xcodeproj
+xcuserdata/
 
 # App state
 *.sqlite
 *.sqlite3
 *.db
+
+# Environment
+.env
+.env.*
 
 # IDE
 .idea/

@@ -1,12 +1,12 @@
 # PaintADE
 
-PaintADE is a local Agent Desktop Environment for running and controlling cloud-based CLI agents from one desktop app.
+PaintADE is a local Agent Desktop Environment for running and controlling cloud-based CLI agents from one native macOS app.
 
-The core idea is simple: keep the LLMs in their existing cloud CLIs, but wrap them in a local desktop shell with named agent sessions, clean layouts, voice commands, and spoken feedback.
+The core idea: keep the LLMs in their existing cloud CLIs, but wrap them in a native desktop shell with named agent sessions, floating windows, a dock, voice commands, and spoken feedback.
 
 ## Product Goal
 
-Build a local app where the user can say things like:
+A native Mac app where the user can say things like:
 
 ```text
 Open a new Codex agent named Chase.
@@ -15,34 +15,39 @@ Focus Chase.
 Show all running agents.
 ```
 
-PaintADE then starts or controls the right terminal session, updates the layout, and confirms the action through audio feedback.
+PaintADE starts or controls the right terminal session, updates the layout, and confirms the action through audio feedback.
 
-## Initial Scope
+## Stack
 
-The first version should focus on the product moment:
+- Desktop shell: native macOS (AppKit windows)
+- Terminal surface: [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (native terminal emulator + PTY)
+- Language: Swift (SwiftPM)
+- Local state: SQLite (planned)
+- Speech-to-text: `SFSpeechRecognizer` (planned)
+- Text-to-speech: `AVSpeechSynthesizer` (planned)
 
-- start named CLI agents
-- send tasks to an agent by voice
-- focus and arrange agent windows
-- answer simple status questions
-- speak short confirmations back to the user
-- keep local session state
+Mac-only by design.
 
-The initial implementation will not try to build a full autonomous multi-agent planner. The first orchestrator is the local voice-control layer plus a lightweight session model.
+## Current State
 
-## Planned Stack
+The native desktop is working:
 
-- Desktop shell: Tauri
-- UI: React or Svelte
-- Terminal surface: xterm.js
-- Process runtime: PTY bridge
-- Local state: SQLite
-- Speech-to-text: Parakeet or Whisper.cpp
-- Text-to-speech: system TTS first, better local TTS later
+- Full-screen agent desktop with an ambient background (its own Space, no flicker on Space switch)
+- Freely draggable + resizable agent windows, each running a real PTY shell
+- A dock to open agents (Codex, Claude, Gemini, Grok, Qwen, OpenCode)
+- Clicking a provider opens a terminal that auto-launches that provider's CLI
+
+The Swift app lives in `PaintADE-mac/`.
+
+## Run
+
+```bash
+cd PaintADE-mac
+swift run
+```
 
 ## Docs
 
 - [Product Spec](./local-agent-desktop-environment-spec.md)
 - [Architecture Notes](./docs/architecture.md)
 - [MVP Roadmap](./docs/mvp-roadmap.md)
-
