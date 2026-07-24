@@ -45,8 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !didCreateWorkspace {
             didCreateWorkspace = true
             dock.show()
-            windowManager.openWindow(for: providers[0]) // Codex / Chase
-            windowManager.openWindow(for: providers[1]) // Claude / Marshall
+            windowManager.restoreOrCreateDefaults()
         } else {
             dock.panel.orderFront(nil)
             windowManager.bringAllToFront()

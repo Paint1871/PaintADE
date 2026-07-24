@@ -1,7 +1,7 @@
 import AppKit
 import SwiftTerm
 
-final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
+final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     let name: String
     private(set) var window: FloatingWindow!
@@ -9,6 +9,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
     private var titleLabel: NSTextField!
     private var isClosed = false
     var onClose: ((AgentWindowController) -> Void)?
+    var onFrameChanged: ((AgentWindowController) -> Void)?
 
     init(provider: Provider, name: String) {
         self.provider = provider
@@ -29,6 +30,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
         window.hasShadow = true
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenAuxiliary]
+        window.delegate = self
 
         let contentView = window.contentView!
 
@@ -115,6 +117,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
 
     func show(at origin: NSPoint) {
         window.setFrameOrigin(origin)
+        launch()
+    }
+
+    func show(frame: NSRect) {
+        window.setFrame(frame, display: true)
+        launch()
+    }
+
+    private func launch() {
         window.makeKeyAndOrderFront(nil)
         activateApp()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
@@ -133,6 +144,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
         terminal.terminate()
         window.close()
         onClose?(self)
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowDidMove(_ notification: Notification) {
+        onFrameChanged?(self)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        onFrameChanged?(self)
     }
 
     // MARK: LocalProcessTerminalViewDelegate

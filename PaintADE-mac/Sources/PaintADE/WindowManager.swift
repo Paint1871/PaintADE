@@ -4,16 +4,38 @@ final class WindowManager {
     private var windows: [AgentWindowController] = []
     private var nameIndex = 0
     private var cascadeIndex = 0
+    private let store = SessionStore()
+    private var saveWorkItem: DispatchWorkItem?
 
     /// Called with the set of provider ids that currently have open windows.
     var onWindowsChanged: ((Set<String>) -> Void)?
+
+    /// Restore the persisted desktop layout, or open two default agents on first launch.
+    func restoreOrCreateDefaults() {
+        let stored = store.loadWindows()
+        if stored.isEmpty {
+            openWindow(for: providers[0]) // Codex / Chase
+            openWindow(for: providers[1]) // Claude / Marshall
+            return
+        }
+        for sw in stored {
+            guard let provider = providers.first(where: { $0.id == sw.providerID }) ?? providers.first else {
+                continue
+            }
+            let controller = makeController(provider: provider, name: sw.name)
+            windows.append(controller)
+            controller.show(frame: NSRect(x: sw.x, y: sw.y, width: sw.width, height: sw.height))
+        }
+        nameIndex = windows.count
+        cascadeIndex = windows.count
+        notifyChanged()
+    }
 
     func openWindow(for provider: Provider) {
         let name = namePool[nameIndex % namePool.count]
         nameIndex += 1
 
-        let controller = AgentWindowController(provider: provider, name: name)
-        controller.onClose = { [weak self] c in self?.remove(c) }
+        let controller = makeController(provider: provider, name: name)
         windows.append(controller)
 
         let size = controller.window.frame.size
@@ -21,11 +43,20 @@ final class WindowManager {
         cascadeIndex += 1
 
         notifyChanged()
+        saveNow()
+    }
+
+    private func makeController(provider: Provider, name: String) -> AgentWindowController {
+        let controller = AgentWindowController(provider: provider, name: name)
+        controller.onClose = { [weak self] c in self?.remove(c) }
+        controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        return controller
     }
 
     private func remove(_ controller: AgentWindowController) {
         windows.removeAll { $0 === controller }
         notifyChanged()
+        saveNow()
     }
 
     func bringAllToFront() {
@@ -37,6 +68,30 @@ final class WindowManager {
     private func notifyChanged() {
         let openIDs = Set(windows.map { $0.provider.id })
         onWindowsChanged?(openIDs)
+    }
+
+    // MARK: Persistence
+
+    /// Debounce saves while a window is being dragged or resized.
+    private func scheduleSave() {
+        saveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.saveNow() }
+        saveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+    }
+
+    private func saveNow() {
+        let stored = windows.map { controller in
+            StoredWindow(
+                providerID: controller.provider.id,
+                name: controller.name,
+                x: controller.window.frame.origin.x,
+                y: controller.window.frame.origin.y,
+                width: controller.window.frame.width,
+                height: controller.window.frame.height
+            )
+        }
+        store.saveWindows(stored)
     }
 
     /// Cascade new windows down-right within the visible screen, wrapping around,
