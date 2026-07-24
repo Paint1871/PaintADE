@@ -3,12 +3,15 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let windowManager = WindowManager()
     private let dock = DockController()
+    private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
     private var didCreateWorkspace = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         setupBackground()
+
+        voice = VoiceCoordinator(windowManager: windowManager)
 
         dock.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
@@ -81,6 +84,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         backgroundWindow?.toggleFullScreen(nil)
     }
 
+    @objc private func toggleDictation(_ sender: Any?) {
+        voice?.toggleDictation()
+    }
+
     private func installMenu() {
         let mainMenu = NSMenu()
 
@@ -104,6 +111,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let viewMenuItem = NSMenuItem()
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
+
+        let voiceMenu = NSMenu(title: "Voice")
+        let dictationItem = NSMenuItem(
+            title: "Dictation starten/stoppen",
+            action: #selector(toggleDictation(_:)),
+            keyEquivalent: "v"
+        )
+        dictationItem.keyEquivalentModifierMask = [.control, .shift, .command]
+        dictationItem.target = self
+        voiceMenu.addItem(dictationItem)
+        let voiceMenuItem = NSMenuItem()
+        voiceMenuItem.submenu = voiceMenu
+        mainMenu.addItem(voiceMenuItem)
 
         NSApp.mainMenu = mainMenu
     }

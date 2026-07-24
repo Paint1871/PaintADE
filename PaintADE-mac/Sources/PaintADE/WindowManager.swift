@@ -5,7 +5,7 @@ final class WindowManager {
     private var nameIndex = 0
     private var cascadeIndex = 0
     private let store = SessionStore()
-    private let speech = SpeechFeedback()
+    let speech = SpeechFeedback()
     private var saveWorkItem: DispatchWorkItem?
 
     /// Called with the set of provider ids that currently have open windows.
@@ -32,9 +32,15 @@ final class WindowManager {
         notifyChanged()
     }
 
-    func openWindow(for provider: Provider) {
-        let name = namePool[nameIndex % namePool.count]
-        nameIndex += 1
+    @discardableResult
+    func openWindow(for provider: Provider, requestedName: String? = nil) -> String {
+        let name: String
+        if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
+            name = requestedName
+        } else {
+            name = namePool[nameIndex % namePool.count]
+            nameIndex += 1
+        }
 
         let controller = makeController(provider: provider, name: name)
         windows.append(controller)
@@ -46,6 +52,7 @@ final class WindowManager {
         notifyChanged()
         saveNow()
         speech.speak("\(name) gestartet")
+        return name
     }
 
     private func makeController(provider: Provider, name: String) -> AgentWindowController {
