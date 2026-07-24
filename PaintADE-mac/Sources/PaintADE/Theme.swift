@@ -14,6 +14,34 @@ enum Theme {
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
+
+    /// A dark glass surface: blurred content behind the window, tinted anthracite,
+    /// with rounded corners and a thin border. Add further subviews on top of the
+    /// returned container. The blur/tint auto-resize with the container, so this
+    /// works for both constraint- and frame-laid-out parents.
+    static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32) -> NSView {
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.cornerRadius = cornerRadius
+        container.layer?.masksToBounds = true
+        container.layer?.borderColor = Theme.border.cgColor
+        container.layer?.borderWidth = 1
+
+        let blur = NSVisualEffectView(frame: container.bounds)
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.autoresizingMask = [.width, .height]
+        container.addSubview(blur)
+
+        let tint = NSView(frame: container.bounds)
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = Theme.card.withAlphaComponent(tintAlpha).cgColor
+        tint.autoresizingMask = [.width, .height]
+        container.addSubview(tint)
+
+        return container
+    }
 }
 
 // MARK: - Accent

@@ -32,14 +32,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
 
         let contentView = window.contentView!
 
-        // Card
-        let card = NSView()
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 14
-        card.layer?.masksToBounds = true
-        card.layer?.backgroundColor = Theme.card.cgColor
-        card.layer?.borderColor = Theme.border.cgColor
-        card.layer?.borderWidth = 1
+        // Card (dark glass floating over the desktop background)
+        let card = Theme.makeGlass(cornerRadius: 14)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -71,7 +65,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate {
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well
+        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.5)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self

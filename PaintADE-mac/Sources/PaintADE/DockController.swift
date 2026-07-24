@@ -31,12 +31,8 @@ final class DockController {
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.fullScreenAuxiliary]
 
-        let pill = NSView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
-        pill.wantsLayer = true
-        pill.layer?.cornerRadius = 18
-        pill.layer?.backgroundColor = Theme.card.withAlphaComponent(0.88).cgColor
-        pill.layer?.borderColor = Theme.border.cgColor
-        pill.layer?.borderWidth = 1
+        let pill = Theme.makeGlass(cornerRadius: 18, tintAlpha: 0.35)
+        pill.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
         panel.contentView = pill
 
         for (i, provider) in providers.enumerated() {
