@@ -21,7 +21,7 @@ build/
 
 # Rust / Tauri
 target/
-Cargo.lock
+src-tauri/target/
 
 # App state
 *.sqlite
@@ -31,4 +31,3 @@ Cargo.lock
 # IDE
 .idea/
 .vscode/
-
