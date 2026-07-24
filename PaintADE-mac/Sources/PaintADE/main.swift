@@ -8,6 +8,11 @@ func activateApp() {
     }
 }
 
+// Headless self-test: `PaintADE --selftest` verifies parser + persistence and exits.
+if CommandLine.arguments.contains("--selftest") {
+    exit(SelfTest.run())
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let delegate = AppDelegate()

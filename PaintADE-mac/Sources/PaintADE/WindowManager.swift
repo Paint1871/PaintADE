@@ -69,6 +69,45 @@ final class WindowManager {
         }
     }
 
+    // MARK: Agent control (used by the voice layer)
+
+    struct AgentInfo {
+        let name: String
+        let provider: Provider
+    }
+
+    func agents() -> [AgentInfo] {
+        windows.map { AgentInfo(name: $0.name, provider: $0.provider) }
+    }
+
+    private func controller(named name: String) -> AgentWindowController? {
+        let needle = name.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !needle.isEmpty else { return nil }
+        return windows.first { $0.name.lowercased() == needle }
+    }
+
+    @discardableResult
+    func focus(name: String) -> Bool {
+        guard let controller = controller(named: name) else { return false }
+        controller.window.makeKeyAndOrderFront(nil)
+        activateApp()
+        return true
+    }
+
+    @discardableResult
+    func sendTask(toName name: String, text: String) -> Bool {
+        guard let controller = controller(named: name) else { return false }
+        controller.sendInput(text + "\n")
+        return true
+    }
+
+    @discardableResult
+    func closeAgent(named name: String) -> Bool {
+        guard let controller = controller(named: name) else { return false }
+        controller.close()
+        return true
+    }
+
     private func notifyChanged() {
         let openIDs = Set(windows.map { $0.provider.id })
         onWindowsChanged?(openIDs)

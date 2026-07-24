@@ -15,29 +15,31 @@ struct StoredWindow {
 /// and where they are). Uses the system SQLite (no extra dependency).
 final class SessionStore {
     private var db: OpaquePointer?
+    private let databaseURL: URL
 
     // SQLite makes a copy of bound text with this destructor, so temporary
     // NSString buffers do not need to outlive the bind call.
     private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init() {
+    init(databaseURL: URL? = nil) {
+        self.databaseURL = databaseURL ?? SessionStore.defaultURL()
         openDatabase()
         createTable()
     }
 
-    deinit {
-        if let db { sqlite3_close(db) }
-    }
-
-    private func databaseURL() -> URL {
+    private static func defaultURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("sessions.db")
     }
 
+    deinit {
+        if let db { sqlite3_close(db) }
+    }
+
     private func openDatabase() {
-        let path = databaseURL().path
+        let path = databaseURL.path
         if sqlite3_open(path, &db) != SQLITE_OK {
             db = nil
         }

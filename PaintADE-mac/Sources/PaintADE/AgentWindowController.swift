@@ -146,6 +146,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         onClose?(self)
     }
 
+    /// Write text into this agent's terminal exactly as given (no newline added).
+    func sendInput(_ text: String) {
+        terminal.process.send(data: ArraySlice(Array(text.utf8)))
+    }
+
     // MARK: NSWindowDelegate
 
     func windowDidMove(_ notification: Notification) {
