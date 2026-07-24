@@ -1,0 +1,75 @@
+#!/bin/bash
+# Build PaintADE into a proper .app bundle (needed for microphone / speech
+# recognition permissions, which require Info.plist usage descriptions).
+#
+# Usage: ./build_app.sh [release|debug]   (default: release)
+# Then launch with: open PaintADE.app
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+CONFIG="${1:-release}"
+APP_NAME="PaintADE"
+BUNDLE_DIR="$APP_NAME.app"
+CONTENTS="$BUNDLE_DIR/Contents"
+MACOS_DIR="$CONTENTS/MacOS"
+RESOURCES_DIR="$CONTENTS/Resources"
+
+echo "==> Building ($CONFIG)..."
+swift build -c "$CONFIG"
+
+BIN_PATH=".build/$CONFIG/$APP_NAME"
+if [ ! -f "$BIN_PATH" ]; then
+    echo "Binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+
+echo "==> Assembling $BUNDLE_DIR..."
+rm -rf "$BUNDLE_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
+
+cat > "$CONTENTS/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>PaintADE</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.paintade.app</string>
+    <key>CFBundleName</key>
+    <string>PaintADE</string>
+    <key>CFBundleDisplayName</key>
+    <string>PaintADE</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>PaintADE nutzt Spracherkennung, um Agenten per Stimme zu steuern.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>PaintADE nutzt das Mikrofon für Sprachbefehle.</string>
+</dict>
+</plist>
+PLIST
+
+printf 'APPL????' > "$CONTENTS/PkgInfo"
+
+echo "==> Ad-hoc code signing..."
+codesign --force --deep --sign - "$BUNDLE_DIR" >/dev/null 2>&1 || echo "    (codesign skipped/failed — bundle still usable locally)"
+
+echo "==> Validating Info.plist..."
+plutil -lint "$CONTENTS/Info.plist"
+
+echo ""
+echo "Done: $(pwd)/$BUNDLE_DIR"
+echo "Launch with: open $BUNDLE_DIR"

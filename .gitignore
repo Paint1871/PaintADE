@@ -9,6 +9,9 @@ DerivedData/
 *.xcodeproj
 xcuserdata/
 
+# Built app bundle (produced by PaintADE-mac/build_app.sh)
+*.app
+
 # App state
 *.sqlite
 *.sqlite3
