@@ -36,19 +36,28 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
 - Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
 - Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
+- Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY.
+- Voice input (STT): push-to-talk via `SFSpeechRecognizer` + `AVAudioEngine` (toggle with Ctrl+Shift+Cmd+V or the Voice menu). The transcript is parsed (`IntentParser`, German + English) into an intent and executed, with a spoken confirmation. Requires the bundled app + granted mic/speech permissions.
+- `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
+- Headless self-test: `PaintADE --selftest` verifies the intent parser and a SQLite round-trip (22 checks).
 
 Key files:
 
 - `PaintADE-mac/Package.swift` — SwiftPM manifest (depends on SwiftTerm)
-- `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap
-- `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menu
+- `PaintADE-mac/build_app.sh` — builds the signed `PaintADE.app` bundle
+- `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap (+ `--selftest`)
+- `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menus, voice wiring
 - `PaintADE-mac/Sources/PaintADE/DesktopBackground.swift` — full-screen background window + ambient rendering
-- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade windows, persistence + speech wiring
-- `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal)
+- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade, persistence, agent-control primitives
+- `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal + sendInput)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
 - `PaintADE-mac/Sources/PaintADE/DockController.swift` — dock panel + items
 - `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout
+- `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — voice/text command -> `VoiceIntent`
+- `PaintADE-mac/Sources/PaintADE/SpeechController.swift` — push-to-talk speech recognition
+- `PaintADE-mac/Sources/PaintADE/VoiceCoordinator.swift` — transcript -> intent -> action -> confirmation
 - `PaintADE-mac/Sources/PaintADE/SpeechFeedback.swift` — spoken confirmations (AVSpeechSynthesizer)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless parser + persistence tests
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -56,8 +65,11 @@ Key files:
 
 ```bash
 cd PaintADE-mac
-swift build      # compiles
-swift run        # builds + launches the app (enters full-screen)
+swift build                    # compiles
+swift run                      # builds + launches the app (enters full-screen)
+swift run PaintADE --selftest  # headless parser + persistence tests (22 checks)
+./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
+open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
 
 ## Known Environment
@@ -82,8 +94,8 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 
 ## Suggested Next Steps
 
-- **Voice input (STT) — the big one:** push-to-talk via `SFSpeechRecognizer` + an intent parser (open / focus / close / send-task). NOTE: speech recognition + microphone need usage-description keys in an `Info.plist`, which a plain SwiftPM executable does not have. This likely requires packaging PaintADE as a proper `.app` bundle (with `NSSpeechRecognitionUsageDescription` + `NSMicrophoneUsageDescription`) before STT will work. TTS (spoken feedback) already works without this.
-- Lightweight agent awareness: track latest task / status per agent (running / waiting / done) from terminal activity; answer status questions via voice.
+- **Test + tune voice input:** the STT pipeline is built but needs a human to grant mic/speech permissions (launch `PaintADE.app`, toggle dictation with Ctrl+Shift+Cmd+V) and verify recognition quality. Likely tuning: the `IntentParser` phrasings, push-to-talk *hold* vs the current *toggle*, and a visual "listening" indicator.
+- Lightweight agent awareness: track latest task / status per agent (running / waiting / done) from terminal activity; richer spoken status answers.
 - Design polish: optional background image instead of the gradient; fine-tune glass transparency.
 - A menu toggle to mute spoken feedback.
 
