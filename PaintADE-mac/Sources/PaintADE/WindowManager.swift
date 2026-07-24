@@ -5,6 +5,7 @@ final class WindowManager {
     private var nameIndex = 0
     private var cascadeIndex = 0
     private let store = SessionStore()
+    private let speech = SpeechFeedback()
     private var saveWorkItem: DispatchWorkItem?
 
     /// Called with the set of provider ids that currently have open windows.
@@ -44,6 +45,7 @@ final class WindowManager {
 
         notifyChanged()
         saveNow()
+        speech.speak("\(name) gestartet")
     }
 
     private func makeController(provider: Provider, name: String) -> AgentWindowController {
@@ -54,9 +56,11 @@ final class WindowManager {
     }
 
     private func remove(_ controller: AgentWindowController) {
+        let name = controller.name
         windows.removeAll { $0 === controller }
         notifyChanged()
         saveNow()
+        speech.speak("\(name) beendet")
     }
 
     func bringAllToFront() {
