@@ -30,9 +30,12 @@ Reason for the pivot: the product's identity ("a native desktop with real floati
 The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 
 - Full-screen agent desktop: an ambient background window (base + soft glows + faint grid) enters native full-screen as its own Space; agent windows + dock live in that Space as auxiliary windows. No flicker on 3-finger Space switch.
+- Glassmorphism: windows and dock are dark glass (`NSVisualEffectView` blur + anthracite tint, rounded, thin border); terminal background is slightly translucent.
 - Freely draggable (title bar) and resizable (bottom-right corner) agent windows; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`.
 - A floating dock with six providers: Codex, Claude, Gemini, Grok, Qwen, OpenCode.
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
+- Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
+- Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
 
 Key files:
 
@@ -40,11 +43,13 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menu
 - `PaintADE-mac/Sources/PaintADE/DesktopBackground.swift` — full-screen background window + ambient rendering
-- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade windows
+- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade windows, persistence + speech wiring
 - `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
 - `PaintADE-mac/Sources/PaintADE/DockController.swift` — dock panel + items
-- `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions
+- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout
+- `PaintADE-mac/Sources/PaintADE/SpeechFeedback.swift` — spoken confirmations (AVSpeechSynthesizer)
+- `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
 ## Verified Commands
@@ -77,10 +82,10 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 
 ## Suggested Next Steps
 
-- Design polish: glassmorphism/blur (`NSVisualEffectView`), optional background image.
-- Session state: persist windows/positions (SQLite per the roadmap).
-- Voice loop (Phase 3): push-to-talk via `SFSpeechRecognizer`, confirmations via `AVSpeechSynthesizer`.
-- Lightweight agent awareness: track latest task / status per agent.
+- **Voice input (STT) — the big one:** push-to-talk via `SFSpeechRecognizer` + an intent parser (open / focus / close / send-task). NOTE: speech recognition + microphone need usage-description keys in an `Info.plist`, which a plain SwiftPM executable does not have. This likely requires packaging PaintADE as a proper `.app` bundle (with `NSSpeechRecognitionUsageDescription` + `NSMicrophoneUsageDescription`) before STT will work. TTS (spoken feedback) already works without this.
+- Lightweight agent awareness: track latest task / status per agent (running / waiting / done) from terminal activity; answer status questions via voice.
+- Design polish: optional background image instead of the gradient; fine-tune glass transparency.
+- A menu toggle to mute spoken feedback.
 
 ## Product Decisions Already Made
 
