@@ -1,20 +1,33 @@
 import AVFoundation
 
-/// Spoken feedback for agent actions, using the system text-to-speech engine.
+/// Spoken feedback for agent actions. Uses Piper (natural, local) when configured,
+/// otherwise falls back to the system text-to-speech voice.
 /// Speech synthesis needs no special permissions (unlike speech recognition).
 final class SpeechFeedback {
     private let synthesizer = AVSpeechSynthesizer()
-    private let voice: AVSpeechSynthesisVoice?
+    private let systemVoice: AVSpeechSynthesisVoice?
+    private let piper: PiperSpeech?
 
-    init(language: String = "de-DE") {
-        voice = AVSpeechSynthesisVoice(language: language) ?? AVSpeechSynthesisVoice()
+    init(config: AppConfig, language: String = "de-DE") {
+        systemVoice = AVSpeechSynthesisVoice(language: language) ?? AVSpeechSynthesisVoice()
+        if config.usesPiper, let binary = config.piperBinary, let model = config.piperModel {
+            piper = PiperSpeech(binary: binary, model: model)
+            print("[TTS] using Piper (\(model))")
+        } else {
+            piper = nil
+            print("[TTS] using system voice")
+        }
     }
 
     func speak(_ text: String) {
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = voice
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        utterance.pitchMultiplier = 1.0
-        synthesizer.speak(utterance)
+        if let piper {
+            piper.speak(text)
+        } else {
+            let utterance = AVSpeechUtterance(string: text)
+            utterance.voice = systemVoice
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            utterance.pitchMultiplier = 1.0
+            synthesizer.speak(utterance)
+        }
     }
 }

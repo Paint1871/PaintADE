@@ -2,41 +2,33 @@ import AppKit
 import AVFoundation
 import Speech
 
-/// Push-to-talk speech recognition using the system Speech framework.
-///
-/// Press the hotkey to start listening (a beep confirms), speak, then press the
-/// hotkey again to stop — the latest transcription is processed. The recognizer
-/// also auto-finalizes when it detects a pause. Requires microphone + speech
-/// recognition permission, which only work in the bundled app (see build_app.sh).
+/// Push-to-talk speech capture. Press the hotkey to start recording (a beep
+/// confirms), speak, press the hotkey again to stop. The recording is then
+/// transcribed — via Groq's Whisper API when an API key is configured, otherwise
+/// via the on-device SFSpeechRecognizer.
 ///
 /// Run the bundle binary from a terminal to see the `[Speech]` diagnostic logs.
 final class SpeechController {
-    private let recognizer: SFSpeechRecognizer?
+    private let config: AppConfig
     private let audioEngine = AVAudioEngine()
-    private var recognitionTask: SFSpeechRecognitionTask?
+    private let localRecognizer: SFSpeechRecognizer?
+    private var audioFile: AVAudioFile?
+    private var recordURL: URL?
     private var isListening = false
-    private var isFinalizing = false
-    private var latestTranscript = ""
 
-    /// Called with the recognized text (empty string signals a failure/permission issue).
+    /// Called with the recognized text (empty string signals failure / nothing heard).
     var onTranscript: ((String) -> Void)?
     /// Called when the listening state changes.
     var onStateChange: ((Bool) -> Void)?
 
-    init(locale: String = "de-DE") {
-        recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
-        print("[Speech] init — recognizer available: \(recognizer?.isAvailable ?? false)")
+    init(config: AppConfig, locale: String = "de-DE") {
+        self.config = config
+        self.localRecognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
+        print("[Speech] init — Groq configured: \(config.usesGroq), local recognizer available: \(localRecognizer?.isAvailable ?? false)")
     }
 
     var available: Bool {
-        recognizer?.isAvailable ?? false
-    }
-
-    func requestAuthorization(completion: @escaping (Bool) -> Void) {
-        SFSpeechRecognizer.requestAuthorization { status in
-            print("[Speech] authorization status: \(status.rawValue) (3 == authorized)")
-            DispatchQueue.main.async { completion(status == .authorized) }
-        }
+        config.usesGroq || (localRecognizer?.isAvailable ?? false)
     }
 
     func toggle() {
@@ -45,115 +37,117 @@ final class SpeechController {
     }
 
     func start() {
-        guard !isListening, !isFinalizing else { return }
-        guard let recognizer else {
-            print("[Speech] no recognizer")
-            onTranscript?("")
-            return
-        }
-        guard recognizer.isAvailable else {
-            print("[Speech] recognizer not available")
-            onTranscript?("")
-            return
-        }
-        requestAuthorization { [weak self] authorized in
+        guard !isListening else { return }
+        requestMicPermission { [weak self] granted in
             guard let self else { return }
-            guard authorized else {
-                print("[Speech] speech recognition not authorized")
+            guard granted else {
+                print("[Speech] microphone not authorized")
                 self.onTranscript?("")
                 return
             }
-            self.requestMicPermission { granted in
-                guard granted else {
-                    print("[Speech] microphone not authorized")
-                    self.onTranscript?("")
-                    return
-                }
-                self.beginRecording(with: recognizer)
-            }
+            self.beginRecording()
         }
     }
 
     func stop() {
-        finalize()
-    }
-
-    /// Stop recording and deliver whatever was transcribed so far. Guarded so the
-    /// auto-finalize (end of speech) and the manual stop don't double-deliver.
-    private func finalize() {
-        guard !isFinalizing else { return }
-        isFinalizing = true
-        defer { isFinalizing = false }
-
-        if audioEngine.isRunning {
-            audioEngine.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
-        }
-        recognitionTask?.cancel()
-        recognitionTask = nil
-
-        let wasListening = isListening
+        guard isListening else { return }
         isListening = false
-        if wasListening {
-            onStateChange?(false)
-        }
-
-        let text = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        latestTranscript = ""
-        print("[Speech] finalize — transcript: '\(text)'")
-        if !text.isEmpty {
-            onTranscript?(text)
-        }
+        audioEngine.stop()
+        audioEngine.inputNode.removeTap(onBus: 0)
+        audioFile = nil
+        onStateChange?(false)
+        guard let url = recordURL else { return }
+        recordURL = nil
+        transcribe(url)
     }
 
-    private func beginRecording(with recognizer: SFSpeechRecognizer) {
-        latestTranscript = ""
-        isFinalizing = false
+    // MARK: - Recording
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-
+    private func beginRecording() {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
-        print("[Speech] input format: \(format.sampleRate) Hz, \(format.channelCount) channel(s)")
         guard format.sampleRate > 0 else {
             print("[Speech] invalid input format — microphone not ready?")
             onTranscript?("")
             return
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
-
-        audioEngine.prepare()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-\(UUID().uuidString).wav")
         do {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                try? file.write(from: buffer)
+            }
+            audioEngine.prepare()
             try audioEngine.start()
+            audioFile = file
+            recordURL = url
+            isListening = true
+            onStateChange?(true)
+            NSSound.beep()
+            print("[Speech] listening started")
         } catch {
-            print("[Speech] audioEngine.start failed: \(error)")
+            print("[Speech] recording failed: \(error)")
+            onTranscript?("")
+        }
+    }
+
+    // MARK: - Transcription
+
+    private func transcribe(_ url: URL) {
+        if config.usesGroq {
+            transcribeWithGroq(url)
+        } else {
+            transcribeLocally(url)
+        }
+    }
+
+    private func transcribeWithGroq(_ url: URL) {
+        guard let key = config.groqApiKey else {
             onTranscript?("")
             return
         }
-
-        isListening = true
-        onStateChange?(true)
-        NSSound.beep()
-        print("[Speech] listening started")
-
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self else { return }
-            if let result {
-                let text = result.bestTranscription.formattedString
-                self.latestTranscript = text
-                print("[Speech] result (final: \(result.isFinal)): '\(text)'")
-                if result.isFinal {
-                    DispatchQueue.main.async { self.finalize() }
-                }
+        Task { @MainActor in
+            defer { try? FileManager.default.removeItem(at: url) }
+            do {
+                let text = try await GroqTranscriber.transcribe(fileURL: url, apiKey: key)
+                print("[Speech] Groq transcript: '\(text)'")
+                onTranscript?(text)
+            } catch {
+                print("[Speech] Groq error: \(error.localizedDescription)")
+                onTranscript?("")
             }
-            if let error {
-                print("[Speech] recognition error: \(error)")
-                DispatchQueue.main.async { self.finalize() }
+        }
+    }
+
+    private func transcribeLocally(_ url: URL) {
+        guard let recognizer = localRecognizer, recognizer.isAvailable else {
+            print("[Speech] local recognizer unavailable")
+            onTranscript?("")
+            return
+        }
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            guard let self else { return }
+            guard status == .authorized else {
+                print("[Speech] speech recognition not authorized")
+                DispatchQueue.main.async { self.onTranscript?("") }
+                return
+            }
+            let request = SFSpeechURLRecognitionRequest(url: url)
+            request.shouldReportPartialResults = false
+            recognizer.recognitionTask(with: request) { result, error in
+                if let result, result.isFinal {
+                    let text = result.bestTranscription.formattedString
+                    print("[Speech] local transcript: '\(text)'")
+                    try? FileManager.default.removeItem(at: url)
+                    DispatchQueue.main.async { self.onTranscript?(text) }
+                }
+                if error != nil {
+                    print("[Speech] local recognition error: \(error!.localizedDescription)")
+                    try? FileManager.default.removeItem(at: url)
+                    DispatchQueue.main.async { self.onTranscript?("") }
+                }
             }
         }
     }

@@ -1,7 +1,8 @@
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let windowManager = WindowManager()
+    private let config = AppConfig.load()
+    private lazy var windowManager = WindowManager(config: config)
     private let dock = DockController()
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
@@ -11,7 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installMenu()
         setupBackground()
 
-        voice = VoiceCoordinator(windowManager: windowManager)
+        voice = VoiceCoordinator(windowManager: windowManager, config: config)
 
         dock.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)

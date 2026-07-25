@@ -5,8 +5,12 @@ final class WindowManager {
     private var nameIndex = 0
     private var cascadeIndex = 0
     private let store = SessionStore()
-    let speech = SpeechFeedback()
+    let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
+
+    init(config: AppConfig) {
+        speech = SpeechFeedback(config: config)
+    }
 
     /// Called with the set of provider ids that currently have open windows.
     var onWindowsChanged: ((Set<String>) -> Void)?

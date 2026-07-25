@@ -6,9 +6,9 @@ final class VoiceCoordinator {
     private let windowManager: WindowManager
     private let speechController: SpeechController
 
-    init(windowManager: WindowManager) {
+    init(windowManager: WindowManager, config: AppConfig) {
         self.windowManager = windowManager
-        self.speechController = SpeechController()
+        self.speechController = SpeechController(config: config)
         speechController.onTranscript = { [weak self] text in
             self?.handle(transcript: text)
         }
@@ -25,9 +25,10 @@ final class VoiceCoordinator {
     private func handle(transcript: String) {
         let speech = windowManager.speech
         guard !transcript.isEmpty else {
-            speech.speak("Spracherkennung nicht bereit. Bitte die Berechtigungen prüfen.")
+            speech.speak("Ich habe dich nicht verstanden. Bitte nochmal.")
             return
         }
+        print("[Voice] transcript: '\(transcript)'")
         guard let intent = IntentParser.parse(transcript) else {
             speech.speak("Das habe ich nicht verstanden.")
             return
