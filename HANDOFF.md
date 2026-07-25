@@ -36,10 +36,17 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
 - Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
 - Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
-- Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY.
-- Voice input (STT): push-to-talk via `SFSpeechRecognizer` + `AVAudioEngine` (toggle with Ctrl+Shift+Cmd+V or the Voice menu). The transcript is parsed (`IntentParser`, German + English) into an intent and executed, with a spoken confirmation. Requires the bundled app + granted mic/speech permissions.
+- Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY. Names are resolved exact-first, then fuzzy against the *actually open* window names (covers custom names and STT drift); duplicate names get a suffix ("Chase 2") so every window stays addressable.
+- Voice input (STT): **push-to-talk by holding the Control key** (0.25 s arm delay, beep confirms, release to send; pressing another key cancels so Ctrl+C keeps working; 60 s safety cap). The Voice menu item (Ctrl+Shift+Cmd+V) toggles a dictation session as an alternative. Transcription runs through **Groq Whisper** (cloud) when a key is configured, with automatic fallback to the on-device `SFSpeechRecognizer` if the network call fails. Distinct spoken error messages for mic-denied / speech-auth-denied / network / nothing-heard. Setup: `PaintADE-mac/VOICE-SETUP.md`. Requires the bundled app + granted mic/speech permissions.
+- Spoken feedback (TTS): **Piper** (local, natural) when configured, otherwise `AVSpeechSynthesizer` (de-DE). A Piper runtime failure falls back to the system voice instead of staying silent. All confirmations are German. Persona: butler-light (warm, ≤ 2 sentences — "the butler, not the cook").
+- **Natural language + conversation:** the keyword parser (`IntentParser`) understands inflected German verb forms ("sagt", "geben", "reintippen"), polite wrappers ("Kannst du mal …"), recipients anywhere in the sentence ("bei Marshall mal reintippen, dass …"), pronouns ("Sag ihm, er soll …" → focused agent), bare names ("Chase" → focus), cut-off sentences (spoken re-ask), and small talk ("Hallo!" → greeting that teaches the command shape). Name matching is tiered: exact → Levenshtein → Kölner phonetics ("Ski" → Skye). Anything the parser cannot resolve is routed to a **Groq-hosted LLM intent router** (flat JSON contract, normalize-or-reject — hallucinated names can never reach a PTY) which handles novel phrasings and answers conversationally; a one-turn exchange memory + stored cut-off fragments enable two-turn completions.
+- **Safety (spec §Sicherheitsmodell, implemented):** `SafetyGate` scans task text before it hits a PTY (`rm`, `git push`, `sudo`, `löschen`, installs, `--force` …) and asks for spoken confirmation ("Das würde «…» in Chases Terminal tippen. Soll ich das wirklich senden?" → "Ja, mach." / "Nein", 20 s TTL); closing an agent always confirms. Negation cancels ("Beende nicht Chase"). `confirmMode` config: dangerous (default) / always / never.
+- **Agent awareness (spec §7):** `TerminalRecorder` tees the PTY output (4 KB ring, ANSI-stripped) per window; status answers are real: "Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort", roll-calls with per-agent state. Optional `awarenessRouting` sends ~200-char output excerpts to the router (off by default); optional `proactiveNotify` volunteers "Chase ist fertig mit der Aufgabe." once per task (off by default).
+- **Polish:** barge-in (pressing Control stops the app's speech and drops in-flight router verdicts), self-hearing echo guard (TTS pickup cannot trigger commands), listening indicator pill at the top of the desktop.
+- **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
+- Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the intent parser and a SQLite round-trip (22 checks).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, and the SQLite round-trip (108 checks).
 
 Key files:
 
@@ -53,11 +60,24 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
 - `PaintADE-mac/Sources/PaintADE/DockController.swift` — dock panel + items
 - `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout
-- `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — voice/text command -> `VoiceIntent`
-- `PaintADE-mac/Sources/PaintADE/SpeechController.swift` — push-to-talk speech recognition
-- `PaintADE-mac/Sources/PaintADE/VoiceCoordinator.swift` — transcript -> intent -> action -> confirmation
-- `PaintADE-mac/Sources/PaintADE/SpeechFeedback.swift` — spoken confirmations (AVSpeechSynthesizer)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless parser + persistence tests
+- `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — natural-language parser: verb tables, two-pass recipient scan, leftmost-connector task slicing, `ParseResult` (intent/smallTalk/incomplete/none); `fuzzyMatch(_:in:)` also used by the window manager
+- `PaintADE-mac/Sources/PaintADE/Phonetics.swift` — Kölner Phonetik name resolution ("Ski" → Skye), tiered exact → Levenshtein → phonetic
+- `PaintADE-mac/Sources/PaintADE/CannedReplies.swift` — butler-toned replies for small talk + cut-off sentences
+- `PaintADE-mac/Sources/PaintADE/SpeechController.swift` — hold-Control push-to-talk capture (session state machine) + STT dispatch (Groq, local fallback)
+- `PaintADE-mac/Sources/PaintADE/GroqTranscriber.swift` — cloud STT via Groq's OpenAI-compatible Whisper endpoint (prompt-conditioned)
+- `PaintADE-mac/Sources/PaintADE/GroqChat.swift` — Groq chat-completions client for the intent router
+- `PaintADE-mac/Sources/PaintADE/IntentRouter.swift` — LLM router: system prompt + flat JSON contract + normalize-or-reject + model fallback
+- `PaintADE-mac/Sources/PaintADE/TaskRewriter.swift` — task-fragment → clean imperative before PTY typing (small Groq model, fidelity fallback)
+- `PaintADE-mac/Sources/PaintADE/SafetyGate.swift` — dangerous-text classification + yes/no confirmation matching
+- `PaintADE-mac/Sources/PaintADE/TerminalRecorder.swift` — per-window PTY output ring buffer + busy/waiting/idle heuristic
+- `PaintADE-mac/Sources/PaintADE/ListenIndicator.swift` — floating "🎙 Hört zu …" pill
+- `PaintADE-mac/Sources/PaintADE/PiperSpeech.swift` — local neural TTS via the Piper CLI
+- `PaintADE-mac/Sources/PaintADE/VoiceCoordinator.swift` — transcript -> (echo guard) -> parser -> router -> (SafetyGate confirmation) -> action -> spoken reply; barge-in; proactive completion watcher
+- `PaintADE-mac/Sources/PaintADE/SpeechFeedback.swift` — spoken confirmations (Piper with system-voice fallback), interrupt, `EchoGuard`
+- `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
+- `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
+- `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (108 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -67,7 +87,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser + persistence tests (22 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router tests (108 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -87,17 +107,47 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 | --- | --- |
 | Codex | `codex` |
 | Claude | `claude` |
-| Gemini | `agy` |
+| Gemini | `agy` (intentional — the owner's Gemini CLI alias, *not* a typo) |
 | Grok | `grok` |
 | Qwen | `qwen` |
 | OpenCode | `opencode` |
 
 ## Suggested Next Steps
 
-- **Test + tune voice input:** the STT pipeline is built but needs a human to grant mic/speech permissions (launch `PaintADE.app`, toggle dictation with Ctrl+Shift+Cmd+V) and verify recognition quality. Likely tuning: the `IntentParser` phrasings, push-to-talk *hold* vs the current *toggle*, and a visual "listening" indicator.
-- Lightweight agent awareness: track latest task / status per agent (running / waiting / done) from terminal activity; richer spoken status answers.
-- Design polish: optional background image instead of the gradient; fine-tune glass transparency.
-- A menu toggle to mute spoken feedback.
+- **Groq model migration (time-critical):** `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` are sunset by Groq on **2026-08-16**. The router already falls back to `intentModelFallback` (`openai/gpt-oss-120b`) on 404/429, but re-verify the default `intentModel` before that date and update config/docs.
+- **Piper install (owner planned it):** `pip install piper-tts`, download the Thorsten voice (VOICE-SETUP §3), then set `piperBinary`/`piperModel` in config for the natural butler voice.
+- **English support** is deferred by decision: STT is pinned to `de-DE` (Groq `language: "de"`), all replies German; the parser understands English phrasings already. Add a language/locale config knob when English becomes a requirement.
+- **Global hotkey** that works when PaintADE is not frontmost (needs Accessibility permission) — hold-to-talk currently requires the app to be active; deactivation cancels an in-progress session.
+- **nameAliases config** (e.g. `{"ski": "Skye"}`) to pin the owner's personal misrecognitions — the first candidate beyond phonetics.
+- **Layout engine:** voice layout commands (spec §6, "Mach Chase links groß") are still missing — `parse("Mach Chase links gross")` deliberately returns nil today.
+- Wake word; a menu toggle to mute spoken feedback; design polish (background image, glass tuning); local-only telemetry of `.none` results to drive parser/prompt tuning.
+- Conversational memory beyond one turn (rolling ≤12 turns + compacted summary) — only if the one-turn `lastExchange` proves insufficient in real use.
+
+## Recent Changes (post-handoff bugfix round)
+
+- **Voice overhaul round 3 — five phases (design panel: 3 architects + 3 judges; all decisions owner-approved):**
+  - **Phase 0 — natural language, no LLM:** German verb-family trigger tables (sagen/schicken/geben/tippen incl. separable "rein|ein|los + tippen"), two-pass recipient scan (recipients now stand anywhere, incl. before the verb: "bei Marshall mal reintippen", "die Aufgabe geben"), leftmost-connector task slicing ("dass" beats "soll"), cleanup pipeline (leading pronouns/fillers; "zu" only before infinitives so "zu Hause" survives; trailing prepositions only in the between-span so "hör zu"/"fang … an" survive), Kölner phonetics for names ("Ski"→Skye), `ParseResult` with `.incomplete` (cut-off sentences get a re-ask) and `.smallTalk` (butler-toned canned replies; greetings teach the command shape), declarative "gibt" no longer parses as a task.
+  - **Phase 1 — SafetyGate (spec §Sicherheitsmodell):** spoken confirmations before dangerous task text and before closing agents; whole-utterance yes/no matching ("James Bond suchen" never confirms); negation guard; `confirmMode` config (dangerous/always/never).
+  - **Phase 2 — LLM intent router (conversation layer):** parser misses route to Groq chat (`response_format: json_object`, flat 7-key schema, temperature 0); `normalize` re-resolves targets through fuzzy matching (hallucinated names → spoken clarification, never a PTY write); model fallback chain for the Aug-2026 llama sunset; `llmRouting` kill switch; one-turn `lastExchange` + stored cut-off fragments for two-turn completions.
+  - **Phase 3 — agent awareness (spec §7):** `TerminalRecorder` tees `dataReceived` (4 KB ring, ANSI-stripped, grapheme-aware line splitting); busy/waiting/idle heuristic; status answers quote the last output line ("arbeitet noch — zuletzt: …", "wartet auf deine Antwort"); opt-in `awarenessRouting` (output excerpts to the router) and `proactiveNotify` ("Chase ist fertig mit der Aufgabe", once per task).
+  - **Phase 4 — polish:** barge-in (Control press interrupts TTS + drops stale routes/confirmations), `EchoGuard` (TTS self-pickup cannot trigger commands), Piper `stopPlayback`, docs + config surface completed.
+  - Self-test: 108 checks (was 61), including the 8 real voice-log utterances as goldens.
+- **Voice rework round 2 (after real-world testing exposed failures):**
+  - Root causes fixed: the ⌃⇧⌘V chord (and any key press) could silently kill a recording and make the keyboard unable to end dictation — the session state machine now strictly separates hold sessions from menu sessions (`SpeechController.Session`: none/preRoll/listening/menu); key/chord cancellation only applies while Control is actually held; menu sessions end via menu item or Esc only.
+  - First-word clipping removed: recording now starts *immediately* on Control press (silent pre-roll); the beep/indicator at +0.25 s marks commitment; releases before that are silent no-ops; a 0.3 s tail after release preserves the final syllable.
+  - STT accuracy: Groq Whisper gets prompt conditioning (agent names + providers + a German prior-transcript sentence) and `temperature 0`; the Apple fallback sets `taskHint = .confirmation`, `contextualStrings`, `addsPunctuation = false`.
+  - Parser: bare names focus ("Chase" → focus Chase), custom/open window names are parseable via `knownNames`, "Schick das gleiche Briefing an Skye" works (forward name scan + between-span task), pronouns address the focused agent ("Sag ihm, er soll …" → `.sendTaskToFocused` + `WindowManager.lastFocused`), more phrasings (Vordergrund, Fokus auf, zeig mir alle, welche Agents laufen, gated "mach"), fixed the live "Bring zum Desktop" → Zuma misfire via stop words.
+  - Feedback: parse failures now speak back what was heard; a floating "🎙 Hört zu …" pill shows listening state on the desktop.
+  - Self-test: 48 checks (was 31).
+  - Hardening round after an adversarial review (28 findings, all fixed): commit (beep/indicator) only once the mic is actually live (no false promises during the first-run permission prompt, which can no longer silently swallow a dictation); session-generation tokens prevent double `installTap` crashes and stale transcripts executing late commands; Esc is swallowed so cancelling dictation does not interrupt a running agent CLI; releasing Control is no longer required to end a session the app can't observe (deactivation cancels); rapid back-to-back dictation across the release tail works; `lastFocused` tracks mouse focus (`windowDidBecomeKey`) and layout restore; parser precision fixes (separable verb prefixes "hör zu"/"fang … an" survive, "er sollte" no longer sliced, whole-word ranges, "Das rockt" no longer focuses Rocky, "Starte Chase" focuses the open window, custom names colliding with command words stay addressable, prompt-echo hallucination filter). Self-test now 61 checks.
+- Push-to-talk reworked: hold-Control instead of the four-key toggle (toggle remains as menu fallback); chord/Esc cancel; 60 s recording cap; stop cue; listening state shown in the Voice menu.
+- STT: Groq network failures now fall back to on-device recognition; distinct spoken errors (mic/speech-auth/network/no-speech) instead of one generic sentence.
+- TTS: Piper runtime failures fall back to the system voice instead of dropping the utterance.
+- Name resolution: exact, then fuzzy against the actually open window names (custom names work now); duplicate names are suffixed; with exactly one open agent, a mismatched name falls back to it.
+- Parser: provider ids/labels matched as whole words only; "wie ist" status phrasing fixed (was dead code).
+- `WindowManager.sendTask` buffers input until the provider CLI launch command has been sent, so an early task can no longer land in the raw login shell.
+- `SessionStore`: saves run inside a transaction (a crash mid-save can no longer wipe the layout); failures are logged (`[Store]`) instead of being silent; restored windows are clamped to the minimum size.
+- Docs synced: README (shipped features, bundle run path, doc links), VOICE-SETUP (new PTT flow + runtime fallbacks), this handoff.
 
 ## Product Decisions Already Made
 
@@ -106,6 +156,11 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 - The app is the control layer: windows, sessions, layouts, voice, confirmations, local state.
 - Multi-agent orchestration stays lightweight at first.
 - The first magic moment is voice-controlled named CLI sessions with spoken feedback.
+- German-first for voice (STT locale, spoken feedback); English support is deferred.
+- `agy` is the intended Gemini CLI command (owner's alias).
+- Persona: butler-light (warm, functional, ≤ 2 sentences, no character name).
+- Safety: close always confirms; dangerous task text confirms (`confirmMode` default "dangerous").
+- LLM routing is ON by default when a Groq key is configured; terminal output stays local unless `awarenessRouting` is opted in.
 
 ## Repo Hygiene
 

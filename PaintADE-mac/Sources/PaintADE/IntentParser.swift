@@ -5,64 +5,427 @@ enum VoiceIntent: Equatable {
     case open(providerID: String?, name: String?)
     case focus(name: String)
     case sendTask(name: String, text: String)
+    /// "Sag ihm, er soll …" — address the most recently focused/open agent.
+    case sendTaskToFocused(text: String)
     case close(name: String)
     case status(name: String?)
     case showAll
 }
 
-/// A lightweight keyword-based parser for German and English agent commands.
-/// It is intentionally heuristic: it covers the common phrasings from the spec
-/// rather than attempting full natural-language understanding.
+/// Social speech that is not a command.
+enum SmallTalkKind: Equatable {
+    case greeting
+    case thanks(String?)
+    case praise
+    case farewell
+    case identity
+    case help
+}
+
+/// The full classification of an utterance.
+enum ParseResult: Equatable {
+    case intent(VoiceIntent)
+    case smallTalk(SmallTalkKind)
+    case incomplete
+    case none
+}
+
+/// A keyword/heuristic parser for natural German (and some English) agent
+/// commands: polite wrappers ("Kannst du mal …"), inflected verb forms
+/// ("sagt", "geben", "reintippen"), recipients anywhere in the sentence
+/// ("bei Marshall mal reintippen"), and fuzzy name matching including Kölner
+/// phonetics ("Ski" → Skye). It is deliberately not full NLU — anything it
+/// cannot resolve deterministically falls through to the LLM router.
+///
+/// `knownNames` are the names of the currently open windows; they are matched
+/// in addition to the built-in `namePool`, so custom-named agents understand
+/// commands too.
 enum IntentParser {
-    static func parse(_ rawText: String) -> VoiceIntent? {
+    /// Classify a full utterance: command intent, small talk, an incomplete
+    /// (cut-off) sentence, or nothing.
+    static func parseResult(_ rawText: String, knownNames: [String] = []) -> ParseResult {
         let original = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = original.lowercased()
         let words = text
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
-        guard !words.isEmpty else { return nil }
+        guard !words.isEmpty else { return .none }
 
-        if let intent = parseSendTask(original, text: text, words: words) { return intent }
-        if let intent = parseOpen(text: text, words: words) { return intent }
-        if let intent = parseClose(words: words) { return intent }
-        if let intent = parseShowAll(text: text) { return intent }
-        if let intent = parseFocus(words: words) { return intent }
-        if let intent = parseStatus(text: text, words: words) { return intent }
+        if isIncomplete(words: words) { return .incomplete }
+        if let smallTalk = parseSmallTalk(text: text, words: words, knownNames: knownNames) {
+            return .smallTalk(smallTalk)
+        }
+        if let intent = parseIntent(original, text: text, words: words, knownNames: knownNames) {
+            return .intent(intent)
+        }
+        return .none
+    }
+
+    /// Compatibility shim: the command intent of an utterance, if any.
+    static func parse(_ rawText: String, knownNames: [String] = []) -> VoiceIntent? {
+        if case .intent(let intent) = parseResult(rawText, knownNames: knownNames) {
+            return intent
+        }
+        return nil
+    }
+
+    // MARK: - Cut-off sentences
+
+    /// Trailing function words mean the recording (or the user) stopped mid
+    /// sentence: "Kannst du einmal Chase die …" Prepositions that double as
+    /// separable verb prefixes (zu, an, auf, …) are deliberately NOT included.
+    private static let incompleteEndings: Set<String> = [
+        "die", "der", "das", "den", "dem", "des", "eine", "einen", "einer", "eines", "ein",
+        "dass", "daß", "und", "oder", "sowie", "weil", "wenn", "er", "sie", "es",
+    ]
+
+    private static func isIncomplete(words: [String]) -> Bool {
+        words.count >= 3 && incompleteEndings.contains(words.last ?? "")
+    }
+
+    // MARK: - Small talk
+
+    private static let greetingWords: Set<String> = ["hallo", "hi", "hey", "moin", "servus", "hallöchen"]
+    private static let greetingPhrases = ["guten morgen", "guten tag", "guten abend", "tag auch", "grüß dich", "grüß gott"]
+    private static let thanksWords: Set<String> = ["danke", "dankeschön", "dankeeschön", "merci", "thanks", "thank", "thx"]
+    private static let thanksPhrases = ["vielen dank", "danke dir", "besten dank"]
+    private static let praiseWords: Set<String> = ["super", "klasse", "toll", "perfekt", "top", "cool", "stark", "brav", "gut"]
+    private static let praisePhrases = ["gut gemacht", "sehr gut", "gut so", "gut gemacht"]
+    private static let farewellWords: Set<String> = ["tschüss", "tschau", "ciao", "bye", "tschö"]
+    private static let farewellPhrases = ["auf wiedersehen", "bis gleich", "bis später", "bis dann", "gute nacht"]
+    private static let identityPhrases = ["wer bist du", "was bist du", "wie heißt du", "wer ist da"]
+    private static let helpWords: Set<String> = ["hilfe", "help"]
+    private static let helpPhrases = ["was kannst du", "wie funktionierst du", "wie funktioniert das", "was kann ich sagen", "wie geht das"]
+
+    private static func parseSmallTalk(text: String, words: [String], knownNames: [String]) -> SmallTalkKind? {
+        // A command trigger beats small talk ("Sag Chase danke" sends a task).
+        let hasTrigger = words.contains(where: { allTriggerWords.contains($0) })
+        let hasThanks = words.contains(where: { thanksWords.contains($0) })
+            || thanksPhrases.contains(where: { text.contains($0) })
+        if hasThanks, !hasTrigger, words.count <= 6 {
+            // "Danke Chase" thanks without yanking focus.
+            return .thanks(findName(in: words, knownNames: knownNames))
+        }
+        guard !hasTrigger, words.count <= 5 else { return nil }
+        // A resolved name means the utterance addresses an agent ("Hallo
+        // Marshall" focuses), not the app.
+        guard findName(in: words, knownNames: knownNames) == nil else { return nil }
+
+        if words.contains(where: { greetingWords.contains($0) })
+            || greetingPhrases.contains(where: { text.contains($0) }) { return .greeting }
+        if words.contains(where: { praiseWords.contains($0) })
+            || praisePhrases.contains(where: { text.contains($0) }) { return .praise }
+        if words.contains(where: { farewellWords.contains($0) })
+            || farewellPhrases.contains(where: { text.contains($0) }) { return .farewell }
+        if identityPhrases.contains(where: { text.contains($0) }) { return .identity }
+        if words.contains(where: { helpWords.contains($0) })
+            || helpPhrases.contains(where: { text.contains($0) }) { return .help }
         return nil
     }
 
     // MARK: - Intents
 
-    private static func parseSendTask(_ original: String, text: String, words: [String]) -> VoiceIntent? {
-        let triggers = ["sag", "sage", "tell", "schick", "schicke", "gib", "gebe"]
-        guard let triggerIndex = words.firstIndex(where: { triggers.contains($0) }) else { return nil }
-        let nameIndex = triggerIndex + 1
-        guard nameIndex < words.count else { return nil }
-        let name = capitalize(words[nameIndex])
+    private static func parseIntent(_ original: String, text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
+        if let intent = parseSendTask(original, words: words, knownNames: knownNames) { return intent }
+        if let intent = parseOpen(words: words, knownNames: knownNames) { return intent }
+        if let intent = parseClose(words: words, knownNames: knownNames) { return intent }
+        if let intent = parseShowAll(text: text, words: words, knownNames: knownNames) { return intent }
+        if let intent = parseFocus(words: words, knownNames: knownNames) { return intent }
+        if let intent = parseStatus(text: text, words: words, knownNames: knownNames) { return intent }
+        if let intent = parseBareName(words: words, knownNames: knownNames) { return intent }
+        return nil
+    }
 
-        // Preserve the task's original wording: take everything after a connector
-        // ("er soll", "to", "dass"), or after the name if there is none.
-        var task = ""
-        for connector in ["er soll", " soll ", " to ", "dass "] {
-            if let range = original.range(of: connector, options: .caseInsensitive) {
-                task = String(original[range.upperBound...])
-                break
+    /// Send-task triggers as German verb families (imperative + common spoken
+    /// forms). Deliberately EXCLUDES declarative forms like "gibt"/"gab"
+    /// ("Gibt es einen Fehler bei Chase?" is a question, not a task).
+    private static let sendTriggers: Set<String> = [
+        // sagen
+        "sag", "sage", "sagt", "sagen", "sagst", "sagte", "sagten", "gesagt",
+        // schicken
+        "schick", "schicke", "schickst", "schickt", "schicken", "schickte", "geschickt",
+        // geben (incl. the "die Aufgabe geben" construction)
+        "gib", "gebe", "gebt", "geben",
+        // tippen / reintippen / eintippen
+        "tipp", "tippe", "tippst", "tippt", "tippen", "tippte", "getippt",
+        "reintippen", "eintippen", "lostippen",
+        // English
+        "tell", "send",
+    ]
+
+    private static let openTriggers: Set<String> = [
+        "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+    ]
+    private static let closeTriggers: Set<String> = [
+        "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
+    ]
+    private static let focusTriggers: Set<String> = [
+        "fokussiere", "fokus", "focus", "vorne", "front", "bring", "bringe",
+        "wechsle", "wechsel", "switch", "zeig", "show", "vordergrund",
+        "hol", "hole", "holen", "ran", "her", "herholen",
+    ]
+    private static let statusTriggers: Set<String> = [
+        "status", "macht", "doing", "fertig", "finished",
+        "tut", "tun", "arbeitet", "woran", "beschäftigt", "fortschritt",
+    ]
+
+    /// Every trigger word, used to keep small talk from swallowing commands.
+    private static let allTriggerWords: Set<String> = {
+        var all = sendTriggers
+        all.formUnion(openTriggers)
+        all.formUnion(closeTriggers)
+        all.formUnion(focusTriggers)
+        all.formUnion(statusTriggers)
+        all.insert("mach")
+        all.insert("mache")
+        return all
+    }()
+
+    private static func parseSendTask(_ original: String, words: [String], knownNames: [String]) -> VoiceIntent? {
+        // Locate the trigger. Separable verbs ("Du tippst das bei Chase rein")
+        // are recognized as prefix + tippen-form anywhere in the sentence.
+        var triggerIndex = words.firstIndex(where: { sendTriggers.contains($0) })
+        if triggerIndex == nil {
+            let prefixes: Set<String> = ["rein", "ein", "los"]
+            let tippForms: Set<String> = ["tipp", "tippe", "tippst", "tippt", "tippen", "getippt"]
+            if words.contains(where: { prefixes.contains($0) }),
+               let tippIndex = words.firstIndex(where: { tippForms.contains($0) }) {
+                triggerIndex = tippIndex
             }
         }
-        if task.isEmpty, let nameRange = original.range(of: words[nameIndex], options: .caseInsensitive) {
-            task = String(original[nameRange.upperBound...])
+        guard let triggerIndex, triggerIndex + 1 < words.count else { return nil }
+
+        // Pass A — scan forward from the trigger. A fuzzy pool match wins; if
+        // none exists and no pronoun was used, the word DIRECTLY after the
+        // trigger is taken as a (custom) agent name ("schick Editor die Logs").
+        var sawPronoun = false
+        var firstContentIndex: Int?
+        var name: String?
+        var nameIndex: Int?
+        var i = triggerIndex + 1
+        while i < words.count {
+            let word = words[i]
+            if pronouns.contains(word) { sawPronoun = true; i += 1; continue }
+            if stopWords.contains(word) { i += 1; continue }
+            if firstContentIndex == nil { firstContentIndex = i }
+            if let match = resolveName(word, knownNames: knownNames) {
+                name = match
+                nameIndex = i
+                break
+            }
+            i += 1
         }
-        task = task.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?-–\"'"))
+        if name == nil, !sawPronoun, let firstContentIndex, firstContentIndex == triggerIndex + 1 {
+            name = capitalize(words[firstContentIndex])
+            nameIndex = firstContentIndex
+        }
+
+        // Pass B — the recipient may stand BEFORE the verb ("Kannst du bei
+        // Marshall mal reintippen …", "… die Aufgabe geben"). Scan the whole
+        // sentence, pool matches only (no custom fallback — arbitrary content
+        // words must not become recipients at a distance).
+        if name == nil {
+            for (j, word) in words.enumerated() where j != triggerIndex {
+                if pronouns.contains(word) { sawPronoun = true; continue }
+                if stopWords.contains(word) { continue }
+                if let match = resolveName(word, knownNames: knownNames) {
+                    name = match
+                    nameIndex = j
+                    break
+                }
+            }
+        }
+
+        // Task text, in priority order:
+        // 1. leftmost connector ("er soll", "dass", "to", …),
+        // 2. recipient BEFORE verb → everything after the trigger,
+        // 3. recipient right after the trigger → everything after the name,
+        // 4. recipient later → the span between trigger and name.
+        let triggerRange = wordRange(of: words[triggerIndex], in: original)
+        var task = leftmostConnectorSlice(original) ?? ""
+
+        if task.isEmpty, let nameIndex {
+            if nameIndex < triggerIndex {
+                // Recipient before the verb ("bei Marshall reintippen",
+                // "die Aufgabe geben") — the task follows the trigger.
+                if let triggerRange {
+                    task = String(original[triggerRange.upperBound...])
+                }
+            } else if let nameRange = wordRange(of: words[nameIndex], in: original, from: triggerRange?.upperBound) {
+                if nameIndex > triggerIndex + 1, let triggerRange {
+                    // Recipient named late: prefer the span between trigger
+                    // and recipient ("Schick das gleiche Briefing an Skye"),
+                    // but only if it actually carries content.
+                    let between = String(original[triggerRange.upperBound..<nameRange.lowerBound])
+                    let betweenWords = between
+                        .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                        .map { String($0).lowercased() }
+                    if betweenWords.contains(where: { !stopWords.contains($0) }) {
+                        var b = between.trimmingCharacters(in: taskTrimSet)
+                        // Drop the trailing preposition that marks the
+                        // recipient. This strip lives ONLY here so separable
+                        // prefixes survive elsewhere ("hör zu", "fang … an").
+                        for suffix in [" an", " zu", " to"] where b.lowercased().hasSuffix(suffix) {
+                            b = String(b.dropLast(suffix.count)).trimmingCharacters(in: taskTrimSet)
+                            break
+                        }
+                        task = b
+                    }
+                }
+                if task.isEmpty {
+                    // Fallback: everything after the recipient
+                    // ("schick Marshall die Tests schreiben",
+                    //  "Gib dem Rocky den Ball").
+                    task = String(original[nameRange.upperBound...])
+                }
+            }
+        }
+
+        if name == nil, sawPronoun {
+            // "Sag ihm …" with no name: keep the text after the pronouns and
+            // resolve the recipient to the focused agent at execution time.
+            if task.isEmpty {
+                task = textAfterTrigger(original, triggerWord: words[triggerIndex])
+            }
+            task = cleanTask(task)
+            guard !task.isEmpty else { return nil }
+            return .sendTaskToFocused(text: task)
+        }
+
+        guard let name else { return nil }
+        task = cleanTask(task)
         guard !task.isEmpty else { return nil }
         return .sendTask(name: name, text: task)
     }
 
-    private static func parseOpen(text: String, words: [String]) -> VoiceIntent? {
-        let triggers = ["öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new"]
-        guard words.contains(where: { triggers.contains($0) }) else { return nil }
+    /// The task slice starting after the LEFTMOST connector in the sentence
+    /// ("dass" beats "soll" when both occur: "… dass sie recherchieren soll …").
+    private static func leftmostConnectorSlice(_ original: String) -> String? {
+        let connectors = ["er solltest ", "er sollte ", "er sollten ", "er soll",
+                          " solltest ", " sollte ", " sollen ", " soll ", " to ", "dass ", "daß "]
+        var best: (lowerBound: String.Index, upperBound: String.Index, length: Int)?
+        for connector in connectors {
+            guard let range = original.range(of: connector, options: .caseInsensitive) else { continue }
+            if best == nil
+                || range.lowerBound < best!.lowerBound
+                || (range.lowerBound == best!.lowerBound && connector.count > best!.length) {
+                best = (range.lowerBound, range.upperBound, connector.count)
+            }
+        }
+        guard let best else { return nil }
+        return String(original[best.upperBound...])
+    }
 
+    /// For pronoun commands without a connector: everything after the trigger,
+    /// minus leading pronouns/stop words ("Sag ihm die Tests" → "die Tests").
+    private static func textAfterTrigger(_ original: String, triggerWord: String) -> String {
+        guard let triggerRange = wordRange(of: triggerWord, in: original) else { return "" }
+        var rest = String(original[triggerRange.upperBound...])
+            .trimmingCharacters(in: .whitespaces)
+        while let first = rest
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .first.map(String.init)?.lowercased(),
+            pronouns.contains(first) || stopWords.contains(first),
+            let range = rest.range(of: first, options: .caseInsensitive) {
+            rest = String(rest[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        return rest
+    }
+
+    private static let taskTrimSet = CharacterSet(charactersIn: " ,.!?;:-–\"'")
+
+    /// Trim a task slice: strip leading pronouns/fillers and task scaffolding
+    /// ("die Aufgabe, …" — the recipient's CLI already knows it's a task),
+    /// then reject slices that contain nothing but function words.
+    private static func cleanTask(_ raw: String) -> String {
+        var task = raw.trimmingCharacters(in: taskTrimSet)
+        task = stripLeadingPronounsAndFillers(task)
+        task = stripScaffolding(task)
+        task = stripLeadingPronounsAndFillers(task) // again: "die Aufgabe, dass er … soll"
+        let rest = wordsOf(task).map { $0.lowercased() }
+        if rest.isEmpty || !rest.contains(where: { !stopWords.contains($0) && !pronouns.contains($0) }) {
+            return ""
+        }
+        return task
+    }
+
+    private static func stripLeadingPronounsAndFillers(_ raw: String) -> String {
+        var task = raw
+        for _ in 0..<2 {
+            guard let first = firstWord(of: task)?.lowercased() else { break }
+            guard leadingPronouns.contains(first),
+                  let range = task.range(of: first, options: .caseInsensitive) else { break }
+            task = task[range.upperBound...].trimmingCharacters(in: taskTrimSet)
+        }
+        while let first = firstWord(of: task)?.lowercased() {
+            if leadingFillers.contains(first),
+               let range = task.range(of: first, options: .caseInsensitive) {
+                task = task[range.upperBound...].trimmingCharacters(in: taskTrimSet)
+                continue
+            }
+            if first == "zu" {
+                let ws = wordsOf(task)
+                if ws.count >= 2 && isInfinitive(ws[1]),
+                   let range = task.range(of: first, options: .caseInsensitive) {
+                    task = task[range.upperBound...].trimmingCharacters(in: taskTrimSet)
+                    continue
+                }
+            }
+            if first == "dass" || first == "daß",
+               let range = task.range(of: first, options: .caseInsensitive) {
+                task = task[range.upperBound...].trimmingCharacters(in: taskTrimSet)
+                continue
+            }
+            break
+        }
+        return task
+    }
+
+    private static let taskScaffolds = ["die aufgabe", "eine aufgabe", "den auftrag", "einen auftrag"]
+
+    /// Strip task scaffolding ("die Aufgabe, …" / "den Auftrag zu …") — but
+    /// only on a word boundary, so "die Aufgabenliste" survives untouched.
+    private static func stripScaffolding(_ raw: String) -> String {
+        var task = raw
+        while true {
+            let lower = task.lowercased()
+            guard let scaffold = taskScaffolds.first(where: { s in
+                guard lower.hasPrefix(s) else { return false }
+                let after = task.index(task.startIndex, offsetBy: s.count)
+                return after >= task.endIndex || !task[after].isLetter
+            }) else { break }
+            task = String(task.dropFirst(scaffold.count)).trimmingCharacters(in: taskTrimSet)
+        }
+        return task
+    }
+
+    private static let leadingPronouns: Set<String> = ["er", "sie", "es", "du", "ihr", "ihn", "ihm"]
+    private static let leadingFillers: Set<String> = [
+        "bitte", "mal", "doch", "ruhig", "einfach", "kurz", "halt", "eben",
+        "einmal", "zwar", "und", "noch", "schon", "zuerst", "jetzt", "gleich", "nämlich",
+    ]
+
+    private static func isInfinitive(_ word: String) -> Bool {
+        let w = word.lowercased()
+        return w.hasSuffix("en") || w.hasSuffix("ern") || w.hasSuffix("eln") || w.hasSuffix("ieren")
+    }
+
+    private static func firstWord(of s: String) -> String? {
+        wordsOf(s).first
+    }
+
+    private static func wordsOf(_ s: String) -> [String] {
+        s.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+    }
+
+    private static func parseOpen(words: [String], knownNames: [String]) -> VoiceIntent? {
+        let machTrigger = words.contains(where: { $0 == "mach" || $0 == "mache" })
+        guard words.contains(where: { openTriggers.contains($0) }) || machTrigger else { return nil }
+
+        // Match provider ids/labels as whole words only, so an unrelated word
+        // that merely contains one (e.g. "qwentool") does not select a provider.
         let providerID = providers.first { p in
-            text.contains(p.id) || text.contains(p.label.lowercased())
+            words.contains(p.id) || words.contains(p.label.lowercased())
         }?.id
 
         var name: String?
@@ -72,71 +435,181 @@ enum IntentParser {
         } else if let asIndex = words.firstIndex(where: { $0 == "als" || $0 == "as" }), asIndex + 1 < words.count {
             name = capitalize(words[asIndex + 1])
         }
+
+        // "mach"/"mache" only counts as an open command with an explicit name
+        // or a noun that denotes a new agent instance — a provider token alone
+        // is not enough, because hyphens split words ("Mach den Codex-Ordner
+        // auf" contains "codex") and would otherwise open a stray window.
+        if machTrigger, !words.contains(where: { openTriggers.contains($0) }) {
+            let agentNouns = ["agent", "agenten", "agents", "terminal"]
+            if name == nil, !words.contains(where: { agentNouns.contains($0) }) {
+                return nil
+            }
+        }
+
+        // "Starte Chase" / "open Skye": an open trigger plus an agent name (no
+        // provider, no explicit naming) addresses that agent — focus its window
+        // if it is open, otherwise open a window under that name.
+        if providerID == nil, name == nil {
+            let reserved = openTriggers.union(["mach", "mache"])
+            for word in words where !stopWords.contains(word) && !reserved.contains(word) {
+                if let openName = knownNames.first(where: { $0.lowercased() == word }) {
+                    return .focus(name: openName)
+                }
+                if let poolName = namePool.first(where: { $0.lowercased() == word }) {
+                    return .open(providerID: nil, name: poolName)
+                }
+                break // only the first content word counts
+            }
+        }
         return .open(providerID: providerID, name: name)
     }
 
-    private static func parseClose(words: [String]) -> VoiceIntent? {
-        let triggers = ["schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill"]
-        guard words.contains(where: { triggers.contains($0) }) else { return nil }
-        guard let name = findName(in: words) else { return nil }
+    private static func parseClose(words: [String], knownNames: [String]) -> VoiceIntent? {
+        guard words.contains(where: { closeTriggers.contains($0) }) else { return nil }
+        guard let name = findName(in: words, knownNames: knownNames) else { return nil }
         return .close(name: name)
     }
 
-    private static func parseShowAll(text: String) -> VoiceIntent? {
-        let phrases = ["alle agenten", "all agents", "wer läuft", "wer laeuft", "who is running", "show all", "zeig alle", "alle laufenden"]
-        guard phrases.contains(where: { text.contains($0) }) else { return nil }
-        return .showAll
+    private static func parseShowAll(text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
+        let phrases = [
+            "alle agenten", "all agents", "wer läuft", "wer laeuft", "who is running",
+            "show all", "zeig alle", "alle laufenden", "agents laufen", "agenten laufen",
+            "welche agents", "welche agenten", "wer ist da", "überblick",
+        ]
+        if phrases.contains(where: { text.contains($0) }) { return .showAll }
+        let hasShow = words.contains(where: { ["zeig", "zeige", "show"].contains($0) })
+        let hasAll = words.contains(where: { ["alle", "all"].contains($0) })
+        // Only when no agent is addressed — otherwise "Zeig mir alle Fenster
+        // von Chase" must stay a focus command.
+        if hasShow && hasAll && findName(in: words, knownNames: knownNames) == nil {
+            return .showAll
+        }
+        return nil
     }
 
-    private static func parseFocus(words: [String]) -> VoiceIntent? {
-        let triggers = ["fokussiere", "fokus", "focus", "vorne", "front", "bring", "bringe", "wechsle", "switch", "zeig", "show"]
-        guard words.contains(where: { triggers.contains($0) }) else { return nil }
-        guard let name = findName(in: words) else { return nil }
+    private static func parseFocus(words: [String], knownNames: [String]) -> VoiceIntent? {
+        guard words.contains(where: { focusTriggers.contains($0) }) else { return nil }
+        guard let name = findName(in: words, knownNames: knownNames) else { return nil }
         return .focus(name: name)
     }
 
-    private static func parseStatus(text: String, words: [String]) -> VoiceIntent? {
-        let triggers = ["status", "macht", "doing", "fertig", "finished", "wie ist"]
-        let matches = words.contains(where: { triggers.contains($0) }) || text.contains("was macht")
+    private static func parseStatus(text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
+        let matches = words.contains(where: { statusTriggers.contains($0) })
+            || text.contains("was macht")
+            || text.contains("wie ist")
+            || text.contains("wie weit")
         guard matches else { return nil }
-        return .status(name: findName(in: words))
+        return .status(name: findName(in: words, knownNames: knownNames))
     }
 
-    // MARK: - Helpers
+    /// Least-specific rule, therefore last in the cascade: a transcript that is
+    /// nothing but an agent name (plus fillers like "bitte") focuses that agent.
+    /// "Chase" → focus Chase; "Sky bitte" → focus Skye; "hey Marshall" → focus Marshall.
+    private static func parseBareName(words: [String], knownNames: [String]) -> VoiceIntent? {
+        // A window whose name collides with a filler/stop word ("Status",
+        // "Hallo") stays addressable: an exact open-name hit wins first.
+        if words.count <= 2,
+           let exact = knownNames.first(where: { kn in words.contains(kn.lowercased()) }) {
+            return .focus(name: exact)
+        }
+        let pool = namePool + knownNames
+        let meaningful = words.filter { !bareNameFillers.contains($0) && !stopWords.contains($0) }
+        guard (1...2).contains(meaningful.count) else { return nil }
+        guard let name = bareFuzzyMatch(meaningful[0], in: pool) else { return nil }
+        // Two words must resolve to the same name ("Chase Skye" is ambiguous).
+        if meaningful.count == 2, bareFuzzyMatch(meaningful[1], in: pool) != name {
+            return nil
+        }
+        return .focus(name: name)
+    }
+
+    // MARK: - Name resolution
 
     /// Command/filler words that must never be mistaken for an agent name.
     private static let stopWords: Set<String> = [
-        "fokussiere", "fokus", "focus", "bring", "bringe", "vorne", "front", "wechsle", "switch",
+        // focus/window
+        "fokussiere", "fokus", "focus", "bring", "bringe", "vorne", "front", "wechsle", "wechsel",
+        "switch", "vordergrund", "hintergrund", "hol", "hole", "holen", "ran", "her", "herholen",
+        // close
         "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
+        // open
         "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
-        "sag", "sage", "tell", "schick", "schicke", "gib", "gebe", "send",
-        "zeig", "show", "alle", "all", "agenten", "agents", "status", "macht", "doing", "fertig",
-        "was", "wer", "ist", "wie", "soll", "er", "to", "dass", "nach", "in", "on", "von", "of",
-        "den", "die", "das", "the", "ein", "einen", "eine", "a", "an", "namens", "named", "genannt",
-        "called", "als", "as", "bitte", "please", "running", "läuft", "laeuft",
+        // send — all trigger forms
+        "sag", "sage", "sagt", "sagen", "sagst", "sagte", "sagten", "gesagt",
+        "schick", "schicke", "schickst", "schickt", "schicken", "schickte", "geschickt",
+        "gib", "gebe", "gebt", "geben",
+        "tipp", "tippe", "tippst", "tippt", "tippen", "tippte", "getippt",
+        "reintippen", "eintippen", "lostippen", "rein", "ein", "los",
+        "tell", "send",
+        // status / showAll
+        "zeig", "zeige", "show", "alle", "all", "agenten", "agents", "agent", "status",
+        "macht", "doing", "fertig", "was", "wer", "ist", "wie", "soll", "sollte", "sollten",
+        "tut", "tun", "arbeitet", "woran", "beschäftigt", "fortschritt",
+        // articles, prepositions, conjunctions
+        "er", "to", "dass", "daß", "nach", "in", "on", "von", "of", "bei", "über", "für",
+        "den", "die", "das", "dem", "der", "des", "the", "ein", "einen", "eine", "a", "an",
+        "auf", "zu", "und", "oder",
+        // name keys
+        "namens", "named", "genannt", "called", "als", "as",
+        // politeness / wrappers
+        "bitte", "please", "running", "läuft", "laeuft", "gerade", "mal", "mir", "me", "my",
+        "zum", "zur", "kannst", "kann", "könntest", "könnte", "würde", "würden", "würdest",
+        "du", "dich", "dir", "uns", "einmal", "eben", "halt", "einfach", "doch", "ruhig",
+        "zwar", "nämlich", "schnell", "kurz",
+        // pronouns
+        "ihm", "ihn", "ihr", "sie", "him", "her", "them",
+        // fillers
+        "hey", "ok", "okay",
     ]
 
-    /// Find the first word that fuzzy-matches a known agent name. Agents are always
-    /// named from `namePool`; speech recognition frequently drops or alters letters
-    /// (e.g. "Sky" for "Skye"), so we match exactly first, then by edit distance.
-    private static func findName(in words: [String]) -> String? {
+    /// Fillers that may surround a bare-name invocation ("Sky bitte", "hey Marshall").
+    private static let bareNameFillers: Set<String> = [
+        "bitte", "please", "mal", "hey", "ok", "okay", "hi", "hallo", "hello", "jo", "yo", "ähm", "hmm",
+    ]
+
+    /// Pronouns that refer to the focused agent instead of naming one.
+    private static let pronouns: Set<String> = [
+        "er", "ihm", "ihn", "ihr", "sie", "him", "her", "them",
+    ]
+
+    /// Find the first word that names an agent. An exact hit on an open
+    /// window name wins over everything (keeps custom names that collide with
+    /// command words — "Status", "Start" — addressable); otherwise the first
+    /// non-stop word that resolves against the pool (exact → edit distance →
+    /// Kölner phonetics).
+    private static func findName(in words: [String], knownNames: [String] = []) -> String? {
+        for word in words {
+            if let exact = knownNames.first(where: { $0.lowercased() == word }) {
+                return exact
+            }
+        }
         for word in words {
             guard !stopWords.contains(word) else { continue }
-            if let match = fuzzyMatchName(word) {
+            if let match = resolveName(word, knownNames: knownNames) {
                 return match
             }
         }
         return nil
     }
 
-    private static func fuzzyMatchName(_ word: String) -> String? {
+    /// Tiered resolution: exact → Levenshtein → Kölner phonetics ("Ski" → Skye).
+    private static func resolveName(_ word: String, knownNames: [String] = []) -> String? {
+        Phonetics.resolve(word, in: namePool + knownNames)
+    }
+
+    /// Match a word against a pool of names: exact case-insensitive match
+    /// first, otherwise the closest name within edit distance ≤ 2 (names of
+    /// 6+ chars) or ≤ 1 (shorter names). Used by `WindowManager` to resolve
+    /// spoken names against the actually open windows.
+    static func fuzzyMatch(_ word: String, in pool: [String]) -> String? {
         let w = word.lowercased()
         guard w.count >= 2 else { return nil }
-        if let exact = namePool.first(where: { $0.lowercased() == w }) {
+        if let exact = pool.first(where: { $0.lowercased() == w }) {
             return exact
         }
         var best: (name: String, distance: Int)?
-        for name in namePool {
+        for name in pool {
             let distance = levenshtein(w, name.lowercased())
             let threshold = name.count >= 6 ? 2 : 1
             if distance <= threshold, distance < (best?.distance ?? Int.max) {
@@ -144,6 +617,57 @@ enum IntentParser {
             }
         }
         return best?.name
+    }
+
+    /// Stricter fuzzy match for bare-name utterances (no trigger word present):
+    /// only insertions/deletions are tolerated — the typical STT letter drop
+    /// ("Sky" → Skye, "Marshal" → Marshall) — not substitutions, so unrelated
+    /// words like "rockt" do not focus Rocky.
+    private static func bareFuzzyMatch(_ word: String, in pool: [String]) -> String? {
+        let w = word.lowercased()
+        guard w.count >= 2 else { return nil }
+        if let exact = pool.first(where: { $0.lowercased() == w }) {
+            return exact
+        }
+        var best: (name: String, distance: Int)?
+        for name in pool {
+            let n = name.lowercased()
+            guard isSubsequence(w, of: n) || isSubsequence(n, of: w) else { continue }
+            let distance = levenshtein(w, n)
+            let threshold = name.count >= 6 ? 2 : 1
+            if distance <= threshold, distance < (best?.distance ?? Int.max) {
+                best = (name, distance)
+            }
+        }
+        return best?.name
+    }
+
+    /// True iff every character of `short` appears in `long` in order.
+    private static func isSubsequence(_ short: String, of long: String) -> Bool {
+        var iterator = long.makeIterator()
+        for char in short {
+            var found = false
+            while let next = iterator.next() {
+                if next == char {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+
+    /// Whole-word, case-insensitive range of `word` in `s`, optionally starting
+    /// at `start`. Keeps a trigger/name from matching inside a longer word
+    /// ("sag" in "Versage") or latching onto an earlier occurrence of a
+    /// repeated word ("Chase, sag Chase …").
+    private static func wordRange(of word: String, in s: String, from start: String.Index? = nil) -> Range<String.Index>? {
+        s.range(
+            of: "\\b\(NSRegularExpression.escapedPattern(for: word))\\b",
+            options: [.regularExpression, .caseInsensitive],
+            range: (start ?? s.startIndex)..<s.endIndex
+        )
     }
 
     private static func levenshtein(_ a: String, _ b: String) -> Int {

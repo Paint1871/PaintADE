@@ -8,8 +8,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
     private var isClosed = false
+    /// True once the provider CLI command has been sent to the shell. Input
+    /// arriving before that is buffered so it cannot land in the raw shell.
+    private var isReadyForInput = false
+    private var pendingInputs: [String] = []
     var onClose: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
+    var onDidBecomeKey: ((AgentWindowController) -> Void)?
+
+    /// Rolling tail of this agent's terminal output (status answers).
+    let recorder = TerminalRecorder()
+    /// The last task handed to this agent by voice — reported with status.
+    var lastTask: String?
 
     init(provider: Provider, name: String) {
         self.provider = provider
@@ -71,6 +81,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
+        terminal.onOutput = { [weak self] slice in self?.recorder.append(slice) }
+        terminal.onLaunchSent = { [weak self] in
+            guard let self else { return }
+            self.isReadyForInput = true
+            guard !self.pendingInputs.isEmpty else { return }
+            // Give the CLI a moment to boot before flushing queued input.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.flushPendingInputs()
+            }
+        }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
 
@@ -147,8 +167,23 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     /// Write text into this agent's terminal exactly as given (no newline added).
+    /// If the provider CLI has not been launched yet, the input is queued and
+    /// flushed once the launch command has been sent — this keeps an early
+    /// voice task from being interpreted by the raw login shell.
     func sendInput(_ text: String) {
+        guard isReadyForInput else {
+            pendingInputs.append(text)
+            return
+        }
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
+    }
+
+    private func flushPendingInputs() {
+        let queued = pendingInputs
+        pendingInputs = []
+        for text in queued {
+            terminal.process.send(data: ArraySlice(Array(text.utf8)))
+        }
     }
 
     // MARK: NSWindowDelegate
@@ -159,6 +194,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     func windowDidResize(_ notification: Notification) {
         onFrameChanged?(self)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        onDidBecomeKey?(self)
     }
 
     // MARK: LocalProcessTerminalViewDelegate

@@ -16,10 +16,17 @@ final class PiperSpeech: NSObject, AVAudioPlayerDelegate {
         super.init()
     }
 
-    func speak(_ text: String) {
+    /// Synthesize and play `text`. Calls `onFailure` on the main thread if
+    /// synthesis or playback fails, so the caller can fall back to another
+    /// voice instead of dropping the confirmation silently.
+    func speak(_ text: String, onFailure: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self, let url = self.synthesize(text) else { return }
-            DispatchQueue.main.async { self.play(url) }
+            guard let self else { return }
+            guard let url = self.synthesize(text) else {
+                DispatchQueue.main.async { onFailure?() }
+                return
+            }
+            DispatchQueue.main.async { self.play(url, onFailure: onFailure) }
         }
     }
 
@@ -52,7 +59,7 @@ final class PiperSpeech: NSObject, AVAudioPlayerDelegate {
         return outURL
     }
 
-    private func play(_ url: URL) {
+    private func play(_ url: URL, onFailure: (() -> Void)? = nil) {
         do {
             player?.stop()
             let p = try AVAudioPlayer(contentsOf: url)
@@ -63,10 +70,22 @@ final class PiperSpeech: NSObject, AVAudioPlayerDelegate {
         } catch {
             print("[Piper] playback error: \(error)")
             try? FileManager.default.removeItem(at: url)
+            onFailure?()
         }
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        for url in tempFiles {
+            try? FileManager.default.removeItem(at: url)
+        }
+        tempFiles.removeAll()
+    }
+
+    /// Barge-in: stop playback immediately (manual stop does not fire
+    /// audioPlayerDidFinishPlaying, so clean up the temp files here).
+    func stopPlayback() {
+        player?.stop()
+        player = nil
         for url in tempFiles {
             try? FileManager.default.removeItem(at: url)
         }

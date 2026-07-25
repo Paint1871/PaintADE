@@ -7,13 +7,39 @@ import Foundation
 ///   "groqApiKey": "gsk_...",
 ///   "ttsEngine": "piper",
 ///   "piperBinary": "/opt/homebrew/bin/piper",
-///   "piperModel": "/Users/you/piper/de_DE-thorsten-medium.onnx"
+///   "piperModel": "/Users/you/piper/de_DE-thorsten-medium.onnx",
+///   "confirmMode": "dangerous"
 /// }
 struct AppConfig {
     var groqApiKey: String?
     var ttsEngine: String // "piper" or "system"
     var piperBinary: String?
     var piperModel: String?
+    /// "dangerous" (ask before dangerous tasks / closing agents — the spec's
+    /// Sicherheitsmodell), "always" (ask before every task), "never"
+    /// (power-user valve, at your own risk).
+    var confirmMode: String
+    /// Route parser misses through a Groq-hosted LLM (conversation layer).
+    var llmRouting: Bool
+    /// Groq chat model for the intent router. NOTE: llama-3.3-70b-versatile and
+    /// llama-3.1-8b-instant are sunset by Groq on 2026-08-16 — hence the
+    /// fallback model and why both live in config.
+    var intentModel: String
+    var intentModelFallback: String
+    /// Send short terminal output excerpts to the router so it can phrase
+    /// status answers naturally. Off by default (terminal content is private).
+    var awarenessRouting: Bool
+    /// Volunteer ONE spoken line when an agent finishes its voice-given task
+    /// ("Chase ist fertig"). Off by default; never repeats.
+    var proactiveNotify: Bool
+    /// Reformulate task fragments into clean imperative sentences before they
+    /// are typed into the agent's terminal ("über Italien recherchieren" →
+    /// "Recherchiere über Italien."). On any failure the original text is sent.
+    var taskRewrite: Bool
+    /// Small/fast model for the task rewrite (preview-tier Qwen as requested
+    /// by the owner), with a production-tier fallback on 404/429.
+    var rewriteModel: String
+    var rewriteModelFallback: String
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -24,7 +50,21 @@ struct AppConfig {
     }
 
     static func load() -> AppConfig {
-        var config = AppConfig(groqApiKey: nil, ttsEngine: "system", piperBinary: nil, piperModel: nil)
+        var config = AppConfig(
+            groqApiKey: nil,
+            ttsEngine: "system",
+            piperBinary: nil,
+            piperModel: nil,
+            confirmMode: "dangerous",
+            llmRouting: true,
+            intentModel: "llama-3.3-70b-versatile",
+            intentModelFallback: "openai/gpt-oss-120b",
+            awarenessRouting: false,
+            proactiveNotify: false,
+            taskRewrite: true,
+            rewriteModel: "qwen/qwen3.6-27b",
+            rewriteModelFallback: "openai/gpt-oss-20b"
+        )
 
         if let data = try? Data(contentsOf: configURL()),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
@@ -32,6 +72,26 @@ struct AppConfig {
             config.ttsEngine = (json["ttsEngine"] as? String) ?? "system"
             config.piperBinary = json["piperBinary"] as? String
             config.piperModel = json["piperModel"] as? String
+            if let mode = json["confirmMode"] as? String,
+               ["dangerous", "always", "never"].contains(mode) {
+                config.confirmMode = mode
+            }
+            config.llmRouting = (json["llmRouting"] as? Bool) ?? true
+            if let model = json["intentModel"] as? String, !model.isEmpty {
+                config.intentModel = model
+            }
+            if let fallback = json["intentModelFallback"] as? String, !fallback.isEmpty {
+                config.intentModelFallback = fallback
+            }
+            config.awarenessRouting = (json["awarenessRouting"] as? Bool) ?? false
+            config.proactiveNotify = (json["proactiveNotify"] as? Bool) ?? false
+            config.taskRewrite = (json["taskRewrite"] as? Bool) ?? true
+            if let model = json["rewriteModel"] as? String, !model.isEmpty {
+                config.rewriteModel = model
+            }
+            if let fallback = json["rewriteModelFallback"] as? String, !fallback.isEmpty {
+                config.rewriteModelFallback = fallback
+            }
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

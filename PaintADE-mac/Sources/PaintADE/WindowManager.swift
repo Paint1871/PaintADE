@@ -15,6 +15,10 @@ final class WindowManager {
     /// Called with the set of provider ids that currently have open windows.
     var onWindowsChanged: ((Set<String>) -> Void)?
 
+    /// The most recently opened or focused window — the target for pronoun
+    /// commands like "sag ihm, er soll …".
+    private(set) var lastFocused: String?
+
     /// Restore the persisted desktop layout, or open two default agents on first launch.
     func restoreOrCreateDefaults() {
         let stored = store.loadWindows()
@@ -29,22 +33,34 @@ final class WindowManager {
             }
             let controller = makeController(provider: provider, name: sw.name)
             windows.append(controller)
-            controller.show(frame: NSRect(x: sw.x, y: sw.y, width: sw.width, height: sw.height))
+            // Clamp to the minimum size so a stale or hand-edited frame can
+            // never restore an unusably small window.
+            let frame = NSRect(
+                x: sw.x,
+                y: sw.y,
+                width: max(minWindowSize.width, sw.width),
+                height: max(minWindowSize.height, sw.height)
+            )
+            controller.show(frame: frame)
         }
         nameIndex = windows.count
         cascadeIndex = windows.count
         notifyChanged()
+        // The last-restored window is the key window — a sensible default
+        // target for pronoun commands ("sag ihm …") right after launch.
+        lastFocused = windows.last?.name
     }
 
     @discardableResult
     func openWindow(for provider: Provider, requestedName: String? = nil) -> String {
-        let name: String
+        let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
-            name = requestedName
+            base = requestedName.trimmingCharacters(in: .whitespaces)
         } else {
-            name = namePool[nameIndex % namePool.count]
+            base = namePool[nameIndex % namePool.count]
             nameIndex += 1
         }
+        let name = uniqueName(base)
 
         let controller = makeController(provider: provider, name: name)
         windows.append(controller)
@@ -55,14 +71,26 @@ final class WindowManager {
 
         notifyChanged()
         saveNow()
+        lastFocused = name
         speech.speak("\(name) gestartet")
         return name
+    }
+
+    /// Suffix duplicate names ("Chase" -> "Chase 2") so every open window can
+    /// be addressed unambiguously by voice.
+    private func uniqueName(_ name: String) -> String {
+        let taken = Set(windows.map { $0.name.lowercased() })
+        guard taken.contains(name.lowercased()) else { return name }
+        var suffix = 2
+        while taken.contains("\(name.lowercased()) \(suffix)") { suffix += 1 }
+        return "\(name) \(suffix)"
     }
 
     private func makeController(provider: Provider, name: String) -> AgentWindowController {
         let controller = AgentWindowController(provider: provider, name: name)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        controller.onDidBecomeKey = { [weak self] c in self?.lastFocused = c.name }
         return controller
     }
 
@@ -92,9 +120,24 @@ final class WindowManager {
     }
 
     private func controller(named name: String) -> AgentWindowController? {
-        let needle = name.trimmingCharacters(in: .whitespaces).lowercased()
+        let needle = name.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return nil }
-        return windows.first { $0.name.lowercased() == needle }
+        let lower = needle.lowercased()
+        if let exact = windows.first(where: { $0.name.lowercased() == lower }) {
+            return exact
+        }
+        // Fuzzy rescue against the names of the actually open windows — covers
+        // custom names ("Edtor" -> "Editor") and STT letter drift ("Sky" -> "Skye").
+        if let match = IntentParser.fuzzyMatch(needle, in: windows.map(\.name)) {
+            return windows.first { $0.name == match }
+        }
+        return nil
+    }
+
+    /// Resolve a spoken name to the actual name of an open window (exact match
+    /// first, then fuzzy). Used by the voice layer for confirmations.
+    func resolveAgentName(_ name: String) -> String? {
+        controller(named: name)?.name
     }
 
     @discardableResult
@@ -102,6 +145,7 @@ final class WindowManager {
         guard let controller = controller(named: name) else { return false }
         controller.window.makeKeyAndOrderFront(nil)
         activateApp()
+        lastFocused = controller.name
         return true
     }
 
@@ -109,7 +153,35 @@ final class WindowManager {
     func sendTask(toName name: String, text: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
         controller.sendInput(text + "\n")
+        controller.lastTask = text
         return true
+    }
+
+    /// Status snapshot for voice answers (spec §7 Agent Awareness Light):
+    /// busy / waiting / idle plus the last output line.
+    func statusInfo(name: String) -> (activity: AgentActivity, lastLine: String?)? {
+        guard let controller = controller(named: name) else { return nil }
+        return (controller.recorder.activity(now: Date()), controller.recorder.lastLine)
+    }
+
+    /// Short terminal excerpts for the LLM router — only sent when
+    /// `awarenessRouting` is enabled in config (opt-in privacy).
+    func agentOutputSnippets() -> [(name: String, snippet: String)] {
+        windows.compactMap { controller in
+            guard let line = controller.recorder.lastLine, !line.isEmpty else { return nil }
+            let snippet = line.count > 200 ? String(line.prefix(200)) + " …" : line
+            return (controller.name, snippet)
+        }
+    }
+
+    /// Whether the agent still has an unacknowledged voice-given task (used
+    /// by the proactive completion watcher).
+    func hasPendingTask(name: String) -> Bool {
+        controller(named: name)?.lastTask != nil
+    }
+
+    func clearPendingTask(name: String) {
+        controller(named: name)?.lastTask = nil
     }
 
     @discardableResult

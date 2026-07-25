@@ -41,6 +41,7 @@ final class SessionStore {
     private func openDatabase() {
         let path = databaseURL.path
         if sqlite3_open(path, &db) != SQLITE_OK {
+            log("could not open database at \(path)")
             db = nil
         }
     }
@@ -58,7 +59,9 @@ final class SessionStore {
                 height     REAL NOT NULL
             );
             """
-        sqlite3_exec(db, sql, nil, nil, nil)
+        if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+            log("could not create table")
+        }
     }
 
     func loadWindows() -> [StoredWindow] {
@@ -68,10 +71,15 @@ final class SessionStore {
         let sql = "SELECT provider, name, x, y, width, height FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let providerText = sqlite3_column_text(stmt, 0),
+                      let nameText = sqlite3_column_text(stmt, 1) else {
+                    log("skipping malformed row (NULL text column)")
+                    continue
+                }
                 result.append(
                     StoredWindow(
-                        providerID: String(cString: sqlite3_column_text(stmt, 0)),
-                        name: String(cString: sqlite3_column_text(stmt, 1)),
+                        providerID: String(cString: providerText),
+                        name: String(cString: nameText),
                         x: sqlite3_column_double(stmt, 2),
                         y: sqlite3_column_double(stmt, 3),
                         width: sqlite3_column_double(stmt, 4),
@@ -79,6 +87,8 @@ final class SessionStore {
                     )
                 )
             }
+        } else {
+            log("could not prepare load query")
         }
         sqlite3_finalize(stmt)
         return result
@@ -86,10 +96,16 @@ final class SessionStore {
 
     func saveWindows(_ windows: [StoredWindow]) {
         guard let db else { return }
-        sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil)
+        // Wrap DELETE + re-INSERT in a transaction so a crash mid-save cannot
+        // leave an empty table (which would silently reset the layout).
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin save transaction")
+            return
+        }
+        var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
         let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height) VALUES (?, ?, ?, ?, ?, ?, ?);"
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
                 sqlite3_bind_int(stmt, 1, Int32(i))
@@ -99,9 +115,24 @@ final class SessionStore {
                 sqlite3_bind_double(stmt, 5, w.y)
                 sqlite3_bind_double(stmt, 6, w.width)
                 sqlite3_bind_double(stmt, 7, w.height)
-                sqlite3_step(stmt)
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    ok = false
+                    break
+                }
             }
+        } else {
+            ok = false
         }
         sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            return
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("save failed — rolled back, previous layout preserved")
+    }
+
+    private func log(_ message: String) {
+        let detail = db.map { String(cString: sqlite3_errmsg($0)) } ?? "database not open"
+        print("[Store] \(message) (\(detail))")
     }
 }

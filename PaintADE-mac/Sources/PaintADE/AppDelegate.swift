@@ -4,15 +4,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let config = AppConfig.load()
     private lazy var windowManager = WindowManager(config: config)
     private let dock = DockController()
+    private let listenIndicator = ListenIndicator()
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
+    private var dictationItem: NSMenuItem?
     private var didCreateWorkspace = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         setupBackground()
 
-        voice = VoiceCoordinator(windowManager: windowManager, config: config)
+        let voice = VoiceCoordinator(windowManager: windowManager, config: config)
+        voice.onListeningChanged = { [weak self] listening in
+            self?.updateDictationItem(listening: listening)
+            if listening {
+                self?.listenIndicator.show()
+            } else {
+                self?.listenIndicator.hide()
+            }
+        }
+        self.voice = voice
 
         dock.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
@@ -114,18 +125,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainMenu.addItem(viewMenuItem)
 
         let voiceMenu = NSMenu(title: "Voice")
-        let dictationItem = NSMenuItem(
-            title: "Dictation starten/stoppen",
+        let item = NSMenuItem(
+            title: "Sprechen (Control halten)",
             action: #selector(toggleDictation(_:)),
             keyEquivalent: "v"
         )
-        dictationItem.keyEquivalentModifierMask = [.control, .shift, .command]
-        dictationItem.target = self
-        voiceMenu.addItem(dictationItem)
+        item.keyEquivalentModifierMask = [.control, .shift, .command]
+        item.target = self
+        voiceMenu.addItem(item)
+        dictationItem = item
         let voiceMenuItem = NSMenuItem()
         voiceMenuItem.submenu = voiceMenu
         mainMenu.addItem(voiceMenuItem)
 
         NSApp.mainMenu = mainMenu
+    }
+
+    /// Reflect the push-to-talk state in the Voice menu (the only app-level
+    /// listening indicator right now).
+    private func updateDictationItem(listening: Bool) {
+        guard let dictationItem else { return }
+        dictationItem.title = listening
+            ? "Hört zu – Control loslassen zum Senden"
+            : "Sprechen (Control halten)"
+        dictationItem.state = listening ? .on : .off
     }
 }

@@ -1,0 +1,94 @@
+import Foundation
+
+/// Deterministic safety layer implementing the spec's Sicherheitsmodell: voice
+/// must never do dangerous things unasked. Classifies the text that is about
+/// to be typed into a live PTY (and actions that kill processes) so the
+/// coordinator can ask for a spoken confirmation first.
+enum SafetyGate {
+    enum Danger: Equatable {
+        case dangerousTask(match: String)
+        case killProcess
+    }
+
+    private static let patterns: [(regex: NSRegularExpression, label: String)] = {
+        let sources: [(String, String)] = [
+            (#"\brm\b"#, "rm"),
+            (#"\brmdir\b"#, "rmdir"),
+            (#"\bmkfs\b"#, "mkfs"),
+            (#"\bdd if="#, "dd"),
+            (#"\bsudo\b"#, "sudo"),
+            (#"\bchmod\b"#, "chmod"),
+            (#"\bchown\b"#, "chown"),
+            (#"\bgit push\b"#, "git push"),
+            (#"\b--force\b"#, "--force"),
+            (#"\bforce push\b"#, "force push"),
+            (#"\bnpm (i|install)\b"#, "npm install"),
+            (#"\bpip3? install\b"#, "pip install"),
+            (#"\bbrew install\b"#, "brew install"),
+            (#"\bcargo install\b"#, "cargo install"),
+            (#"\blöschen\b"#, "löschen"),
+            (#"\blösch\b"#, "löschen"),
+            (#"\bdelete\b"#, "delete"),
+            (#"\bformat\b"#, "format"),
+            (#"\bdrop database\b"#, "drop database"),
+            (#"\bshutdown\b"#, "shutdown"),
+            (#"\breboot\b"#, "reboot"),
+        ]
+        return sources.compactMap { pattern, label in
+            (try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])).map { ($0, label) }
+        }
+    }()
+
+    /// Inspect task text before it is typed into a terminal.
+    /// False positives on mere mentions ("recherchiere über das Löschen von
+    /// Dateien") are the spec's explicit trade — one spoken question is
+    /// infinitely cheaper than an unasked `rm`.
+    static func classify(taskText: String) -> Danger? {
+        let range = NSRange(taskText.startIndex..., in: taskText)
+        for (regex, label) in patterns where regex.firstMatch(in: taskText, range: range) != nil {
+            return .dangerousTask(match: label)
+        }
+        return nil
+    }
+
+    // MARK: Confirmation answers
+
+    enum Confirmation { case yes, no, unclear }
+
+    private static let yesWords: Set<String> = [
+        "ja", "jawohl", "jawoll", "klar", "genau", "los", "weiter", "ok", "okay",
+        "sicher", "einverstanden", "gerne", "gern", "bestätigen", "bestätige",
+        "mach", "mache", "machen", "tu", "tue", "yes", "yeah", "yep", "sure", "confirm",
+    ]
+    private static let yesPhrases = [
+        "ja mach", "mach es", "mach ihn", "mach sie", "tu es", "ja bitte", "ja gerne",
+        "go ahead", "do it",
+    ]
+
+    private static let noWords: Set<String> = [
+        "nein", "nö", "noe", "nicht", "nie", "niemals", "abbrechen", "abbruch",
+        "stopp", "stop", "lass", "lasst", "never", "no", "nope", "cancel", "abort", "dont",
+    ]
+    private static let noPhrases = [
+        "lass es", "bloß nicht", "bloss nicht", "lieber nicht", "auf keinen fall",
+        "halt stopp", "don't do it", "don't",
+    ]
+
+    /// Whole-utterance matching only — "James Bond suchen" must never confirm
+    /// a pending destructive action.
+    static func classifyConfirmation(_ rawText: String) -> Confirmation {
+        let trimmed = rawText
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?-–\"'"))
+        if noPhrases.contains(where: { trimmed.contains($0) }) { return .no }
+        if yesPhrases.contains(where: { trimmed.contains($0) }) { return .yes }
+        let words = trimmed
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        guard !words.isEmpty, words.count <= 3 else { return .unclear }
+        if words.allSatisfy({ yesWords.contains($0) }) { return .yes }
+        if words.allSatisfy({ noWords.contains($0) }) { return .no }
+        return .unclear
+    }
+}

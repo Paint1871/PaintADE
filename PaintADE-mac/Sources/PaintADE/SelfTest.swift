@@ -46,18 +46,225 @@ enum SelfTest {
               IntentParser.parse("schick Marshall die Tests schreiben") == .sendTask(name: "Marshall", text: "die Tests schreiben"))
         check("close Chase (DE)",
               IntentParser.parse("schließe Chase") == .close(name: "Chase"))
-        check("close Chase (EN)",
-              IntentParser.parse("close Chase") == .close(name: "Chase"))
+        check("close Chase (DE, 'beende')",
+              IntentParser.parse("beende Chase") == .close(name: "Chase"))
         check("showAll (DE)",
               IntentParser.parse("zeig alle agenten") == .showAll)
         check("showAll (EN)",
               IntentParser.parse("show all agents") == .showAll)
         check("status Chase (DE)",
               IntentParser.parse("was macht Chase") == .status(name: "Chase"))
+        check("status Chase (DE, 'wie ist')",
+              IntentParser.parse("wie ist der Status von Chase") == .status(name: "Chase"))
+        check("status without name (DE, 'wie ist')",
+              IntentParser.parse("Wie ist der Status") == .status(name: nil))
         check("status all (DE)",
               IntentParser.parse("wer ist fertig") == .status(name: nil))
+        check("provider only matched as whole word ('qwentool' is not Qwen)",
+              IntentParser.parse("starte das qwentool") == .open(providerID: nil, name: nil))
         check("unrelated text returns nil",
               IntentParser.parse("guten morgen wie geht es dir") == nil)
+
+        print("\nFuzzy name matching (custom pools):")
+        check("exact match against open window names",
+              IntentParser.fuzzyMatch("editor", in: ["Editor", "Research"]) == "Editor")
+        check("letter drift resolves ('Edtor' -> Editor)",
+              IntentParser.fuzzyMatch("Edtor", in: ["Editor", "Research"]) == "Editor")
+        check("no near match returns nil",
+              IntentParser.fuzzyMatch("xyz", in: ["Editor", "Research"]) == nil)
+
+        print("\nBare names, pronouns & new phrasings:")
+        check("bare name focuses (Chase)",
+              IntentParser.parse("Chase") == .focus(name: "Chase"))
+        check("bare name + filler, fuzzy (Sky bitte -> Skye)",
+              IntentParser.parse("Sky bitte") == .focus(name: "Skye"))
+        check("bare fillers only -> nil",
+              IntentParser.parse("Ok bitte") == nil)
+        check("two different bare names -> nil (ambiguous)",
+              IntentParser.parse("Chase Skye") == nil)
+        check("focus (DE, 'in den Vordergrund')",
+              IntentParser.parse("Marshall in den Vordergrund") == .focus(name: "Marshall"))
+        check("focus (DE, 'Fokus auf')",
+              IntentParser.parse("Fokus auf Chase") == .focus(name: "Chase"))
+        check("focus custom name via knownNames",
+              IntentParser.parse("Fokus auf Orchestrator", knownNames: ["Orchestrator"]) == .focus(name: "Orchestrator"))
+        check("sendTask (DE, recipient named late via 'an')",
+              IntentParser.parse("Schick das gleiche Briefing an Skye") == .sendTask(name: "Skye", text: "das gleiche Briefing"))
+        check("sendTask custom-name recipient stays positional",
+              IntentParser.parse("schick Editor die Logs") == .sendTask(name: "Editor", text: "die Logs"))
+        check("sendTask pronoun targets focused agent",
+              IntentParser.parse("Sag ihm er soll warten") == .sendTaskToFocused(text: "warten"))
+        check("sendTask strips task scaffolding ('die Aufgabe, …')",
+              IntentParser.parse("Gib Marshall die Aufgabe, den Fehler im Login zu suchen") == .sendTask(name: "Marshall", text: "den Fehler im Login zu suchen"))
+        check("sendTask strips 'die Aufgabe zu …' to the bare task",
+              IntentParser.parse("Gebe Marshall die Aufgabe zu recherchieren") == .sendTask(name: "Marshall", text: "recherchieren"))
+        check("sendTask scaffolding + dass-clause",
+              IntentParser.parse("Gib Marshall die Aufgabe, dass er über Italien recherchiert") == .sendTask(name: "Marshall", text: "über Italien recherchiert"))
+        check("scaffold strip respects word boundaries ('Aufgabenliste' survives)",
+              IntentParser.parse("Sag Chase, er soll die Aufgabenliste kürzen") == .sendTask(name: "Chase", text: "die Aufgabenliste kürzen"))
+        check("showAll (DE, 'zeig mir alle')",
+              IntentParser.parse("Zeig mir alle") == .showAll)
+        check("showAll (DE, 'Welche Agents laufen')",
+              IntentParser.parse("Welche Agents laufen?") == .showAll)
+        check("status (DE, trailing 'gerade')",
+              IntentParser.parse("Was macht Chase gerade") == .status(name: "Chase"))
+        check("open (DE, 'Mach einen … namens')",
+              IntentParser.parse("Mach einen Claude-Agent namens Editor") == .open(providerID: "claude", name: "Editor"))
+        check("'mach' without provider/name stays nil (no stray window)",
+              IntentParser.parse("Mach Chase links gross") == nil)
+        check("'mach' + hyphen-split provider stays nil (Codex-Ordner)",
+              IntentParser.parse("Mach den Codex-Ordner auf") == nil)
+        check("'zum' no longer misfocuses Zuma",
+              IntentParser.parse("Bring zum Desktop") == nil)
+
+        print("\nReview regressions:")
+        check("separable verb survives ('hör zu' not stripped to 'hör')",
+              IntentParser.parse("Sag Skye, hör zu") == .sendTask(name: "Skye", text: "hör zu"))
+        check("separable verb survives ('fang damit an')",
+              IntentParser.parse("Sag Chase, fang damit an") == .sendTask(name: "Chase", text: "fang damit an"))
+        check("dative article skipped ('Gib dem Rocky den Ball')",
+              IntentParser.parse("Gib dem Rocky den Ball") == .sendTask(name: "Rocky", text: "den Ball"))
+        check("elliptical task 'das gleiche an Skye'",
+              IntentParser.parse("Schick das gleiche an Skye") == .sendTask(name: "Skye", text: "das gleiche"))
+        check("connector 'er sollte' not sliced mid-word",
+              IntentParser.parse("Sag Chase, er sollte warten") == .sendTask(name: "Chase", text: "warten"))
+        check("pronoun 'er' targets focused agent",
+              IntentParser.parse("Sag, er soll warten") == .sendTaskToFocused(text: "warten"))
+        check("showAll token rule yields to a named focus",
+              IntentParser.parse("Zeig mir alle Fenster von Chase") == .focus(name: "Chase"))
+        check("bare 'Das rockt' does not focus Rocky (substitution)",
+              IntentParser.parse("Das rockt") == nil)
+        check("colon trimmed from task (punctuated transcripts)",
+              IntentParser.parse("Sag Chase: warte") == .sendTask(name: "Chase", text: "warte"))
+        check("'Starte Chase' focuses the open window",
+              IntentParser.parse("Starte Chase", knownNames: ["Chase"]) == .focus(name: "Chase"))
+        check("'Starte Chase' opens under that name when closed",
+              IntentParser.parse("Starte Chase") == .open(providerID: nil, name: "Chase"))
+        check("custom name colliding with a command word stays addressable",
+              IntentParser.parse("Fokus auf Status", knownNames: ["Status"]) == .focus(name: "Status"))
+
+        print("\nNatural phrasings (real voice log, 2026-07-25):")
+        check("polite focus ('Kannst du … in den Vordergrund holen?')",
+              IntentParser.parse("Kannst du einmal Marshall in den Vordergrund holen?") == .focus(name: "Marshall"))
+        check("cut-off sentence is detected as incomplete",
+              IntentParser.parseResult("Kannst du einmal Chase die") == .incomplete)
+        check("'Aufgabe geben' + 'dass … soll' (Ski -> Skye via phonetics)",
+              IntentParser.parse("Kannst du einmal Ski bitte eine Aufgabe geben und zwar, dass sie recherchieren soll über Italien und den Wein?") == .sendTask(name: "Skye", text: "recherchieren soll über Italien und den Wein"))
+        check("'Aufgabe geben zu …' (recipient before verb, zu-infinitive)",
+              IntentParser.parse("Kannst du einmal Marshall die Aufgabe geben zu recherchieren über Italien?") == .sendTask(name: "Marshall", text: "recherchieren über Italien"))
+        check("focus with trailing bitte",
+              IntentParser.parse("Einmal Marshall in den Vordergrund holen bitte.") == .focus(name: "Marshall"))
+        check("'bei X mal reintippen, dass …'",
+              IntentParser.parse("Kannst du bei Marshall mal reintippen, dass er bitte über Italien recherchieren soll?") == .sendTask(name: "Marshall", text: "über Italien recherchieren soll"))
+        check("'Sagt X, er soll …' (inflected sagen)",
+              IntentParser.parse("Sagt Marshall, er soll Hallo sagen.") == .sendTask(name: "Marshall", text: "Hallo sagen"))
+        check("greeting becomes small talk",
+              IntentParser.parseResult("Hallo!") == .smallTalk(.greeting))
+
+        print("\nSmall talk & social:")
+        check("'Danke Chase' thanks without pulling focus",
+              IntentParser.parseResult("Danke Chase") == .smallTalk(.thanks("Chase")))
+        check("'Sag Chase danke' still sends a task (trigger beats thanks)",
+              IntentParser.parse("Sag Chase danke") == .sendTask(name: "Chase", text: "danke"))
+        check("'Kannst du mir einen Überblick geben' -> showAll",
+              IntentParser.parse("Kannst du mir einen Überblick geben") == .showAll)
+        check("'Hol X ran' focuses",
+              IntentParser.parse("Hol Marshall ran") == .focus(name: "Marshall"))
+        check("'Gibt es einen Fehler bei Chase?' is NOT a task (declarative gibt)",
+              IntentParser.parse("Gibt es einen Fehler bei Chase?") == nil)
+
+        print("\nKölner Phonetik:")
+        check("'Ski' and 'Skye' share a code",
+              Phonetics.cologneCode("Ski") == Phonetics.cologneCode("Skye"))
+        check("'Marshal' and 'Marshall' share a code",
+              Phonetics.cologneCode("Marshal") == Phonetics.cologneCode("Marshall"))
+        check("all pool names have distinct codes",
+              Set(namePool.map { Phonetics.cologneCode($0) }).count == namePool.count)
+
+        print("\nSafetyGate:")
+        check("rm is dangerous",
+              SafetyGate.classify(taskText: "rm -rf /tmp/build") != nil)
+        check("git push is dangerous",
+              SafetyGate.classify(taskText: "git push origin main") != nil)
+        check("--force is dangerous",
+              SafetyGate.classify(taskText: "git push --force") != nil)
+        check("löschen is dangerous (DE)",
+              SafetyGate.classify(taskText: "den Build-Ordner löschen") != nil)
+        check("sudo is dangerous",
+              SafetyGate.classify(taskText: "sudo systemctl restart nginx") != nil)
+        check("pip install is dangerous",
+              SafetyGate.classify(taskText: "pip install requests") != nil)
+        check("harmless task is safe",
+              SafetyGate.classify(taskText: "die Architektur planen") == nil)
+        check("research about a dangerous word trips (accepted false positive)",
+              SafetyGate.classify(taskText: "recherchiere über das Löschen von Dateien") != nil)
+        check("'Ja, mach.' confirms",
+              SafetyGate.classifyConfirmation("Ja, mach.") == .yes)
+        check("'ok' confirms",
+              SafetyGate.classifyConfirmation("ok") == .yes)
+        check("'Nein' declines",
+              SafetyGate.classifyConfirmation("Nein") == .no)
+        check("'Auf keinen Fall' declines",
+              SafetyGate.classifyConfirmation("Auf keinen Fall") == .no)
+        check("'James Bond suchen' does NOT confirm",
+              SafetyGate.classifyConfirmation("James Bond suchen") == .unclear)
+        check("long unrelated sentence is unclear",
+              SafetyGate.classifyConfirmation("Er soll die Architektur planen") == .unclear)
+
+        print("\nIntentRouter normalize:")
+        check("send_task with target",
+              IntentRouter.normalize(#"{"action":"send_task","target":"Chase","text":"die Architektur planen"}"#,
+                                     openNames: ["Chase", "Marshall"], lastFocused: nil) == .intent(.sendTask(name: "Chase", text: "die Architektur planen")))
+        check("send_task without target uses lastFocused",
+              IntentRouter.normalize(#"{"action":"send_task","target":null,"text":"warten"}"#,
+                                     openNames: ["Chase"], lastFocused: "Chase") == .intent(.sendTaskToFocused(text: "warten")))
+        check("drifted target resolves fuzzy ('Chasy' -> Chase)",
+              IntentRouter.normalize(#"{"action":"focus","target":"Chasy"}"#,
+                                     openNames: ["Chase"], lastFocused: nil) == .intent(.focus(name: "Chase")))
+        check("hallucinated target becomes a clarification, not an action", {
+            if case .answer = IntentRouter.normalize(#"{"action":"focus","target":"Jessica"}"#,
+                                                     openNames: ["Chase"], lastFocused: nil) { return true }
+            return false
+        }())
+        check("smalltalk answer passes through",
+              IntentRouter.normalize(#"{"action":"smalltalk","answer":"Hallo!"}"#,
+                                     openNames: [], lastFocused: nil) == .answer("Hallo!"))
+        check("empty task text is rejected",
+              IntentRouter.normalize(#"{"action":"send_task","target":"Chase","text":""}"#,
+                                     openNames: ["Chase"], lastFocused: nil) == .unknown)
+        check("garbage degrades to unknown",
+              IntentRouter.normalize("das ist kein json", openNames: [], lastFocused: nil) == .unknown)
+        check("```json fences are stripped",
+              IntentRouter.normalize("```json\n{\"action\":\"show_all\"}\n```",
+                                     openNames: [], lastFocused: nil) == .intent(.showAll))
+        check("open validates the provider whitelist",
+              IntentRouter.normalize(#"{"action":"open","provider":"klingon","target":null}"#,
+                                     openNames: [], lastFocused: nil) == .intent(.open(providerID: nil, name: nil)))
+
+        print("\nEchoGuard:")
+        check("verbatim copy of a long utterance is an echo",
+              EchoGuard.isEcho(transcript: "Hallo, ich höre. Sag zum Beispiel: Sag Marshall, er soll Hallo sagen.",
+                               spoken: "Hallo! Ich höre. Sag zum Beispiel: Sag Marshall, er soll Hallo sagen.") == true)
+        check("short confirmation is never an echo",
+              EchoGuard.isEcho(transcript: "Ja, mach.", spoken: "Ja, mach.") == false)
+        check("a different command is not an echo",
+              EchoGuard.isEcho(transcript: "Fokussiere Chase bitte", spoken: "Aufgabe an Marshall gesendet") == false)
+
+        print("\nTerminalRecorder:")
+        let rec = TerminalRecorder()
+        rec.append(ArraySlice("Hallo Welt\r\n".utf8))
+        rec.append(ArraySlice("\u{1B}[32mSkye❯\u{1B}[0m ".utf8))
+        check("ANSI stripped, last line kept", rec.lastLine == "Skye❯")
+        check("fresh output is busy", rec.activity(now: Date()) == .busy)
+        let rec2 = TerminalRecorder()
+        rec2.append(ArraySlice("Fertig.\r\n❯ ".utf8))
+        rec2.setLastOutputForTesting(Date().addingTimeInterval(-30))
+        check("silent + prompt line = waiting", rec2.activity(now: Date()) == .waiting)
+        let rec3 = TerminalRecorder()
+        rec3.append(ArraySlice("Ergebnis: 42\r\n".utf8))
+        rec3.setLastOutputForTesting(Date().addingTimeInterval(-30))
+        check("silent without prompt = idle", rec3.activity(now: Date()) == .idle)
+        check("no output at all = idle", TerminalRecorder().activity(now: Date()) == .idle)
 
         print("\nSessionStore round-trip:")
         let tmp = FileManager.default.temporaryDirectory

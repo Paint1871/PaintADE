@@ -22,11 +22,12 @@ PaintADE starts or controls the right terminal session, updates the layout, and 
 - Desktop shell: native macOS (AppKit windows)
 - Terminal surface: [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm) (native terminal emulator + PTY)
 - Language: Swift (SwiftPM)
-- Local state: SQLite (planned)
-- Speech-to-text: `SFSpeechRecognizer` (planned)
-- Text-to-speech: `AVSpeechSynthesizer` (planned)
+- Local state: SQLite (system library, no extra dependency)
+- Speech-to-text: Groq Whisper (cloud, optional) with on-device `SFSpeechRecognizer` fallback
+- Text-to-speech: [Piper](https://github.com/rhasspy/piper) (local, optional) with `AVSpeechSynthesizer` fallback
+- Voice setup: see [VOICE-SETUP.md](./PaintADE-mac/VOICE-SETUP.md)
 
-Mac-only by design.
+Mac-only by design. Commands and spoken feedback are German-first (English recognition is planned for later).
 
 ## Current State
 
@@ -36,6 +37,14 @@ The native desktop is working:
 - Freely draggable + resizable agent windows, each running a real PTY shell
 - A dock to open agents (Codex, Claude, Gemini, Grok, Qwen, OpenCode)
 - Clicking a provider opens a terminal that auto-launches that provider's CLI
+- Push-to-talk voice control: **hold Control** to speak, release to send (a beep confirms; pressing another key cancels, so Ctrl+C & co. keep working). The Voice menu item (⌃⇧⌘V) toggles dictation as an alternative. Barge-in: pressing Control stops the app mid-sentence.
+- Natural German voice commands — inflected verbs ("Sagt Marshall, er soll …"), polite wrappers ("Kannst du bei Chase mal reintippen, dass …"), recipients anywhere in the sentence, pronouns ("Sag ihm, er soll …"), bare names ("Chase" → focus), with tiered fuzzy name matching incl. Kölner phonetics ("Ski" → Skye)
+- Conversation layer: what the keyword parser can't resolve goes to a Groq-hosted LLM intent router — novel phrasings work, greetings get a spoken answer ("Hallo!" → "Chase und Marshall sind offen — was kann ich für dich tun?"), and cut-off sentences can be finished in the next turn
+- Safety: dangerous task text (`rm`, `git push`, `sudo`, `löschen`, …) and closing agents ask for spoken confirmation first ("Ja, mach." / "Nein") — the spec's Sicherheitsmodell
+- Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
+- Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
+- Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
+- Headless self-test (`swift run PaintADE --selftest`, 108 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 
@@ -46,8 +55,19 @@ cd PaintADE-mac
 swift run
 ```
 
+For voice control (microphone + speech recognition permissions), launch the signed
+bundle instead — `swift run` cannot request those permissions:
+
+```bash
+cd PaintADE-mac
+./build_app.sh
+open PaintADE.app
+```
+
 ## Docs
 
-- [Product Spec](./local-agent-desktop-environment-spec.md)
+- [Product Spec](./local-agent-desktop-environment-spec.md) (German)
 - [Architecture Notes](./docs/architecture.md)
 - [MVP Roadmap](./docs/mvp-roadmap.md)
+- [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
+- [Handoff](./HANDOFF.md) — operational state for contributors
