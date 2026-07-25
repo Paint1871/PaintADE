@@ -13,7 +13,8 @@ enum TaskRewriter {
     Mache aus dem Stichpunkt einen klaren deutschen Imperativ (1–2 Sätze).
     Strikte Regeln: inhaltlich NICHTS hinzufügen, weglassen oder umdeuten. \
     Fachbegriffe, Namen und Code-Begriffe exakt übernehmen. \
-    Gib NUR den umgeformten Befehl aus — keine Anführungszeichen, keine Erklärungen, kein Markdown.
+    Gib NUR den umgeformten Befehl in einer einzigen Zeile aus — keine Einleitung, \
+    keine Anführungszeichen, keine Erklärungen, kein Markdown.
     """
 
     static func rewrite(_ task: String, config: AppConfig) async -> String {
@@ -26,28 +27,37 @@ enum TaskRewriter {
             : [config.rewriteModel, config.rewriteModelFallback]
         for model in models {
             do {
-                // Qwen3 models think before answering; /no_think switches that
-                // off so the token budget goes to the rewrite, not a reasoning
-                // chain (which also used to leak into/empty the answer).
-                let prompt = model.hasPrefix("qwen") ? systemPrompt + "\n/no_think" : systemPrompt
+                // Qwen3 models think by default and stream the reasoning into
+                // the answer (observed: 1500+ chars of reasoning, no rewrite).
+                // The Groq model card documents reasoning_effort=none as the
+                // off switch (the /no_think prompt convention does not apply).
+                let extra: [String: Any] = model.hasPrefix("qwen")
+                    ? ["reasoning_effort": "none"]
+                    : [:]
                 let raw = try await GroqChat.complete(
                     model: model,
-                    systemPrompt: prompt,
+                    systemPrompt: systemPrompt,
                     userMessage: trimmed,
                     apiKey: key,
                     maxTokens: 400,
-                    jsonMode: false
+                    jsonMode: false,
+                    extraFields: extra
                 )
-                // Strip any leftover thinking blocks, then quotes/whitespace.
-                let result = raw
+                // Defensive extraction: strip any leftover thinking blocks,
+                // keep the first non-empty line, drop surrounding quotes.
+                let withoutThinking = raw
                     .replacingOccurrences(of: "(?s)\\<think\\>.*?\\</think\\>\\s*", with: "", options: .regularExpression)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: " \"'\n\r\t`"))
+                let firstLine = withoutThinking
+                    .split(whereSeparator: { $0.isNewline })
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .first { !$0.isEmpty } ?? ""
+                let result = firstLine.trimmingCharacters(in: CharacterSet(charactersIn: " \"'`*"))
                 if result.isEmpty {
-                    print("[Rewrite] \(model): empty result — keeping original")
+                    print("[Rewrite] \(model): empty result (raw head: \(raw.prefix(160))) — keeping original")
                     return task
                 }
-                if result.count > 300 {
-                    print("[Rewrite] \(model): oversized result (\(result.count) chars) — keeping original")
+                if result.count > 250 {
+                    print("[Rewrite] \(model): oversized result (\(result.count) chars, raw head: \(raw.prefix(160))) — keeping original")
                     return task
                 }
                 print("[Rewrite] \(model): '\(trimmed)' -> '\(result)'")

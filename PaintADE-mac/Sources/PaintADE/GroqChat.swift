@@ -24,7 +24,8 @@ enum GroqChat {
         apiKey: String,
         maxTokens: Int = 300,
         timeout: TimeInterval = 5,
-        jsonMode: Bool = true
+        jsonMode: Bool = true,
+        extraFields: [String: Any] = [:]
     ) async throws -> String {
         guard let url = URL(string: "https://api.groq.com/openai/v1/chat/completions") else {
             throw ChatError.noContent
@@ -46,6 +47,9 @@ enum GroqChat {
         ]
         if jsonMode {
             payload["response_format"] = ["type": "json_object"]
+        }
+        for (key, value) in extraFields {
+            payload[key] = value
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
