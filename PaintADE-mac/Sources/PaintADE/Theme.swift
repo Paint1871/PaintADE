@@ -11,36 +11,188 @@ enum Theme {
     static let cursor  = NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1) // #6fb3c7
     static let border  = NSColor(white: 1, alpha: 0.08)
 
+    // MARK: Liquid glass treatment (Tahoe-style)
+    static let rimBody = NSColor(white: 1, alpha: 0.10)   // inner 1px rim, sides/bottom
+    static let rimTop  = NSColor(white: 1, alpha: 0.30)   // inner top specular band
+    static let glassAlphaCard = 0.26                      // agent window scrim
+    static let glassAlphaDock = 0.30                      // dock shelf scrim
+    static let glassAlphaPill = 0.50                      // listen pill scrim (densest)
+    static let gripStroke = NSColor(white: 1, alpha: 0.75)
+    static let gripShadow = NSColor(white: 0, alpha: 0.40)
+
+    // Traffic-light control cluster
+    static let trafficClose    = NSColor(srgbRed: 0.937, green: 0.396, blue: 0.373, alpha: 1) // #EF655F
+    static let trafficMinimize = NSColor(srgbRed: 0.839, green: 0.627, blue: 0.196, alpha: 1) // #D6A032
+    static let trafficZoom     = NSColor(srgbRed: 0.341, green: 0.722, blue: 0.302, alpha: 1) // #57B84D
+    static let trafficRing     = NSColor(white: 0, alpha: 0.12)
+    static let trafficHighlight = NSColor(white: 1, alpha: 0.25)
+    static let trafficGlyph    = NSColor(white: 0, alpha: 0.50)
+    static let trafficInactive = NSColor(white: 0, alpha: 0.15)
+
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
 
-    /// A dark glass surface: blurred content behind the window, tinted anthracite,
-    /// with rounded corners and a thin border. Add further subviews on top of the
-    /// returned container. The blur/tint auto-resize with the container, so this
-    /// works for both constraint- and frame-laid-out parents.
-    static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32) -> NSView {
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.cornerRadius = cornerRadius
-        container.layer?.masksToBounds = true
-        container.layer?.borderColor = Theme.border.cgColor
-        container.layer?.borderWidth = 1
+    /// A dark Liquid Glass surface.
+    ///
+    /// On macOS 26+ this is a real `NSGlassEffectView` (Tahoe liquid glass).
+    /// Below that — or with Reduce Transparency enabled — it is a
+    /// `.hudWindow`/`.behindWindow` material with an anthracite tint (which
+    /// itself renders as glass on 26). Both paths add the signature inner rim
+    /// (white 0.30 top → 0.10 body) and a 1px outer hairline.
+    ///
+    /// Add further subviews directly on the returned container — on macOS 26
+    /// they are routed into the glass' content view, so the glass encloses
+    /// them. The glass/rim auto-resize with the container, so this works for
+    /// both constraint- and frame-laid-out parents.
+    static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32, clipsToBounds: Bool = true) -> NSView {
+        GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds)
+    }
 
-        let blur = NSVisualEffectView(frame: container.bounds)
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.autoresizingMask = [.width, .height]
-        container.addSubview(blur)
+    /// Central animation helper honoring Reduce Motion: runs `changes`
+    /// instantly when the accessibility setting is on, otherwise animates.
+    /// Read at call time so toggling the setting takes effect immediately.
+    static func animate(
+        duration: TimeInterval,
+        timingFunction: CAMediaTimingFunction? = nil,
+        changes: @escaping () -> Void,
+        completion: (() -> Void)? = nil
+    ) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            changes()
+            completion?()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            if let timingFunction { ctx.timingFunction = timingFunction }
+            changes()
+        }, completionHandler: completion)
+    }
+}
 
-        let tint = NSView(frame: container.bounds)
-        tint.wantsLayer = true
-        tint.layer?.backgroundColor = Theme.card.withAlphaComponent(tintAlpha).cgColor
-        tint.autoresizingMask = [.width, .height]
-        container.addSubview(tint)
+// MARK: - Glass surface
 
-        return container
+final class GlassSurface: NSView {
+    private var glassEffectView: NSView?
+    private var contentBox: NSView?
+
+    init(cornerRadius: CGFloat, tintAlpha: CGFloat, clipsToBounds: Bool = true) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        // The dock passes false so magnified icons can overhang the capsule;
+        // the glass/tint layers below carry their own corner clipping then.
+        layer?.masksToBounds = clipsToBounds
+
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if #available(macOS 26.0, *), !reduceTransparency {
+            // True liquid glass: the effect view encloses the content.
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = cornerRadius
+            glass.tintColor = Theme.card.withAlphaComponent(tintAlpha)
+            glass.translatesAutoresizingMaskIntoConstraints = false
+            let box = NSView()
+            glass.contentView = box
+            super.addSubview(glass)
+            NSLayoutConstraint.activate([
+                glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+                glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+                glass.topAnchor.constraint(equalTo: topAnchor),
+                glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            glassEffectView = glass
+            contentBox = box
+        } else if reduceTransparency {
+            // Fully opaque anthracite instead of blur.
+            layer?.backgroundColor = Theme.bg.cgColor
+        } else {
+            let blur = NSVisualEffectView(frame: bounds)
+            blur.material = .hudWindow
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.autoresizingMask = [.width, .height]
+            blur.wantsLayer = true
+            blur.layer?.cornerRadius = cornerRadius
+            blur.layer?.masksToBounds = true
+            super.addSubview(blur)
+
+            let tint = NSView(frame: bounds)
+            tint.wantsLayer = true
+            tint.layer?.backgroundColor = Theme.card.withAlphaComponent(tintAlpha).cgColor
+            tint.layer?.cornerRadius = cornerRadius
+            tint.autoresizingMask = [.width, .height]
+            super.addSubview(tint)
+        }
+
+        layer?.borderColor = (reduceTransparency
+            ? NSColor.white.withAlphaComponent(0.15)
+            : Theme.border).cgColor
+        layer?.borderWidth = 1
+
+        // Inner specular rim, above the glass/tint, below caller subviews.
+        let rim = RimView()
+        rim.rimCornerRadius = cornerRadius
+        rim.autoresizingMask = [.width, .height]
+        super.addSubview(rim)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    /// Preserve the legacy contract: callers add subviews directly to the
+    /// container. On macOS 26 they land inside the glass' content view.
+    override func addSubview(_ view: NSView) {
+        if let contentBox {
+            contentBox.addSubview(view)
+        } else {
+            super.addSubview(view)
+        }
+    }
+}
+
+/// 1px inner glass rim: bright specular band along the top, faint body
+/// elsewhere — the defining highlight of the liquid-glass look.
+private final class RimView: NSView {
+    var rimCornerRadius: CGFloat = 18 {
+        didSet { needsLayout = true }
+    }
+    private let gradient = CAGradientLayer()
+    private let mask = CAShapeLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // Non-flipped layer: y=0 is bottom, so start at the TOP (1.0).
+        gradient.colors = [Theme.rimTop.cgColor, Theme.rimBody.cgColor, Theme.rimBody.cgColor]
+        gradient.locations = [0, 0.18, 1]
+        gradient.startPoint = CGPoint(x: 0.5, y: 1.0)
+        gradient.endPoint = CGPoint(x: 0.5, y: 0.0)
+        mask.fillColor = nil
+        mask.strokeColor = NSColor.black.cgColor
+        mask.lineWidth = 1
+        gradient.mask = mask
+        layer?.addSublayer(gradient)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = bounds
+        mask.frame = bounds
+        mask.path = CGPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            cornerWidth: max(0, rimCornerRadius - 0.5),
+            cornerHeight: max(0, rimCornerRadius - 0.5),
+            transform: nil
+        )
+        CATransaction.commit()
     }
 }
 

@@ -1,37 +1,160 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Background window (full-screen primary; the agent windows float above it)
 
 final class DesktopBackgroundWindow: NSWindow {}
 
-// MARK: - Ambient background rendering (base + soft glows + faint grid)
+// MARK: - Wallpaper compositing (off the main thread)
+
+/// Decodes the wallpaper (EXIF-aware, pixel-size capped), aspect-fills it into
+/// a screen-sized bitmap, and BAKES the legibility treatment into the image:
+/// flat scrim + bottom-weighted gradient + vignette. Glass surfaces above then
+/// only ever see a controlled-dark photo — contrast survives even snow scenes.
+enum BackgroundRenderer {
+    static func composite(
+        sourceURL: URL,
+        pixelSize: CGSize,
+        scrimAlpha: CGFloat,
+        completion: @escaping (CGImage?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let image = bake(sourceURL: sourceURL, pixelSize: pixelSize, scrimAlpha: scrimAlpha)
+            DispatchQueue.main.async { completion(image) }
+        }
+    }
+
+    private static func bake(sourceURL: URL, pixelSize: CGSize, scrimAlpha: CGFloat) -> CGImage? {
+        guard pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, // honor EXIF orientation
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(pixelSize.width, pixelSize.height),
+        ]
+        guard let src = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+              let photo = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: Int(pixelSize.width),
+                height: Int(pixelSize.height),
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return nil }
+
+        // Aspect-fill (CGContext origin is bottom-left).
+        let iw = CGFloat(photo.width), ih = CGFloat(photo.height)
+        let scale = max(pixelSize.width / iw, pixelSize.height / ih)
+        let dw = iw * scale, dh = ih * scale
+        ctx.draw(photo, in: CGRect(
+            x: (pixelSize.width - dw) / 2,
+            y: (pixelSize.height - dh) / 2,
+            width: dw,
+            height: dh
+        ))
+
+        // Flat scrim.
+        ctx.setFillColor(NSColor.black.withAlphaComponent(scrimAlpha).cgColor)
+        ctx.fill(CGRect(origin: .zero, size: pixelSize))
+
+        // Bottom-weighted linear gradient (0.55 bottom → 0.22 top) — the dock
+        // end of the photo gets the most darkening.
+        let linear = CGGradient(
+            colorsSpace: space,
+            colors: [
+                NSColor.black.withAlphaComponent(0.55).cgColor,
+                NSColor.black.withAlphaComponent(0.22).cgColor,
+            ] as CFArray,
+            locations: [0, 1]
+        )
+        if let linear {
+            ctx.drawLinearGradient(
+                linear,
+                start: CGPoint(x: 0, y: 0),
+                end: CGPoint(x: 0, y: pixelSize.height),
+                options: []
+            )
+        }
+
+        // Radial vignette (transparent center → black 0.25 at the corners).
+        let span = max(pixelSize.width, pixelSize.height)
+        let vignette = CGGradient(
+            colorsSpace: space,
+            colors: [
+                NSColor.black.withAlphaComponent(0).cgColor,
+                NSColor.black.withAlphaComponent(0.25).cgColor,
+            ] as CFArray,
+            locations: [0, 1]
+        )
+        if let vignette {
+            let center = CGPoint(x: pixelSize.width / 2, y: pixelSize.height / 2)
+            ctx.drawRadialGradient(
+                vignette,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: span * 0.85,
+                options: []
+            )
+        }
+
+        return ctx.makeImage()
+    }
+}
+
+// MARK: - Background view (wallpaper layer + gradient fallback)
 
 final class DesktopBackgroundView: NSView {
     override var isFlipped: Bool { false }
 
+    private let imageLayer = CALayer()
+    private var currentImageURL: URL?
+    private var rebakeWork: DispatchWorkItem?
+    // Bake sequencing (main-thread only): one in-flight composite plus at
+    // most one coalesced follow-up, guarded by a generation counter so a
+    // stale bake can never install over a newer one (and a remove can never
+    // be undone by a late completion).
+    private var bakeGeneration = 0
+    private var bakeInFlight = false
+    private var pendingBake: (url: URL, persistName: String?)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        imageLayer.contentsGravity = .resizeAspectFill
+        layer?.addSublayer(imageLayer)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    /// Gradient fallback — only visible while no wallpaper is installed.
     override func draw(_ dirtyRect: NSRect) {
+        guard imageLayer.contents == nil else { return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let rect = bounds
 
-        // Base fill
         ctx.setFillColor(Theme.bg.cgColor)
         ctx.fill(rect)
 
-        // Soft ambient glows (top-left mint, bottom-right cyan), matching the design language.
         let span = max(rect.width, rect.height)
-        drawGlow(
-            ctx,
-            center: CGPoint(x: rect.width * 0.12, y: rect.height * 1.04),
-            radius: span * 0.62,
-            color: Accent.mint.color
-        )
-        drawGlow(
-            ctx,
-            center: CGPoint(x: rect.width * 0.88, y: -rect.height * 0.04),
-            radius: span * 0.58,
-            color: Accent.cyan.color
-        )
-
+        drawGlow(ctx, center: CGPoint(x: rect.width * 0.12, y: rect.height * 1.04), radius: span * 0.62, color: Accent.mint.color)
+        drawGlow(ctx, center: CGPoint(x: rect.width * 0.88, y: -rect.height * 0.04), radius: span * 0.58, color: Accent.cyan.color)
         drawGrid(ctx, rect: rect)
     }
 
@@ -45,21 +168,13 @@ final class DesktopBackgroundView: NSView {
             colors: colors,
             locations: [0, 1]
         ) else { return }
-        ctx.drawRadialGradient(
-            gradient,
-            startCenter: center,
-            startRadius: 0,
-            endCenter: center,
-            endRadius: radius,
-            options: []
-        )
+        ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
     }
 
     private func drawGrid(_ ctx: CGContext, rect: NSRect) {
         let spacing: CGFloat = 44
         ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.022).cgColor)
         ctx.setLineWidth(1)
-
         var x: CGFloat = 0
         while x <= rect.width {
             ctx.move(to: CGPoint(x: x, y: 0))
@@ -73,5 +188,185 @@ final class DesktopBackgroundView: NSView {
             y += spacing
         }
         ctx.strokePath()
+    }
+
+    // MARK: Wallpaper management
+
+    static var backgroundsDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport.appendingPathComponent("PaintADE/backgrounds", isDirectory: true)
+    }
+
+    var hasWallpaper: Bool { currentImageURL != nil }
+
+    /// Launch: apply the persisted wallpaper if its file still exists,
+    /// otherwise clear a stale config key. Decode runs off the main thread —
+    /// never blocks the full-screen transition.
+    func loadPersistedImage() {
+        let config = AppConfig.load()
+        guard let name = config.backgroundImage, !name.isEmpty else { return }
+        let url = Self.backgroundsDirectory.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            NSLog("[Background] stored wallpaper missing — clearing config key")
+            AppConfig.write { $0.removeValue(forKey: "backgroundImage") }
+            return
+        }
+        compositeAndInstall(url: url, persistName: nil, scrimAlpha: config.backgroundScrim)
+    }
+
+    /// Menu / drag & drop entry point: copy to the canonical app-owned
+    /// location, then composite + persist on success. (NSOpenPanel absolute
+    /// paths do not survive relaunch — only the filename is stored.)
+    func applyBackground(sourceURL: URL) {
+        do {
+            try FileManager.default.createDirectory(at: Self.backgroundsDirectory, withIntermediateDirectories: true)
+            let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
+            let dest = Self.backgroundsDirectory.appendingPathComponent("background.\(ext)")
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.copyItem(at: sourceURL, to: dest)
+            compositeAndInstall(url: dest, persistName: "background.\(ext)", scrimAlpha: AppConfig.load().backgroundScrim)
+        } catch {
+            NSLog("[Background] could not adopt wallpaper: \(error)")
+            showNote("Bild konnte nicht übernommen werden.")
+        }
+    }
+
+    func removeBackground() {
+        bakeGeneration += 1      // invalidate any in-flight bake
+        pendingBake = nil
+        if let name = AppConfig.load().backgroundImage, !name.isEmpty {
+            try? FileManager.default.removeItem(at: Self.backgroundsDirectory.appendingPathComponent(name))
+        }
+        AppConfig.write { $0.removeValue(forKey: "backgroundImage") }
+        currentImageURL = nil
+        crossfade(to: nil)
+    }
+
+    private func compositeAndInstall(url: URL, persistName: String?, scrimAlpha: CGFloat) {
+        // At most one off-main bake at a time; a newer request coalesces into
+        // a single follow-up with the latest source.
+        if bakeInFlight {
+            pendingBake = (url, persistName)
+            return
+        }
+        bakeInFlight = true
+        pendingBake = nil
+        bakeGeneration += 1
+        let gen = bakeGeneration
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let pixelSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        BackgroundRenderer.composite(sourceURL: url, pixelSize: pixelSize, scrimAlpha: scrimAlpha) { [weak self] image in
+            guard let self else { return }
+            self.bakeInFlight = false
+            guard gen == self.bakeGeneration else { return } // superseded (or removed)
+
+            if let image {
+                self.currentImageURL = url
+                if let persistName {
+                    AppConfig.write { $0["backgroundImage"] = persistName }
+                }
+                self.crossfade(to: image)
+            } else {
+                // Only delete the fresh copy from applyBackground — never the
+                // canonical file used by the launch/rebake paths.
+                if persistName != nil {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                NSLog("[Background] failed to composite wallpaper (keeping source file)")
+                self.showNote("Bild konnte nicht geladen werden — Gradient bleibt aktiv.")
+            }
+
+            if let pending = self.pendingBake {
+                self.pendingBake = nil
+                self.compositeAndInstall(url: pending.url, persistName: pending.persistName, scrimAlpha: AppConfig.load().backgroundScrim)
+            }
+        }
+    }
+
+    private func crossfade(to image: CGImage?) {
+        let transition = CATransition()
+        transition.type = .fade
+        transition.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.35
+        transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        imageLayer.add(transition, forKey: "wallpaper-fade")
+        imageLayer.contents = image
+        needsDisplay = true // repaint the gradient fallback underneath when nil
+    }
+
+    /// Re-composite after resize / display move (debounced; between bakes the
+    /// layer's aspect-fill live-scales the stale texture).
+    func scheduleRebake() {
+        rebakeWork?.cancel()
+        guard let url = currentImageURL else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.compositeAndInstall(url: url, persistName: nil, scrimAlpha: AppConfig.load().backgroundScrim)
+        }
+        rebakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    // MARK: Drag & drop
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        // External image files only — and no decoding here (it would freeze
+        // the hover), just a UTType check on the extension.
+        guard sender.draggingSource == nil,
+              let url = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL),
+              let type = UTType(filenameExtension: url.pathExtension),
+              type.conforms(to: .image)
+        else { return [] }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let url = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL) else {
+            return false
+        }
+        applyBackground(sourceURL: url)
+        return true
+    }
+
+    // MARK: Transient note pill
+
+    private var notePill: NSView?
+    private var noteDismiss: DispatchWorkItem?
+
+    private func showNote(_ text: String) {
+        notePill?.removeFromSuperview()
+        noteDismiss?.cancel()
+
+        let label = NSTextField(labelWithString: text)
+        label.font = Theme.mono(13)
+        label.textColor = Theme.text
+        let width = label.intrinsicContentSize.width + 28
+
+        let pill = Theme.makeGlass(cornerRadius: 15, tintAlpha: 0.75)
+        pill.frame = NSRect(
+            x: (bounds.width - width) / 2,
+            y: 24,
+            width: width,
+            height: 30
+        )
+        label.frame = NSRect(x: 14, y: 0, width: width - 28, height: 30)
+        pill.addSubview(label)
+        pill.alphaValue = 0
+        addSubview(pill)
+        notePill = pill
+
+        Theme.animate(duration: 0.15, changes: {
+            pill.animator().alphaValue = 1
+        })
+        let dismiss = DispatchWorkItem { [weak self] in
+            guard let pill = self?.notePill else { return }
+            Theme.animate(duration: 0.3, changes: {
+                pill.animator().alphaValue = 0
+            }, completion: {
+                pill.removeFromSuperview()
+            })
+            self?.notePill = nil
+        }
+        noteDismiss = dismiss
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: dismiss)
     }
 }

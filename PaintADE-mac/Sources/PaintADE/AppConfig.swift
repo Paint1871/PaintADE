@@ -40,6 +40,12 @@ struct AppConfig {
     /// by the owner), with a production-tier fallback on 404/429.
     var rewriteModel: String
     var rewriteModelFallback: String
+    /// Wallpaper: filename inside ~/Library/Application Support/PaintADE/backgrounds/
+    /// (never an absolute path — panel entitlements don't survive relaunch).
+    /// nil/absent (or file missing at launch) = the gradient fallback.
+    var backgroundImage: String?
+    /// Flat black scrim alpha baked under the wallpaper, clamped 0.30…0.60.
+    var backgroundScrim: Double
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -63,7 +69,9 @@ struct AppConfig {
             proactiveNotify: false,
             taskRewrite: true,
             rewriteModel: "qwen/qwen3.6-27b",
-            rewriteModelFallback: "openai/gpt-oss-20b"
+            rewriteModelFallback: "openai/gpt-oss-20b",
+            backgroundImage: nil,
+            backgroundScrim: 0.42
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -92,6 +100,10 @@ struct AppConfig {
             if let fallback = json["rewriteModelFallback"] as? String, !fallback.isEmpty {
                 config.rewriteModelFallback = fallback
             }
+            config.backgroundImage = json["backgroundImage"] as? String
+            if let scrim = json["backgroundScrim"] as? Double {
+                config.backgroundScrim = min(max(scrim, 0.30), 0.60)
+            }
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).
@@ -106,5 +118,21 @@ struct AppConfig {
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("config.json")
+    }
+
+    /// Read-modify-write on the RAW JSON dictionary — unknown keys survive,
+    /// the file stays human-editable ([.prettyPrinted, .sortedKeys], atomic
+    /// within this process). Edit config.json by hand while the app is quit;
+    /// concurrent writers (a second app instance) can lose updates.
+    static func write(_ mutate: (inout [String: Any]) -> Void) {
+        var json: [String: Any] = [:]
+        if let data = try? Data(contentsOf: configURL()),
+           let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            json = existing
+        }
+        mutate(&json)
+        if let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: configURL(), options: .atomic)
+        }
     }
 }

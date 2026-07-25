@@ -7,11 +7,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
+    private var trafficLights: TrafficLights!
     private var isClosed = false
-    /// True once the provider CLI command has been sent to the shell. Input
-    /// arriving before that is buffered so it cannot land in the raw shell.
-    private var isReadyForInput = false
-    private var pendingInputs: [String] = []
+    /// Frame before the last zoom — the green traffic light swaps back to it.
+    private var preZoomFrame: NSRect?
     var onClose: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
@@ -44,8 +43,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         let contentView = window.contentView!
 
-        // Card (dark glass floating over the desktop background)
-        let card = Theme.makeGlass(cornerRadius: 14)
+        // Card (liquid glass floating over the desktop background)
+        let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -54,30 +53,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleBar.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(titleBar)
 
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = provider.accent.color.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        titleBar.addSubview(dot)
+        // Traffic-light control cluster (hand-drawn; borderless windows have none)
+        trafficLights = TrafficLights()
+        trafficLights.translatesAutoresizingMaskIntoConstraints = false
+        trafficLights.onClose = { [weak self] in self?.close() }
+        trafficLights.onZoom = { [weak self] in self?.toggleZoom() }
+        titleBar.addSubview(trafficLights)
 
+        // Provider identity lives in the title text color now (crisper than a
+        // small dot over photo glass).
         titleLabel = NSTextField(labelWithString: "\(name.lowercased()) · \(provider.label.lowercased())")
         titleLabel.font = Theme.mono(12)
-        titleLabel.textColor = Theme.textDim
+        titleLabel.textColor = provider.accent.color.withAlphaComponent(0.85)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
 
-        let close = NSButton(title: "×", target: self, action: #selector(closeClicked))
-        close.isBordered = false
-        close.font = NSFont.systemFont(ofSize: 16, weight: .medium)
-        close.contentTintColor = Theme.textDim
-        close.translatesAutoresizingMaskIntoConstraints = false
-        titleBar.addSubview(close)
+        // Terminal scrim: plain dark fill BETWEEN the glass and the terminal —
+        // combined with well@0.85 it keeps text contrast stable over any photo
+        // region (no per-pixel shimmer while scrolling).
+        let scrim = NSView()
+        scrim.wantsLayer = true
+        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.6).cgColor
+        scrim.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.5)
+        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.85)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
@@ -110,18 +113,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             titleBar.heightAnchor.constraint(equalToConstant: 34),
 
-            dot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
-            dot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
+            trafficLights.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 10),
+            trafficLights.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            trafficLights.widthAnchor.constraint(equalToConstant: 56),
+            trafficLights.heightAnchor.constraint(equalToConstant: 34),
 
-            titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 9),
+            titleLabel.leadingAnchor.constraint(equalTo: trafficLights.trailingAnchor, constant: 8),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: titleBar.trailingAnchor, constant: -12),
 
-            close.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -10),
-            close.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 24),
-            close.heightAnchor.constraint(equalToConstant: 24),
+            scrim.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            scrim.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            scrim.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            scrim.bottomAnchor.constraint(equalTo: card.bottomAnchor),
 
             terminal.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             terminal.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -146,16 +150,52 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func launch() {
+        window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
         activateApp()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         terminal.setLaunchCommand(provider.command)
         terminal.startProcess(executable: shell, currentDirectory: NSHomeDirectory())
         window.makeFirstResponder(terminal)
+        // Gentle fade-in (Reduce Motion: appear instantly).
+        Theme.animate(
+            duration: 0.35,
+            timingFunction: CAMediaTimingFunction(name: .easeOut),
+            changes: { [weak self] in self?.window.animator().alphaValue = 1 }
+        )
     }
 
-    @objc private func closeClicked() {
-        close()
+    /// True while toggleZoom moves the window — so the delegate does not
+    /// discard the zoom-restore frame for a programmatic change.
+    private var isProgrammaticFrameChange = false
+
+    private func setFrameProgrammatically(_ frame: NSRect) {
+        isProgrammaticFrameChange = true
+        window.setFrame(frame, display: true)
+        isProgrammaticFrameChange = false
+    }
+
+    /// Green traffic light: swap between the current frame and a large
+    /// centered frame (borderless windows have no native zoom). Manual
+    /// moves/resizes while zoomed discard the restore frame (the user's
+    /// placement wins).
+    private func toggleZoom() {
+        guard let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
+        if let restore = preZoomFrame {
+            preZoomFrame = nil
+            setFrameProgrammatically(restore)
+        } else {
+            preZoomFrame = window.frame
+            let w = max(minWindowSize.width, screen.width * 0.72)
+            let h = max(minWindowSize.height, screen.height * 0.78)
+            setFrameProgrammatically(NSRect(
+                x: screen.minX + (screen.width - w) / 2,
+                y: screen.minY + (screen.height - h) / 2,
+                width: w,
+                height: h
+            ))
+        }
+        onFrameChanged?(self)
     }
 
     func close() {
@@ -170,6 +210,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// If the provider CLI has not been launched yet, the input is queued and
     /// flushed once the launch command has been sent — this keeps an early
     /// voice task from being interpreted by the raw login shell.
+    private var isReadyForInput = false
+    private var pendingInputs: [String] = []
+
     func sendInput(_ text: String) {
         guard isReadyForInput else {
             pendingInputs.append(text)
@@ -189,15 +232,22 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     // MARK: NSWindowDelegate
 
     func windowDidMove(_ notification: Notification) {
+        if !isProgrammaticFrameChange { preZoomFrame = nil }
         onFrameChanged?(self)
     }
 
     func windowDidResize(_ notification: Notification) {
+        if !isProgrammaticFrameChange { preZoomFrame = nil }
         onFrameChanged?(self)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
+        trafficLights?.setActive(true)
         onDidBecomeKey?(self)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        trafficLights?.setActive(false)
     }
 
     // MARK: LocalProcessTerminalViewDelegate

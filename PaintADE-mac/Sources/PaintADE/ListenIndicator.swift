@@ -22,7 +22,7 @@ final class ListenIndicator {
         panel.collectionBehavior = [.fullScreenAuxiliary, .stationary]
         panel.hidesOnDeactivate = false
 
-        let container = Theme.makeGlass(cornerRadius: 22, tintAlpha: 0.45)
+        let container = Theme.makeGlass(cornerRadius: 22, tintAlpha: Theme.glassAlphaPill)
         container.frame = NSRect(x: 0, y: 0, width: 240, height: 44)
         panel.contentView = container
 
@@ -44,18 +44,16 @@ final class ListenIndicator {
         generation += 1
         positionAtTop()
         panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.12
-            panel.animator().alphaValue = 1
-        }
+        Theme.animate(duration: 0.12, changes: { [weak self] in
+            self?.panel.animator().alphaValue = 1
+        })
     }
 
     func hide() {
         let gen = generation
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.12
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        Theme.animate(duration: 0.12, changes: { [weak self] in
+            self?.panel.animator().alphaValue = 0
+        }, completion: { [weak self] in
             guard let self, self.generation == gen else { return } // a show() superseded this hide
             self.panel.orderOut(nil)
         })

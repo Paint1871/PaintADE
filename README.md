@@ -33,9 +33,10 @@ Mac-only by design. Commands and spoken feedback are German-first (English recog
 
 The native desktop is working:
 
-- Full-screen agent desktop with an ambient background (its own Space, no flicker on Space switch)
-- Freely draggable + resizable agent windows, each running a real PTY shell
-- A dock to open agents (Codex, Claude, Gemini, Grok, Qwen, OpenCode)
+- Full-screen agent desktop in its own Space (no flicker on Space switch) with a **custom wallpaper**: pick any photo (View ▸ „Hintergrundbild wählen…" or drag & drop onto the desktop); a baked scrim/gradient/vignette keeps glass and text readable over any image, with the ambient gradient as fallback
+- **Liquid Glass** surfaces (Tahoe-style): real `NSGlassEffectView` on macOS 26 (material-based fallback below), translucent dark glass with a specular inner rim — agent windows, dock, and the listening pill
+- Freely draggable + resizable agent windows with hand-drawn traffic lights (close / zoom), each running a real PTY shell
+- A **Mac-style dock** to open agents (Codex, Claude, Gemini, Grok, Qwen, OpenCode): glass capsule, cursor-driven cosine magnification, hover labels, accent running dots
 - Clicking a provider opens a terminal that auto-launches that provider's CLI
 - Push-to-talk voice control: **hold Control** to speak, release to send (a beep confirms; pressing another key cancels, so Ctrl+C & co. keep working). The Voice menu item (⌃⇧⌘V) toggles dictation as an alternative. Barge-in: pressing Control stops the app mid-sentence.
 - Natural German voice commands — inflected verbs ("Sagt Marshall, er soll …"), polite wrappers ("Kannst du bei Chase mal reintippen, dass …"), recipients anywhere in the sentence, pronouns ("Sag ihm, er soll …"), bare names ("Chase" → focus), with tiered fuzzy name matching incl. Kölner phonetics ("Ski" → Skye)

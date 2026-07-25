@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let config = AppConfig.load()
@@ -8,7 +9,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
+    private var removeBackgroundItem: NSMenuItem?
     private var didCreateWorkspace = false
+
+    private var backgroundView: DesktopBackgroundView? {
+        backgroundWindow?.contentView as? DesktopBackgroundView
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -62,6 +68,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             dock.show()
             windowManager.restoreOrCreateDefaults()
         } else {
+            // Re-anchor against the (possibly full-screen) visibleFrame —
+            // fixes the race where full-screen completes after the safety net.
+            dock.positionAtBottom()
             dock.panel.orderFront(nil)
             windowManager.bringAllToFront()
         }
@@ -90,6 +99,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         background.orderFront(nil)
         backgroundWindow = background
+
+        // Wallpaper: load persisted image (decode is off-main, never blocks
+        // the full-screen transition) and re-bake on resize/display changes.
+        view.loadPersistedImage()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification] {
+            center.addObserver(self, selector: #selector(backgroundNeedsRebake), name: name, object: background)
+        }
+    }
+
+    @objc private func backgroundNeedsRebake(_ notification: Notification) {
+        backgroundView?.scheduleRebake()
     }
 
     @objc private func toggleFullScreen(_ sender: Any?) {
@@ -98,6 +119,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleDictation(_ sender: Any?) {
         voice?.toggleDictation()
+    }
+
+    // MARK: Wallpaper
+
+    @objc private func chooseBackground(_ sender: Any?) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.backgroundView?.applyBackground(sourceURL: url)
+        }
+    }
+
+    @objc private func removeBackground(_ sender: Any?) {
+        backgroundView?.removeBackground()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === removeBackgroundItem {
+            return backgroundView?.hasWallpaper ?? false
+        }
+        return true
     }
 
     private func installMenu() {
@@ -120,6 +165,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fullScreenItem.keyEquivalentModifierMask = [.control, .command]
         fullScreenItem.target = self
         viewMenu.addItem(fullScreenItem)
+        viewMenu.addItem(NSMenuItem.separator())
+
+        let chooseBgItem = NSMenuItem(
+            title: "Hintergrundbild wählen…",
+            action: #selector(chooseBackground(_:)),
+            keyEquivalent: ""
+        )
+        chooseBgItem.target = self
+        viewMenu.addItem(chooseBgItem)
+
+        let removeBgItem = NSMenuItem(
+            title: "Hintergrundbild entfernen",
+            action: #selector(removeBackground(_:)),
+            keyEquivalent: ""
+        )
+        removeBgItem.target = self
+        viewMenu.addItem(removeBgItem)
+        removeBackgroundItem = removeBgItem
+
         let viewMenuItem = NSMenuItem()
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)

@@ -227,7 +227,8 @@ final class WindowManager {
         let step: CGFloat = 34
         let leftMargin: CGFloat = 32
         let topMargin: CGFloat = 24
-        let dockReserve: CGFloat = 104
+        // Dock: shelf 74 + magnification headroom 30 + float gap 8 + slack.
+        let dockReserve: CGFloat = 116
 
         let rangeX = max(1, screen.width - windowSize.width - leftMargin * 2)
         let rangeY = max(1, screen.height - windowSize.height - topMargin - dockReserve)
