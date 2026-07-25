@@ -32,6 +32,12 @@ enum SelfTest {
               IntentParser.parse("focus Chase") == .focus(name: "Chase"))
         check("bring Chase nach vorne (DE)",
               IntentParser.parse("bring Chase nach vorne") == .focus(name: "Chase"))
+        check("focus Skye via fuzzy 'Sky' (real transcript)",
+              IntentParser.parse(" Fokussiere Sky.") == .focus(name: "Skye"))
+        check("focus Marshall via fuzzy 'Marshal'",
+              IntentParser.parse("fokussiere Marshal") == .focus(name: "Marshall"))
+        check("close Chase does not misread 'close' as a name",
+              IntentParser.parse("close Chase") == .close(name: "Chase"))
         check("sendTask (DE, 'er soll')",
               IntentParser.parse("Sag Chase, er soll die Architektur planen") == .sendTask(name: "Chase", text: "die Architektur planen"))
         check("sendTask (EN, 'to')",

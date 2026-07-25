@@ -104,11 +104,64 @@ enum IntentParser {
 
     // MARK: - Helpers
 
-    /// Find the first word that matches a known agent name (agents are always
-    /// named from `namePool`), which makes name extraction robust to word order.
+    /// Command/filler words that must never be mistaken for an agent name.
+    private static let stopWords: Set<String> = [
+        "fokussiere", "fokus", "focus", "bring", "bringe", "vorne", "front", "wechsle", "switch",
+        "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
+        "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+        "sag", "sage", "tell", "schick", "schicke", "gib", "gebe", "send",
+        "zeig", "show", "alle", "all", "agenten", "agents", "status", "macht", "doing", "fertig",
+        "was", "wer", "ist", "wie", "soll", "er", "to", "dass", "nach", "in", "on", "von", "of",
+        "den", "die", "das", "the", "ein", "einen", "eine", "a", "an", "namens", "named", "genannt",
+        "called", "als", "as", "bitte", "please", "running", "läuft", "laeuft",
+    ]
+
+    /// Find the first word that fuzzy-matches a known agent name. Agents are always
+    /// named from `namePool`; speech recognition frequently drops or alters letters
+    /// (e.g. "Sky" for "Skye"), so we match exactly first, then by edit distance.
     private static func findName(in words: [String]) -> String? {
-        let known = Set(namePool.map { $0.lowercased() })
-        return words.first { known.contains($0) }.map { capitalize($0) }
+        for word in words {
+            guard !stopWords.contains(word) else { continue }
+            if let match = fuzzyMatchName(word) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    private static func fuzzyMatchName(_ word: String) -> String? {
+        let w = word.lowercased()
+        guard w.count >= 2 else { return nil }
+        if let exact = namePool.first(where: { $0.lowercased() == w }) {
+            return exact
+        }
+        var best: (name: String, distance: Int)?
+        for name in namePool {
+            let distance = levenshtein(w, name.lowercased())
+            let threshold = name.count >= 6 ? 2 : 1
+            if distance <= threshold, distance < (best?.distance ?? Int.max) {
+                best = (name, distance)
+            }
+        }
+        return best?.name
+    }
+
+    private static func levenshtein(_ a: String, _ b: String) -> Int {
+        let a = Array(a), b = Array(b)
+        let m = a.count, n = b.count
+        if m == 0 { return n }
+        if n == 0 { return m }
+        var previous = Array(0...n)
+        var current = Array(repeating: 0, count: n + 1)
+        for i in 1...m {
+            current[0] = i
+            for j in 1...n {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                current[j] = min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + cost)
+            }
+            swap(&previous, &current)
+        }
+        return previous[n]
     }
 
     private static func capitalize(_ s: String) -> String {
