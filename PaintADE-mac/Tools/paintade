@@ -67,6 +67,15 @@ read_token() {
   fi
   session="$BRIDGE_DIR/session.json"
   [ -f "$session" ] || return 1
+  # The session file is never removed on app exit — a stale one must fail
+  # fast instead of making every call poll for 10 s. Check the recorded pid.
+  pid=$(PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
+    const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    data.isNil() ? "" : String(JSON.parse(ObjC.unwrap(data)).pid || "")')
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
   PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
     const env = $.NSProcessInfo.processInfo.environment;
     const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));

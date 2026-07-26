@@ -92,6 +92,18 @@ final class WindowManager {
         agentPermissionMode = config.agentPermissionMode
         loadProjectsState()
         taskActivities = store.loadTaskActivities()
+        // A restart kills every PTY: tasks still awaiting a report will never
+        // receive one. Mark them interrupted (retry stays possible) instead
+        // of carrying zombie "assigned" rows into the new session.
+        let now = Date()
+        var revived = false
+        for index in taskActivities.indices where taskActivities[index].state == .assigned
+            || taskActivities[index].state == .acknowledged {
+            taskActivities[index].state = .interrupted
+            taskActivities[index].updatedAt = now
+            revived = true
+        }
+        if revived { store.saveTaskActivities(taskActivities) }
     }
 
     /// Project list / current project changed — refresh menus + bar label.
@@ -151,7 +163,7 @@ final class WindowManager {
             let agentID = sw.id ?? UUID().uuidString
             // Restore with the STORED workspace — after a mid-session project
             // switch + relaunch every window returns to the folder it ran in.
-            let controller = makeController(provider: provider, name: sw.name, agentID: agentID, workspace: sw.workspace)
+            let controller = makeController(provider: provider, name: sw.name, agentID: agentID, workspace: sw.workspace, sendOrchestratorBriefing: false)
             registerAgent(controller, state: .created)
             windows.append(controller)
             // Clamp to the minimum size so a stale or hand-edited frame can
@@ -172,6 +184,10 @@ final class WindowManager {
             self.orchestratorName = nil
             persistOrchestratorName()
         }
+        // The orchestrator briefing goes out ONCE the whole registry exists,
+        // so "Offenes Team" lists every restored card, not whichever cards
+        // happened to restore before the coordinator.
+        windows.first(where: { $0.isOrchestrator })?.sendOrchestratorBriefingIfNeeded()
         restoreBrowsers()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
@@ -280,7 +296,7 @@ final class WindowManager {
         return "\(name) \(suffix)"
     }
 
-    private func makeController(provider: Provider, name: String, agentID: String, workspace: String?) -> AgentWindowController {
+    private func makeController(provider: Provider, name: String, agentID: String, workspace: String?, sendOrchestratorBriefing: Bool = true) -> AgentWindowController {
         let controller = AgentWindowController(
             provider: provider,
             name: name,
@@ -322,7 +338,7 @@ final class WindowManager {
         }
         if let orchestratorName,
            orchestratorName.caseInsensitiveCompare(name) == .orderedSame {
-            controller.setOrchestrator(true)
+            controller.setOrchestrator(true, sendBriefing: sendOrchestratorBriefing)
         }
         return controller
     }
@@ -788,16 +804,27 @@ final class WindowManager {
         activity.targetAgentID = controller.agentID
         activity.sourceAgentID = sourceAgentID
         activity.expectedOutput = expectedOutput
+        // A card whose provider CLI is missing will never execute work —
+        // refuse the delivery instead of pretending it landed.
+        guard !controller.isProviderMissing else { return nil }
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity)))
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity)), taskID: activity.id)
         controller.lastTask = text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
-        // restart-safe history. Completed entries are pruned before active
-        // hand-offs, never the other way around.
+        // restart-safe history: completed entries are pruned before active
+        // hand-offs, never the other way around (then by age).
         if taskActivities.count > 80 {
-            taskActivities = Array(taskActivities.prefix(80))
+            taskActivities = taskActivities
+                .sorted { lhs, rhs in
+                    if lhs.state.isTerminal != rhs.state.isTerminal {
+                        return !lhs.state.isTerminal // non-terminal first
+                    }
+                    return lhs.updatedAt > rhs.updatedAt
+                }
+                .prefix(80)
+                .map { $0 }
         }
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
@@ -862,24 +889,31 @@ final class WindowManager {
         controller.lastTask = retry.text
         // Retries re-send the full payload — a worker seeing "Retry N" knows
         // the earlier attempt did not land.
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry)))
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry)), taskID: retry.id)
         return retry
     }
 
-    /// Cancelled tasks are NOT re-sent; the transition is the whole effect.
+    /// Cancelled tasks are NOT re-sent. If the payload is still queued
+    /// (provider booting), it is withdrawn from the terminal backlog too.
     @discardableResult
     func cancelTask(id: String) -> TaskActivity? {
-        transitionTask(id: id, to: .cancelled)
+        guard let cancelled = transitionTask(id: id, to: .cancelled) else { return nil }
+        controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
+        return cancelled
     }
 
     /// Single choke point for state transitions: the transition table decides,
     /// everything else (persistence, overview refresh) happens exactly once.
+    /// The id is canonicalized through the SAME resolver the read paths use,
+    /// so mutations accept exactly what `status` accepts: full ids (any
+    /// case) and unique ≥8-char prefixes.
     private func transitionTask(
         id: String,
         to newState: TaskActivityState,
         mutate: ((inout TaskActivity) -> Void)? = nil
     ) -> TaskActivity? {
-        guard let index = taskActivities.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let canonicalID = task(id: id)?.id else { return nil }
+        guard let index = taskActivities.firstIndex(where: { $0.id == canonicalID }) else { return nil }
         guard TaskTransitions.allows(from: taskActivities[index].state, to: newState) else { return nil }
         taskActivities[index].state = newState
         taskActivities[index].updatedAt = Date()
@@ -904,9 +938,11 @@ final class WindowManager {
     }
 
     private func controllerForTask(_ task: TaskActivity) -> AgentWindowController? {
-        if let targetAgentID = task.targetAgentID,
-           let controller = windows.first(where: { $0.agentID == targetAgentID }) {
-            return controller
+        // Protocol rows address by exact id and must NOT fall back to names —
+        // a reused name is a different agent. The name path exists only for
+        // pre-protocol (v4) rows without a target id.
+        if let targetAgentID = task.targetAgentID {
+            return windows.first { $0.agentID == targetAgentID }
         }
         return controller(named: task.targetName)
     }
@@ -914,9 +950,10 @@ final class WindowManager {
     /// Window closed with open work: every non-terminal task of this agent
     /// becomes interrupted (assigned, acknowledged, blocked and failed are
     /// all still "open" in the sense that nobody will ever report on them).
+    /// The name fallback covers legacy v4 rows (targetAgentID nil).
     private func interruptOpenTasks(of agent: AgentWindowController) {
         var changed = false
-        for index in taskActivities.indices where taskActivities[index].targetAgentID == agent.agentID
+        for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
             && !taskActivities[index].state.isTerminal {
             taskActivities[index].state = .interrupted
             taskActivities[index].updatedAt = Date()
@@ -932,7 +969,7 @@ final class WindowManager {
     /// delivered — fail them with a reason instead of leaving them pending.
     private func failOpenTasks(of agent: AgentWindowController, reason: String) {
         var changed = false
-        for index in taskActivities.indices where taskActivities[index].targetAgentID == agent.agentID
+        for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
             && (taskActivities[index].state == .assigned || taskActivities[index].state == .acknowledged) {
             taskActivities[index].state = .failed
             taskActivities[index].result = reason
@@ -943,6 +980,13 @@ final class WindowManager {
             store.saveTaskActivities(taskActivities)
             onActivityChanged?()
         }
+    }
+
+    private func targetsAgent(_ task: TaskActivity, _ agent: AgentWindowController) -> Bool {
+        if let targetAgentID = task.targetAgentID {
+            return targetAgentID == agent.agentID
+        }
+        return task.targetName.caseInsensitiveCompare(agent.name) == .orderedSame
     }
 
     /// Status snapshot for voice answers (spec §7 Agent Awareness Light):
@@ -985,7 +1029,8 @@ final class WindowManager {
                     provider: controller.provider,
                     activity: controller.recorder.activity(now: Date()),
                     lastLine: controller.recorder.lastLine,
-                    isOrchestrator: controller.isOrchestrator
+                    isOrchestrator: controller.isOrchestrator,
+                    launchState: agentRegistry[controller.agentID]?.state ?? .created
                 )
             },
             tasks: taskActivities,

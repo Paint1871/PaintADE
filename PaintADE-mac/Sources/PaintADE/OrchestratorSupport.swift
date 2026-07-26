@@ -16,7 +16,7 @@ enum OrchestratorBriefing {
             "",
             "Arbeitsvertrag — verbindlich:",
             "1. Definiere pro Teilaufgabe ein klares erwartetes Ergebnis, bevor du delegierst.",
-            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\"` — die Antwort liefert dir Agent-ID und Task-ID. Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\"`.",
+            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\"` — die Antwort liefert dir Agent-ID und Task-ID (löst eine Aufgabe eine Sicherheitsabfrage aus, entsteht sie erst bei Bestätigung; eine Antwort ohne Task-ID bedeutet: nicht gesendet). Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\"`.",
             "3. Adressiere Agenten und Aufgaben über ihre exakten IDs (eindeutige Präfixe ab 8 Zeichen genügen), nie über ungefähr geratene Namen.",
             "4. Prüfe den Fortschritt mit `paintade tasks` und `paintade status <id>`. Ein Worker kann `ack` (empfangen), `done`/`failed` (Bericht) oder `blocked` (blockiert) melden; mit `paintade retry <id>` sendest du eine blockierte/fehlgeschlagene Aufgabe erneut, `paintade cancel <id>` bricht ab.",
             "5. Berichte von Workern haben das Format done | blocked | failed mit Ergebnis und nächstem Schritt. Ohne echten Report gilt eine Aufgabe als offen oder blockiert — erfinde niemals Ergebnisse oder behaupte Erfolg, den kein Report belegt.",

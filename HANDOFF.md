@@ -48,7 +48,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, orchestration briefing/readiness/client availability, SQLite/project/task-activity round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence including a v3 browser-schema upgrade (**198 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**256 checks**).
 
 Key files:
 
@@ -93,7 +93,14 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (198 checks)
+- `PaintADE-mac/Sources/PaintADE/BridgeServer.swift` — token-protected request/response bridge (pure `BridgeProtocol` codec + atomic-file transport), session.json capability token
+- `PaintADE-mac/Sources/PaintADE/AgentProtocol.swift` — stable agent ids, launch states (created/ready/failed), launch results
+- `PaintADE-mac/Sources/PaintADE/TaskActivity.swift` — task records with protocol fields + `TaskTransitions` state table
+- `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — dynamic orchestrator contract + `WorkerBriefing` payload + PTY env (token/agent id injection)
+- `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + append-only jsonl recorder
+- `PaintADE-mac/Sources/PaintADE/ResearchRelease.swift` / `ResearchReleasePanel.swift` — explicit user-controlled browser research release
+- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI: 12 verbs over the bridge, `--json` envelope, exit-code contract
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (256 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -101,11 +108,22 @@ Key files:
 
 ```bash
 cd PaintADE-mac
-swift build                    # compiles
+swift build                    # compiles (debug)
+swift build -c release         # release build
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (198 checks)
+swift run PaintADE --selftest  # headless protocol/parser/persistence tests (256 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
+./PaintADE.app/Contents/MacOS/PaintADE --selftest  # bundle self-test
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
+
+# CLI against the running app (from any terminal; inside agent cards the
+# token/agent-id env is injected automatically):
+Tools/paintade agents                      # open agents with ids + states
+Tools/paintade agent claude Lead "Aufgabe" # spawn → returns agentID/name/taskID
+Tools/paintade tasks                       # task list with states
+Tools/paintade status <id>                 # task / agent / research card
+Tools/paintade report <task-id> done "Ergebnis"
+Tools/paintade --json agents               # full response envelope
 ```
 
 ## Known Environment
@@ -140,6 +158,15 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 - Conversational memory beyond one turn (rolling ≤12 turns + compacted summary) — only if the one-turn `lastExchange` proves insufficient in real use.
 
 ## Recent Changes (post-handoff bugfix round)
+
+- **Multi-agent orchestration (commits b8f6d2f → this round):** PaintADE grew from a delegation bridge into an orchestration system, phase by phase (each built, self-tested and committed separately):
+  - *Protocol & bridge:* stable UUIDs for agents (persisted with the layout, schema v5) and tasks; agent launch states created/ready/failed observed from the terminal; the fire-and-forget `paintade://` URL calls were replaced by a **token-protected request/response bridge** — atomic files under `~/Library/Application Support/PaintADE/bridge/` (inbox/outbox, tmp+rename), a per-launch 32-byte capability token in a 0600 `session.json`, injected into every spawned PTY (`PAINTADE_TOKEN`, `PAINTADE_AGENT_ID`). The CLI gets real ids/names/states back; exit codes 0/1/2 are contractual. The URL scheme stays registered for compatibility; untrusted URL calls keep going through the gate. Trust boundary (documented): the user login session — the token stops other users and stale launches, not a malicious same-user process with file access.
+  - *Orchestrator/worker contract:* the orchestrator prompt is now a working contract built with the live team (ids included): decompose, delegate with expected outputs, exact-id addressing (unique prefixes from 8 chars), verify before merging, **never invent results**. Agent-to-agent deliveries prepend a `WorkerBriefing` block (task id, parent, expected output, exact ack/report/block commands); human-given tasks stay protocol-noise free. Report format done | blocked | failed + result + next_step; a done without result is refused; ACK/retry (with counter + "Retry N" payload)/cancel are real `TaskTransitions` — the single choke point all transitions pass through.
+  - *CLI:* twelve verbs (`agent`, `task`, `agents`, `tasks`, `status`, `ack`, `report`, `block`, `retry`, `cancel`, `browser`, `focus`) with `--json` envelope mode. Note: osascript's JXA `console.log` writes to stderr — the CLI prints via NSFileHandle to stdout explicitly.
+  - *Controlled browser research:* cards carry stable research ids (`paintade status <researchID>` works); page content reaches agents only via the explicit user release dialog (paperplane button: target agent, optional validated task reference, editable summary prefilled with public metadata). `ResearchRelease.payload` is the whole content path — no DOM/JS, no cookies.
+  - *Security/YOLO:* App-YOLO (`confirmMode`, app confirmations) and provider-YOLO (`agentPermissionMode`, CLI flags for new windows only, Codex badged `YOLO · UNSANDBOXED`) are strictly separate settings; bridge-delivered dangerous tasks still hit the confirmation gate. A content-free **audit trail** (`audit.jsonl`: who/what/target/outcome/time — never task text) logs every bridge call incl. **rejected attempts**, lifecycle events, releases and YOLO toggles; the newest events render in the Arbeitsübersicht, which also shows agent launch states and task reports/blockers.
+  - Self-test coverage: 211 → **256 checks** (protocol state machine, bridge codec + token rules, v5 migration, worker briefing, research release, audit log). All phases verified live against the running app (spawn/ids, full ack→block→retry→report lifecycle, invalid-token rejection, research status, audit lines).
+
 
 - **Desktop Command Center refinement (current branch `codex/desktop-command-center`, PR #7):**
   - Reduced the visual chrome to match the terminal-first reference: lower glass alpha, a 28pt window title bar, true terminal transparency, a quiet top-right close `X`, and no decorative traffic-light/zoom controls.

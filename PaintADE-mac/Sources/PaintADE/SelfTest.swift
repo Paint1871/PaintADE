@@ -623,10 +623,12 @@ enum SelfTest {
               TaskTransitions.allows(from: .failed, to: .assigned) &&
               !TaskTransitions.allows(from: .blocked, to: .done) &&
               !TaskTransitions.allows(from: .failed, to: .done))
-        check("terminal states never transition again",
+        check("done and cancelled are terminal forever",
               !TaskTransitions.allows(from: .done, to: .assigned) &&
-              !TaskTransitions.allows(from: .cancelled, to: .assigned) &&
-              !TaskTransitions.allows(from: .interrupted, to: .assigned))
+              !TaskTransitions.allows(from: .cancelled, to: .assigned))
+        check("interrupted tasks (lost terminal after restart) can be re-delivered",
+              TaskTransitions.allows(from: .interrupted, to: .assigned) &&
+              !TaskTransitions.allows(from: .interrupted, to: .done))
         check("self-transitions are rejected",
               !TaskTransitions.allows(from: .assigned, to: .assigned) &&
               !TaskTransitions.allows(from: .done, to: .done))
@@ -683,6 +685,9 @@ enum SelfTest {
         check("decoder rejects missing id or token",
               BridgeProtocol.decodeRequest(Data(#"{"v":1,"token":"t","cmd":"task"}"#.utf8)) == nil &&
               BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"x","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects ids with path separators (response filenames)",
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"../../etc/x","token":"t","cmd":"task"}"#.utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"a/b","token":"t","cmd":"task"}"#.utf8)) == nil)
         check("validation fails the token before anything else",
               BridgeProtocol.validate(sampleRequest, expectedToken: tokenB) == .unauthorized)
         let badCommand = BridgeProtocol.Request(id: "req-2", token: tokenA, agentID: nil, cmd: "explode", args: [:], wantsJSON: false)

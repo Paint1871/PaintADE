@@ -72,8 +72,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let response = self.handleBridgeRequest(request)
             // Every external action is audited — who, what, outcome; never
-            // the task content itself.
-            let sourceName = request.agentID.flatMap { self.windowManager.agentRecord(idOrName: $0)?.name }
+            // the task content itself. Attribution is an EXACT registry id
+            // match: no fuzzy names, so a caller cannot audit as another
+            // agent by claiming a near-match.
+            let sourceName = request.agentID.flatMap { claimed in
+                self.windowManager.agentRecords().first { $0.id == claimed }?.name
+            }
             self.audit.record(AuditEvent(
                 action: "bridge." + request.cmd,
                 source: sourceName ?? "extern",
@@ -195,6 +199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         activityOverview.overviewProvider = { [weak self] in
             self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+        }
+        activityOverview.auditProvider = { [weak self] in
+            self?.audit.recent ?? []
         }
         activityOverview.onFocusAgent = { [weak self] name in
             _ = self?.windowManager.focus(name: name)
@@ -330,10 +337,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             // Dangerous first tasks still go through the app's confirmation
             // gate — token or not, the user stays in charge of risky input.
-            if let task, taskRequiresGate(task) {
+            // The expected-output field is gate-checked WITH the task: it is
+            // typed into the terminal too (worker briefing).
+            if let task, taskRequiresGate(task, expect: expect) {
+                guard voice?.hasPendingConfirmation != true else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
+                }
                 let result = windowManager.spawnAgent(provider: provider, requestedName: name)
                 voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: expect)
-                return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt.", data: agentLaunchData(result))
+                return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt; sie entsteht erst bei Bestätigung.", data: agentLaunchData(result))
             }
             let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: request.agentID, expectedOutput: expect)
             let message = result.taskID != nil
@@ -350,18 +362,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let target = windowManager.agentRecord(idOrName: to) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(to) gefunden.", data: nil)
             }
-            if taskRequiresGate(text) {
-                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: cleanArg(request.args["expect"], max: 2_000))
-                return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt.", data: nil)
+            let expect = cleanArg(request.args["expect"], max: 2_000)
+            if taskRequiresGate(text, expect: expect) {
+                guard voice?.hasPendingConfirmation != true else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
+                }
+                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: expect)
+                return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt — die Aufgabe entsteht erst bei Bestätigung.", data: nil)
             }
             guard let task = windowManager.deliverTask(
                 toIDOrName: target.id,
                 text: text,
                 sourceName: sourceRecord?.name,
                 sourceAgentID: request.agentID,
-                expectedOutput: cleanArg(request.args["expect"], max: 2_000)
+                expectedOutput: expect
             ) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Aufgabe konnte nicht übergeben werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Aufgabe konnte nicht übergeben werden (Agent geschlossen oder CLI fehlt).", data: nil)
             }
             return bridgeResponse(request, message: "Aufgabe an \(target.name) gesendet.", data: taskData(task, fullText: false))
 
@@ -383,12 +399,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         case .tasks:
             var tasks = windowManager.tasks()
-            if let agentFilter = cleanArg(request.args["agent"], max: 80),
-               let record = windowManager.agentRecord(idOrName: agentFilter) {
+            if let agentFilter = cleanArg(request.args["agent"], max: 80) {
+                // An unknown filter must not silently turn into "all tasks" —
+                // the orchestrator would read someone else's workload as its own.
+                guard let record = windowManager.agentRecord(idOrName: agentFilter) else {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(agentFilter) gefunden.", data: nil)
+                }
                 tasks = tasks.filter { $0.targetAgentID == record.id || $0.targetName == record.name }
             }
-            if let stateFilter = cleanArg(request.args["state"], max: 20),
-               let state = TaskActivityState(rawValue: stateFilter) {
+            if let stateFilter = cleanArg(request.args["state"], max: 20) {
+                guard let state = TaskActivityState(rawValue: stateFilter) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Status (assigned|acknowledged|done|blocked|failed|cancelled|interrupted).", data: nil)
+                }
                 tasks = tasks.filter { $0.state == state }
             }
             let rows = tasks.map { taskData($0, fullText: false) }
@@ -426,8 +448,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
-            guard let task = windowManager.acknowledgeTask(id: id) else {
-                return taskTransitionFailure(request, id: id)
+            guard let existing = windowManager.task(id: id) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            guard mayReportOn(existing, source: sourceRecord) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
+            }
+            guard let task = windowManager.acknowledgeTask(id: existing.id) else {
+                return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
 
@@ -439,31 +467,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let outcome = TaskActivityState(rawValue: outcomeRaw), outcome == .done || outcome == .failed else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis muss done oder failed sein.", data: nil)
             }
-            guard windowManager.task(id: id) != nil else {
+            guard let existing = windowManager.task(id: id) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
             }
-            let result = cleanArg(request.args["result"], max: 12_000)
+            guard mayReportOn(existing, source: sourceRecord) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
+            }
+            // Over-long values are an error, never a silent drop: a failed
+            // report that loses its reason would read as success.
+            let rawResult = request.args["result"]
+            let result = cleanArg(rawResult, max: 12_000)
+            if rawResult != nil, result == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis zu lang (max. 12000 Zeichen).", data: nil)
+            }
+            let rawNext = request.args["next"]
+            let next = cleanArg(rawNext, max: 2_000)
+            if rawNext != nil, next == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Next-Step zu lang (max. 2000 Zeichen).", data: nil)
+            }
             if outcome == .done, result == nil {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
             }
-            guard let task = windowManager.reportTask(id: id, outcome: outcome, result: result, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
-                return taskTransitionFailure(request, id: id)
+            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next) else {
+                return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
 
         case .block:
-            guard let id = cleanArg(request.args["id"], max: 80),
-                  let reason = cleanArg(request.args["reason"], max: 12_000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Grund fehlen.", data: nil)
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
-            guard let task = windowManager.blockTask(id: id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
-                return taskTransitionFailure(request, id: id)
+            guard let existing = windowManager.task(id: id) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            guard mayReportOn(existing, source: sourceRecord) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
+            }
+            let rawReason = request.args["reason"]
+            let reason = cleanArg(rawReason, max: 12_000)
+            guard let reason else {
+                let message = rawReason != nil ? "Grund zu lang (max. 12000 Zeichen)." : "Grund fehlt."
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
+            }
+            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
+                return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
 
         case .retry:
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, source: sourceRecord) {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe erneut senden.", data: nil)
             }
             guard let task = windowManager.retryTask(id: id) else {
                 if windowManager.task(id: id) == nil {
@@ -476,6 +532,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .cancel:
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, source: sourceRecord) {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe abbrechen.", data: nil)
             }
             guard let task = windowManager.cancelTask(id: id) else {
                 return taskTransitionFailure(request, id: id)
@@ -515,10 +574,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// App confirmations (the PaintADE-side YOLO boundary) still apply to
-    /// bridge-delivered work unless the user consciously enabled YOLO.
-    private func taskRequiresGate(_ text: String) -> Bool {
+    /// bridge-delivered work unless the user consciously enabled YOLO. The
+    /// expected-output text joins the check because it lands in the worker's
+    /// terminal as part of the briefing.
+    private func taskRequiresGate(_ text: String, expect: String? = nil) -> Bool {
         guard !config.bypassesConfirmations else { return false }
-        return SafetyGate.classify(taskText: text) != nil || config.confirmMode == "always"
+        let combined = [text, expect ?? ""].joined(separator: " ")
+        return SafetyGate.classify(taskText: combined) != nil || config.confirmMode == "always"
+    }
+
+    /// Reports about a task may only come from the task's own agent, from
+    /// the orchestrator, or from a plain user terminal (no agent identity).
+    /// A worker cannot ack/report/block someone else's task.
+    private func mayReportOn(_ task: TaskActivity, source: AgentRecord?) -> Bool {
+        guard let source else { return true }
+        return task.targetAgentID == source.id || source.isOrchestrator
     }
 
     private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {

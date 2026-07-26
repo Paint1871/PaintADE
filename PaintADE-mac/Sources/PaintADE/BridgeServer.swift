@@ -67,6 +67,11 @@ enum BridgeProtocol {
               let id = json["id"] as? String, !id.isEmpty, id.count <= 64,
               let token = json["token"] as? String,
               let cmd = json["cmd"] as? String else { return nil }
+        // The request id becomes a RESPONSE FILENAME — a strict charset (no
+        // separators, no dots) makes path traversal via crafted ids
+        // impossible before any filesystem access happens.
+        let allowedIDCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        guard id.rangeOfCharacter(from: allowedIDCharacters.inverted) == nil else { return nil }
         var args: [String: String] = [:]
         if let rawArgs = json["args"] as? [String: Any] {
             for (key, value) in rawArgs {

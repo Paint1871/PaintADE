@@ -98,9 +98,34 @@ Require confirmation for:
 - exposing secrets
 - sending large tasks to many agents at once
 
+### Orchestration Layer
+
+PaintADE coordinates multiple agents through a stable protocol, not fuzzy conventions:
+
+- **Ids:** every agent card and every task carries a stable UUID beside its display name. Agent ids persist with the window layout (SQLite schema v5); addressing between agents uses exact ids (unique prefixes from 8 characters), name resolution remains only as a human/voice fallback.
+- **Launch states:** cards report `created` → `ready`/`failed` as observed from the terminal (best effort — the provider CLI's "command not found" is a real failure signal; queued input is dropped there).
+- **Task lifecycle:** one transition table (`TaskTransitions`) governs everything: `assigned` → `acknowledged` → `done | blocked | failed`, with `retry` (re-delivery + counter) and `cancel`. `done` without a result text is refused — the orchestrator cannot report success it did not observe.
+- **Contracts:** the elected orchestrator receives a working contract built with the live team (decompose, delegate with expected outputs, verify before merging, never invent results). Agent-to-agent deliveries prepend a worker briefing: task id, parent, expected output, and the exact `paintade ack/report/block` commands.
+
+### Local Bridge
+
+The `paintade` CLI talks to the running app over a token-protected request/response protocol:
+
+- **Transport:** atomic files under `~/Library/Application Support/PaintADE/bridge/` — the CLI writes `inbox/<id>.req.json` (tmp + rename), the app answers `outbox/<id>.res.json`, the CLI polls. Requests execute at-most-once (unlink before handling), responses publish via rename so a poller never sees partial writes.
+- **Capability token:** 32 random bytes per app launch, stored in a 0600 `session.json` and injected into every PTY the app spawns (`PAINTADE_TOKEN`, `PAINTADE_AGENT_ID`). Constant-time comparison; stale agent ids degrade to external attribution. Trust boundary: the user login session — the token stops other users and previous launches, not a malicious same-user process with file access (documented limitation).
+- **Authority:** the app validates providers, resolves ids, applies the confirmation gate to dangerous tasks, and returns real ids/names/states. The legacy `paintade://` URL scheme stays registered for compatibility; URL calls remain untrusted and gate-protected.
+
+### Browser Research Boundary
+
+Research cards are private and user-controlled. Agents may open cards and read their status, but page content flows to agents only through an explicit release dialog (target agent, optional task reference, user-edited summary). `ResearchRelease.payload` is the entire content path — no DOM access, no JS evaluation, no persisted page contents.
+
+### Audit Trail
+
+Every external action is logged compactly to `audit.jsonl`: bridge calls (including rejected attempts), lifecycle events, task transitions, research releases, YOLO toggles. Fields are who/what/target/outcome/time plus non-sensitive detail — never task text, results, or page content.
+
 ## First Implementation Principle
 
-Keep orchestration light.
+Keep orchestration explicit.
 
-The app should first become excellent at controlling named agent sessions through voice. Complex multi-agent planning can come later after the basic loop is fast and reliable.
+The app owns identity, lifecycle, transport and trust boundaries; the agents own the work. Multi-agent coordination is real but protocol-bound: stable ids, a strict task state machine, visible contracts, explicit user releases, and an audit trail. Anything the app cannot verify stays "open", never "done".
 

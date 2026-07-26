@@ -34,6 +34,10 @@ final class VoiceCoordinator {
     }
 
     private var pendingAction: PendingAction?
+    /// A confirmation is outstanding — the bridge refuses additional gated
+    /// tasks while one dangles, because the confirmation slot is singular
+    /// and a second dispatch would silently replace the first.
+    var hasPendingConfirmation: Bool { pendingAction != nil }
     private var pendingExpiry: DispatchWorkItem?
     private let confirmationTTL: TimeInterval = 20
 

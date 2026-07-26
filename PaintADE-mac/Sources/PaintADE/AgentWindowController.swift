@@ -57,6 +57,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     let recorder = TerminalRecorder()
     /// The last task handed to this agent by voice — reported with status.
     var lastTask: String?
+    /// The provider CLI reported missing — this card will never accept
+    /// provider work in this session; new deliveries are refused.
+    var isProviderMissing: Bool { didReportMissingProviderCLI }
 
     init(
         provider: Provider,
@@ -313,21 +316,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Write text into this agent's terminal exactly as given (no newline added).
     /// If the provider CLI has not been launched yet, the input is queued and
     /// flushed once the launch command has been sent — this keeps an early
-    /// voice task from being interpreted by the raw login shell.
+    /// voice task from being interpreted by the raw login shell. Queued
+    /// entries carry their task id so a cancel arriving during boot can
+    /// withdraw the payload before it is ever typed.
+    private struct PendingInput {
+        let taskID: String?
+        let text: String
+    }
     private var isReadyForInput = false
-    private var pendingInputs: [String] = []
+    private var pendingInputs: [PendingInput] = []
 
-    func sendInput(_ text: String) {
+    func sendInput(_ text: String, taskID: String? = nil) {
         // FIFO: while a pre-launch backlog is awaiting its deferred flush,
         // new input queues behind it instead of cutting ahead.
         guard isReadyForInput, pendingInputs.isEmpty else {
-            pendingInputs.append(text)
+            pendingInputs.append(PendingInput(taskID: taskID, text: text))
             return
         }
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
     }
 
-    func setOrchestrator(_ enabled: Bool) {
+    /// Withdraws a still-queued payload (task cancelled during provider boot).
+    /// Already-flushed input cannot be untyped — the cancel record is the
+    /// source of truth there.
+    func dropPendingInput(taskID: String) {
+        pendingInputs.removeAll { $0.taskID == taskID }
+    }
+
+    func setOrchestrator(_ enabled: Bool, sendBriefing: Bool = true) {
         guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
         if !enabled {
@@ -341,14 +357,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
         orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
-        if enabled { enqueueOrchestratorBriefingIfNeeded() }
+        if enabled, sendBriefing { sendOrchestratorBriefingIfNeeded() }
     }
 
     @objc private func toggleOrchestrator() {
         onToggleOrchestrator?(self)
     }
 
-    private func enqueueOrchestratorBriefingIfNeeded() {
+    /// Sends the contract exactly once per election. Called eagerly on
+    /// election, and once more by the WindowManager after a layout restore
+    /// so the team list in the briefing is complete.
+    func sendOrchestratorBriefingIfNeeded() {
         guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
         didSendOrchestratorBriefing = true
         let prompt = orchestratorBriefingProvider?()
@@ -359,8 +378,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func flushPendingInputs() {
         let queued = pendingInputs
         pendingInputs = []
-        for text in queued {
-            terminal.process.send(data: ArraySlice(Array(text.utf8)))
+        for pending in queued {
+            terminal.process.send(data: ArraySlice(Array(pending.text.utf8)))
         }
     }
 

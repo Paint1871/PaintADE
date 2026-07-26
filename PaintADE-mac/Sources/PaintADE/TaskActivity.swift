@@ -74,7 +74,15 @@ enum TaskTransitions {
             case .assigned, .cancelled, .interrupted: return true // retry or give up
             case .acknowledged, .done, .blocked, .failed: return false
             }
-        case .done, .cancelled, .interrupted:
+        case .interrupted:
+            // An interrupted task lost its terminal to an app restart or a
+            // closed window — retrying re-delivers it to the (possibly new)
+            // card. done/cancelled stay terminal.
+            switch to {
+            case .assigned, .cancelled: return true
+            case .acknowledged, .done, .blocked, .failed, .interrupted: return false
+            }
+        case .done, .cancelled:
             return false
         }
     }
@@ -111,6 +119,7 @@ struct WorkspaceActivityOverview {
         let activity: AgentActivity
         let lastLine: String?
         let isOrchestrator: Bool
+        let launchState: AgentLaunchState
     }
 
     struct Browser {
