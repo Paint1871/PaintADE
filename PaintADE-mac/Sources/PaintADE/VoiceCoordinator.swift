@@ -109,17 +109,6 @@ final class VoiceCoordinator {
         clearPending()
     }
 
-    /// A local agent can use the PaintADE URL bridge to hand work to another
-    /// card. This takes the same narrow path as typed work: fuzzy name
-    /// resolution plus the existing SafetyGate, never an unchecked PTY write.
-    func dispatchExternalTask(to name: String, text: String, sourceName: String? = nil) {
-        guard let target = resolve(name) else {
-            windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
-            return
-        }
-        sendWithGate(target: target, text: text, source: .typed, sourceName: sourceName, feedback: windowManager.speech)
-    }
-
     /// The token-authenticated file bridge delivers by exact agent id and
     /// carries the protocol fields (source id, expected output). Same gate,
     /// same send ordering — only the addressing is exact.

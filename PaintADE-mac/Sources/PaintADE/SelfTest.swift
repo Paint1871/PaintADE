@@ -52,6 +52,23 @@ enum SelfTest {
               DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
         check("desktop bridge rejects unsafe browser schemes",
               DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
+        // SECURITY regression: the URL scheme is recognition-only. Every
+        // stateful variant — without exception — must be refused, because a
+        // URL is unauthenticated input any local process can send.
+        check("URL policy refuses agent spawns",
+              URLBridgePolicy.disposition(for: .openAgent(providerID: "claude", name: "X", task: "t", sourceName: nil)) == .rejected)
+        check("URL policy refuses task delivery",
+              URLBridgePolicy.disposition(for: .sendTask(name: "X", text: "t", sourceName: nil)) == .rejected)
+        check("URL policy refuses browser opens (with and without URL)",
+              URLBridgePolicy.disposition(for: .openBrowser(url: URL(string: "https://example.com")!, sourceName: nil)) == .rejected &&
+              URLBridgePolicy.disposition(for: .openBrowser(url: nil, sourceName: nil)) == .rejected)
+        check("URL policy refuses focus changes",
+              URLBridgePolicy.disposition(for: .focus(name: "X")) == .rejected)
+        check("URL commands carry non-sensitive audit labels",
+              DesktopCommand.openAgent(providerID: "claude", name: nil, task: nil, sourceName: nil).auditLabel == "agent" &&
+              DesktopCommand.sendTask(name: "X", text: "t", sourceName: nil).auditLabel == "task" &&
+              DesktopCommand.openBrowser(url: nil, sourceName: nil).auditLabel == "browser" &&
+              DesktopCommand.focus(name: "X").auditLabel == "focus")
 
         print("\nBrowser navigation:")
         check("plain browser text becomes a search",

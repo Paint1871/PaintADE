@@ -276,36 +276,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        switch command {
-        case .openAgent(let providerID, let requestedName, let task, let sourceName):
-            guard let provider = Provider.resolve(id: providerID) else { return }
-            let name = windowManager.openWindow(for: provider, requestedName: requestedName)
-            if let task {
-                voice?.dispatchExternalTask(to: name, text: task, sourceName: trustedActivitySource(sourceName))
-            }
-
-        case .sendTask(let name, let text, let sourceName):
-            voice?.dispatchExternalTask(to: name, text: text, sourceName: trustedActivitySource(sourceName))
-
-        case .openBrowser(let url, let sourceName):
-            if let url {
-                windowManager.openBrowser(url: url, sourceName: trustedActivitySource(sourceName))
-            } else {
-                windowManager.openBrowser(sourceName: trustedActivitySource(sourceName))
-            }
-
-        case .focus(let name):
-            if !windowManager.focus(name: name) {
-                windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
-            }
+        // SECURITY: the URL scheme is registered for compatibility, but it is
+        // unauthenticated — ANY local process can `open paintade://…`. No
+        // stateful command (spawn, task, browser, focus) is executed here;
+        // all control traffic goes through the token-protected bridge. The
+        // refusal is audited so misuse attempts stay visible.
+        switch URLBridgePolicy.disposition(for: command) {
+        case .rejected:
+            audit.record(AuditEvent(
+                action: "url.rejected",
+                source: "extern",
+                target: command.auditLabel,
+                outcome: "rejected",
+                detail: "unauthenticated url scheme"
+            ))
+            windowManager.speech.respond("Steuerung per URL ist abgeschaltet. Bitte nutze den paintade-Befehl im Terminal.")
         }
-    }
-
-    /// URL events are local but still untrusted input. Attribute activity only
-    /// to a currently open card, so arbitrary `source=` text cannot pretend
-    /// to be an agent in the overview.
-    private func trustedActivitySource(_ candidate: String?) -> String? {
-        candidate.flatMap { windowManager.resolveAgentName($0) }
     }
 
     // MARK: Bridge handler (token-protected CLI protocol)
@@ -313,9 +299,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleBridgeRequest(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
         // Attribution, not authentication: a claimed agent id only counts
         // when it belongs to THIS session's registry. Stale ids (a terminal
-        // that outlived the app launch) degrade to "external caller" — the
-        // same rule the URL bridge applies via trustedActivitySource. The
-        // capability token remains the actual guard.
+        // that outlived the app launch) degrade to "external caller" —
+        // never to elevated rights. The capability token remains the actual
+        // guard.
         let sourceRecord: AgentRecord? = request.agentID.flatMap { claimedID in
             windowManager.agentRecords().first { $0.id == claimedID }
         }

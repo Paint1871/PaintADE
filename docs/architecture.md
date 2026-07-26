@@ -113,7 +113,7 @@ The `paintade` CLI talks to the running app over a token-protected request/respo
 
 - **Transport:** atomic files under `~/Library/Application Support/PaintADE/bridge/` — the CLI writes `inbox/<id>.req.json` (tmp + rename), the app answers `outbox/<id>.res.json`, the CLI polls. Requests execute at-most-once (unlink before handling), responses publish via rename so a poller never sees partial writes.
 - **Capability token:** 32 random bytes per app launch, stored in a 0600 `session.json` and injected into every PTY the app spawns (`PAINTADE_TOKEN`, `PAINTADE_AGENT_ID`). Constant-time comparison; stale agent ids degrade to external attribution. Trust boundary: the user login session — the token stops other users and previous launches, not a malicious same-user process with file access (documented limitation).
-- **Authority:** the app validates providers, resolves ids, applies the confirmation gate to dangerous tasks, and returns real ids/names/states. The legacy `paintade://` URL scheme stays registered for compatibility; URL calls remain untrusted and gate-protected.
+- **Authority:** the app validates providers, resolves ids, applies the confirmation gate to dangerous tasks, and returns real ids/names/states. The legacy `paintade://` URL scheme stays registered for compatibility, but **every stateful URL command is refused and audited** (`url.rejected`) — a URL is unauthenticated input any process can send, so agent spawns, task delivery, browser opens and focus changes exist exclusively behind the capability bridge (`URLBridgePolicy`).
 
 ### Browser Research Boundary
 

@@ -1,10 +1,11 @@
 import Foundation
 
-/// Small, deliberately narrow bridge from a local agent process back into the
-/// PaintADE desktop. It uses a custom URL scheme because every macOS shell can
-/// invoke it with `open`, without a long-running local server or a network
-/// listener. The app remains the authority: it validates providers, resolves
-/// agent names, and sends tasks through the existing safety gate.
+/// Small, deliberately narrow RECOGNITION layer for the legacy `paintade://`
+/// URL scheme. The scheme stays registered for compatibility (old bookmarks,
+/// scripts, muscle memory), but nothing parsed here is executed anymore:
+/// `URLBridgePolicy` refuses every stateful command. All control traffic
+/// goes through the token-protected bridge (see BridgeServer) — a URL is
+/// local but unauthenticated input that any process can send with `open`.
 ///
 /// Examples (query values must be URL encoded):
 /// - `paintade://agent?provider=claude&name=Researcher&task=...&source=Lead`
@@ -15,6 +16,16 @@ enum DesktopCommand: Equatable {
     case sendTask(name: String, text: String, sourceName: String?)
     case openBrowser(url: URL?, sourceName: String?)
     case focus(name: String)
+
+    /// Non-sensitive label for the audit trail (which command was refused).
+    var auditLabel: String {
+        switch self {
+        case .openAgent: return "agent"
+        case .sendTask: return "task"
+        case .openBrowser: return "browser"
+        case .focus: return "focus"
+        }
+    }
 
     private static let maximumNameLength = 80
     private static let maximumTaskLength = 12_000
@@ -84,5 +95,21 @@ enum DesktopCommand: Equatable {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= maximumLength else { return nil }
         return trimmed
+    }
+}
+
+/// The security seam between URL recognition and execution: EVERY stateful
+/// command arriving through the unauthenticated URL scheme is rejected.
+/// There is no allowlist and no exception path — that is the point, and the
+/// self-test pins it for all command variants. Mutating actions (spawning
+/// agents, delivering tasks, opening research cards, shifting focus) exist
+/// exclusively behind the capability bridge.
+enum URLBridgePolicy {
+    enum Disposition: Equatable {
+        case rejected
+    }
+
+    static func disposition(for command: DesktopCommand) -> Disposition {
+        .rejected
     }
 }
