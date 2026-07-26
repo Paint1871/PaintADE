@@ -66,6 +66,11 @@ final class WindowManager {
     private var orchestratorName: String?
     private var autoArrangeMode: AutoArrangeMode
     private var taskActivities: [TaskActivity] = []
+    /// Canonical geometry. Native window frames are projections through the
+    /// active camera, never the long-term source of Canvas truth.
+    private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
+    private var browserWorldFrames: [ObjectIdentifier: NSRect] = [:]
+    private var isApplyingCanvasProjection = false
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
@@ -132,13 +137,15 @@ final class WindowManager {
             windows.append(controller)
             // Clamp to the minimum size so a stale or hand-edited frame can
             // never restore an unusably small window.
-            let frame = NSRect(
+            let legacyFrame = NSRect(
                 x: sw.x,
                 y: sw.y,
                 width: max(minWindowSize.width, sw.width),
                 height: max(minWindowSize.height, sw.height)
             )
-            controller.show(frame: frame)
+            let world = worldFrame(from: sw, legacyFrame: legacyFrame)
+            agentWorldFrames[ObjectIdentifier(controller)] = world
+            controller.show(frame: displayFrame(for: world))
         }
         nameIndex = windows.count
         if let orchestratorName,
@@ -175,10 +182,12 @@ final class WindowManager {
         case .manual, .automatic:
             initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
         case .newCards:
-            initialFrame = arrangedFrames(count: windows.count).last
+            initialFrame = arrangedWorldFrames(count: windows.count).last.map { displayFrame(for: $0) }
                 ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
         }
-        controller.show(frame: initialFrame)
+        let world = worldFrame(for: initialFrame)
+        agentWorldFrames[ObjectIdentifier(controller)] = world
+        controller.show(frame: displayFrame(for: world))
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         lastFocused = name
@@ -201,7 +210,13 @@ final class WindowManager {
         let controller = AgentWindowController(provider: provider, name: name, workspace: workspace)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onCloseRequest = { [weak self] c in self?.requestClose(c) }
-        controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        controller.onFrameChanged = { [weak self] changed in
+            guard let self else { return }
+            if !self.isApplyingCanvasProjection {
+                self.agentWorldFrames[ObjectIdentifier(changed)] = self.worldFrame(for: changed.window)
+            }
+            self.scheduleSave()
+        }
         controller.onDidBecomeKey = { [weak self] c in
             self?.lastFocused = c.name
         }
@@ -222,6 +237,7 @@ final class WindowManager {
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
         windows.removeAll { $0 === controller }
+        agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
         if orchestratorName?.caseInsensitiveCompare(name) == .orderedSame {
             orchestratorName = nil
             persistOrchestratorName()
@@ -239,6 +255,59 @@ final class WindowManager {
 
     var currentCanvasViewport: CanvasViewport { canvasViewport }
 
+    private var canvasTransform: CanvasTransform? {
+        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return nil }
+        return CanvasTransform(viewport: canvasViewport, center: NSPoint(x: visible.midX, y: visible.midY))
+    }
+
+    private func worldFrame(for window: NSWindow) -> NSRect {
+        canvasTransform?.unproject(window.frame) ?? window.frame
+    }
+
+    private func worldFrame(for screenFrame: NSRect) -> NSRect {
+        canvasTransform?.unproject(screenFrame) ?? screenFrame
+    }
+
+    private func displayFrame(for worldFrame: NSRect) -> NSRect {
+        let projected = canvasTransform?.project(worldFrame) ?? worldFrame
+        return NSRect(x: projected.minX, y: projected.minY,
+                      width: max(canvasMinimumWindowSize.width, projected.width),
+                      height: max(canvasMinimumWindowSize.height, projected.height))
+    }
+
+    private func worldFrame(from stored: StoredWindow, legacyFrame: NSRect) -> NSRect {
+        if let x = stored.worldX, let y = stored.worldY,
+           let width = stored.worldWidth, let height = stored.worldHeight,
+           width > 0, height > 0 {
+            return NSRect(x: x, y: y, width: width, height: height)
+        }
+        return worldFrame(for: legacyFrame)
+    }
+
+    private func worldFrame(from stored: StoredBrowser, legacyFrame: NSRect) -> NSRect {
+        if let x = stored.worldX, let y = stored.worldY,
+           let width = stored.worldWidth, let height = stored.worldHeight,
+           width > 0, height > 0 {
+            return NSRect(x: x, y: y, width: width, height: height)
+        }
+        return worldFrame(for: legacyFrame)
+    }
+
+    private func applyWorldFrames(animated: Bool = false) {
+        isApplyingCanvasProjection = true
+        defer { isApplyingCanvasProjection = false }
+        for controller in windows {
+            if let world = agentWorldFrames[ObjectIdentifier(controller)] {
+                controller.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+            }
+        }
+        for browser in browserWindows {
+            if let world = browserWorldFrames[ObjectIdentifier(browser)] {
+                browser.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+            }
+        }
+    }
+
     /// Opens a persisted research card. It is still intentionally one tab per
     /// card; that maps directly to a task/research context without importing a
     /// browser's private profile, cookies, or arbitrary history.
@@ -253,17 +322,25 @@ final class WindowManager {
         let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName)
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
+            self?.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
             self?.saveNow()
             self?.onActivityChanged?()
         }
-        controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        controller.onFrameChanged = { [weak self] changed in
+            guard let self else { return }
+            if !self.isApplyingCanvasProjection {
+                self.browserWorldFrames[ObjectIdentifier(changed)] = self.worldFrame(for: changed.window)
+            }
+            self.scheduleSave()
+        }
         controller.onNavigationChanged = { [weak self] _ in self?.scheduleSave() }
         browserWindows.append(controller)
         let initialFrame = frame ?? spawnCanvasFrame(
             size: controller.window.frame.size,
             index: canvasWindows.count - 1
         )
-        controller.show(frame: initialFrame)
+        browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
+        controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)))
         saveNow()
         onActivityChanged?()
     }
@@ -271,13 +348,18 @@ final class WindowManager {
     private func restoreBrowsers() {
         for browser in store.loadBrowsers() {
             guard let url = URL(string: browser.url), BrowserNavigation.isWebURL(url) else { continue }
-            let frame = NSRect(
+            let legacyFrame = NSRect(
                 x: browser.x,
                 y: browser.y,
                 width: max(canvasMinimumWindowSize.width, browser.width),
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
-            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: frame)
+            let world = worldFrame(from: browser, legacyFrame: legacyFrame)
+            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: displayFrame(for: world))
+            if let restored = browserWindows.last {
+                browserWorldFrames[ObjectIdentifier(restored)] = world
+                restored.window.setFrame(displayFrame(for: world), display: true)
+            }
         }
     }
 
@@ -288,13 +370,8 @@ final class WindowManager {
     /// Scroll on empty desktop space translates all agent cards together.
     func panCanvas(by delta: NSPoint) {
         guard delta != .zero else { return }
-        for window in canvasWindows {
-            window.setFrameOrigin(NSPoint(
-                x: window.frame.minX + delta.x,
-                y: window.frame.minY + delta.y
-            ))
-        }
         canvasViewport.pan(by: delta)
+        applyWorldFrames()
         saveCanvasViewport()
         saveNow()
         onCanvasViewportChanged?(canvasViewport)
@@ -304,22 +381,9 @@ final class WindowManager {
     /// the visible workspace center. This is the compatible bridge until the
     /// later embedded-card canvas replaces separate NSWindows entirely.
     func magnifyCanvas(by magnification: CGFloat) {
-        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
         let factor = canvasViewport.magnify(by: magnification)
         guard factor != 1 else { return }
-        let center = NSPoint(x: visible.midX, y: visible.midY)
-        for window in canvasWindows {
-            let frame = window.frame
-            let size = NSSize(
-                width: max(canvasMinimumWindowSize.width, frame.width * factor),
-                height: max(canvasMinimumWindowSize.height, frame.height * factor)
-            )
-            let origin = NSPoint(
-                x: center.x + (frame.minX - center.x) * factor,
-                y: center.y + (frame.minY - center.y) * factor
-            )
-            window.setFrame(NSRect(origin: origin, size: size), display: true)
-        }
+        applyWorldFrames()
         saveCanvasViewport()
         saveNow()
         onCanvasViewportChanged?(canvasViewport)
@@ -331,12 +395,9 @@ final class WindowManager {
         canvasViewport.reset()
         arrangeWindows()
         for (index, browser) in browserWindows.enumerated() {
-            browser.window.setFrame(
-                spawnCanvasFrame(size: browser.window.frame.size, index: windows.count + index),
-                display: true,
-                animate: true
-            )
+            browserWorldFrames[ObjectIdentifier(browser)] = worldFrame(for: spawnCanvasFrame(size: browser.window.frame.size, index: windows.count + index))
         }
+        applyWorldFrames(animated: true)
         saveCanvasViewport()
         saveNow()
         onCanvasViewportChanged?(canvasViewport)
@@ -359,13 +420,14 @@ final class WindowManager {
     /// A conscious team reflow in world space. The current pan/zoom is
     /// projected onto the resulting frames, so layout never resets the camera.
     private func arrangeWindows() {
-        let frames = arrangedFrames(count: windows.count)
+        let frames = arrangedWorldFrames(count: windows.count)
         for (controller, frame) in zip(windows, frames) {
-            controller.window.setFrame(frame, display: true, animate: true)
+            agentWorldFrames[ObjectIdentifier(controller)] = frame
         }
+        applyWorldFrames(animated: true)
     }
 
-    private func arrangedFrames(count: Int) -> [NSRect] {
+    private func arrangedWorldFrames(count: Int) -> [NSRect] {
         guard count > 0, let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return [] }
         let canvas = NSRect(
             x: visible.minX + layoutMargin,
@@ -373,9 +435,7 @@ final class WindowManager {
             width: max(minWindowSize.width, visible.width - layoutMargin * 2),
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
-        let baseFrames = WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
-        let center = NSPoint(x: visible.midX, y: visible.midY)
-        return baseFrames.map { projectCanvasFrame($0, around: center) }
+        return WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
     }
 
     /// New cards open close to the current visual center at the CURRENT zoom.
@@ -395,20 +455,6 @@ final class WindowManager {
             y: visible.midY - zoomedSize.height / 2 - step,
             width: zoomedSize.width,
             height: zoomedSize.height
-        )
-    }
-
-    private func projectCanvasFrame(_ frame: NSRect, around center: NSPoint) -> NSRect {
-        let zoom = canvasViewport.zoom
-        let size = NSSize(
-            width: max(canvasMinimumWindowSize.width, frame.width * zoom),
-            height: max(canvasMinimumWindowSize.height, frame.height * zoom)
-        )
-        return NSRect(
-            x: center.x + (frame.minX - center.x) * zoom + canvasViewport.offset.x,
-            y: center.y + (frame.minY - center.y) * zoom + canvasViewport.offset.y,
-            width: size.width,
-            height: size.height
         )
     }
 
@@ -591,19 +637,25 @@ final class WindowManager {
 
     private func saveNow() {
         let stored = windows.map { controller in
-            StoredWindow(
+            let world = agentWorldFrames[ObjectIdentifier(controller)] ?? worldFrame(for: controller.window)
+            return StoredWindow(
                 providerID: controller.provider.id,
                 name: controller.name,
                 x: controller.window.frame.origin.x,
                 y: controller.window.frame.origin.y,
                 width: controller.window.frame.width,
                 height: controller.window.frame.height,
-                workspace: controller.workspace
+                workspace: controller.workspace,
+                worldX: world.minX,
+                worldY: world.minY,
+                worldWidth: world.width,
+                worldHeight: world.height
             )
         }
         store.saveWindows(stored)
         let storedBrowsers = browserWindows.map { browser in
-            StoredBrowser(
+            let world = browserWorldFrames[ObjectIdentifier(browser)] ?? worldFrame(for: browser.window)
+            return StoredBrowser(
                 id: browser.id,
                 url: browser.currentURL.absoluteString,
                 title: browser.pageTitle,
@@ -611,7 +663,11 @@ final class WindowManager {
                 x: browser.window.frame.origin.x,
                 y: browser.window.frame.origin.y,
                 width: browser.window.frame.width,
-                height: browser.window.frame.height
+                height: browser.window.frame.height,
+                worldX: world.minX,
+                worldY: world.minY,
+                worldWidth: world.width,
+                worldHeight: world.height
             )
         }
         store.saveBrowsers(storedBrowsers)

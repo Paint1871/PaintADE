@@ -12,6 +12,12 @@ struct StoredWindow {
     /// The folder the window's shell runs in (nil = home). The restore source
     /// of truth — survives project switches mid-session.
     var workspace: String?
+    /// Canonical Canvas frame. Nil denotes a legacy screen-space record that
+    /// is converted exactly once by WindowManager on its first restore.
+    var worldX: Double? = nil
+    var worldY: Double? = nil
+    var worldWidth: Double? = nil
+    var worldHeight: Double? = nil
 }
 
 /// Persisted research card. Browser state intentionally stores only the page
@@ -28,6 +34,10 @@ struct StoredBrowser {
     var y: Double
     var width: Double
     var height: Double
+    var worldX: Double? = nil
+    var worldY: Double? = nil
+    var worldWidth: Double? = nil
+    var worldHeight: Double? = nil
 }
 
 /// A project: a real folder on disk + a name. Windows opened while the
@@ -87,7 +97,11 @@ final class SessionStore {
                 y          REAL NOT NULL,
                 width      REAL NOT NULL,
                 height     REAL NOT NULL,
-                workspace  TEXT
+                workspace  TEXT,
+                world_x    REAL,
+                world_y    REAL,
+                world_width REAL,
+                world_height REAL
             );
             """, nil, nil, nil)
         sqlite3_exec(db, """
@@ -114,6 +128,10 @@ final class SessionStore {
                 y          REAL NOT NULL,
                 width      REAL NOT NULL,
                 height     REAL NOT NULL,
+                world_x    REAL,
+                world_y    REAL,
+                world_width REAL,
+                world_height REAL,
                 sort_order INTEGER NOT NULL
             );
             """, nil, nil, nil)
@@ -174,6 +192,28 @@ final class SessionStore {
                 sqlite3_exec(db, "PRAGMA user_version = 3;", nil, nil, nil)
             }
         }
+        // Version 4 separates persistent Canvas world coordinates from the
+        // native frame currently projected onto a particular display. Keeping
+        // these nullable makes the migration lossless: legacy x/y records
+        // are still restored, then WindowManager writes their world frame on
+        // the next normal save.
+        if version < 4 {
+            var ok = true
+            for (table, columns) in [
+                ("windows", ["world_x", "world_y", "world_width", "world_height"]),
+                ("browser_cards", ["world_x", "world_y", "world_width", "world_height"]),
+            ] {
+                for column in columns where !columnExists(table, column) {
+                    if sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) REAL;", nil, nil, nil) != SQLITE_OK {
+                        ok = false
+                        log("could not add \(table).\(column) — will retry on next launch")
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 4;", nil, nil, nil) }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -192,11 +232,23 @@ final class SessionStore {
         return exists
     }
 
+    private func optionalDouble(_ statement: OpaquePointer?, index: Int32) -> Double? {
+        sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : sqlite3_column_double(statement, index)
+    }
+
+    private func bindOptionalDouble(_ statement: OpaquePointer?, index: Int32, value: Double?) {
+        if let value {
+            sqlite3_bind_double(statement, index, value)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+
     func loadWindows() -> [StoredWindow] {
         guard let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT provider, name, x, y, width, height, workspace FROM windows ORDER BY sort_order;"
+        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let providerText = sqlite3_column_text(stmt, 0),
@@ -215,7 +267,11 @@ final class SessionStore {
                         y: sqlite3_column_double(stmt, 3),
                         width: sqlite3_column_double(stmt, 4),
                         height: sqlite3_column_double(stmt, 5),
-                        workspace: workspace
+                        workspace: workspace,
+                        worldX: optionalDouble(stmt, index: 7),
+                        worldY: optionalDouble(stmt, index: 8),
+                        worldWidth: optionalDouble(stmt, index: 9),
+                        worldHeight: optionalDouble(stmt, index: 10)
                     )
                 )
             }
@@ -236,7 +292,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
@@ -252,6 +308,10 @@ final class SessionStore {
                 } else {
                     sqlite3_bind_null(stmt, 8) // NULL, never empty string
                 }
+                bindOptionalDouble(stmt, index: 9, value: w.worldX)
+                bindOptionalDouble(stmt, index: 10, value: w.worldY)
+                bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
+                bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break
@@ -274,7 +334,7 @@ final class SessionStore {
         guard let db else { return [] }
         var result: [StoredBrowser] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT id, url, title, source_name, x, y, width, height FROM browser_cards ORDER BY sort_order;"
+        let sql = "SELECT id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height FROM browser_cards ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let id = sqlite3_column_text(stmt, 0),
@@ -290,7 +350,11 @@ final class SessionStore {
                     x: sqlite3_column_double(stmt, 4),
                     y: sqlite3_column_double(stmt, 5),
                     width: sqlite3_column_double(stmt, 6),
-                    height: sqlite3_column_double(stmt, 7)
+                    height: sqlite3_column_double(stmt, 7),
+                    worldX: optionalDouble(stmt, index: 8),
+                    worldY: optionalDouble(stmt, index: 9),
+                    worldWidth: optionalDouble(stmt, index: 10),
+                    worldHeight: optionalDouble(stmt, index: 11)
                 ))
             }
         } else {
@@ -308,7 +372,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM browser_cards;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (index, browser) in browsers.enumerated() {
                 sqlite3_reset(stmt)
@@ -324,7 +388,11 @@ final class SessionStore {
                 sqlite3_bind_double(stmt, 6, browser.y)
                 sqlite3_bind_double(stmt, 7, browser.width)
                 sqlite3_bind_double(stmt, 8, browser.height)
-                sqlite3_bind_int(stmt, 9, Int32(index))
+                bindOptionalDouble(stmt, index: 9, value: browser.worldX)
+                bindOptionalDouble(stmt, index: 10, value: browser.worldY)
+                bindOptionalDouble(stmt, index: 11, value: browser.worldWidth)
+                bindOptionalDouble(stmt, index: 12, value: browser.worldHeight)
+                sqlite3_bind_int(stmt, 13, Int32(index))
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break

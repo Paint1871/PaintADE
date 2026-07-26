@@ -368,21 +368,23 @@ enum SelfTest {
 
         print("\nWorkspace persistence + migration:")
         let withWorkspace = [
-            StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: "/tmp/paintade-test"),
+            StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: "/tmp/paintade-test", worldX: -120, worldY: 88, worldWidth: 700, worldHeight: 440),
             StoredWindow(providerID: "terminal", name: "Terminal", x: 3, y: 4, width: 640, height: 400, workspace: nil),
         ]
         store.saveWindows(withWorkspace)
         let reloaded = store.loadWindows()
         check("workspace round-trips (set)", reloaded.first?.workspace == "/tmp/paintade-test")
         check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
+        check("canvas world frame round-trips", reloaded.first?.worldX == -120 && reloaded.first?.worldY == 88 && reloaded.first?.worldWidth == 700 && reloaded.first?.worldHeight == 440)
         let browserSample = [
-            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520),
+            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520, worldX: 210, worldY: -40, worldWidth: 760, worldHeight: 520),
         ]
         store.saveBrowsers(browserSample)
         let loadedBrowsers = store.loadBrowsers()
         check("browser research card round-trips", loadedBrowsers.first?.id == "research-1" && loadedBrowsers.first?.title == "Example")
         check("browser research geometry round-trips", loadedBrowsers.first?.x == 12 && loadedBrowsers.first?.height == 520)
         check("browser research source round-trips", loadedBrowsers.first?.sourceName == "Lead")
+        check("browser canvas world frame round-trips", loadedBrowsers.first?.worldX == 210 && loadedBrowsers.first?.worldY == -40 && loadedBrowsers.first?.worldWidth == 760 && loadedBrowsers.first?.worldHeight == 520)
         let taskSample = TaskActivity(
             id: "task-1",
             targetName: "Researcher",
@@ -459,6 +461,13 @@ enum SelfTest {
         check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
         viewport.reset()
         check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
+        let transform = CanvasTransform(
+            viewport: CanvasViewport(offset: NSPoint(x: 120, y: -45), zoom: 0.62),
+            center: NSPoint(x: 720, y: 450)
+        )
+        let worldCard = NSRect(x: 180, y: 230, width: 700, height: 440)
+        let roundTrip = transform.unproject(transform.project(worldCard))
+        check("canvas world frame projects reversibly", abs(roundTrip.minX - worldCard.minX) < 0.001 && abs(roundTrip.minY - worldCard.minY) < 0.001 && abs(roundTrip.width - worldCard.width) < 0.001 && abs(roundTrip.height - worldCard.height) < 0.001)
 
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)

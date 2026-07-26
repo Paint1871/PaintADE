@@ -29,3 +29,32 @@ struct CanvasViewport: Equatable {
         zoom = Self.defaultZoom
     }
 }
+
+/// Reversible mapping between canonical Canvas coordinates and the native
+/// window frames AppKit presents on a particular display. Keeping this pure
+/// lets `WindowManager` persist card positions independently of whatever
+/// screen, pan or zoom is active at the time of a relaunch.
+struct CanvasTransform: Equatable {
+    let viewport: CanvasViewport
+    let center: NSPoint
+
+    func project(_ worldFrame: NSRect) -> NSRect {
+        let zoom = viewport.zoom
+        return NSRect(
+            x: center.x + (worldFrame.minX - center.x) * zoom + viewport.offset.x,
+            y: center.y + (worldFrame.minY - center.y) * zoom + viewport.offset.y,
+            width: worldFrame.width * zoom,
+            height: worldFrame.height * zoom
+        )
+    }
+
+    func unproject(_ screenFrame: NSRect) -> NSRect {
+        let zoom = viewport.zoom
+        return NSRect(
+            x: center.x + (screenFrame.minX - center.x - viewport.offset.x) / zoom,
+            y: center.y + (screenFrame.minY - center.y - viewport.offset.y) / zoom,
+            width: screenFrame.width / zoom,
+            height: screenFrame.height / zoom
+        )
+    }
+}
