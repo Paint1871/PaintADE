@@ -48,17 +48,24 @@ private final class BrowserToolbarButton: NSButton {
 /// this migration phase so the existing desktop and terminal sessions retain
 /// their stable behavior while CanvasViewport can move every card together.
 final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDelegate {
+    let id: String
     private(set) var window: FloatingWindow!
     private let webView = WKWebView(frame: .zero)
     private let titleLabel = NSTextField(labelWithString: "browser  /  RESEARCH")
     private let addressField = BrowserAddressField()
     private var isClosed = false
+    private(set) var currentURL: URL
+    private(set) var pageTitle: String
 
     var onClose: ((BrowserWindowController) -> Void)?
     var onFrameChanged: ((BrowserWindowController) -> Void)?
     var onDidBecomeKey: ((BrowserWindowController) -> Void)?
+    var onNavigationChanged: ((BrowserWindowController) -> Void)?
 
-    init(url: URL) {
+    init(id: String = UUID().uuidString, url: URL, title: String = "Research") {
+        self.id = id
+        self.currentURL = url
+        self.pageTitle = title
         super.init()
         build()
         navigate(to: url)
@@ -96,6 +103,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         titleLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         titleLabel.textColor = Theme.text.withAlphaComponent(0.92)
+        titleLabel.stringValue = "browser  /  \(pageTitle.uppercased())"
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
 
@@ -225,16 +233,19 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     }
 
     private func navigate(text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let url = URL(string: trimmed.contains("://") ? trimmed : "https://\(trimmed)")
-        guard let url else { return }
+        guard let url = BrowserNavigation.resolve(text) else {
+            titleLabel.stringValue = "browser  /  UNGÜLTIGE ADRESSE"
+            return
+        }
         navigate(to: url)
     }
 
     private func navigate(to url: URL) {
+        guard BrowserNavigation.isWebURL(url) else { return }
+        currentURL = url
         addressField.stringValue = url.absoluteString
         webView.load(URLRequest(url: url))
+        onNavigationChanged?(self)
     }
 
     @objc private func goBack() { if webView.canGoBack { webView.goBack() } }
@@ -242,9 +253,23 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     @objc private func reloadPage() { webView.reload() }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        addressField.stringValue = webView.url?.absoluteString ?? addressField.stringValue
-        let pageTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Research"
+        if let url = webView.url, BrowserNavigation.isWebURL(url) {
+            currentURL = url
+            addressField.stringValue = url.absoluteString
+        }
+        pageTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Research"
         titleLabel.stringValue = "browser  /  \(pageTitle.uppercased())"
+        onNavigationChanged?(self)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        titleLabel.stringValue = "browser  /  LADEN FEHLGESCHLAGEN"
+        onNavigationChanged?(self)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        titleLabel.stringValue = "browser  /  LADEN FEHLGESCHLAGEN"
+        onNavigationChanged?(self)
     }
 
     func windowDidMove(_ notification: Notification) { onFrameChanged?(self) }

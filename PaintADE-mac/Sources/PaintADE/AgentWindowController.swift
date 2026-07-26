@@ -34,6 +34,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
+    var onProviderUnavailable: ((AgentWindowController) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -144,11 +145,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
-            self.isReadyForInput = true
-            // Give the CLI a moment to boot before flushing queued input.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.flushPendingInputs()
+            guard !self.didReportMissingProviderCLI else {
+                self.pendingInputs.removeAll()
+                return
             }
+            self.isReadyForInput = true
+            self.flushPendingInputs()
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
@@ -356,7 +358,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
               recentLaunchOutput.contains("command not found") else { return }
         didReportMissingProviderCLI = true
         expectsProviderLaunch = false
+        // Never let a queued task / orchestration prompt fall through to the
+        // raw shell after a missing provider command.
+        pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
+        onProviderUnavailable?(self)
     }
 
     // MARK: NSWindowDelegate

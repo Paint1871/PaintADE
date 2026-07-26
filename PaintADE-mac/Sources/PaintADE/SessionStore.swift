@@ -14,6 +14,18 @@ struct StoredWindow {
     var workspace: String?
 }
 
+/// Persisted research card. Browser state intentionally stores only the page
+/// URL/title and geometry — never cookies, form entries, or page contents.
+struct StoredBrowser {
+    var id: String
+    var url: String
+    var title: String
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+}
+
 /// A project: a real folder on disk + a name. Windows opened while the
 /// project is current start inside it.
 struct Project {
@@ -88,6 +100,18 @@ final class SessionStore {
                 value TEXT NOT NULL
             );
             """, nil, nil, nil)
+        sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS browser_cards (
+                id         TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                title      TEXT NOT NULL,
+                x          REAL NOT NULL,
+                y          REAL NOT NULL,
+                width      REAL NOT NULL,
+                height     REAL NOT NULL,
+                sort_order INTEGER NOT NULL
+            );
+            """, nil, nil, nil)
 
         var version: Int32 = 0
         var stmt: OpaquePointer?
@@ -111,7 +135,13 @@ final class SessionStore {
             }
             if ok {
                 sqlite3_exec(db, "PRAGMA user_version = 1;", nil, nil, nil)
+                version = 1
             }
+        }
+        // Browser cards are a fresh table, so this migration is naturally
+        // idempotent and cannot alter or discard the agent-session rows.
+        if version < 2 {
+            sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil)
         }
     }
 
@@ -205,6 +235,69 @@ final class SessionStore {
         }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("save failed — rolled back, previous layout preserved")
+    }
+
+    // MARK: Browser research cards
+
+    func loadBrowsers() -> [StoredBrowser] {
+        guard let db else { return [] }
+        var result: [StoredBrowser] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, url, title, x, y, width, height FROM browser_cards ORDER BY sort_order;"
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0),
+                      let url = sqlite3_column_text(stmt, 1),
+                      let title = sqlite3_column_text(stmt, 2) else { continue }
+                result.append(StoredBrowser(
+                    id: String(cString: id),
+                    url: String(cString: url),
+                    title: String(cString: title),
+                    x: sqlite3_column_double(stmt, 3),
+                    y: sqlite3_column_double(stmt, 4),
+                    width: sqlite3_column_double(stmt, 5),
+                    height: sqlite3_column_double(stmt, 6)
+                ))
+            }
+        } else {
+            log("could not prepare browser-card load")
+        }
+        sqlite3_finalize(stmt)
+        return result
+    }
+
+    func saveBrowsers(_ browsers: [StoredBrowser]) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin browser-card save")
+            return
+        }
+        var ok = sqlite3_exec(db, "DELETE FROM browser_cards;", nil, nil, nil) == SQLITE_OK
+        var stmt: OpaquePointer?
+        let sql = "INSERT INTO browser_cards (id, url, title, x, y, width, height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for (index, browser) in browsers.enumerated() {
+                sqlite3_reset(stmt)
+                sqlite3_bind_text(stmt, 1, (browser.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, (browser.url as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 3, (browser.title as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(stmt, 4, browser.x)
+                sqlite3_bind_double(stmt, 5, browser.y)
+                sqlite3_bind_double(stmt, 6, browser.width)
+                sqlite3_bind_double(stmt, 7, browser.height)
+                sqlite3_bind_int(stmt, 8, Int32(index))
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    ok = false
+                    break
+                }
+            }
+        } else {
+            ok = false
+        }
+        sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK { return }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("browser-card save failed — rolled back")
     }
 
     private func log(_ message: String) {

@@ -397,9 +397,14 @@ final class CommandBarController {
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
+    var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
     var confirmationModeProvider: (() -> String)?
+    var autoArrangeModeProvider: (() -> AutoArrangeMode)?
     var screenProvider: (() -> NSScreen?)?
+
+    private var isYoloMode = false
+    private var currentAutoArrangeMode = AutoArrangeMode.defaultMode
 
     private static let capsuleW: CGFloat = 600
     private static let capsuleH: CGFloat = 34
@@ -530,8 +535,19 @@ final class CommandBarController {
     }
 
     func setYoloMode(_ enabled: Bool) {
-        settingsButton.setPersistentAccent(enabled ? Accent.red.color : nil)
-        settingsButton.toolTip = enabled ? "Einstellungen · YOLO aktiv" : "Einstellungen"
+        isYoloMode = enabled
+        refreshSettingsPresentation()
+    }
+
+    func setAutoArrangeMode(_ mode: AutoArrangeMode) {
+        currentAutoArrangeMode = mode
+        refreshSettingsPresentation()
+    }
+
+    private func refreshSettingsPresentation() {
+        settingsButton.setPersistentAccent(isYoloMode ? Accent.red.color : nil)
+        let yolo = isYoloMode ? " · YOLO aktiv" : ""
+        settingsButton.toolTip = "Einstellungen · Anordnung: \(currentAutoArrangeMode.title)\(yolo)"
     }
 
     /// Release the bar's field editor only — used when the popup takes over
@@ -645,12 +661,34 @@ final class CommandBarController {
         let note = NSMenuItem(title: "YOLO überspringt alle Rückfragen.", action: nil, keyEquivalent: "")
         note.isEnabled = false
         menu.addItem(note)
+        menu.addItem(NSMenuItem.separator())
+
+        let layoutHeading = NSMenuItem(title: "Karten-Anordnung", action: nil, keyEquivalent: "")
+        layoutHeading.isEnabled = false
+        menu.addItem(layoutHeading)
+        let layoutMode = autoArrangeModeProvider?() ?? currentAutoArrangeMode
+        for mode in AutoArrangeMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(autoArrangeModePick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = layoutMode == mode ? .on : .off
+            menu.addItem(item)
+        }
+        let layoutNote = NSMenuItem(title: "„Fenster automatisch anordnen“ bleibt immer manuell verfügbar.", action: nil, keyEquivalent: "")
+        layoutNote.isEnabled = false
+        menu.addItem(layoutNote)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: settingsButton.bounds.maxY + 6), in: settingsButton)
     }
 
     @objc private func confirmationModePick(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
         onSelectConfirmationMode?(mode)
+    }
+
+    @objc private func autoArrangeModePick(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AutoArrangeMode(rawValue: raw) else { return }
+        onSelectAutoArrangeMode?(mode)
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {

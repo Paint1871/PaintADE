@@ -95,7 +95,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onSelectConfirmationMode = { [weak self] mode in
             self?.selectConfirmationMode(mode)
         }
+        commandBar.autoArrangeModeProvider = { [weak self] in
+            self?.windowManager.currentAutoArrangeMode ?? .defaultMode
+        }
+        commandBar.onSelectAutoArrangeMode = { [weak self] mode in
+            self?.selectAutoArrangeMode(mode)
+        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
+        commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
         windowManager.onCloseRequest = { [weak self] name in
             self?.confirmCloseAgent(named: name)
         }
@@ -329,6 +336,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         voice?.setConfirmationMode(mode)
         commandBar.setYoloMode(mode == "yolo")
         windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
+    }
+
+    private func selectAutoArrangeMode(_ mode: AutoArrangeMode) {
+        guard mode != windowManager.currentAutoArrangeMode else { return }
+        windowManager.setAutoArrangeMode(mode)
+        commandBar.setAutoArrangeMode(mode)
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {

@@ -44,6 +44,14 @@ enum SelfTest {
         check("desktop bridge rejects unsafe browser schemes",
               DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
 
+        print("\nBrowser navigation:")
+        check("plain browser text becomes a search",
+              BrowserNavigation.resolve("swift appkit canvas")?.host == "www.google.com")
+        check("browser keeps explicit HTTPS URLs",
+              BrowserNavigation.resolve("https://example.com/research") == URL(string: "https://example.com/research"))
+        check("browser rejects local-file URLs",
+              BrowserNavigation.resolve("file:///etc/passwd") == nil)
+
         print("\nOrchestrator contract:")
         check("briefing names the local paintade command",
               OrchestratorBriefing.prompt.contains("`paintade agent") &&
@@ -51,6 +59,25 @@ enum SelfTest {
         check("briefing exposes browser and focus controls",
               OrchestratorBriefing.prompt.contains("`paintade browser") &&
               OrchestratorBriefing.prompt.contains("`paintade focus"))
+
+        print("\nAuto-arrange policy:")
+        check("unknown auto-arrange policy stays manual",
+              AutoArrangeMode.resolve("surprise") == .manual)
+        check("all auto-arrange policies round-trip",
+              AutoArrangeMode.allCases.allSatisfy { AutoArrangeMode.resolve($0.rawValue) == $0 })
+        check("automatic policy is explicitly opt-in",
+              AutoArrangeMode.defaultMode == .manual)
+
+        print("\nProvider launch readiness:")
+        var providerReadiness = ProviderLaunchReadiness()
+        providerReadiness.configure(command: "codex")
+        check("provider waits for shell output before launch", providerReadiness.receivedOutput() == .sendProviderCommand)
+        check("provider does not become ready before command is sent", providerReadiness.receivedOutput() == .none)
+        providerReadiness.providerCommandDidSend()
+        check("provider becomes ready only after provider output", providerReadiness.receivedOutput() == .ready)
+        var shellReadiness = ProviderLaunchReadiness()
+        shellReadiness.configure(command: nil)
+        check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",
@@ -338,8 +365,16 @@ enum SelfTest {
         let reloaded = store.loadWindows()
         check("workspace round-trips (set)", reloaded.first?.workspace == "/tmp/paintade-test")
         check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
+        let browserSample = [
+            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", x: 12, y: 34, width: 760, height: 520),
+        ]
+        store.saveBrowsers(browserSample)
+        let loadedBrowsers = store.loadBrowsers()
+        check("browser research card round-trips", loadedBrowsers.first?.id == "research-1" && loadedBrowsers.first?.title == "Example")
+        check("browser research geometry round-trips", loadedBrowsers.first?.x == 12 && loadedBrowsers.first?.height == 520)
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
+        check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
         try? FileManager.default.removeItem(at: tmp)
 
         // Legacy (pre-project) database: build the OLD schema by hand, then

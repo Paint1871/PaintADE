@@ -53,6 +53,9 @@ struct AppConfig {
     var canvasZoom: Double
     /// Exactly one card can own the coordinator briefing at a time.
     var orchestratorName: String?
+    /// Placement policy for agent cards; browser cards retain their own
+    /// research position and are never reflowed implicitly.
+    var autoArrangeMode: AutoArrangeMode
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -90,7 +93,8 @@ struct AppConfig {
             canvasOffsetX: 0,
             canvasOffsetY: 0,
             canvasZoom: Double(CanvasViewport.defaultZoom),
-            orchestratorName: nil
+            orchestratorName: nil,
+            autoArrangeMode: .defaultMode
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -134,6 +138,7 @@ struct AppConfig {
                 )
             }
             config.orchestratorName = json["orchestratorName"] as? String
+            config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

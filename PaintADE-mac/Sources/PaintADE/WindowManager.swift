@@ -64,6 +64,7 @@ final class WindowManager {
     private var saveWorkItem: DispatchWorkItem?
     private var canvasViewport: CanvasViewport
     private var orchestratorName: String?
+    private var autoArrangeMode: AutoArrangeMode
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
@@ -77,6 +78,7 @@ final class WindowManager {
             zoom: CGFloat(config.canvasZoom)
         )
         orchestratorName = config.orchestratorName
+        autoArrangeMode = config.autoArrangeMode
         loadProjectsState()
     }
 
@@ -99,6 +101,7 @@ final class WindowManager {
     /// The most recently opened or focused window — the target for pronoun
     /// commands like "sag ihm, er soll …".
     private(set) var lastFocused: String?
+    var currentAutoArrangeMode: AutoArrangeMode { autoArrangeMode }
 
     /// Restore the persisted desktop layout, or open two default agents on first launch.
     func restoreOrCreateDefaults() {
@@ -109,6 +112,7 @@ final class WindowManager {
             // First launch gets a helpful team layout once. After that, the
             // canvas camera is never changed implicitly by open/close events.
             arrangeWindows()
+            restoreBrowsers()
             saveNow()
             return
         }
@@ -138,6 +142,7 @@ final class WindowManager {
             self.orchestratorName = nil
             persistOrchestratorName()
         }
+        restoreBrowsers()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = windows.last?.name
@@ -161,11 +166,16 @@ final class WindowManager {
         let controller = makeController(provider: provider, name: name, workspace: effectiveWorkspace)
         windows.append(controller)
 
-        let initialFrame = spawnCanvasFrame(
-            size: controller.window.frame.size,
-            index: canvasWindows.count - 1
-        )
+        let initialFrame: NSRect
+        switch autoArrangeMode {
+        case .manual, .automatic:
+            initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
+        case .newCards:
+            initialFrame = arrangedFrames(count: windows.count).last
+                ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
+        }
         controller.show(frame: initialFrame)
+        if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         lastFocused = name
         speech.speak("\(name) gestartet")
@@ -193,6 +203,9 @@ final class WindowManager {
         controller.onToggleOrchestrator = { [weak self] c in
             _ = self?.toggleOrchestrator(named: c.name)
         }
+        controller.onProviderUnavailable = { [weak self] c in
+            self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
+        }
         if let orchestratorName,
            orchestratorName.caseInsensitiveCompare(name) == .orderedSame {
             controller.setOrchestrator(true)
@@ -207,6 +220,7 @@ final class WindowManager {
             orchestratorName = nil
             persistOrchestratorName()
         }
+        if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         speech.speak("\(name) beendet")
     }
@@ -217,19 +231,43 @@ final class WindowManager {
 
     var currentCanvasViewport: CanvasViewport { canvasViewport }
 
-    /// Opens the first browser canvas card. Browser sessions intentionally do
-    /// not restore yet; persistence lands with browser tabs/research context.
-    func openBrowser(url: URL = URL(string: "https://www.google.com")!) {
-        let controller = BrowserWindowController(url: url)
+    /// Opens a persisted research card. It is still intentionally one tab per
+    /// card; that maps directly to a task/research context without importing a
+    /// browser's private profile, cookies, or arbitrary history.
+    func openBrowser(
+        url: URL = URL(string: "https://www.google.com")!,
+        id: String = UUID().uuidString,
+        title: String = "Research",
+        frame: NSRect? = nil
+    ) {
+        guard BrowserNavigation.isWebURL(url) else { return }
+        let controller = BrowserWindowController(id: id, url: url, title: title)
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
+            self?.saveNow()
         }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        controller.onNavigationChanged = { [weak self] _ in self?.scheduleSave() }
         browserWindows.append(controller)
-        controller.show(frame: spawnCanvasFrame(
+        let initialFrame = frame ?? spawnCanvasFrame(
             size: controller.window.frame.size,
             index: canvasWindows.count - 1
-        ))
+        )
+        controller.show(frame: initialFrame)
+        saveNow()
+    }
+
+    private func restoreBrowsers() {
+        for browser in store.loadBrowsers() {
+            guard let url = URL(string: browser.url), BrowserNavigation.isWebURL(url) else { continue }
+            let frame = NSRect(
+                x: browser.x,
+                y: browser.y,
+                width: max(canvasMinimumWindowSize.width, browser.width),
+                height: max(canvasMinimumWindowSize.height, browser.height)
+            )
+            openBrowser(url: url, id: browser.id, title: browser.title, frame: frame)
+        }
     }
 
     private var canvasWindows: [NSWindow] {
@@ -298,6 +336,13 @@ final class WindowManager {
     func arrangeWindowsNow() {
         arrangeWindows()
         saveNow()
+    }
+
+    func setAutoArrangeMode(_ mode: AutoArrangeMode) {
+        guard autoArrangeMode != mode else { return }
+        autoArrangeMode = mode
+        AppConfig.write { $0["autoArrangeMode"] = mode.rawValue }
+        speech.respond("Automatische Anordnung: \(mode.title).")
     }
 
     /// A conscious team reflow in world space. The current pan/zoom is
@@ -494,6 +539,18 @@ final class WindowManager {
             )
         }
         store.saveWindows(stored)
+        let storedBrowsers = browserWindows.map { browser in
+            StoredBrowser(
+                id: browser.id,
+                url: browser.currentURL.absoluteString,
+                title: browser.pageTitle,
+                x: browser.window.frame.origin.x,
+                y: browser.window.frame.origin.y,
+                width: browser.window.frame.width,
+                height: browser.window.frame.height
+            )
+        }
+        store.saveBrowsers(storedBrowsers)
     }
 
     private func saveCanvasViewport() {
