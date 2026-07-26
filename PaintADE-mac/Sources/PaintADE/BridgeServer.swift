@@ -173,29 +173,47 @@ enum BridgeSession {
     }
 }
 
-/// Owner-only filesystem posture for the bridge. Security claims are made
-/// only when the modes actually took effect: every failure is logged, and a
-/// session file that could not be restricted is NOT published (external
-/// callers then fail closed instead of trusting an over-readable token).
+/// Owner-only filesystem posture for the bridge and config. Security claims
+/// are made only when the modes actually took effect: every failure is
+/// logged with a SECURITY prefix, and a session file that could not be
+/// restricted is NOT published (external callers then fail closed instead
+/// of trusting an over-readable token).
+///
+/// umask accounting (pinned by tests):
+/// - open(2) creation mode = requested & ~umask, applied ONLY at creation —
+///   0600 from creation can only come out stricter, never looser; the danger
+///   case is pre-existing files, which is why fchmod exists.
+/// - fchmod/chmod never consult umask — they ARE the enforcement point;
+///   fchmod is fd-based (immune to rename/symlink swaps after open).
+/// - createDirectory attributes pass through mkdir(2) → umask-masked, hence
+///   the explicit chmod.
+/// - Data.write(.atomic)/FileHandle(forWritingTo:) offer NO mode control —
+///   never for anything sensitive; atomicWriteRestricted is the one path.
 enum BridgeFilePermissions {
     static let directoryMode: Int = 0o700
     static let fileMode: Int = 0o600
 
     /// The effective posix mode of a path, or nil when it cannot be read.
+    /// (Extended ACLs are not reflected — documented accepted residual.)
     static func mode(of url: URL) -> Int? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         return attributes?[.posixPermissions] as? Int
     }
 
-    /// Creates the directory (with parents) and forces 0700. The explicit
-    /// chmod neutralizes any umask the process launched under; failures are
-    /// reported, never swallowed.
+    /// Creates the directory (with parents, 0700 attributes so even
+    /// intermediates start restricted) and forces 0700 on the leaf. The
+    /// explicit chmod neutralizes any umask; failures are reported, never
+    /// swallowed.
     @discardableResult
     static func ensureRestrictedDirectory(_ url: URL) -> Bool {
         do {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: directoryMode)]
+            )
         } catch {
-            NSLog("[Bridge] could not create directory \(url.path): \(error)")
+            NSLog("[Bridge] SECURITY: could not create directory \(url.path): \(error)")
             return false
         }
         guard chmod(url.path, mode_t(directoryMode)) == 0 else {
@@ -205,16 +223,22 @@ enum BridgeFilePermissions {
         return true
     }
 
-    /// Writes data to a file that is 0600 from the moment it exists: open(2)
-    /// with the mode creates it restricted, and fchmod also covers the case
-    /// where the file already existed with looser modes (open's mode applies
-    /// only at creation). No window of over-readability, no chmod-after-write
-    /// race.
+    /// Writes data to a file that is 0600 from the moment it exists and is
+    /// VERIFIED 0600 before any content lands:
+    /// - O_NOFOLLOW refuses symlinked final components — predictable temp
+    ///   names inside a same-user-writable directory must not become a
+    ///   truncate/fchmod/overwrite vector for a planted symlink (ELOOP →
+    ///   fail closed). Legitimate pre-existing REGULAR files still work.
+    /// - fchmod covers pre-existing files (open's mode applies only at
+    ///   creation); fstat then asserts the mode actually took.
+    /// - write(contentsOf:) is catchable — an I/O error removes the staged
+    ///   file and returns false instead of raising an uncatchable
+    ///   NSException on the main queue.
     @discardableResult
     static func writeRestricted(_ data: Data, to url: URL) -> Bool {
-        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(fileMode))
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode_t(fileMode))
         guard descriptor >= 0 else {
-            NSLog("[Bridge] SECURITY: could not open \(url.path) for restricted write")
+            NSLog("[Bridge] SECURITY: could not open \(url.path) for restricted write (errno \(errno), symlink or permissions)")
             return false
         }
         guard fchmod(descriptor, mode_t(fileMode)) == 0 else {
@@ -223,10 +247,48 @@ enum BridgeFilePermissions {
             try? FileManager.default.removeItem(at: url)
             return false
         }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        handle.write(data)
-        // closeOnDealloc would close asynchronously; close deterministically.
-        try? handle.close()
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, Int(info.st_mode & 0o7777) == fileMode else {
+            NSLog("[Bridge] SECURITY: mode verification failed for \(url.path)")
+            close(descriptor)
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            return true
+        } catch {
+            NSLog("[Bridge] SECURITY: write failed for \(url.path): \(error)")
+            try? handle.close()
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+    }
+
+    /// The ONE audited atomic publish path: tmp file (0600 from creation) +
+    /// rename(2) — a poller never sees a partial write, and no loose-mode
+    /// artifact ever exists, even transiently.
+    @discardableResult
+    static func atomicWriteRestricted(_ data: Data, to destination: URL) -> Bool {
+        let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        guard writeRestricted(data, to: temporary) else {
+            NSLog("[Bridge] SECURITY: could not stage \(destination.lastPathComponent)")
+            return false
+        }
+        let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
+            guard let source else { return false }
+            return destination.withUnsafeFileSystemRepresentation { (target: UnsafePointer<CChar>?) -> Bool in
+                guard let target else { return false }
+                return rename(source, target) == 0
+            }
+        }
+        guard renamed else {
+            try? FileManager.default.removeItem(at: temporary)
+            NSLog("[Bridge] SECURITY: could not publish \(destination.lastPathComponent)")
+            return false
+        }
         return true
     }
 }
@@ -266,20 +328,29 @@ final class BridgeServer {
 
     var sessionToken: String { userToken }
 
+    /// Security-relevant filesystem failures, surfaced to the audit trail —
+    /// "logged loudly" means visible in the activity overview, not only NSLog.
+    var onPermissionsFailure: ((String) -> Void)?
+
     func start() {
         let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
         let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
         // Owner-only directories: the token and request traffic are nobody
-        // else's business. Failures are logged by the helper and the session
-        // file policy below fails closed.
-        BridgeFilePermissions.ensureRestrictedDirectory(directory)
-        BridgeFilePermissions.ensureRestrictedDirectory(inbox)
-        BridgeFilePermissions.ensureRestrictedDirectory(outbox)
+        // else's business. If ANY directory cannot be made 0700, the USER
+        // capability is not published into the under-restricted tree —
+        // external callers fail closed while env-token agent traffic (blast
+        // radius capped at one card) keeps working.
+        let directoriesRestricted = [directory, inbox, outbox]
+            .allSatisfy { BridgeFilePermissions.ensureRestrictedDirectory($0) }
 
         // Leftovers belong to earlier sessions whose token no longer exists.
         clearDirectory(inbox)
         clearDirectory(outbox)
-        writeSessionFile()
+        if directoriesRestricted {
+            writeSessionFile()
+        } else {
+            onPermissionsFailure?("Bridge-Verzeichnisse nicht owner-only — session.json nicht veröffentlicht")
+        }
 
         // Vnode events for promptness + a slow timer as a belt-and-braces
         // sweep (directory event sources can coalesce or miss edge cases).
@@ -421,30 +492,17 @@ final class BridgeServer {
         guard BridgeFilePermissions.writeRestricted(data, to: url) else {
             NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
             try? FileManager.default.removeItem(at: url)
+            onPermissionsFailure?("session.json nicht auf 0600 verifiziert — nicht veröffentlicht")
             return
         }
     }
 
-    /// tmp file in the same directory + POSIX rename(2) = the poller either
-    /// sees the old state or the complete file, never a partial write. The
-    /// temp file is 0600 from creation, so no loose-permission artifact ever
-    /// exists, even transiently.
+    /// Responses publish through the one audited atomic path (restricted
+    /// temp file + rename), so a poller never sees a partial write and no
+    /// loose-mode artifact exists, even transiently.
     private func atomicWrite(_ data: Data, to destination: URL) {
-        let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
-        guard BridgeFilePermissions.writeRestricted(data, to: temporary) else {
-            NSLog("[Bridge] could not stage \(destination.lastPathComponent)")
-            return
-        }
-        let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
-            guard let source else { return false }
-            return destination.withUnsafeFileSystemRepresentation { (target: UnsafePointer<CChar>?) -> Bool in
-                guard let target else { return false }
-                return rename(source, target) == 0
-            }
-        }
-        if !renamed {
-            try? FileManager.default.removeItem(at: temporary)
-            NSLog("[Bridge] could not publish \(destination.lastPathComponent)")
+        if !BridgeFilePermissions.atomicWriteRestricted(data, to: destination) {
+            onPermissionsFailure?("Bridge-Antwort konnte nicht sicher geschrieben werden: \(destination.lastPathComponent)")
         }
     }
 

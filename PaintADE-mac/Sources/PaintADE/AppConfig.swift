@@ -156,7 +156,10 @@ struct AppConfig {
     static func configURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Owner-only: config.json holds the Groq API key. Runs before the
+        // SessionStore/BridgeServer chmods, so the invariant does not depend
+        // on initialization order.
+        BridgeFilePermissions.ensureRestrictedDirectory(dir)
         return dir.appendingPathComponent("config.json")
     }
 
@@ -172,7 +175,10 @@ struct AppConfig {
         }
         mutate(&json)
         if let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: configURL(), options: .atomic)
+            // config.json holds the Groq API key — publish 0600 via the one
+            // audited atomic path (Foundation's .atomic gives no mode control).
+            // Read-modify-write semantics (unknown keys survive) unchanged.
+            _ = BridgeFilePermissions.atomicWriteRestricted(data, to: configURL())
         }
     }
 }

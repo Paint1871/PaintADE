@@ -222,7 +222,69 @@ enum SelfTest {
               BridgeFilePermissions.mode(of: secretFile) == 0o644 &&
               BridgeFilePermissions.writeRestricted(Data("{}".utf8), to: secretFile) &&
               BridgeFilePermissions.mode(of: secretFile) == 0o600)
+        // umask must never loosen the enforced modes (fchmod/chmod do not
+        // consult it; the pathological owner-bit mask proves fchmod dominance
+        // over open's masked creation mode).
+        let savedMask = umask(0o022)
+        let umaskDir = permRoot.appendingPathComponent("umask-dir", isDirectory: true)
+        check("directories stay 0700 under hostile umasks",
+              BridgeFilePermissions.ensureRestrictedDirectory(umaskDir) &&
+              BridgeFilePermissions.mode(of: umaskDir) == 0o700)
+        _ = umask(0o200)
+        let umaskFile = permRoot.appendingPathComponent("umask-file.json")
+        check("files stay exactly 0600 even under umask 0200",
+              BridgeFilePermissions.writeRestricted(Data("{}".utf8), to: umaskFile) &&
+              BridgeFilePermissions.mode(of: umaskFile) == 0o600)
+        _ = umask(savedMask)
+        // Symlink refusal: a planted symlink must not truncate/fchmod/
+        // overwrite its target (predictable tmp names in a same-user-writable
+        // directory are otherwise an attack vector).
+        let canary = permRoot.appendingPathComponent("canary.txt")
+        _ = BridgeFilePermissions.writeRestricted(Data("original".utf8), to: canary)
+        let plantedLink = permRoot.appendingPathComponent("planted.json")
+        try? FileManager.default.createSymbolicLink(at: plantedLink, withDestinationURL: canary)
+        check("writeRestricted refuses symlinks and leaves the target untouched",
+              !BridgeFilePermissions.writeRestricted(Data("evil".utf8), to: plantedLink) &&
+              (try? String(contentsOf: canary, encoding: .utf8)) == "original" &&
+              BridgeFilePermissions.mode(of: canary) == 0o600)
+        // Atomic publish: restricted temp + rename, no leftovers behind.
+        let atomicDest = permRoot.appendingPathComponent("atomic.json")
+        check("atomicWriteRestricted publishes 0600 without tmp leftovers",
+              BridgeFilePermissions.atomicWriteRestricted(Data(#"{"ok":true}"#.utf8), to: atomicDest) &&
+              BridgeFilePermissions.mode(of: atomicDest) == 0o600 &&
+              (try? String(contentsOf: atomicDest, encoding: .utf8)) == #"{"ok":true}"# &&
+              !((try? FileManager.default.contentsOfDirectory(atPath: permRoot.path)) ?? [])
+                  .contains { $0.contains(".tmp-") })
+        check("mode(of:) is nil for a missing path",
+              BridgeFilePermissions.mode(of: permRoot.appendingPathComponent("gibt-es-nicht")) == nil)
+        // Fail closed: when the bridge tree cannot be made owner-only, the
+        // user capability is not published at all.
+        let failClosedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-fc-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: failClosedRoot, withIntermediateDirectories: true)
+        chmod(failClosedRoot.path, 0o500) // children cannot be created → restriction fails
+        let failClosedServer = BridgeServer(
+            directory: failClosedRoot.appendingPathComponent("bridge", isDirectory: true),
+            userToken: String(repeating: "d3", count: 32),
+            resolveAuthority: { _ in .none },
+            handler: { _, _ in BridgeProtocol.Response(requestID: "x", ok: false, errorCode: .unavailable, message: nil, dataJSON: nil) }
+        )
+        failClosedServer.start()
+        check("session.json is NOT published into an under-restricted tree",
+              !FileManager.default.fileExists(atPath: failClosedRoot.appendingPathComponent("bridge/session.json").path))
+        failClosedServer.stop()
+        chmod(failClosedRoot.path, 0o700)
+        try? FileManager.default.removeItem(at: failClosedRoot)
         try? FileManager.default.removeItem(at: permRoot)
+        // CLI-side posture: the request file embeds the capability token, so
+        // the client must create artifacts owner-only from the start.
+        check("CLI sets umask 077 before its first output redirect", {
+            guard let cliDir2 = PaintADETooling.helperDirectory,
+                  let source = try? String(contentsOf: cliDir2.appendingPathComponent("paintade"), encoding: .utf8),
+                  let umaskAt = source.range(of: "umask 077"),
+                  let redirectAt = source.range(of: "> \"$tmp\"") else { return false }
+            return umaskAt.lowerBound < redirectAt.lowerBound
+        }())
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)

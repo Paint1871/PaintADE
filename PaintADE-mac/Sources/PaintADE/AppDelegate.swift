@@ -102,6 +102,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 detail: request.cmd
             ))
         }
+        // Filesystem security failures become audit events — "logged loudly"
+        // means visible in the activity overview, not only NSLog.
+        server.onPermissionsFailure = { [weak self] reason in
+            self?.audit.record(AuditEvent(
+                action: "security.permissions",
+                source: "app",
+                target: "",
+                outcome: "error:chmod",
+                detail: reason
+            ))
+        }
+        // The bridge requires the literal ~/Library/Application Support path.
+        // App-sandboxing would containerize it and silently break the CLI —
+        // make that a visible failure, not a mystery.
+        if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil {
+            NSLog("[Bridge] SECURITY: running sandboxed — the paintade CLI bridge will not work")
+            audit.record(AuditEvent(
+                action: "security.permissions",
+                source: "app", target: "",
+                outcome: "error:sandbox",
+                detail: "App-Sandbox inkompatibel mit der CLI-Bridge"
+            ))
+        }
         server.start()
         bridgeServer = server
         windowManager.auditEvent = { [weak self] event in
