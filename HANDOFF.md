@@ -29,12 +29,12 @@ Reason for the pivot: the product's identity ("a native desktop with real floati
 
 The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 
-- Full-screen agent desktop: an ambient background window (base + soft glows + faint grid) enters native full-screen as its own Space; agent windows + dock live in that Space as auxiliary windows. No flicker on 3-finger Space switch.
-- Glassmorphism: windows and dock are dark glass (`NSVisualEffectView` blur + anthracite tint, rounded, thin border); terminal background is slightly translucent.
-- Freely draggable (title bar) and resizable (bottom-right corner) agent windows; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`.
-- A floating dock with six providers: Codex, Claude, Gemini, Grok, Qwen, OpenCode.
+- Full-screen agent desktop: an ambient background window (base + soft glows + faint grid) enters native full-screen as its own Space; agent windows + command bar live in that Space as auxiliary windows. No flicker on 3-finger Space switch.
+- Glass treatment: windows and command bar are deliberately low-chrome, translucent dark glass (`NSGlassEffectView` on macOS 26, material fallback below) with a thin rim; `AgentTerminalView` is non-opaque so terminal/window transparency composes over the desktop.
+- Freely draggable (title bar) and resizable (bottom-right corner) agent windows with a subtle top-right `X` close control; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`.
+- A compact command bar opens the six providers (Codex, Claude, Gemini, Grok, Qwen, OpenCode), plain terminals, projects, and Spotlight; it replaces both the historical icon dock and the temporary agent-chip shelf.
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
-- Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
+- Automatic window arrangement: opening/closing windows applies a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. `Fenster ▸ Fenster automatisch anordnen` reapplies it. Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
 - Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
 - Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY. Names are resolved exact-first, then fuzzy against the *actually open* window names (covers custom names and STT drift); duplicate names get a suffix ("Chase 2") so every window stays addressable.
 - Voice input (STT): **push-to-talk by holding the Control key** (0.25 s arm delay, beep confirms, release to send; pressing another key cancels so Ctrl+C keeps working; 60 s safety cap). The Voice menu item (Ctrl+Shift+Cmd+V) toggles a dictation session as an alternative. Transcription runs through **Groq Whisper** (cloud) when a key is configured, with automatic fallback to the on-device `SFSpeechRecognizer` if the network call fails. Distinct spoken error messages for mic-denied / speech-auth-denied / network / nothing-heard. Setup: `PaintADE-mac/VOICE-SETUP.md`. Requires the bundled app + granted mic/speech permissions.
@@ -46,7 +46,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, and the SQLite round-trip (108 checks).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, and the SQLite/project round-trip (**129 checks**).
 
 Key files:
 
@@ -55,16 +55,15 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap (+ `--selftest`)
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menus, voice wiring
 - `PaintADE-mac/Sources/PaintADE/DesktopBackground.swift` — full-screen background window + ambient rendering
-- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade, persistence, agent-control primitives, project state + flows (create/open/switch/forget, workspace threading)
-- `PaintADE-mac/Sources/PaintADE/CommandBarController.swift` — bottom command bar (mic state, input field, agent chips, project/+ menus) — replaces DockController
-- `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` — Spotlight-style launcher (fuzzy search, keyboard nav, ⌥Space)
+- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close, automatic window arrangement, persistence, agent-control primitives, project state + flows (create/open/switch/forget, workspace threading)
+- `PaintADE-mac/Sources/PaintADE/CommandBarController.swift` — compact bottom command bar (mic state, input field, project/search/+ menus) — replaces DockController
+- `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` — compact Spotlight-style launcher (fuzzy search, keyboard nav, stable presentation state, ⌥Space)
 - `PaintADE-mac/Sources/PaintADE/HotKeyController.swift` — Carbon global hotkey (⌥Space, ⌃⌥⇧K fallback, permission-free)
 - `PaintADE-mac/Sources/PaintADE/FuzzyMatcher.swift` — diacritic-folded fuzzy ranking for the launcher
 - `PaintADE-mac/Sources/PaintADE/InputDispatch.swift` — InputSource + FeedbackChannel (shared voice/typed seam)
 - `PaintADE-mac/Sources/PaintADE/ProviderShortcut.swift` — typed-only exact provider shortcuts ("agy" → Gemini, terminal aliases)
 - `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal + sendInput)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
-- `PaintADE-mac/Sources/PaintADE/DockController.swift` — dock panel + items
 - `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout
 - `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — natural-language parser: verb tables, two-pass recipient scan, leftmost-connector task slicing, `ParseResult` (intent/smallTalk/incomplete/none); `fuzzyMatch(_:in:)` also used by the window manager
 - `PaintADE-mac/Sources/PaintADE/Phonetics.swift` — Kölner Phonetik name resolution ("Ski" → Skye), tiered exact → Levenshtein → phonetic
@@ -83,7 +82,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (108 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (129 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -93,7 +92,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects tests (126 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects tests (129 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -107,7 +106,7 @@ open PaintADE.app              # launch the bundle (prompts for mic/speech permi
 
 ## Provider Commands
 
-The dock launches these CLI commands (edit in `Theme.swift`):
+The command bar launches these CLI commands (edit in `Theme.swift`):
 
 | Provider | Command |
 | --- | --- |
@@ -125,13 +124,20 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 - **English support** is deferred by decision: STT is pinned to `de-DE` (Groq `language: "de"`), all replies German; the parser understands English phrasings already. Add a language/locale config knob when English becomes a requirement.
 - **Global hotkey** that works when PaintADE is not frontmost (needs Accessibility permission) — hold-to-talk currently requires the app to be active; deactivation cancels an in-progress session.
 - **nameAliases config** (e.g. `{"ski": "Skye"}`) to pin the owner's personal misrecognitions — the first candidate beyond phonetics.
-- **Layout engine:** voice layout commands (spec §6, "Mach Chase links groß") are still missing — `parse("Mach Chase links gross")` deliberately returns nil today.
+- **Layout engine:** automatic layouts are implemented; voice layout commands (spec §6, "Mach Chase links groß") are still missing — `parse("Mach Chase links gross")` deliberately returns nil today.
 - Wake word; a menu toggle to mute spoken feedback; design polish (background image, glass tuning); local-only telemetry of `.none` results to drive parser/prompt tuning.
 - Conversational memory beyond one turn (rolling ≤12 turns + compacted summary) — only if the one-turn `lastExchange` proves insufficient in real use.
 
 ## Recent Changes (post-handoff bugfix round)
 
-- **Command Center round — bar + Spotlight launcher + typed pipeline + projects (design panel → spec → 4 phases → adversarial review):**
+- **Desktop Command Center refinement (current branch `codex/desktop-command-center`, PR #7):**
+  - Reduced the visual chrome to match the terminal-first reference: lower glass alpha, a 28pt window title bar, true terminal transparency, a quiet top-right close `X`, and no decorative traffic-light/zoom controls.
+  - Replaced the tall command-bar-plus-chip-shelf composition with a 600×34 flat toolbar: mic, typed input, project switcher, Spotlight button, and provider `+` menu. Agent focus remains available in the launcher and through the window title/accent.
+  - Rebuilt Spotlight as a compact 560pt key panel (40pt search row, up to six 38pt results, one line per result). It has a low-key selection marker instead of large cards and remains visible independently of an empty/non-empty query.
+  - Fixed the `⌥Space` visibility race: it was registered both globally and as a local menu equivalent, so one shortcut press could toggle the launcher twice. Carbon now owns the shortcut; the menu merely displays the registered combination. `isPresented` rather than transient `NSWindow.isVisible` drives the presentation state.
+  - Added automatic layout on agent-window open/close plus `Fenster ▸ Fenster automatisch anordnen` for manual reapplication. Tests after this pass: `swift build` and `swift run PaintADE --selftest` → **129 passed, 0 failed**.
+
+- **Command Center round — bar + Spotlight launcher + typed pipeline + projects (historical baseline, superseded visually by the refinement above):**
   - Command bar replaces the icon dock (DockController + ListenIndicator deleted): glass capsule (620×44, tint 0.38) with mic status (idle symbol → red dot + 1.4s pulse ring while listening), transcript/input field (placeholder = last transcript, cursor-colored caret, ↑/↓ recall ring of 20), project trigger + "+" provider menu (popping upward), and agent chips above (click = focus, right-click = confirm-gated close, focused chip accented, +N overflow). Panel keys only when the field needs it (becomesKeyOnlyIfNeeded); container hitTest passes through outside capsule/chips.
   - Spotlight launcher (CommandCenterPopup): borderless key-capable panel at 20% screen height, glass tint 0.45, fuzzy search (FuzzyMatcher: diacritic-folded, word-boundary scored) over agents > providers+Terminal > projects > actions; ↑↓/Enter/Esc/Tab, ⌘Enter dispatches raw query, top-pinned resize, scale+fade show, restores the previously frontmost app on dismiss.
   - Global hotkey (HotKeyController): Carbon RegisterEventHotKey via @_silgen_name (macOS 26 SDK removed the declarations; six-arg form with GetEventDispatcherTarget is load-bearing — the 4-arg form segfaults on Tahoe), ⌥Space default with ⌃⌥⇧K fallback, no Accessibility permission needed.
@@ -139,7 +145,7 @@ The dock launches these CLI commands (edit in `Theme.swift`):
   - Plain terminals: Provider.command optional, Provider.plainTerminal deliberately OUTSIDE `providers` (parser/STT must not learn "Terminal"); launch fires onLaunchSent unconditionally (no stranded input queue); "Terminal"/"Terminal 2" naming outside the Paw Patrol pool; Fenster ▸ Neues Terminal (⌘T).
   - Projects: SQLite projects/meta tables + windows.workspace column (migration via PRAGMA user_version, idempotent column check; workspace bound NULL never empty); WindowManager project flows (create under ~/Documents/PaintADE-Projekte with case-insensitive conflict suffix, open-existing with symlink-resolved + NFD-normalized paths, switch affects only new windows, forget never touches disk); cwd flows into AgentWindowController.launch with missing-folder fallback to home; status answers name the project.
   - Self-test: 126 checks (was 119) incl. workspace round-trip, migration idempotency, FuzzyMatcher, provider shortcuts, typed negations.
-- **Design round — Liquid Glass + wallpaper + Mac dock (design panel research → implementation spec → adversarial review):**
+- **Design round — Liquid Glass + wallpaper + Mac dock (historical baseline, superseded visually by the refinement above):**
   - Wallpaper: any photo becomes the desktop (View menu "Hintergrundbild wählen…"/"Hintergrundbild entfernen" or drag & drop). Copied to `~/Library/Application Support/PaintADE/backgrounds/background.<ext>` (only the filename is persisted — panel entitlements don't survive relaunch); decoded off-main (EXIF-aware, pixel-capped) and composited with a baked legibility treatment (flat black 0.42 scrim + 0.55→0.22 bottom-weighted gradient + 0.25 vignette); 0.35s crossfade; re-baked (debounced) on resize/display move; stale config keys auto-cleared; silent gradient fallback + transient note pill on failure. Config: `backgroundImage`, `backgroundScrim` (0.30–0.60).
   - Liquid Glass: `Theme.makeGlass` returns a `GlassSurface` — real `NSGlassEffectView` (cornerRadius/tintColor/contentView) on macOS 26, `.hudWindow/.behindWindow` material below, both with a 1px inner rim (white 0.30 top → 0.10 body) and outer hairline; Reduce Transparency → opaque anthracite. Caller subviews are routed into the glass content (legacy `addSubview` contract preserved). Alphas: card 0.26, dock 0.30, pill 0.50.
   - Windows: corner radius 18, hand-drawn traffic lights (close red → close, amber decorative, green → zoom frame toggle) with hover glyphs + inactive state, provider identity moved from the 8pt dot to accent-tinted title text, terminal readability = well@0.85 + a plain bg@0.6 scrim between glass and terminal (kills scroll shimmer over photos), 0.35s fade-in on open, resize grip white@0.75 with black shadow pass.
