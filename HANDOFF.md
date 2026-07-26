@@ -48,7 +48,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**256 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**291 checks**).
 
 Key files:
 
@@ -100,7 +100,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + append-only jsonl recorder
 - `PaintADE-mac/Sources/PaintADE/ResearchRelease.swift` / `ResearchReleasePanel.swift` — explicit user-controlled browser research release
 - `PaintADE-mac/Tools/paintade` — POSIX-sh CLI: 12 verbs over the bridge, `--json` envelope, exit-code contract
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (256 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (291 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -111,18 +111,23 @@ cd PaintADE-mac
 swift build                    # compiles (debug)
 swift build -c release         # release build
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless protocol/parser/persistence tests (256 checks)
+swift run PaintADE --selftest  # headless protocol/parser/persistence/CLI-integration tests (291 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 ./PaintADE.app/Contents/MacOS/PaintADE --selftest  # bundle self-test
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 
-# CLI against the running app (from any terminal; inside agent cards the
-# token/agent-id env is injected automatically):
+# CLI against the running app (from any terminal = USER context via
+# session.json; inside provider cards the per-card AGENT token is injected):
 Tools/paintade agents                      # open agents with ids + states
-Tools/paintade agent claude Lead "Aufgabe" # spawn → returns agentID/name/taskID
+Tools/paintade agent claude Lead "Aufgabe" --expect "kurzer Bericht"
+Tools/paintade task <agent-id> "Aufgabe" --expect "kurzer Bericht"
 Tools/paintade tasks                       # task list with states
 Tools/paintade status <id>                 # task / agent / research card
-Tools/paintade report <task-id> done "Ergebnis"
+Tools/paintade ack <task-id>
+Tools/paintade report <task-id> done "Ergebnis" --next "danach prüfen"
+Tools/paintade block <task-id> "Grund" --next "Freigabe nötig"
+Tools/paintade retry <task-id>             # re-send blocked/failed tasks
+Tools/paintade cancel <task-id>
 Tools/paintade --json agents               # full response envelope
 ```
 
@@ -158,6 +163,15 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 - Conversational memory beyond one turn (rolling ≤12 turns + compacted summary) — only if the one-turn `lastExchange` proves insufficient in real use.
 
 ## Recent Changes (post-handoff bugfix round)
+
+- **Security/protocol hardening round (commits 9218035 → this round):** four review findings closed, each with tests and live verification:
+  - *Finding #1 (critical):* legacy `paintade://` URL commands no longer execute — `URLBridgePolicy` refuses every stateful command (agent/task/browser/focus, no exceptions), audits `url.rejected`, and answers with spoken German pointing at the CLI. Scheme stays registered (anti-squatting), `DesktopCommand.parse` stays pure recognition. The old `dispatchExternalTask` URL sink is deleted. User-visible change: the retired URL path used fuzzy name resolution; the bridge uses exact id-or-name.
+  - *Finding #2 (high):* forge-proof capability separation — identity is resolved server-side from the presented secret (`CallerAuthority`: user/agent/none). Provider cards carry per-card AGENT tokens (SHA256-keyed in-memory registry, unrecoverable from server state); the USER capability lives only in `session.json` and in NO env; plain terminals carry no identity vars (user-equivalent). The `mayReportOn` "no identity = full rights" rule is inverted: `.none` denies everything, agents reach only their own tasks unless the registry says orchestrator (app-controlled role), claimed `agentID` is advisory only with `bridge.identity-mismatch` spoof detection. The CLI never falls through to `session.json` in agent context — stripping env vars fails hard instead of escalating. Env labels `PAINTADE_AGENT_ID/NAME` are display-only. Documented residual: a determined same-user process can read `session.json` → user rights (that process already has the user's powers); Keychain/daemon alternatives were evaluated and rejected (prompts/extra install).
+  - *Finding #3 (high):* the CLI expresses the full contract — `--expect "<text>"` (agent/task) and `--next "<text>"` (report/block), position-independent, never leaking into task/result text; help, README, HANDOFF, and the orchestrator/worker briefings now show the exact syntax.
+  - *Finding #4 (medium):* bridge directories 0700 (explicit chmod defeats any umask), `session.json` and temp files created 0600 via open(2)+fchmod before any content is written, fail-closed when restriction fails (session not published → external calls fail cleanly). No silent ignoring — every failure logs with a SECURITY prefix.
+  - Latent bug fixed: on case-insensitive volumes an unbundled run resolved the `paintade` client to the PaintADE app binary itself (`helperDirectory`).
+  - Self-test: 256 → **291 checks** (capability authority matrix, ACL inversion = the escalation pin, spoof/revocation/rotation, env tiers, permissions modes, Process-based CLI integration running the real shell client). Verified live against the bundle: plain-card env carries no identity vars, fake tokens refused, user rights intact, --expect/--next persisted, resolved principals in audit.
+
 
 - **Multi-agent orchestration (commits b8f6d2f → this round):** PaintADE grew from a delegation bridge into an orchestration system, phase by phase (each built, self-tested and committed separately):
   - *Protocol & bridge:* stable UUIDs for agents (persisted with the layout, schema v5) and tasks; agent launch states created/ready/failed observed from the terminal; the fire-and-forget `paintade://` URL calls were replaced by a **token-protected request/response bridge** — atomic files under `~/Library/Application Support/PaintADE/bridge/` (inbox/outbox, tmp+rename), a per-launch 32-byte capability token in a 0600 `session.json`, injected into every spawned PTY (`PAINTADE_TOKEN`, `PAINTADE_AGENT_ID`). The CLI gets real ids/names/states back; exit codes 0/1/2 are contractual. The URL scheme stays registered for compatibility; since the security-hardening round every stateful URL command is REFUSED and audited (`url.rejected`) — unauthenticated `open paintade://…` calls can no longer spawn agents, deliver tasks, open browsers or shift focus (pinned by regression tests). Trust boundary (documented): the user login session — the token stops other users and stale launches, not a malicious same-user process with file access.
