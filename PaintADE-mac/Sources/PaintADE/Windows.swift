@@ -17,32 +17,15 @@ final class TitleBar: NSView {
     }
 }
 
-// MARK: - Traffic-light control cluster (hand-drawn; borderless windows have no system lights)
+// MARK: - Minimal close control
 
-final class TrafficLights: NSView {
+/// A single, right-aligned close affordance keeps the custom chrome clean and
+/// out of the terminal's way. It appears as a quiet glyph until hovered.
+final class WindowCloseButton: NSView {
     var onClose: (() -> Void)?
-    var onZoom: (() -> Void)?
-
-    private var hovering = false
-    private var isActive = true
-    private let centers: [CGFloat] = [12, 28, 44] // x-centers in the 34pt title bar
+    private var hovering = false { didSet { needsDisplay = true } }
 
     override var isFlipped: Bool { true }
-    override var wantsUpdateLayer: Bool { false }
-
-    init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 56, height: 34))
-        updateTrackingAreas()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    func setActive(_ active: Bool) {
-        isActive = active
-        needsDisplay = true
-    }
 
     override func updateTrackingAreas() {
         for area in trackingAreas { removeTrackingArea(area) }
@@ -54,80 +37,27 @@ final class TrafficLights: NSView {
         ))
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        hovering = true
-        needsDisplay = true
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        hovering = false
-        needsDisplay = true
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let x = convert(event.locationInWindow, from: nil).x
-        switch centers.min(by: { abs($0 - x) < abs($1 - x) }) {
-        case 12: onClose?()
-        case 44: onZoom?()
-        default: break // minimize is decorative
-        }
-    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseDown(with event: NSEvent) { onClose?() }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let colors = [Theme.trafficClose, Theme.trafficMinimize, Theme.trafficZoom]
-        for (i, center) in centers.enumerated() {
-            let circle = CGRect(x: center - 6, y: 17 - 6, width: 12, height: 12)
-            let path = CGPath(ellipseIn: circle, transform: nil)
-
-            // Fill: accent color when the window is key, flat dark otherwise.
-            ctx.addPath(path)
-            ctx.setFillColor((isActive ? colors[i] : Theme.trafficInactive).cgColor)
+        let inset: CGFloat = hovering ? 2 : 5
+        if hovering {
+            let bg = CGPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), cornerWidth: 7, cornerHeight: 7, transform: nil)
+            ctx.addPath(bg)
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.12).cgColor)
             ctx.fillPath()
-
-            // 1pt outer ring.
-            ctx.addPath(path)
-            ctx.setStrokeColor(Theme.trafficRing.cgColor)
-            ctx.setLineWidth(1)
-            ctx.strokePath()
-
-            // Inner top highlight arc (the specular cue).
-            let highlight = CGMutablePath()
-            highlight.addArc(
-                center: CGPoint(x: center, y: 17),
-                radius: 4.5,
-                startAngle: .pi * 1.15,
-                endAngle: .pi * 1.85,
-                clockwise: false
-            )
-            ctx.addPath(highlight)
-            ctx.setStrokeColor(Theme.trafficHighlight.cgColor)
-            ctx.setLineWidth(1)
-            ctx.strokePath()
-
-            // Glyphs appear on cluster hover — classic Mac behavior.
-            if hovering && isActive {
-                ctx.setStrokeColor(Theme.trafficGlyph.cgColor)
-                ctx.setLineWidth(1)
-                let c = CGPoint(x: center, y: 17)
-                switch i {
-                case 0: // ×
-                    ctx.move(to: CGPoint(x: c.x - 2.5, y: c.y - 2.5))
-                    ctx.addLine(to: CGPoint(x: c.x + 2.5, y: c.y + 2.5))
-                    ctx.move(to: CGPoint(x: c.x - 2.5, y: c.y + 2.5))
-                    ctx.addLine(to: CGPoint(x: c.x + 2.5, y: c.y - 2.5))
-                case 1: // −
-                    ctx.move(to: CGPoint(x: c.x - 2.5, y: c.y))
-                    ctx.addLine(to: CGPoint(x: c.x + 2.5, y: c.y))
-                default: // +
-                    ctx.move(to: CGPoint(x: c.x - 2.5, y: c.y))
-                    ctx.addLine(to: CGPoint(x: c.x + 2.5, y: c.y))
-                    ctx.move(to: CGPoint(x: c.x, y: c.y - 2.5))
-                    ctx.addLine(to: CGPoint(x: c.x, y: c.y + 2.5))
-                }
-                ctx.strokePath()
-            }
         }
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(hovering ? 0.82 : 0.38).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        ctx.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+        ctx.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        ctx.strokePath()
     }
 }
 

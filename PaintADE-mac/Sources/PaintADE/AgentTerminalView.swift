@@ -10,6 +10,11 @@ final class AgentTerminalView: LocalProcessTerminalView {
     private var pendingCommand: String??
     private var didQueueLaunch = false
 
+    /// SwiftTerm draws over a photo-backed desktop. Opt out of AppKit's opaque
+    /// compositing path so its intentionally translucent background can reveal
+    /// the glass/window layers underneath.
+    override var isOpaque: Bool { false }
+
     /// Fired once, right after the provider CLI command has been sent to the shell.
     var onLaunchSent: (() -> Void)?
     /// Raw PTY output, mirrored for the TerminalRecorder (status answers).

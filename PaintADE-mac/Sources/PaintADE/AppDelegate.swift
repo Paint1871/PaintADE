@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
+    private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
 
@@ -45,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         commandBar.onMicClick = { [weak self] in
             self?.voice?.toggleDictation()
+        }
+        commandBar.onOpenCommandCenter = { [weak self] in
+            self?.popup.toggle()
         }
         commandBar.onRequestKeyReturn = { [weak self] in
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
@@ -111,11 +115,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 (id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
             }
         }
-        popup.onOpened = { [weak self] in
-            // Blur only — returning keys to the agent would resign the popup
-            // and dismiss it the instant it opens.
-            self?.commandBar.blurFieldOnly()
-        }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()
         }
@@ -125,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.popup.toggle()
         }
         self.hotKey = hotKey
+        updateCommandCenterMenuShortcut(hotKey.registeredCombo)
 
         // Enter full-screen; the workspace is created once we are on the full-screen Space.
         DispatchQueue.main.async { [weak self] in
@@ -233,6 +233,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.openWindow(for: Provider.plainTerminal)
     }
 
+    @objc private func toggleCommandCenter(_ sender: Any?) {
+        popup.toggle()
+    }
+
+    @objc private func arrangeWindows(_ sender: Any?) {
+        windowManager.arrangeWindowsNow()
+    }
+
+    private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
+        guard let commandCenterItem else { return }
+        commandCenterItem.title = "Spotlight-Suche (\(registeredCombo))"
+        // Carbon owns this global shortcut. Registering the same equivalent in
+        // the local menu delivered a second toggle while PaintADE was active.
+        commandCenterItem.keyEquivalent = ""
+        commandCenterItem.keyEquivalentModifierMask = []
+    }
+
     // MARK: Projects
 
     private func rebuildProjektMenu() {
@@ -328,6 +345,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fullScreenItem.keyEquivalentModifierMask = [.control, .command]
         fullScreenItem.target = self
         viewMenu.addItem(fullScreenItem)
+        let commandCenterItem = NSMenuItem(
+            title: "Spotlight-Suche (⌥Space)",
+            action: #selector(toggleCommandCenter(_:)),
+            keyEquivalent: ""
+        )
+        commandCenterItem.target = self
+        viewMenu.addItem(commandCenterItem)
+        self.commandCenterItem = commandCenterItem
         viewMenu.addItem(NSMenuItem.separator())
 
         let chooseBgItem = NSMenuItem(
@@ -359,6 +384,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         newTerminalItem.target = self
         windowMenu.addItem(newTerminalItem)
+        let arrangeItem = NSMenuItem(
+            title: "Fenster automatisch anordnen",
+            action: #selector(arrangeWindows(_:)),
+            keyEquivalent: ""
+        )
+        arrangeItem.target = self
+        windowMenu.addItem(arrangeItem)
         let windowMenuItem = NSMenuItem()
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)

@@ -12,8 +12,25 @@ enum ProjectItem {
 // MARK: - Panel (key-capable so the field can take focus, but only on demand)
 
 final class CommandBarPanel: NSPanel {
+    weak var commandField: NSTextField?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// The panel owns input activation. This catches a click before AppKit's
+    /// glass-content view hierarchy can decline it, then makes the exact field
+    /// the first responder on the key window.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let commandField {
+            let point = commandField.convert(event.locationInWindow, from: nil)
+            if commandField.bounds.contains(point) {
+                NSApp.activate(ignoringOtherApps: true)
+                makeKeyAndOrderFront(nil)
+                makeFirstResponder(commandField)
+            }
+        }
+        super.sendEvent(event)
+    }
 }
 
 /// Transparent panel parts must not swallow agent-window clicks/drags along
@@ -144,15 +161,15 @@ final class CommandField: NSTextField {
         isEditable = true
         isSelectable = true
         isBordered = false
-        drawsBackground = true
-        backgroundColor = Theme.well.withAlphaComponent(0.55)
+        drawsBackground = false
+        backgroundColor = .clear
         focusRingType = .none
         font = Theme.mono(13)
         textColor = Theme.text
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = 7
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.borderColor = NSColor.clear.cgColor
         delegate = self
         target = self
         action = #selector(enterPressed)
@@ -161,6 +178,15 @@ final class CommandField: NSTextField {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// The command bar is a floating panel. Explicitly key it before handing
+    /// the click to AppKit so a click always creates a live field editor,
+    /// rather than merely bringing the decorative glass surface forward.
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
     }
 
     func setPlaceholder(_ text: String) {
@@ -228,7 +254,7 @@ extension CommandField: NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.borderColor = NSColor.clear.cgColor
     }
 }
 
@@ -327,14 +353,14 @@ final class AgentChipView: NSView {
         self.agentName = name
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.cornerRadius = 9
+        layer?.backgroundColor = NSColor.clear.cgColor
         layer?.borderWidth = 1
-        layer?.borderColor = (isFocused ? accent.color.withAlphaComponent(0.5) : NSColor.white.withAlphaComponent(0.08)).cgColor
+        layer?.borderColor = (isFocused ? accent.color.withAlphaComponent(0.50) : NSColor.clear).cgColor
 
         let dot = NSView()
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
+        dot.layer?.cornerRadius = 2
         dot.layer?.backgroundColor = accent.color.cgColor
         dot.translatesAutoresizingMaskIntoConstraints = false
         addSubview(dot)
@@ -346,12 +372,12 @@ final class AgentChipView: NSView {
         addSubview(label)
 
         NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             dot.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 6),
-            dot.heightAnchor.constraint(equalToConstant: 6),
-            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            dot.widthAnchor.constraint(equalToConstant: 4),
+            dot.heightAnchor.constraint(equalToConstant: 4),
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         updateTrackingAreas()
@@ -364,7 +390,7 @@ final class AgentChipView: NSView {
     static func preferredWidth(name: String) -> CGFloat {
         let attrs: [NSAttributedString.Key: Any] = [.font: Theme.mono(11)]
         let width = NSAttributedString(string: name.lowercased(), attributes: attrs).size().width
-        return 9 + 6 + 6 + ceil(width) + 10
+        return 8 + 4 + 5 + ceil(width) + 8
     }
 
     override func updateTrackingAreas() {
@@ -378,11 +404,11 @@ final class AgentChipView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -409,6 +435,7 @@ final class CommandBarController {
     let field: CommandField
     private let projectTrigger: BarButton
     private let projectTriggerContent = ProjectTriggerView()
+    private let searchButton: BarButton
     private let plusButton: BarButton
     private var chips: [AgentChipView] = []
 
@@ -421,23 +448,22 @@ final class CommandBarController {
     var onRequestKeyReturn: (() -> Void)?
     var onEmptyCommit: (() -> Void)?
     var onMicClick: (() -> Void)?
+    var onOpenCommandCenter: (() -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
 
-    private static let capsuleW: CGFloat = 620
-    private static let capsuleH: CGFloat = 44
-    private static let chipRowH: CGFloat = 30
-    private static let chipMaxRowW: CGFloat = 604
+    private static let capsuleW: CGFloat = 600
+    private static let capsuleH: CGFloat = 34
 
     init() {
         panel = CommandBarPanel(
             contentRect: NSRect(origin: .zero, size: NSSize(width: Self.capsuleW, height: Self.capsuleH)),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.hidesOnDeactivate = false
@@ -450,27 +476,40 @@ final class CommandBarController {
         container = CommandBarContainer(frame: NSRect(origin: .zero, size: NSSize(width: Self.capsuleW, height: Self.capsuleH)))
         panel.contentView = container
 
-        capsule = Theme.makeGlass(cornerRadius: 22, tintAlpha: Theme.glassAlphaBar)
+        capsule = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaBar)
         capsule.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH)
         container.addSubview(capsule)
 
         // Zones left→right inside the capsule.
         mic = MicStatusView()
-        mic.frame = NSRect(x: 8, y: 7, width: 30, height: 30)
+        mic.frame = NSRect(x: 4, y: 3, width: 28, height: 28)
         capsule.addSubview(mic)
 
         let hairline = NSView()
         hairline.wantsLayer = true
         hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-        hairline.frame = NSRect(x: 46, y: 12, width: 1, height: 20)
+        hairline.frame = NSRect(x: 38, y: 7, width: 1, height: 20)
         capsule.addSubview(hairline)
 
         field = CommandField()
-        field.frame = NSRect(x: 55, y: 8, width: 377, height: 28)
-        capsule.addSubview(field)
+        field.frame = NSRect(x: 46, y: 3, width: 318, height: 28)
+        // Keep the editor above the glass surface. This makes its hit target
+        // unambiguous on both NSGlassEffectView and fallback materials.
+        container.addSubview(field)
+        panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 440, y: 8, width: 140, height: 28), cornerRadius: 8)
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 3, width: 130, height: 28), cornerRadius: 6)
         capsule.addSubview(projectTrigger)
+
+        let search = NSImageView()
+        search.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Spotlight-Suche")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        search.contentTintColor = Theme.textDim
+        search.imageScaling = .scaleNone
+        search.imageAlignment = .alignCenter
+        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 3, width: 28, height: 28), cornerRadius: 6)
+        searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
+        capsule.addSubview(searchButton)
 
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
@@ -478,7 +517,7 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 584, y: 8, width: 28, height: 28), cornerRadius: 8)
+        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 3, width: 34, height: 28), cornerRadius: 6)
         capsule.addSubview(plusButton)
 
         updateHitRects()
@@ -494,6 +533,7 @@ final class CommandBarController {
         field.onEmptyCommit = { [weak self] in self?.onEmptyCommit?() }
         field.onEscape = { [weak self] in self?.onRequestKeyReturn?() }
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
+        searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
     }
 
@@ -545,42 +585,12 @@ final class CommandBarController {
     func setAgents(_ agents: [WindowManager.AgentInfo], focused: String?) {
         for chip in chips { chip.removeFromSuperview() }
         chips.removeAll()
-
-        var visible: [WindowManager.AgentInfo] = []
-        var overflow = 0
-        var usedWidth: CGFloat = 0
-        for agent in agents {
-            let w = AgentChipView.preferredWidth(name: agent.name)
-            let next = usedWidth + (visible.isEmpty ? 0 : 6) + w
-            if next <= Self.chipMaxRowW {
-                visible.append(agent)
-                usedWidth = next
-            } else {
-                overflow += 1
-            }
-        }
-
-        for agent in visible {
-            let chip = AgentChipView(name: agent.name, accent: agent.provider.accent, isFocused: agent.name == focused)
-            chip.onClick = { [weak self] in
-                self?.onRequestFocus?(agent.name)
-            }
-            chip.onRightClick = { [weak self] in self?.popChipMenu(name: agent.name) }
-            chips.append(chip)
-            container.addSubview(chip)
-            chip.alphaValue = 0
-            Theme.animate(duration: 0.2, changes: { chip.animator().alphaValue = 1 })
-        }
-        if overflow > 0 {
-            let chip = AgentChipView(name: "+\(overflow)", accent: .slate, isFocused: false)
-            chip.onClick = { [weak self] in self?.popOverflowMenu(excluded: visible.map { $0.name }) }
-            chips.append(chip)
-            container.addSubview(chip)
-        }
-
-        layoutChips()
-        resizePanel(chipsPresent: !chips.isEmpty)
-        positionAtBottom() // growth is upward — re-anchor after every resize
+        // Agent identity belongs on the windows themselves (title/accent) and
+        // in Spotlight. A second floating chip shelf made the dock feel like
+        // a separate app rather than a quiet terminal toolbar.
+        _ = (agents, focused)
+        resizePanel(chipsPresent: false)
+        positionAtBottom()
     }
 
     /// Extra closure: chip focus (wired separately from provider opening).
@@ -589,21 +599,16 @@ final class CommandBarController {
     // MARK: Layout
 
     private func layoutChips() {
-        var x = capsule.frame.minX + 8
-        for chip in chips {
-            let w = chip.agentName.hasPrefix("+")
-                ? AgentChipView.preferredWidth(name: chip.agentName)
-                : AgentChipView.preferredWidth(name: chip.agentName)
-            chip.frame = NSRect(x: x, y: 50, width: w, height: 24)
-            x += w + 6
-        }
         updateHitRects()
     }
 
     private func resizePanel(chipsPresent: Bool) {
-        let chipsWidth = chips.reduce(0) { $0 + $1.frame.width } + CGFloat(max(0, chips.count - 1)) * 6
+        let chipsWidth = chips.reduce(CGFloat.zero) {
+            $0 + AgentChipView.preferredWidth(name: $1.agentName)
+        } + CGFloat(max(0, chips.count - 1)) * 6
         let width = max(Self.capsuleW, chipsWidth + 16)
-        let height = chipsPresent ? Self.capsuleH + Self.chipRowH : Self.capsuleH
+        _ = chipsPresent
+        let height = Self.capsuleH
         panel.setContentSize(NSSize(width: width, height: height))
         container.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
         capsule.frame = NSRect(x: (width - Self.capsuleW) / 2, y: 0, width: Self.capsuleW, height: Self.capsuleH)

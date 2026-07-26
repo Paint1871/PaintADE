@@ -3,15 +3,8 @@ import AppKit
 // MARK: - Launcher panel
 
 final class LauncherPanel: NSPanel {
-    var onHide: (() -> Void)?
-
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
-
-    override func resignKey() {
-        super.resignKey()
-        onHide?()
-    }
 }
 
 // MARK: - Search field (owns the keyboard vocabulary)
@@ -78,35 +71,40 @@ extension SearchField: NSTextFieldDelegate {
 
 private final class ResultRowView: NSView {
     var onClick: (() -> Void)?
+    private let selectionMarker = NSView()
 
     init(title: String, subtitle: String, hint: String, symbol: String, accent: Accent, selected: Bool) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.08) : .clear).cgColor
+        layer?.cornerRadius = 6
+        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+
+        selectionMarker.wantsLayer = true
+        selectionMarker.layer?.cornerRadius = 1
+        selectionMarker.layer?.backgroundColor = accent.color.cgColor
+        selectionMarker.isHidden = !selected
+        selectionMarker.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(selectionMarker)
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .medium))
-        icon.contentTintColor = accent.color
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        icon.contentTintColor = accent.color.withAlphaComponent(0.9)
         icon.imageScaling = .scaleNone
         icon.imageAlignment = .alignCenter
         icon.translatesAutoresizingMaskIntoConstraints = false
         addSubview(icon)
 
         let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = Theme.mono(13)
+        titleLabel.font = Theme.mono(12)
         titleLabel.textColor = Theme.text
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleLabel)
 
-        let subtitleLabel = NSTextField(labelWithString: subtitle)
-        subtitleLabel.font = Theme.mono(11)
-        subtitleLabel.textColor = Theme.textDim
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(subtitleLabel)
+        // The old two-line row made the launcher read like a settings dialog.
+        // The icon already conveys the category; keep the list terminal-compact.
+        _ = subtitle
 
         let hintLabel = NSTextField(labelWithString: hint)
         hintLabel.font = Theme.mono(10)
@@ -116,18 +114,19 @@ private final class ResultRowView: NSView {
         addSubview(hintLabel)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            selectionMarker.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+            selectionMarker.centerYAnchor.constraint(equalTo: centerYAnchor),
+            selectionMarker.widthAnchor.constraint(equalToConstant: 2),
+            selectionMarker.heightAnchor.constraint(equalToConstant: 16),
+
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 24),
-            icon.heightAnchor.constraint(equalToConstant: 24),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            icon.heightAnchor.constraint(equalToConstant: 18),
 
-            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: hintLabel.leadingAnchor, constant: -12),
-
-            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            subtitleLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: hintLabel.leadingAnchor, constant: -12),
 
             hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             hintLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -140,7 +139,8 @@ private final class ResultRowView: NSView {
     }
 
     func setSelected(_ selected: Bool) {
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.08) : .clear).cgColor
+        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+        selectionMarker.isHidden = !selected
     }
 
     override func updateTrackingAreas() {
@@ -203,6 +203,10 @@ final class CommandCenterPopup {
     private var rowViews: [ResultRowView] = []
     private var results: [PopupResult] = []
     private var selectedIndex = -1
+    /// Panel visibility changes asynchronously during a fade. This state is
+    /// intentionally independent from `NSWindow.isVisible`, so two delivery
+    /// paths for the same shortcut cannot immediately undo one another.
+    private var isPresented = false
 
     // Data + actions (wired by AppDelegate)
     var agentsProvider: (() -> [WindowManager.AgentInfo])?
@@ -213,17 +217,16 @@ final class CommandCenterPopup {
     var onDispatchTyped: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
-    var onOpened: (() -> Void)?
 
-    private static let width: CGFloat = 680
-    private static let searchRowH: CGFloat = 56
-    private static let rowH: CGFloat = 48
-    private static let maxRows = 9
+    private static let width: CGFloat = 560
+    private static let searchRowH: CGFloat = 40
+    private static let rowH: CGFloat = 38
+    private static let maxRows = 6
 
     init() {
         panel = LauncherPanel(
             contentRect: NSRect(origin: .zero, size: NSSize(width: Self.width, height: Self.searchRowH)),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -231,24 +234,20 @@ final class CommandCenterPopup {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
-        panel.level = .popUpMenu // above the bar's .floating
+        panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
 
-        glass = Theme.makeGlass(cornerRadius: 16, tintAlpha: Theme.glassAlphaPopup)
+        glass = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaPopup)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: Self.searchRowH))
         panel.contentView = glass
-        // Scale animation anchored at the top edge.
-        glass.wantsLayer = true
-        glass.layer?.anchorPoint = CGPoint(x: 0.5, y: 1.0)
-        glass.layer?.position = CGPoint(x: Self.width / 2, y: Self.searchRowH)
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
         icon.contentTintColor = Theme.textDim
         icon.imageScaling = .scaleNone
         icon.imageAlignment = .alignCenter
@@ -263,21 +262,19 @@ final class CommandCenterPopup {
         glass.addSubview(rowsContainer)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 18),
+            icon.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 14),
             icon.centerYAnchor.constraint(equalTo: glass.topAnchor, constant: Self.searchRowH / 2),
             icon.widthAnchor.constraint(equalToConstant: 20),
 
-            searchField.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 12),
-            searchField.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -18),
+            searchField.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
+            searchField.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -14),
             searchField.centerYAnchor.constraint(equalTo: glass.topAnchor, constant: Self.searchRowH / 2),
 
-            rowsContainer.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 8),
-            rowsContainer.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -8),
+            rowsContainer.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 6),
+            rowsContainer.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -6),
             rowsContainer.topAnchor.constraint(equalTo: glass.topAnchor, constant: Self.searchRowH),
             rowsContainer.bottomAnchor.constraint(equalTo: glass.bottomAnchor, constant: -8),
         ])
-
-        panel.onHide = { [weak self] in self?.hide() }
 
         searchField.onEnter = { [weak self] in self?.executeSelectionOrDispatch() }
         searchField.onCommandEnter = { [weak self] in self?.dispatchQuery() }
@@ -298,54 +295,39 @@ final class CommandCenterPopup {
 
     // MARK: Show / hide
 
-    var isVisible: Bool { panel.isVisible }
+    var isVisible: Bool { isPresented }
 
     func toggle() {
         if isVisible { hide() } else { show() }
     }
 
     func show() {
+        guard !isPresented else {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(searchField)
+            return
+        }
+        isPresented = true
         searchField.stringValue = ""
         rebuildResults()
         sizeAndPosition(rowsVisible: rowViews.count)
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.alphaValue = 0
-        if !reduceMotion {
-            // Scale-in anchored at the top edge.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            glass.layer?.setAffineTransform(CGAffineTransform(scaleX: 0.96, y: 0.96))
-            CATransaction.commit()
-        }
-        panel.orderFrontRegardless()
-        panel.makeKey()
+        // A key-capable panel reliably accepts input after a mouse click,
+        // hot key, or menu action. The palette, not the command bar, owns
+        // keyboard focus while it is visible.
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
-        Theme.animate(duration: 0.15, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: { [weak self] in
+        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: { [weak self] in
             self?.panel.animator().alphaValue = 1
         })
-        if !reduceMotion {
-            let scaleIn = CABasicAnimation(keyPath: "transform.scale")
-            scaleIn.fromValue = 0.96
-            scaleIn.toValue = 1.0
-            scaleIn.duration = 0.15
-            scaleIn.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            glass.layer?.setAffineTransform(.identity)
-            glass.layer?.add(scaleIn, forKey: "scale-in")
-        }
-        onOpened?()
     }
 
     func hide() {
-        // The panel is nonactivating — it never changes which app is
-        // frontmost, so there is nothing to restore: focus ends up exactly
-        // where the user clicked (or stays put on Esc).
-        guard isVisible else { return }
+        guard isPresented else { return }
+        isPresented = false
         panel.orderOut(nil)
         panel.alphaValue = 0
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        glass.layer?.setAffineTransform(.identity)
-        CATransaction.commit()
     }
 
     // MARK: Results
@@ -441,7 +423,7 @@ final class CommandCenterPopup {
         let count = rowViews.count
         // Constant width — rows must not be measured against the container
         // before its first layout pass (cold show would render zero-width).
-        let rowWidth = Self.width - 16 // glass 680 minus 8pt insets each side
+        let rowWidth = Self.width - 12 // glass minus 6pt insets each side
         for (i, row) in rowViews.enumerated() {
             let y = CGFloat(count - 1 - i) * Self.rowH
             row.frame = NSRect(x: 0, y: y, width: rowWidth, height: Self.rowH)
@@ -464,10 +446,6 @@ final class CommandCenterPopup {
         let topY = screen.maxY - screen.height * 0.20 // Spotlight measures ~18-20% down
         panel.setFrame(NSRect(x: x, y: topY - height, width: Self.width, height: height), display: false)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: height))
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        glass.layer?.position = CGPoint(x: Self.width / 2, y: height)
-        CATransaction.commit()
         layoutRows()
     }
 
