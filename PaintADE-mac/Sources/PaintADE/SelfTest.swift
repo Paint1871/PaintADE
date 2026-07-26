@@ -32,13 +32,19 @@ enum SelfTest {
         print("\nDesktop command bridge:")
         check("agent URL opens a validated provider with a task",
               DesktopCommand.parse(URL(string: "paintade://agent?provider=claude&name=Researcher&task=Find%20primary%20sources")!) ==
-              .openAgent(providerID: "claude", name: "Researcher", task: "Find primary sources"))
+              .openAgent(providerID: "claude", name: "Researcher", task: "Find primary sources", sourceName: nil))
         check("task URL decodes target and task text",
               DesktopCommand.parse(URL(string: "paintade://task?to=Researcher&text=Summarize%20the%20findings")!) ==
-              .sendTask(name: "Researcher", text: "Summarize the findings"))
+              .sendTask(name: "Researcher", text: "Summarize the findings", sourceName: nil))
         check("browser URL accepts HTTPS research targets",
               DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch")!) ==
-              .openBrowser(url: URL(string: "https://example.com/research")!))
+              .openBrowser(url: URL(string: "https://example.com/research")!, sourceName: nil))
+        check("browser URL retains optional activity source",
+              DesktopCommand.parse(URL(string: "paintade://browser?source=Lead")!) ==
+              .openBrowser(url: nil, sourceName: "Lead"))
+        check("desktop bridge retains optional activity source",
+              DesktopCommand.parse(URL(string: "paintade://task?to=Researcher&text=Summarize&source=Lead")!) ==
+              .sendTask(name: "Researcher", text: "Summarize", sourceName: "Lead"))
         check("desktop bridge rejects unknown providers",
               DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
         check("desktop bridge rejects unsafe browser schemes",
@@ -59,6 +65,10 @@ enum SelfTest {
         check("briefing exposes browser and focus controls",
               OrchestratorBriefing.prompt.contains("`paintade browser") &&
               OrchestratorBriefing.prompt.contains("`paintade focus"))
+        check("source-tree paintade client is executable",
+              PaintADETooling.helperDirectory.map {
+                  FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)
+              } == true)
 
         print("\nAuto-arrange policy:")
         check("unknown auto-arrange policy stays manual",
@@ -366,15 +376,30 @@ enum SelfTest {
         check("workspace round-trips (set)", reloaded.first?.workspace == "/tmp/paintade-test")
         check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
         let browserSample = [
-            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", x: 12, y: 34, width: 760, height: 520),
+            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520),
         ]
         store.saveBrowsers(browserSample)
         let loadedBrowsers = store.loadBrowsers()
         check("browser research card round-trips", loadedBrowsers.first?.id == "research-1" && loadedBrowsers.first?.title == "Example")
         check("browser research geometry round-trips", loadedBrowsers.first?.x == 12 && loadedBrowsers.first?.height == 520)
+        check("browser research source round-trips", loadedBrowsers.first?.sourceName == "Lead")
+        let taskSample = TaskActivity(
+            id: "task-1",
+            targetName: "Researcher",
+            sourceName: "Lead",
+            text: "Find primary sources",
+            state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_010)
+        )
+        store.saveTaskActivities([taskSample])
+        let loadedTasks = store.loadTaskActivities()
+        check("task activity round-trips", loadedTasks.first?.targetName == "Researcher" && loadedTasks.first?.text == "Find primary sources")
+        check("task activity preserves source and state", loadedTasks.first?.sourceName == "Lead" && loadedTasks.first?.state == .assigned)
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
         check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
+        check("task activity migration is idempotent", reopened.loadTaskActivities().count == 1)
         try? FileManager.default.removeItem(at: tmp)
 
         // Legacy (pre-project) database: build the OLD schema by hand, then

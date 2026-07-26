@@ -7,13 +7,13 @@ import Foundation
 /// agent names, and sends tasks through the existing safety gate.
 ///
 /// Examples (query values must be URL encoded):
-/// - `paintade://agent?provider=claude&name=Researcher&task=...`
-/// - `paintade://task?to=Researcher&text=...`
-/// - `paintade://browser?url=https%3A%2F%2Fexample.com`
+/// - `paintade://agent?provider=claude&name=Researcher&task=...&source=Lead`
+/// - `paintade://task?to=Researcher&text=...&source=Lead`
+/// - `paintade://browser?url=https%3A%2F%2Fexample.com&source=Lead`
 enum DesktopCommand: Equatable {
-    case openAgent(providerID: String, name: String?, task: String?)
-    case sendTask(name: String, text: String)
-    case openBrowser(url: URL?)
+    case openAgent(providerID: String, name: String?, task: String?, sourceName: String?)
+    case sendTask(name: String, text: String, sourceName: String?)
+    case openBrowser(url: URL?, sourceName: String?)
     case focus(name: String)
 
     private static let maximumNameLength = 80
@@ -34,25 +34,26 @@ enum DesktopCommand: Equatable {
             }
             let name = clean(values["name"], maximumLength: maximumNameLength)
             let task = clean(values["task"], maximumLength: maximumTaskLength)
-            return .openAgent(providerID: providerID.lowercased(), name: name, task: task)
+            let sourceName = clean(values["source"], maximumLength: maximumNameLength)
+            return .openAgent(providerID: providerID.lowercased(), name: name, task: task, sourceName: sourceName)
 
         case "task":
             guard let name = clean(values["to"], maximumLength: maximumNameLength),
                   let text = clean(values["text"], maximumLength: maximumTaskLength) else {
                 return nil
             }
-            return .sendTask(name: name, text: text)
+            return .sendTask(name: name, text: text, sourceName: clean(values["source"], maximumLength: maximumNameLength))
 
         case "browser":
             guard let rawURL = clean(values["url"], maximumLength: maximumTaskLength) else {
-                return .openBrowser(url: nil)
+                return .openBrowser(url: nil, sourceName: clean(values["source"], maximumLength: maximumNameLength))
             }
             guard let target = URL(string: rawURL),
                   let scheme = target.scheme?.lowercased(),
                   scheme == "https" || scheme == "http" else {
                 return nil
             }
-            return .openBrowser(url: target)
+            return .openBrowser(url: target, sourceName: clean(values["source"], maximumLength: maximumNameLength))
 
         case "focus":
             guard let name = clean(values["name"], maximumLength: maximumNameLength) else {

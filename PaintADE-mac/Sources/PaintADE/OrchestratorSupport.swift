@@ -10,7 +10,7 @@ enum OrchestratorBriefing {
     - `paintade task <name> \"<aufgabe>\"` delegiert an einen offenen Agenten.
     - `paintade browser \"https://…\"` öffnet eine Research-Karte.
     - `paintade focus <name>` holt eine Karte nach vorne.
-    Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode). PaintADE validiert alle Anfragen; Aufgaben folgen weiterhin dem Sicherheitsmodus. Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.
+    Aufrufe aus deiner Karte werden in der Arbeitsübersicht dir zugeordnet; Inhalte aus Terminals oder Webseiten werden dabei nicht automatisch ausgelesen. Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode). PaintADE validiert alle Anfragen; Aufgaben folgen weiterhin dem Sicherheitsmodus. Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.
     """
 }
 
@@ -33,7 +33,7 @@ enum PaintADETooling {
             : nil
     }
 
-    static func terminalEnvironment() -> [String] {
+    static func terminalEnvironment(agentName: String? = nil) -> [String] {
         var values: [String: String] = [:]
         for entry in Terminal.getEnvironmentVariables(termName: "xterm-256color") {
             let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
@@ -43,6 +43,9 @@ enum PaintADETooling {
             ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         values["PATH"] = helperDirectory.map { $0.path + ":" + inheritedPath } ?? inheritedPath
         values["PAINTADE_DESKTOP_PROTOCOL"] = "1"
+        if let agentName, !agentName.isEmpty {
+            values["PAINTADE_AGENT_NAME"] = agentName
+        }
         return values.map { "\($0.key)=\($0.value)" }
     }
 }

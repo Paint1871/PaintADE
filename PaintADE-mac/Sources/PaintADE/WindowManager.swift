@@ -65,6 +65,7 @@ final class WindowManager {
     private var canvasViewport: CanvasViewport
     private var orchestratorName: String?
     private var autoArrangeMode: AutoArrangeMode
+    private var taskActivities: [TaskActivity] = []
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
@@ -80,6 +81,7 @@ final class WindowManager {
         orchestratorName = config.orchestratorName
         autoArrangeMode = config.autoArrangeMode
         loadProjectsState()
+        taskActivities = store.loadTaskActivities()
     }
 
     /// Project list / current project changed — refresh menus + bar label.
@@ -92,6 +94,8 @@ final class WindowManager {
     /// All floating UI follows the desktop/full-screen display rather than
     /// accidentally jumping to `NSScreen.main` on a multi-display setup.
     var screenProvider: (() -> NSScreen?)?
+    /// Lets the lightweight activity overview refresh while it is visible.
+    var onActivityChanged: (() -> Void)?
 
     private(set) var projects: [Project] = []
     private(set) var currentProject: Project?
@@ -178,6 +182,7 @@ final class WindowManager {
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         lastFocused = name
+        onActivityChanged?()
         speech.speak("\(name) gestartet")
         return name
     }
@@ -204,6 +209,7 @@ final class WindowManager {
             _ = self?.toggleOrchestrator(named: c.name)
         }
         controller.onProviderUnavailable = { [weak self] c in
+            self?.setLatestTaskState(for: c.name, to: .failed)
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
         }
         if let orchestratorName,
@@ -221,7 +227,9 @@ final class WindowManager {
             persistOrchestratorName()
         }
         if autoArrangeMode == .automatic { arrangeWindows() }
+        setLatestTaskState(for: name, to: .interrupted)
         saveNow()
+        onActivityChanged?()
         speech.speak("\(name) beendet")
     }
 
@@ -238,13 +246,15 @@ final class WindowManager {
         url: URL = URL(string: "https://www.google.com")!,
         id: String = UUID().uuidString,
         title: String = "Research",
+        sourceName: String? = nil,
         frame: NSRect? = nil
     ) {
         guard BrowserNavigation.isWebURL(url) else { return }
-        let controller = BrowserWindowController(id: id, url: url, title: title)
+        let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName)
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
             self?.saveNow()
+            self?.onActivityChanged?()
         }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
         controller.onNavigationChanged = { [weak self] _ in self?.scheduleSave() }
@@ -255,6 +265,7 @@ final class WindowManager {
         )
         controller.show(frame: initialFrame)
         saveNow()
+        onActivityChanged?()
     }
 
     private func restoreBrowsers() {
@@ -266,7 +277,7 @@ final class WindowManager {
                 width: max(canvasMinimumWindowSize.width, browser.width),
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
-            openBrowser(url: url, id: browser.id, title: browser.title, frame: frame)
+            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: frame)
         }
     }
 
@@ -462,12 +473,30 @@ final class WindowManager {
     }
 
     @discardableResult
-    func sendTask(toName name: String, text: String) -> Bool {
+    func sendTask(toName name: String, text: String, sourceName: String? = nil) -> Bool {
         guard let controller = controller(named: name) else { return false }
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
         controller.sendInput(TerminalInput.submitting(text))
         controller.lastTask = text
+        let now = Date()
+        taskActivities.insert(TaskActivity(
+            id: UUID().uuidString,
+            targetName: controller.name,
+            sourceName: sourceName.flatMap { resolveAgentName($0) },
+            text: text,
+            state: .assigned,
+            createdAt: now,
+            updatedAt: now
+        ), at: 0)
+        // Keep the overview compact and bounded while retaining a useful
+        // restart-safe history. Completed entries are pruned before active
+        // hand-offs, never the other way around.
+        if taskActivities.count > 80 {
+            taskActivities = Array(taskActivities.prefix(80))
+        }
+        store.saveTaskActivities(taskActivities)
+        onActivityChanged?()
         return true
     }
 
@@ -498,7 +527,41 @@ final class WindowManager {
     }
 
     func clearPendingTask(name: String) {
-        controller(named: name)?.lastTask = nil
+        guard let controller = controller(named: name) else { return }
+        controller.lastTask = nil
+        setLatestTaskState(for: controller.name, to: .completed)
+    }
+
+    func activityOverview() -> WorkspaceActivityOverview {
+        WorkspaceActivityOverview(
+            agents: windows.map { controller in
+                WorkspaceActivityOverview.Agent(
+                    name: controller.name,
+                    provider: controller.provider,
+                    activity: controller.recorder.activity(now: Date()),
+                    lastLine: controller.recorder.lastLine,
+                    isOrchestrator: controller.isOrchestrator
+                )
+            },
+            tasks: taskActivities,
+            browsers: browserWindows.map { browser in
+                WorkspaceActivityOverview.Browser(
+                    title: browser.pageTitle,
+                    url: browser.currentURL,
+                    sourceName: browser.sourceName
+                )
+            }
+        )
+    }
+
+    private func setLatestTaskState(for targetName: String, to state: TaskActivityState) {
+        guard let index = taskActivities.firstIndex(where: {
+            $0.targetName.caseInsensitiveCompare(targetName) == .orderedSame && $0.state == .assigned
+        }) else { return }
+        taskActivities[index].state = state
+        taskActivities[index].updatedAt = Date()
+        store.saveTaskActivities(taskActivities)
+        onActivityChanged?()
     }
 
     @discardableResult
@@ -544,6 +607,7 @@ final class WindowManager {
                 id: browser.id,
                 url: browser.currentURL.absoluteString,
                 title: browser.pageTitle,
+                sourceName: browser.sourceName,
                 x: browser.window.frame.origin.x,
                 y: browser.window.frame.origin.y,
                 width: browser.window.frame.width,

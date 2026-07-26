@@ -383,6 +383,7 @@ final class CommandBarController {
     private let projectTrigger: BarButton
     private let projectTriggerContent = ProjectTriggerView()
     private let searchButton: BarButton
+    private let activityButton: BarButton
     private let plusButton: BarButton
     private let settingsButton: BarButton
 
@@ -396,6 +397,7 @@ final class CommandBarController {
     var onEmptyCommit: (() -> Void)?
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
+    var onOpenActivityOverview: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
@@ -406,7 +408,7 @@ final class CommandBarController {
     private var isYoloMode = false
     private var currentAutoArrangeMode = AutoArrangeMode.defaultMode
 
-    private static let capsuleW: CGFloat = 600
+    private static let capsuleW: CGFloat = 636
     private static let capsuleH: CGFloat = 34
 
     init() {
@@ -466,13 +468,23 @@ final class CommandBarController {
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
+        let activity = NSImageView()
+        activity.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Arbeitsübersicht")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        activity.contentTintColor = Theme.textDim
+        activity.imageScaling = .scaleNone
+        activity.imageAlignment = .alignCenter
+        activityButton = BarButton(content: activity, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Arbeitsübersicht")
+        activityButton.toolTip = "Arbeitsübersicht"
+        capsule.addSubview(activityButton)
+
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
 
         let settings = NSImageView()
@@ -481,7 +493,7 @@ final class CommandBarController {
         settings.contentTintColor = Theme.textDim
         settings.imageScaling = .scaleNone
         settings.imageAlignment = .alignCenter
-        settingsButton = BarButton(content: settings, frame: NSRect(x: 564, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
         settingsButton.toolTip = "Einstellungen"
         capsule.addSubview(settingsButton)
 
@@ -499,6 +511,7 @@ final class CommandBarController {
         field.onEscape = { [weak self] in self?.onRequestKeyReturn?() }
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
+        activityButton.onClick = { [weak self] in self?.onOpenActivityOverview?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
         settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
     }

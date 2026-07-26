@@ -23,7 +23,7 @@ final class VoiceCoordinator {
 
     private struct PendingAction {
         enum Kind {
-            case sendTask(name: String, text: String)
+            case sendTask(name: String, text: String, sourceName: String?)
             case close(name: String)
         }
         let kind: Kind
@@ -108,12 +108,12 @@ final class VoiceCoordinator {
     /// A local agent can use the PaintADE URL bridge to hand work to another
     /// card. This takes the same narrow path as typed work: fuzzy name
     /// resolution plus the existing SafetyGate, never an unchecked PTY write.
-    func dispatchExternalTask(to name: String, text: String) {
+    func dispatchExternalTask(to name: String, text: String, sourceName: String? = nil) {
         guard let target = resolve(name) else {
             windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
             return
         }
-        sendWithGate(target: target, text: text, source: .typed, feedback: windowManager.speech)
+        sendWithGate(target: target, text: text, source: .typed, sourceName: sourceName, feedback: windowManager.speech)
     }
 
     // MARK: Voice entry (pre-processing only)
@@ -330,22 +330,22 @@ final class VoiceCoordinator {
 
     // MARK: Safety gate
 
-    private func sendWithGate(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
+    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
         let mode = config.confirmMode
         guard !config.bypassesConfirmations else {
-            send(target: target, text: text, source: source, feedback: feedback)
+            send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
             return
         }
         if SafetyGate.classify(taskText: text) != nil || mode == "always" {
-            ask(PendingAction(kind: .sendTask(name: target, text: text), source: source),
+            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName), source: source),
                 question: "Das würde «\(text)» in \(target)s Terminal tippen. Soll ich das wirklich senden?",
                 feedback: feedback)
             return
         }
-        send(target: target, text: text, source: source, feedback: feedback)
+        send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
     }
 
-    private func send(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
+    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
         let previous = sendChains[target]
         sendChains[target] = Task { @MainActor in
             _ = await previous?.value
@@ -357,7 +357,7 @@ final class VoiceCoordinator {
             } else {
                 finalText = text
             }
-            if self.windowManager.sendTask(toName: target, text: finalText) {
+            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName) {
                 feedback.respond("Aufgabe an \(target) gesendet")
             } else {
                 feedback.respond("Kein Agent namens \(target) gefunden")
@@ -386,8 +386,8 @@ final class VoiceCoordinator {
 
     private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
-        case .sendTask(let name, let text):
-            send(target: name, text: text, source: action.source, feedback: feedback)
+        case .sendTask(let name, let text, let sourceName):
+            send(target: name, text: text, source: action.source, sourceName: sourceName, feedback: feedback)
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)

@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var windowManager = WindowManager(config: config)
     private let commandBar = CommandBarController()
     private lazy var popup = CommandCenterPopup()
+    private lazy var activityOverview = ActivityOverviewPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
@@ -35,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.screenProvider = workspaceScreen
         commandBar.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
+        activityOverview.screenProvider = workspaceScreen
         windowManager.onCanvasViewportChanged = { [weak self] viewport in
             self?.backgroundView?.setCanvasViewport(viewport)
         }
@@ -73,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenCommandCenter = { [weak self] in
             self?.popup.toggle()
         }
+        commandBar.onOpenActivityOverview = { [weak self] in
+            self?.activityOverview.toggle()
+        }
         commandBar.onRequestKeyReturn = { [weak self] in
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
             _ = self.windowManager.focus(name: name)
@@ -106,6 +111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.onCloseRequest = { [weak self] name in
             self?.confirmCloseAgent(named: name)
         }
+        windowManager.onActivityChanged = { [weak self] in
+            self?.activityOverview.refreshIfVisible()
+        }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
             self.rebuildProjektMenu()
@@ -136,6 +144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return self.windowManager.projects.map { p in
                 (id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
             }
+        }
+        activityOverview.overviewProvider = { [weak self] in
+            self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+        }
+        activityOverview.onFocusAgent = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
         }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()
@@ -208,21 +222,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         switch command {
-        case .openAgent(let providerID, let requestedName, let task):
+        case .openAgent(let providerID, let requestedName, let task, let sourceName):
             guard let provider = Provider.resolve(id: providerID) else { return }
             let name = windowManager.openWindow(for: provider, requestedName: requestedName)
             if let task {
-                voice?.dispatchExternalTask(to: name, text: task)
+                voice?.dispatchExternalTask(to: name, text: task, sourceName: trustedActivitySource(sourceName))
             }
 
-        case .sendTask(let name, let text):
-            voice?.dispatchExternalTask(to: name, text: text)
+        case .sendTask(let name, let text, let sourceName):
+            voice?.dispatchExternalTask(to: name, text: text, sourceName: trustedActivitySource(sourceName))
 
-        case .openBrowser(let url):
+        case .openBrowser(let url, let sourceName):
             if let url {
-                windowManager.openBrowser(url: url)
+                windowManager.openBrowser(url: url, sourceName: trustedActivitySource(sourceName))
             } else {
-                windowManager.openBrowser()
+                windowManager.openBrowser(sourceName: trustedActivitySource(sourceName))
             }
 
         case .focus(let name):
@@ -230,6 +244,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
             }
         }
+    }
+
+    /// URL events are local but still untrusted input. Attribute activity only
+    /// to a currently open card, so arbitrary `source=` text cannot pretend
+    /// to be an agent in the overview.
+    private func trustedActivitySource(_ candidate: String?) -> String? {
+        candidate.flatMap { windowManager.resolveAgentName($0) }
     }
 
     private func setupBackground() {

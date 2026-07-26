@@ -56,16 +56,21 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     private var isClosed = false
     private(set) var currentURL: URL
     private(set) var pageTitle: String
+    /// Agent that opened this card through the local PaintADE bridge. This is
+    /// visible context only; the browser never exposes page contents back to
+    /// that agent automatically.
+    let sourceName: String?
 
     var onClose: ((BrowserWindowController) -> Void)?
     var onFrameChanged: ((BrowserWindowController) -> Void)?
     var onDidBecomeKey: ((BrowserWindowController) -> Void)?
     var onNavigationChanged: ((BrowserWindowController) -> Void)?
 
-    init(id: String = UUID().uuidString, url: URL, title: String = "Research") {
+    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil) {
         self.id = id
         self.currentURL = url
         self.pageTitle = title
+        self.sourceName = sourceName
         super.init()
         build()
         navigate(to: url)
@@ -103,7 +108,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         titleLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
         titleLabel.textColor = Theme.text.withAlphaComponent(0.92)
-        titleLabel.stringValue = "browser  /  \(pageTitle.uppercased())"
+        titleLabel.stringValue = titleText()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
 
@@ -258,7 +263,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             addressField.stringValue = url.absoluteString
         }
         pageTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Research"
-        titleLabel.stringValue = "browser  /  \(pageTitle.uppercased())"
+        titleLabel.stringValue = titleText()
         onNavigationChanged?(self)
     }
 
@@ -275,4 +280,9 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     func windowDidMove(_ notification: Notification) { onFrameChanged?(self) }
     func windowDidResize(_ notification: Notification) { onFrameChanged?(self) }
     func windowDidBecomeKey(_ notification: Notification) { onDidBecomeKey?(self) }
+
+    private func titleText() -> String {
+        let source = sourceName.map { "  ·  \($0.uppercased())" } ?? ""
+        return "browser  /  \(pageTitle.uppercased())\(source)"
+    }
 }

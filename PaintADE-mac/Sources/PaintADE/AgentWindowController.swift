@@ -242,7 +242,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.setLaunchCommand(provider.command)
         terminal.startProcess(
             executable: shell,
-            environment: PaintADETooling.terminalEnvironment(),
+            environment: PaintADETooling.terminalEnvironment(agentName: name),
             currentDirectory: directory
         )
         if expectsProviderLaunch {

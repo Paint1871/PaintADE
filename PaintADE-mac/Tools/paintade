@@ -18,8 +18,9 @@ Examples:
   paintade task Researcher "Fasse die Quellen prägnant zusammen."
   paintade browser "https://example.com"
 
-The PaintADE desktop validates each request. Task delivery still follows its
-confirmation mode; only the explicit YOLO mode confirms automatically.
+The PaintADE desktop validates each request. Calls issued inside an agent card
+carry that card as activity context; task delivery still follows the
+confirmation mode, and only the explicit YOLO mode confirms automatically.
 EOF
 }
 
@@ -32,6 +33,12 @@ send_url() {
   /usr/bin/open "$1"
 }
 
+source_query() {
+  if [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
+    printf '&source=%s' "$(encode "$PAINTADE_AGENT_NAME")"
+  fi
+}
+
 command=${1:-help}
 case "$command" in
   agent)
@@ -39,7 +46,7 @@ case "$command" in
     provider=$2
     name=$3
     shift 3
-    url="paintade://agent?provider=$(encode "$provider")&name=$(encode "$name")"
+    url="paintade://agent?provider=$(encode "$provider")&name=$(encode "$name")$(source_query)"
     if [ "$#" -gt 0 ]; then
       url="$url&task=$(encode "$*")"
     fi
@@ -49,11 +56,13 @@ case "$command" in
     [ "$#" -ge 3 ] || { usage >&2; exit 2; }
     name=$2
     shift 2
-    send_url "paintade://task?to=$(encode "$name")&text=$(encode "$*")"
+    send_url "paintade://task?to=$(encode "$name")&text=$(encode "$*")$(source_query)"
     ;;
   browser)
     if [ "$#" -gt 1 ]; then
-      send_url "paintade://browser?url=$(encode "$2")"
+      send_url "paintade://browser?url=$(encode "$2")$(source_query)"
+    elif [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
+      send_url "paintade://browser?source=$(encode "$PAINTADE_AGENT_NAME")"
     else
       send_url "paintade://browser"
     fi
