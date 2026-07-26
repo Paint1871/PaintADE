@@ -1,28 +1,84 @@
 import AppKit
 
+/// Pure, deterministic window geometry. Keeping this separate from AppKit
+/// window ownership makes every arrangement testable without launching UI.
+enum WindowLayout {
+    static func frames(count: Int, canvas: NSRect, gap: CGFloat = 16) -> [NSRect] {
+        guard count > 0 else { return [] }
+        let halfWidth = (canvas.width - gap) / 2
+        let halfHeight = (canvas.height - gap) / 2
+        func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
+            NSRect(x: x, y: y, width: width, height: height).integral
+        }
+
+        switch count {
+        case 1:
+            let width = min(canvas.width, max(minWindowSize.width, canvas.width * 0.72))
+            let height = min(canvas.height, max(minWindowSize.height, canvas.height * 0.78))
+            return [rect(canvas.midX - width / 2, canvas.midY - height / 2, width, height)]
+        case 2:
+            return [
+                rect(canvas.minX, canvas.minY, halfWidth, canvas.height),
+                rect(canvas.minX + halfWidth + gap, canvas.minY, halfWidth, canvas.height),
+            ]
+        case 3:
+            let primaryWidth = (canvas.width - gap) * 0.59
+            let sideWidth = canvas.width - primaryWidth - gap
+            return [
+                rect(canvas.minX, canvas.minY, primaryWidth, canvas.height),
+                rect(canvas.minX + primaryWidth + gap, canvas.minY + halfHeight + gap, sideWidth, halfHeight),
+                rect(canvas.minX + primaryWidth + gap, canvas.minY, sideWidth, halfHeight),
+            ]
+        case 4:
+            return [
+                rect(canvas.minX, canvas.minY + halfHeight + gap, halfWidth, halfHeight),
+                rect(canvas.minX + halfWidth + gap, canvas.minY + halfHeight + gap, halfWidth, halfHeight),
+                rect(canvas.minX, canvas.minY, halfWidth, halfHeight),
+                rect(canvas.minX + halfWidth + gap, canvas.minY, halfWidth, halfHeight),
+            ]
+        default:
+            let columns = Int(ceil(sqrt(Double(count))))
+            let rows = Int(ceil(Double(count) / Double(columns)))
+            let width = (canvas.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
+            let height = (canvas.height - gap * CGFloat(rows - 1)) / CGFloat(rows)
+            return (0..<count).map { index in
+                let row = index / columns
+                let column = index % columns
+                return rect(
+                    canvas.minX + CGFloat(column) * (width + gap),
+                    canvas.maxY - CGFloat(row + 1) * height - CGFloat(row) * gap,
+                    width,
+                    height
+                )
+            }
+        }
+    }
+}
+
 final class WindowManager {
     private var windows: [AgentWindowController] = []
     private var nameIndex = 0
-    private var cascadeIndex = 0
     private let store = SessionStore()
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
-    /// Leaves visual breathing room above the command bar and agent shelf.
-    private let layoutBottomInset: CGFloat = 88
+    /// Leaves visual breathing room above the compact command bar.
+    private let layoutBottomInset: CGFloat = 64
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
         loadProjectsState()
     }
 
-    /// Called with the open agents and the currently focused name — drives
-    /// the command bar's chip row.
-    var onAgentsChanged: (([AgentInfo], _ focused: String?) -> Void)?
     /// Project list / current project changed — refresh menus + bar label.
     var onProjectsChanged: (() -> Void)?
+    /// The app shell owns the confirmation UI for a user clicking a window's X.
+    var onCloseRequest: ((String) -> Void)?
+    /// All floating UI follows the desktop/full-screen display rather than
+    /// accidentally jumping to `NSScreen.main` on a multi-display setup.
+    var screenProvider: (() -> NSScreen?)?
 
     private(set) var projects: [Project] = []
     private(set) var currentProject: Project?
@@ -62,8 +118,6 @@ final class WindowManager {
             controller.show(frame: frame)
         }
         nameIndex = windows.count
-        cascadeIndex = windows.count
-        notifyChanged()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = windows.last?.name
@@ -87,12 +141,9 @@ final class WindowManager {
         let controller = makeController(provider: provider, name: name, workspace: effectiveWorkspace)
         windows.append(controller)
 
-        let size = controller.window.frame.size
-        controller.show(at: nextCascadeOrigin(windowSize: size))
-        cascadeIndex += 1
-
+        let initialFrame = arrangedFrames(count: windows.count).last ?? controller.window.frame
+        controller.show(frame: initialFrame)
         arrangeWindows()
-        notifyChanged()
         saveNow()
         lastFocused = name
         speech.speak("\(name) gestartet")
@@ -112,10 +163,10 @@ final class WindowManager {
     private func makeController(provider: Provider, name: String, workspace: String?) -> AgentWindowController {
         let controller = AgentWindowController(provider: provider, name: name, workspace: workspace)
         controller.onClose = { [weak self] c in self?.remove(c) }
+        controller.onCloseRequest = { [weak self] c in self?.requestClose(c) }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
         controller.onDidBecomeKey = { [weak self] c in
             self?.lastFocused = c.name
-            self?.notifyChanged() // highlight the focused chip on click-focus
         }
         return controller
     }
@@ -124,7 +175,6 @@ final class WindowManager {
         let name = controller.name
         windows.removeAll { $0 === controller }
         arrangeWindows()
-        notifyChanged()
         saveNow()
         speech.speak("\(name) beendet")
     }
@@ -145,69 +195,21 @@ final class WindowManager {
     /// that next lifecycle event, so the desktop feels organized without
     /// fighting the user's placement while they work.
     private func arrangeWindows() {
-        guard !windows.isEmpty,
-              let visible = NSScreen.main?.visibleFrame else { return }
+        let frames = arrangedFrames(count: windows.count)
+        for (controller, frame) in zip(windows, frames) {
+            controller.window.setFrame(frame, display: true, animate: true)
+        }
+    }
 
+    private func arrangedFrames(count: Int) -> [NSRect] {
+        guard count > 0, let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return [] }
         let canvas = NSRect(
             x: visible.minX + layoutMargin,
             y: visible.minY + layoutBottomInset,
             width: max(minWindowSize.width, visible.width - layoutMargin * 2),
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
-        let frames = layoutFrames(count: windows.count, canvas: canvas)
-        for (controller, frame) in zip(windows, frames) {
-            controller.window.setFrame(frame, display: true, animate: true)
-        }
-    }
-
-    private func layoutFrames(count: Int, canvas: NSRect) -> [NSRect] {
-        let halfWidth = (canvas.width - layoutGap) / 2
-        let halfHeight = (canvas.height - layoutGap) / 2
-        func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
-            NSRect(x: x, y: y, width: width, height: height).integral
-        }
-
-        switch count {
-        case 1:
-            let width = min(canvas.width, max(minWindowSize.width, canvas.width * 0.72))
-            let height = min(canvas.height, max(minWindowSize.height, canvas.height * 0.78))
-            return [rect(canvas.midX - width / 2, canvas.midY - height / 2, width, height)]
-        case 2:
-            return [
-                rect(canvas.minX, canvas.minY, halfWidth, canvas.height),
-                rect(canvas.minX + halfWidth + layoutGap, canvas.minY, halfWidth, canvas.height),
-            ]
-        case 3:
-            let primaryWidth = (canvas.width - layoutGap) * 0.59
-            let sideWidth = canvas.width - primaryWidth - layoutGap
-            return [
-                rect(canvas.minX, canvas.minY, primaryWidth, canvas.height),
-                rect(canvas.minX + primaryWidth + layoutGap, canvas.minY + halfHeight + layoutGap, sideWidth, halfHeight),
-                rect(canvas.minX + primaryWidth + layoutGap, canvas.minY, sideWidth, halfHeight),
-            ]
-        case 4:
-            return [
-                rect(canvas.minX, canvas.minY + halfHeight + layoutGap, halfWidth, halfHeight),
-                rect(canvas.minX + halfWidth + layoutGap, canvas.minY + halfHeight + layoutGap, halfWidth, halfHeight),
-                rect(canvas.minX, canvas.minY, halfWidth, halfHeight),
-                rect(canvas.minX + halfWidth + layoutGap, canvas.minY, halfWidth, halfHeight),
-            ]
-        default:
-            let columns = Int(ceil(sqrt(Double(count))))
-            let rows = Int(ceil(Double(count) / Double(columns)))
-            let width = (canvas.width - layoutGap * CGFloat(columns - 1)) / CGFloat(columns)
-            let height = (canvas.height - layoutGap * CGFloat(rows - 1)) / CGFloat(rows)
-            return (0..<count).map { index in
-                let row = index / columns
-                let column = index % columns
-                return rect(
-                    canvas.minX + CGFloat(column) * (width + layoutGap),
-                    canvas.maxY - CGFloat(row + 1) * height - CGFloat(row) * layoutGap,
-                    width,
-                    height
-                )
-            }
-        }
+        return WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
     }
 
     // MARK: Agent control (used by the voice layer)
@@ -297,8 +299,12 @@ final class WindowManager {
         return true
     }
 
-    private func notifyChanged() {
-        onAgentsChanged?(agents(), lastFocused)
+    private func requestClose(_ controller: AgentWindowController) {
+        if let onCloseRequest {
+            onCloseRequest(controller.name)
+        } else {
+            controller.close()
+        }
     }
 
     // MARK: Persistence
@@ -326,25 +332,6 @@ final class WindowManager {
         store.saveWindows(stored)
     }
 
-    /// Cascade new windows down-right within the visible screen, wrapping around,
-    /// and reserve space at the bottom for the dock.
-    private func nextCascadeOrigin(windowSize: NSSize) -> NSPoint {
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let step: CGFloat = 34
-        let leftMargin: CGFloat = 32
-        let topMargin: CGFloat = 24
-        // Command bar: capsule 44 + gap 10 + chip row 26 + chip gap 6 + slack.
-        let dockReserve: CGFloat = 96
-
-        let rangeX = max(1, screen.width - windowSize.width - leftMargin * 2)
-        let rangeY = max(1, screen.height - windowSize.height - topMargin - dockReserve)
-        let offset = CGFloat(cascadeIndex) * step
-
-        let x = screen.minX + leftMargin + offset.truncatingRemainder(dividingBy: rangeX)
-        let topLeftY = screen.maxY - topMargin - offset.truncatingRemainder(dividingBy: rangeY)
-        // Convert a top-left position to the bottom-left origin NSWindow expects.
-        return NSPoint(x: x, y: topLeftY - windowSize.height)
-    }
 
     // MARK: Projects
 

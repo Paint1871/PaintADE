@@ -41,6 +41,14 @@ final class WindowCloseButton: NSView {
     override func mouseExited(with event: NSEvent) { hovering = false }
     override func mouseDown(with event: NSEvent) { onClose?() }
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { "Fenster schließen" }
+    override func accessibilityPerformPress() -> Bool {
+        onClose?()
+        return true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let inset: CGFloat = hovering ? 2 : 5

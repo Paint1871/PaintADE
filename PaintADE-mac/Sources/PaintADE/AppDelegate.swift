@@ -23,6 +23,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         installMenu()
         setupBackground()
 
+        // Keep every floating surface on the workspace display. This avoids
+        // opening a launcher or bar on the primary monitor when the full-
+        // screen PaintADE workspace lives on another display.
+        let workspaceScreen: () -> NSScreen? = { [weak self] in
+            self?.backgroundWindow?.screen ?? NSScreen.main
+        }
+        windowManager.screenProvider = workspaceScreen
+        commandBar.screenProvider = workspaceScreen
+        popup.screenProvider = workspaceScreen
+
         let voice = VoiceCoordinator(windowManager: windowManager, config: config)
         voice.onListeningChanged = { [weak self] listening in
             self?.updateDictationItem(listening: listening)
@@ -36,9 +46,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Command bar wiring (replaces the icon dock + listening pill).
         commandBar.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
-        }
-        commandBar.onRequestFocus = { [weak self] name in
-            _ = self?.windowManager.focus(name: name)
         }
         commandBar.onTypedCommand = { [weak self] text in
             guard let self else { return }
@@ -54,22 +61,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
             _ = self.windowManager.focus(name: name)
         }
-        commandBar.onCloseAgent = { [weak self] name in
-            guard let self else { return }
-            if self.config.confirmMode == "never" {
-                _ = self.windowManager.closeAgent(named: name)
-                return
-            }
-            let alert = NSAlert()
-            alert.messageText = "«\(name)» beenden?"
-            alert.informativeText = "Damit stoppe ich den Prozess."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Beenden")
-            alert.addButton(withTitle: "Abbrechen")
-            if alert.runModal() == .alertFirstButtonReturn {
-                _ = self.windowManager.closeAgent(named: name)
-            }
-        }
         commandBar.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         commandBar.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
         commandBar.onSwitchProject = { [weak self] id in self?.windowManager.switchProject(to: id) }
@@ -84,8 +75,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return items
         }
         commandBar.setProjectLabel(windowManager.currentProject?.name ?? "(Standard)")
-        windowManager.onAgentsChanged = { [weak self] agents, focused in
-            self?.commandBar.setAgents(agents, focused: focused)
+        windowManager.onCloseRequest = { [weak self] name in
+            self?.confirmCloseAgent(named: name)
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -199,8 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func backgroundNeedsRebake(_ notification: Notification) {
         backgroundView?.scheduleRebake()
-        // The bar's width changes with its chips — re-anchor on every
-        // resize/display move, not only in ensureWorkspace.
+        // Re-anchor on every resize/display move, not only in ensureWorkspace.
         commandBar.positionAtBottom()
     }
 
@@ -231,6 +221,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openTerminal(_ sender: Any?) {
         windowManager.openWindow(for: Provider.plainTerminal)
+    }
+
+    private func confirmCloseAgent(named name: String) {
+        if config.confirmMode == "never" {
+            _ = windowManager.closeAgent(named: name)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "«\(name)» beenden?"
+        alert.informativeText = "Damit stoppe ich den Prozess."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Beenden")
+        alert.addButton(withTitle: "Abbrechen")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = windowManager.closeAgent(named: name)
+        }
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {

@@ -263,9 +263,11 @@ extension CommandField: NSTextFieldDelegate {
 private final class BarButton: NSView {
     var onClick: (() -> Void)?
     private let content: NSView
+    private let accessibilityLabelText: String
 
-    init(content: NSView, frame: NSRect, cornerRadius: CGFloat) {
+    init(content: NSView, frame: NSRect, cornerRadius: CGFloat, accessibilityLabel: String) {
         self.content = content
+        self.accessibilityLabelText = accessibilityLabel
         super.init(frame: frame)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
@@ -299,6 +301,14 @@ private final class BarButton: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onClick?()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { accessibilityLabelText }
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
     }
 }
 
@@ -342,91 +352,10 @@ private final class ProjectTriggerView: NSView {
     }
 }
 
-// MARK: - Agent chip
-
-final class AgentChipView: NSView {
-    let agentName: String
-    var onClick: (() -> Void)?
-    var onRightClick: (() -> Void)?
-
-    init(name: String, accent: Accent, isFocused: Bool) {
-        self.agentName = name
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.backgroundColor = NSColor.clear.cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = (isFocused ? accent.color.withAlphaComponent(0.50) : NSColor.clear).cgColor
-
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 2
-        dot.layer?.backgroundColor = accent.color.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dot)
-
-        let label = NSTextField(labelWithString: name.lowercased())
-        label.font = Theme.mono(11)
-        label.textColor = Theme.text
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-
-        NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 4),
-            dot.heightAnchor.constraint(equalToConstant: 4),
-            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-        updateTrackingAreas()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    static func preferredWidth(name: String) -> CGFloat {
-        let attrs: [NSAttributedString.Key: Any] = [.font: Theme.mono(11)]
-        let width = NSAttributedString(string: name.lowercased(), attributes: attrs).size().width
-        return 8 + 4 + 5 + ceil(width) + 8
-    }
-
-    override func updateTrackingAreas() {
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onClick?()
-    }
-
-    // AppKit routes the secondary button (and Control-click) here, never to
-    // mouseDown — buttonNumber is always 0 there.
-    override func rightMouseDown(with event: NSEvent) {
-        onRightClick?()
-    }
-}
-
 // MARK: - Command bar controller
 
 /// The persistent glass bar at the bottom: mic state + transcript/input
-/// field + project menu + "+" provider menu + running-agent chips. Replaces
-/// the icon dock and the listening pill.
+/// field + project/search/+ menus. Replaces the icon dock and listening pill.
 final class CommandBarController {
     let panel: CommandBarPanel
     private let container: CommandBarContainer
@@ -437,12 +366,10 @@ final class CommandBarController {
     private let projectTriggerContent = ProjectTriggerView()
     private let searchButton: BarButton
     private let plusButton: BarButton
-    private var chips: [AgentChipView] = []
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
     var onTypedCommand: ((String) -> Void)?
-    var onCloseAgent: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
     var onRequestKeyReturn: (() -> Void)?
@@ -450,6 +377,7 @@ final class CommandBarController {
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
+    var screenProvider: (() -> NSScreen?)?
 
     private static let capsuleW: CGFloat = 600
     private static let capsuleH: CGFloat = 34
@@ -498,7 +426,7 @@ final class CommandBarController {
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 3, width: 130, height: 28), cornerRadius: 6)
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 3, width: 130, height: 28), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
 
         let search = NSImageView()
@@ -507,7 +435,7 @@ final class CommandBarController {
         search.contentTintColor = Theme.textDim
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 3, width: 28, height: 28), cornerRadius: 6)
+        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 3, width: 28, height: 28), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
@@ -517,7 +445,7 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 3, width: 34, height: 28), cornerRadius: 6)
+        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 3, width: 34, height: 28), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
 
         updateHitRects()
@@ -545,7 +473,7 @@ final class CommandBarController {
     }
 
     func positionAtBottom() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = screenProvider?() ?? NSScreen.main else { return }
         let f = screen.visibleFrame
         let x = f.minX + (f.width - panel.frame.width) / 2
         let y = f.minY + 10
@@ -582,41 +510,8 @@ final class CommandBarController {
         onRequestKeyReturn?()
     }
 
-    func setAgents(_ agents: [WindowManager.AgentInfo], focused: String?) {
-        for chip in chips { chip.removeFromSuperview() }
-        chips.removeAll()
-        // Agent identity belongs on the windows themselves (title/accent) and
-        // in Spotlight. A second floating chip shelf made the dock feel like
-        // a separate app rather than a quiet terminal toolbar.
-        _ = (agents, focused)
-        resizePanel(chipsPresent: false)
-        positionAtBottom()
-    }
-
-    /// Extra closure: chip focus (wired separately from provider opening).
-    var onRequestFocus: ((String) -> Void)?
-
-    // MARK: Layout
-
-    private func layoutChips() {
-        updateHitRects()
-    }
-
-    private func resizePanel(chipsPresent: Bool) {
-        let chipsWidth = chips.reduce(CGFloat.zero) {
-            $0 + AgentChipView.preferredWidth(name: $1.agentName)
-        } + CGFloat(max(0, chips.count - 1)) * 6
-        let width = max(Self.capsuleW, chipsWidth + 16)
-        _ = chipsPresent
-        let height = Self.capsuleH
-        panel.setContentSize(NSSize(width: width, height: height))
-        container.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
-        capsule.frame = NSRect(x: (width - Self.capsuleW) / 2, y: 0, width: Self.capsuleW, height: Self.capsuleH)
-        layoutChips()
-    }
-
     private func updateHitRects() {
-        container.hitRects = [capsule.frame] + chips.map { $0.frame }
+        container.hitRects = [capsule.frame]
     }
 
     // MARK: Menus (pop UPWARD — bar sits at the screen bottom)
@@ -681,35 +576,6 @@ final class CommandBarController {
         guard let id = sender.representedObject as? String,
               let provider = Provider.resolve(id: id) else { return }
         onOpenProvider?(provider)
-    }
-
-    private func popChipMenu(name: String) {
-        let menu = NSMenu()
-        let focus = NSMenuItem(title: "«\(name)» in den Vordergrund", action: #selector(chipMenuFocus(_:)), keyEquivalent: "")
-        focus.target = self
-        focus.representedObject = name
-        menu.addItem(focus)
-        let close = NSMenuItem(title: "«\(name)» beenden…", action: #selector(chipMenuClose(_:)), keyEquivalent: "")
-        close.target = self
-        close.representedObject = name
-        menu.addItem(close)
-        guard let chip = chips.first(where: { $0.agentName == name }) else { return }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: chip.bounds.maxY + 6), in: chip)
-    }
-
-    @objc private func chipMenuFocus(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onRequestFocus?(name)
-    }
-
-    @objc private func chipMenuClose(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onCloseAgent?(name)
-    }
-
-    private func popOverflowMenu(excluded: [String]) {
-        // Overflow chips focus hidden agents — Phase 2 keeps it simple: the
-        // chip itself is informational; the popup (Phase 3) is the fast path.
     }
 
     private func dotImage(color: NSColor) -> NSImage {

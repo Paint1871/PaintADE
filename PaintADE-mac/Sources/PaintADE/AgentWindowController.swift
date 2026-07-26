@@ -12,7 +12,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var titleLabel: NSTextField!
     private var closeButton: WindowCloseButton!
     private var isClosed = false
+    private var expectsProviderLaunch = false
+    private var didReportMissingProviderCLI = false
+    private var recentLaunchOutput = ""
     var onClose: ((AgentWindowController) -> Void)?
+    /// User-initiated close requests can be confirmed by the app shell before
+    /// they terminate the underlying CLI process. Process termination itself
+    /// still calls `close()` directly.
+    var onCloseRequest: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
 
@@ -57,7 +64,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         closeButton = WindowCloseButton()
         closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.onClose = { [weak self] in self?.close() }
+        closeButton.onClose = { [weak self] in
+            guard let self else { return }
+            if let onCloseRequest {
+                onCloseRequest(self)
+            } else {
+                close()
+            }
+        }
         titleBar.addSubview(closeButton)
 
         // Provider identity remains quietly anchored at the top-left; actions
@@ -83,7 +97,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
-        terminal.onOutput = { [weak self] slice in self?.recorder.append(slice) }
+        terminal.onOutput = { [weak self] slice in
+            self?.recorder.append(slice)
+            self?.inspectProviderLaunchOutput(slice)
+        }
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
             self.isReadyForInput = true
@@ -164,8 +181,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
+        expectsProviderLaunch = provider.command?.isEmpty == false
         terminal.setLaunchCommand(provider.command)
         terminal.startProcess(executable: shell, currentDirectory: directory)
+        if expectsProviderLaunch {
+            // Only interpret the shell response directly after our own launch
+            // command. A later user command must not relabel the whole window.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                self?.expectsProviderLaunch = false
+                self?.recentLaunchOutput = ""
+            }
+        }
         window.makeFirstResponder(terminal)
         // Gentle fade-in (Reduce Motion: appear instantly).
         Theme.animate(
@@ -208,6 +234,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
     }
 
+    private func inspectProviderLaunchOutput(_ slice: ArraySlice<UInt8>) {
+        guard expectsProviderLaunch,
+              !didReportMissingProviderCLI,
+              let command = provider.command?.lowercased() else { return }
+        let chunk = String(decoding: slice, as: UTF8.self).lowercased()
+        recentLaunchOutput = String((recentLaunchOutput + chunk).suffix(600))
+        guard recentLaunchOutput.contains(command),
+              recentLaunchOutput.contains("command not found") else { return }
+        didReportMissingProviderCLI = true
+        expectsProviderLaunch = false
+        titleLabel.stringValue = "\(name.lowercased()) · \(provider.label.lowercased()) · cli fehlt"
+        titleLabel.textColor = NSColor.systemRed.withAlphaComponent(0.78)
+    }
+
     // MARK: NSWindowDelegate
 
     func windowDidMove(_ notification: Notification) {
@@ -227,6 +267,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+        guard !didReportMissingProviderCLI else { return }
         titleLabel.stringValue = "\(name.lowercased()) · \(title)"
     }
 

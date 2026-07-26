@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SQLite3
 
@@ -351,6 +352,18 @@ enum SelfTest {
               FuzzyMatcher.rank("xyzqq", in: ["Chase", "Marshall"]) { $0 }.isEmpty)
         check("empty query matches everything",
               FuzzyMatcher.rank("", in: ["a", "b"]) { $0 }.count == 2)
+
+        print("\nWindowLayout:")
+        let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
+        for count in 1...9 {
+            let frames = WindowLayout.frames(count: count, canvas: layoutCanvas)
+            check("layout \(count) returns one frame per window", frames.count == count)
+            check("layout \(count) stays inside the workspace", frames.allSatisfy(layoutCanvas.contains))
+            let hasOverlap = frames.enumerated().contains { index, frame in
+                frames.dropFirst(index + 1).contains { frame.intersects($0) }
+            }
+            check("layout \(count) keeps windows separate", !hasOverlap)
+        }
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

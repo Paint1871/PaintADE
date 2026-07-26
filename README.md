@@ -35,9 +35,9 @@ The native desktop is working:
 
 - Full-screen agent desktop in its own Space (no flicker on Space switch) with a **custom wallpaper**: pick any photo (View ▸ „Hintergrundbild wählen…" or drag & drop onto the desktop); a baked scrim/gradient/vignette keeps glass and text readable over any image, with the ambient gradient as fallback
 - **Liquid Glass** surfaces (Tahoe-style): real `NSGlassEffectView` on macOS 26 (material-based fallback below), restrained translucent dark glass with a thin rim — agent windows, the command bar, and the listening pill
-- Freely draggable + resizable agent windows with a subtle top-right close control (rather than prominent traffic lights), each running a real PTY shell; terminal surfaces are transparently composited over the desktop
+- Freely draggable + resizable agent windows with a subtle top-right close control (rather than prominent traffic lights), each running a real PTY shell; closing asks for confirmation unless disabled in the safety settings, and a missing provider CLI is shown quietly in that window's title
 - **Command bar** at the bottom (replaces the old icon dock): a compact, flat glass toolbar with mic status, typed input, project dropdown, Spotlight trigger, and a "+" menu for the six CLIs plus plain terminals
-- **Spotlight-style launcher** via **⌥Space** (no extra permissions): compact fuzzy search over open agents, CLIs, terminals, projects and actions — ↑↓/Enter/Esc/Tab, ⌘Enter sends the raw text. Its global hotkey is isolated from the local menu to avoid a double-toggle race.
+- **Spotlight-style launcher** via **⌥Space** (no extra permissions): compact fuzzy search over open agents, CLIs, terminals, projects and actions — ↑↓/Enter/Esc/Tab, ⌘Enter sends the raw text. It closes on Esc, click outside, or app switch; its global hotkey is isolated from the local menu to avoid a double-toggle race.
 - **Typed input** shares the voice pipeline: Enter dispatches smart — intent first ("fokussiere Chase"), then provider shortcut ("codex" → Codex CLI, "agy" → Gemini), then the LLM router, then chat-fallback to the focused agent; the SafetyGate covers typed input too
 - **Projects**: a project is a folder — new ones land in `~/Documents/PaintADE-Projekte/<name>` (or open any existing folder); new agent windows start inside the current project, and each window remembers its own folder across relaunches
 - **Plain terminals**: first-class windows with a bare shell (Fenster ▸ Neues Terminal, or type "terminal")
@@ -47,9 +47,9 @@ The native desktop is working:
 - Safety: dangerous task text (`rm`, `git push`, `sudo`, `löschen`, …) and closing agents ask for spoken confirmation first ("Ja, mach." / "Nein") — the spec's Sicherheitsmodell
 - Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
-- Automatic arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. `Fenster ▸ Fenster automatisch anordnen` reapplies the layout.
+- Automatic arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. `Fenster ▸ Fenster automatisch anordnen` reapplies the layout; windows, command bar, and Spotlight stay on the active PaintADE display.
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 129 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 156 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 
