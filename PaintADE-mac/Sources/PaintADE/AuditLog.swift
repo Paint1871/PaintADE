@@ -7,9 +7,12 @@ import Foundation
 struct AuditEvent: Equatable {
     let timestamp: Date
     /// Dotted verb, e.g. "bridge.task", "agent.spawned", "research.released",
-    /// "yolo.provider", "task.done".
+    /// "yolo.provider", "task.done", "url.rejected", "security.permissions",
+    /// "bridge.identity-mismatch".
     let action: String
-    /// Agent name, "user" or "extern" (unauthenticated caller).
+    /// The RESOLVED principal's agent name, or "user" (proven user
+    /// capability), "extern" (unauthenticated bridge caller), "url"
+    /// (unauthenticated URL probe), "app" (system/security events).
     let source: String
     /// Target agent/task/research id or name; "" when none.
     let target: String

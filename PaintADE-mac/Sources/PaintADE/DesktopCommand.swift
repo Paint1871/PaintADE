@@ -99,7 +99,7 @@ enum DesktopCommand: Equatable {
 }
 
 /// The security seam between URL recognition and execution: EVERY stateful
-/// command arriving through the unauthenticated URL scheme is rejected.
+/// command arriving through the unauthenticated URL scheme is refused.
 /// There is no allowlist and no exception path — that is the point, and the
 /// self-test pins it for all command variants. Mutating actions (spawning
 /// agents, delivering tasks, opening research cards, shifting focus) exist
@@ -109,7 +109,49 @@ enum URLBridgePolicy {
         case rejected
     }
 
+    /// Exhaustive over all command cases BY CONSTRUCTION: adding a new
+    /// executable URL command fails to compile here until its author
+    /// confronts "URLs never mutate anything."
     static func disposition(for command: DesktopCommand) -> Disposition {
-        .rejected
+        switch command {
+        case .openAgent, .sendTask, .openBrowser, .focus:
+            return .rejected
+        }
+    }
+
+    /// Pure refusal audit event for a RECOGNIZED command — the label is the
+    /// command verb only (never task text, never the raw URL). Source "url"
+    /// separates URL probes from bridge probes ("extern") in analysis.
+    static func refusalEvent(for command: DesktopCommand) -> AuditEvent {
+        AuditEvent(
+            action: "url.rejected",
+            source: "url",
+            target: command.auditLabel,
+            outcome: "refused",
+            detail: "unauthenticated url scheme"
+        )
+    }
+
+    /// Refusal event for URLs too garbled to parse — the host is all we
+    /// record (never the query string), so "old bookmark typo" stays
+    /// separable from "retired command."
+    static func garbageRefusalEvent(url: URL) -> AuditEvent {
+        AuditEvent(
+            action: "url.rejected",
+            source: "url",
+            target: url.host ?? "",
+            outcome: "refused",
+            detail: "unparseable"
+        )
+    }
+
+    /// Audio-DoS protection: any local process (or web page) can fire URLs
+    /// at the app, so the SPOKEN refusal is coalesced — while every attempt
+    /// is still audited. Pure boundary function, pinned by the self-test.
+    static let speechCooldown: TimeInterval = 10
+
+    static func shouldSpeak(now: Date, lastSpoken: Date?) -> Bool {
+        guard let lastSpoken else { return true }
+        return now.timeIntervalSince(lastSpoken) >= speechCooldown
     }
 }

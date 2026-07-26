@@ -69,6 +69,37 @@ enum SelfTest {
               DesktopCommand.sendTask(name: "X", text: "t", sourceName: nil).auditLabel == "task" &&
               DesktopCommand.openBrowser(url: nil, sourceName: nil).auditLabel == "browser" &&
               DesktopCommand.focus(name: "X").auditLabel == "focus")
+        check("URL refusal audits the exact action/source/outcome triple",
+              {
+                  let event = URLBridgePolicy.refusalEvent(for: .sendTask(name: "X", text: "GEHEIMTEXT", sourceName: nil))
+                  return event.action == "url.rejected" && event.source == "url" && event.outcome == "refused"
+              }())
+        check("URL refusal never leaks task text or query strings into the audit line",
+              {
+                  let secretTask = URLBridgePolicy.refusalEvent(for: .sendTask(name: "X", text: "GEHEIMTEXT-MARKER", sourceName: nil))
+                  let secretURL = URLBridgePolicy.garbageRefusalEvent(url: URL(string: "paintade://explode?token=GEHEIMTEXT-MARKER")!)
+                  let taskLine = AuditLog.line(for: secretTask)
+                  let urlLine = AuditLog.line(for: secretURL)
+                  // Host-only target is fine; task text and query params are not.
+                  return !taskLine.contains("GEHEIMTEXT-MARKER") &&
+                      !urlLine.contains("GEHEIMTEXT-MARKER") &&
+                      !urlLine.contains("token=") &&
+                      urlLine.contains("\"target\":\"explode\"")
+              }())
+        check("garbage URLs are audited with host-only target and distinct detail",
+              {
+                  let event = URLBridgePolicy.garbageRefusalEvent(url: URL(string: "paintade://explode?name=X")!)
+                  return event.detail == "unparseable" && event.target == "explode"
+              }())
+        check("spoken refusal coalesces within the cooldown, audit does not",
+              {
+                  let t0 = Date(timeIntervalSince1970: 1_000_000)
+                  let inside = Date(timeIntervalSince1970: 1_000_005)
+                  let after = Date(timeIntervalSince1970: 1_000_000 + URLBridgePolicy.speechCooldown + 1)
+                  return URLBridgePolicy.shouldSpeak(now: t0, lastSpoken: nil) &&
+                      !URLBridgePolicy.shouldSpeak(now: inside, lastSpoken: t0) &&
+                      URLBridgePolicy.shouldSpeak(now: after, lastSpoken: t0)
+              }())
 
         print("\nBrowser navigation:")
         check("plain browser text becomes a search",

@@ -270,6 +270,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         guard didCreateWorkspace else {
             pendingDesktopURLs.append(contentsOf: urls)
+            // Bounded: a long pre-workspace window must not grow the queue
+            // without limit (oldest dropped — each URL is only refused).
+            if pendingDesktopURLs.count > 20 {
+                pendingDesktopURLs.removeFirst(pendingDesktopURLs.count - 20)
+            }
             return
         }
         urls.forEach(handleDesktopURL)
@@ -300,28 +305,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// Throttle state for the spoken URL refusal (every attempt is audited;
+    /// speech coalesces so a spraying process cannot drown the app's audio).
+    private var lastURLRefusalSpokenAt: Date?
+
     private func handleDesktopURL(_ url: URL) {
         guard let command = DesktopCommand.parse(url) else {
-            windowManager.speech.respond("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
+            // Garbage / unknown hosts are audited distinctly (detail
+            // "unparseable", target = host only — never the query string).
+            audit.record(URLBridgePolicy.garbageRefusalEvent(url: url))
+            speakURLRefusal("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
             return
         }
 
-        // SECURITY: the URL scheme is registered for compatibility, but it is
-        // unauthenticated — ANY local process can `open paintade://…`. No
-        // stateful command (spawn, task, browser, focus) is executed here;
-        // all control traffic goes through the token-protected bridge. The
-        // refusal is audited so misuse attempts stay visible.
+        // SECURITY: the URL scheme is registered for compatibility (removing
+        // the registration would let another app squat it and harvest what
+        // users send), but it is unauthenticated — ANY local process can
+        // `open paintade://…`. No stateful command (spawn, task, browser,
+        // focus) is executed here; all control traffic goes through the
+        // capability bridge. Never an NSAlert from URL input (web-triggerable
+        // modals are a UI-abuse surface) — voice + audit is the whole
+        // feedback channel, since `open` has no return path.
         switch URLBridgePolicy.disposition(for: command) {
         case .rejected:
-            audit.record(AuditEvent(
-                action: "url.rejected",
-                source: "extern",
-                target: command.auditLabel,
-                outcome: "rejected",
-                detail: "unauthenticated url scheme"
-            ))
-            windowManager.speech.respond("Steuerung per URL ist abgeschaltet. Bitte nutze den paintade-Befehl im Terminal.")
+            audit.record(URLBridgePolicy.refusalEvent(for: command))
+            speakURLRefusal("URL-Befehle sind deaktiviert — bitte nutze den paintade-Befehl im Terminal.")
         }
+    }
+
+    private func speakURLRefusal(_ message: String) {
+        let now = Date()
+        guard URLBridgePolicy.shouldSpeak(now: now, lastSpoken: lastURLRefusalSpokenAt) else { return }
+        lastURLRefusalSpokenAt = now
+        windowManager.speech.respond(message)
     }
 
     // MARK: Bridge handler (token-protected CLI protocol)
