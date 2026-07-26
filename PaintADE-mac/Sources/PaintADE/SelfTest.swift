@@ -181,6 +181,27 @@ enum SelfTest {
               AgentPermissionMode.resolve("yolo") == .yolo &&
               AgentPermissionMode.resolve(nil) == .normal &&
               AgentPermissionMode.yolo.menuTitle.contains("YOLO"))
+
+        print("\nBridge file permissions:")
+        let permRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-perm-\(UUID().uuidString)", isDirectory: true)
+        let permDir = permRoot.appendingPathComponent("bridge", isDirectory: true)
+        check("restricted directories are created owner-only (0700)",
+              BridgeFilePermissions.ensureRestrictedDirectory(permDir) &&
+              BridgeFilePermissions.mode(of: permDir) == 0o700)
+        let secretFile = permDir.appendingPathComponent("session.json")
+        check("restricted files are created 0600 with intact content",
+              BridgeFilePermissions.writeRestricted(Data(#"{"token":"abc"}"#.utf8), to: secretFile) &&
+              BridgeFilePermissions.mode(of: secretFile) == 0o600 &&
+              (try? String(contentsOf: secretFile, encoding: .utf8)) == #"{"token":"abc"}"#)
+        // A pre-existing loose file must end up restricted after the write —
+        // open(2)'s mode alone would keep the old permissions.
+        chmod(secretFile.path, 0o644)
+        check("restricted write also tightens a pre-existing loose file",
+              BridgeFilePermissions.mode(of: secretFile) == 0o644 &&
+              BridgeFilePermissions.writeRestricted(Data("{}".utf8), to: secretFile) &&
+              BridgeFilePermissions.mode(of: secretFile) == 0o600)
+        try? FileManager.default.removeItem(at: permRoot)
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)

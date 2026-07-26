@@ -70,7 +70,8 @@ final class SessionStore {
     private static func defaultURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Owner-only: layout, tasks and the bridge token live under here.
+        BridgeFilePermissions.ensureRestrictedDirectory(dir)
         return dir.appendingPathComponent("sessions.db")
     }
 

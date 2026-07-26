@@ -171,6 +171,64 @@ enum BridgeSession {
     }
 }
 
+/// Owner-only filesystem posture for the bridge. Security claims are made
+/// only when the modes actually took effect: every failure is logged, and a
+/// session file that could not be restricted is NOT published (external
+/// callers then fail closed instead of trusting an over-readable token).
+enum BridgeFilePermissions {
+    static let directoryMode: Int = 0o700
+    static let fileMode: Int = 0o600
+
+    /// The effective posix mode of a path, or nil when it cannot be read.
+    static func mode(of url: URL) -> Int? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.posixPermissions] as? Int
+    }
+
+    /// Creates the directory (with parents) and forces 0700. The explicit
+    /// chmod neutralizes any umask the process launched under; failures are
+    /// reported, never swallowed.
+    @discardableResult
+    static func ensureRestrictedDirectory(_ url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[Bridge] could not create directory \(url.path): \(error)")
+            return false
+        }
+        guard chmod(url.path, mode_t(directoryMode)) == 0 else {
+            NSLog("[Bridge] SECURITY: could not restrict \(url.path) to 0700 — bridge files may be readable by others")
+            return false
+        }
+        return true
+    }
+
+    /// Writes data to a file that is 0600 from the moment it exists: open(2)
+    /// with the mode creates it restricted, and fchmod also covers the case
+    /// where the file already existed with looser modes (open's mode applies
+    /// only at creation). No window of over-readability, no chmod-after-write
+    /// race.
+    @discardableResult
+    static func writeRestricted(_ data: Data, to url: URL) -> Bool {
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(fileMode))
+        guard descriptor >= 0 else {
+            NSLog("[Bridge] SECURITY: could not open \(url.path) for restricted write")
+            return false
+        }
+        guard fchmod(descriptor, mode_t(fileMode)) == 0 else {
+            NSLog("[Bridge] SECURITY: could not force 0600 on \(url.path)")
+            close(descriptor)
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        handle.write(data)
+        // closeOnDealloc would close asynchronously; close deterministically.
+        try? handle.close()
+        return true
+    }
+}
+
 /// Watches `bridge/inbox/`, validates + executes requests on the main queue,
 /// and writes atomic responses to `bridge/outbox/`. The CLI polls for its
 /// response file. One request file = exactly one execution (unlink before
@@ -197,11 +255,14 @@ final class BridgeServer {
     var sessionToken: String { token }
 
     func start() {
-        let fm = FileManager.default
         let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
         let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
-        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: outbox, withIntermediateDirectories: true)
+        // Owner-only directories: the token and request traffic are nobody
+        // else's business. Failures are logged by the helper and the session
+        // file policy below fails closed.
+        BridgeFilePermissions.ensureRestrictedDirectory(directory)
+        BridgeFilePermissions.ensureRestrictedDirectory(inbox)
+        BridgeFilePermissions.ensureRestrictedDirectory(outbox)
 
         // Leftovers belong to earlier sessions whose token no longer exists.
         clearDirectory(inbox)
@@ -332,18 +393,25 @@ final class BridgeServer {
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
         ]
         let url = directory.appendingPathComponent("session.json")
-        atomicWrite((try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys])) ?? Data(), to: url)
-        chmod(url.path, 0o600)
+        guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return }
+        // Fail closed: a session file that is not guaranteed 0600 is not
+        // published at all — external CLI calls then fail cleanly instead of
+        // trusting a token other local users could read.
+        guard BridgeFilePermissions.writeRestricted(data, to: url) else {
+            NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
     }
 
     /// tmp file in the same directory + POSIX rename(2) = the poller either
-    /// sees the old state or the complete file, never a partial write.
+    /// sees the old state or the complete file, never a partial write. The
+    /// temp file is 0600 from creation, so no loose-permission artifact ever
+    /// exists, even transiently.
     private func atomicWrite(_ data: Data, to destination: URL) {
         let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
-        do {
-            try data.write(to: temporary)
-        } catch {
-            NSLog("[Bridge] could not stage \(destination.lastPathComponent): \(error)")
+        guard BridgeFilePermissions.writeRestricted(data, to: temporary) else {
+            NSLog("[Bridge] could not stage \(destination.lastPathComponent)")
             return
         }
         let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
