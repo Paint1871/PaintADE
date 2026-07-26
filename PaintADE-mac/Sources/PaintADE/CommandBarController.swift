@@ -690,6 +690,9 @@ final class CommandBarController {
         let layoutNote = NSMenuItem(title: "„Fenster automatisch anordnen“ bleibt immer manuell verfügbar.", action: nil, keyEquivalent: "")
         layoutNote.isEnabled = false
         menu.addItem(layoutNote)
+        let canvasNote = NSMenuItem(title: "Canvas: Leerer Raum scrollt · Pinch zoomt · ⌘0 zentriert.", action: nil, keyEquivalent: "")
+        canvasNote.isEnabled = false
+        menu.addItem(canvasNote)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: settingsButton.bounds.maxY + 6), in: settingsButton)
     }
 
