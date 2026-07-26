@@ -106,6 +106,8 @@ final class WindowManager {
     var screenProvider: (() -> NSScreen?)?
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
+    /// Compact, content-free audit trail (wired to the app's AuditRecorder).
+    var auditEvent: ((AuditEvent) -> Void)?
 
     private(set) var projects: [Project] = []
     private(set) var currentProject: Project?
@@ -122,6 +124,7 @@ final class WindowManager {
     /// only for cards opened after the setting is changed.
     func setAgentPermissionMode(_ mode: AgentPermissionMode) {
         agentPermissionMode = mode
+        auditEvent?(AuditEvent(action: "yolo.provider", source: "user", target: "", outcome: mode.rawValue, detail: "CLI-Berechtigungen neue Fenster"))
     }
 
     /// Restore the persisted desktop layout, or open two default agents on first launch.
@@ -236,13 +239,21 @@ final class WindowManager {
                 expectedOutput: expectedOutput
             )?.id
         }
-        return AgentLaunchResult(
+        let result = AgentLaunchResult(
             agentID: controller.agentID,
             name: name,
             providerID: provider.id,
             state: agentRegistry[controller.agentID]?.state ?? .created,
             taskID: taskID
         )
+        auditEvent?(AuditEvent(
+            action: "agent.spawned",
+            source: sourceAgentID.flatMap { agentRegistry[$0]?.name } ?? "user",
+            target: name,
+            outcome: "created",
+            detail: provider.id
+        ))
+        return result
     }
 
     private func registerAgent(_ controller: AgentWindowController, state: AgentLaunchState) {
@@ -325,6 +336,9 @@ final class WindowManager {
         if state == .ready { record.readyAt = Date() }
         if state == .failed { record.failureReason = "\(controller.provider.label)-CLI fehlt" }
         agentRegistry[controller.agentID] = record
+        if state == .failed {
+            auditEvent?(AuditEvent(action: "agent.failed", source: controller.name, target: controller.name, outcome: "failed", detail: controller.provider.id))
+        }
         onActivityChanged?()
     }
 
@@ -341,6 +355,7 @@ final class WindowManager {
         interruptOpenTasks(of: controller)
         saveNow()
         onActivityChanged?()
+        auditEvent?(AuditEvent(action: "agent.closed", source: "user", target: name, outcome: "ok"))
         speech.speak("\(name) beendet")
     }
 
@@ -519,6 +534,7 @@ final class WindowManager {
         }
         browser.markReleased()
         onActivityChanged?()
+        auditEvent?(AuditEvent(action: "research.released", source: "user", target: browser.id, outcome: "ok", detail: target.name))
         speech.respond("Research an \(target.name) freigegeben.")
     }
 
@@ -870,6 +886,12 @@ final class WindowManager {
         mutate?(&taskActivities[index])
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
+        auditEvent?(AuditEvent(
+            action: "task." + newState.rawValue,
+            source: taskActivities[index].sourceName ?? "user",
+            target: id,
+            outcome: newState.rawValue
+        ))
         return taskActivities[index]
     }
 

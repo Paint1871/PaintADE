@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var bridgeServer: BridgeServer?
+    private let audit = AuditRecorder()
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
@@ -69,10 +70,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     message: "Die App beendet sich gerade.", dataJSON: nil
                 )
             }
-            return self.handleBridgeRequest(request)
+            let response = self.handleBridgeRequest(request)
+            // Every external action is audited — who, what, outcome; never
+            // the task content itself.
+            let sourceName = request.agentID.flatMap { self.windowManager.agentRecord(idOrName: $0)?.name }
+            self.audit.record(AuditEvent(
+                action: "bridge." + request.cmd,
+                source: sourceName ?? "extern",
+                target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
+                outcome: response.ok ? "ok" : "error:" + (response.errorCode?.rawValue ?? "unknown")
+            ))
+            return response
+        }
+        server.onRejected = { [weak self] request, errorCode in
+            self?.audit.record(AuditEvent(
+                action: "bridge.rejected",
+                source: "extern",
+                target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
+                outcome: "error:" + errorCode.rawValue,
+                detail: request.cmd
+            ))
         }
         server.start()
         bridgeServer = server
+        windowManager.auditEvent = { [weak self] event in
+            self?.audit.record(event)
+        }
 
         // Command bar wiring (replaces the icon dock + listening pill).
         commandBar.onOpenProvider = { [weak self] provider in
@@ -670,6 +693,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppConfig.write { $0["confirmMode"] = mode }
         voice?.setConfirmationMode(mode)
         commandBar.setYoloMode(mode == "yolo")
+        audit.record(AuditEvent(action: "yolo.app", source: "user", target: "", outcome: mode, detail: "App-Bestätigungen"))
         windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
     }
 

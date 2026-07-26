@@ -144,6 +144,43 @@ enum SelfTest {
                   url: URL(string: "https://example.com")!,
                   summary: "s", taskID: nil
               ).contains("Bezug:"))
+
+        print("\nAudit log:")
+        let auditEvent = AuditEvent(
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            action: "bridge.task", source: "Lead", target: "Chase",
+            outcome: "ok", detail: ""
+        )
+        let auditLine = AuditLog.line(for: auditEvent)
+        let auditJSON = (try? JSONSerialization.jsonObject(with: Data(auditLine.utf8))) as? [String: Any]
+        check("audit line is compact single-line JSON with who/what/outcome",
+              !auditLine.contains("\n") &&
+              (auditJSON?["action"] as? String) == "bridge.task" &&
+              (auditJSON?["source"] as? String) == "Lead" &&
+              (auditJSON?["target"] as? String) == "Chase" &&
+              (auditJSON?["outcome"] as? String) == "ok" &&
+              (auditJSON?["t"] as? Int) == 1_700_000_000)
+        check("audit omits empty optionals to stay compact",
+              auditJSON?["detail"] == nil)
+        let auditURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-audit-\(UUID().uuidString).jsonl")
+        let recorder = AuditRecorder(fileURL: auditURL)
+        recorder.record(auditEvent)
+        recorder.record(AuditEvent(action: "agent.spawned", source: "user", target: "Marshall", outcome: "created", detail: "claude"))
+        let auditLines = (try? String(contentsOf: auditURL, encoding: .utf8))?
+            .split(separator: "\n") ?? []
+        check("recorder appends one JSON line per event", auditLines.count == 2)
+        for index in 1...(AuditRecorder.ringCapacity + 5) {
+            recorder.record(AuditEvent(action: "task.done", source: "x", target: "t\(index)", outcome: "done"))
+        }
+        check("in-memory ring stays bounded, newest first",
+              recorder.recent.count == AuditRecorder.ringCapacity &&
+              recorder.recent.first?.target == "t\(AuditRecorder.ringCapacity + 5)")
+        try? FileManager.default.removeItem(at: auditURL)
+        check("app YOLO and provider YOLO are independent settings",
+              AgentPermissionMode.resolve("yolo") == .yolo &&
+              AgentPermissionMode.resolve(nil) == .normal &&
+              AgentPermissionMode.yolo.menuTitle.contains("YOLO"))
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)

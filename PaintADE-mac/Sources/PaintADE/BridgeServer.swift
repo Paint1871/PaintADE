@@ -294,8 +294,13 @@ final class BridgeServer {
         }
     }
 
+    /// Rejected requests are security-relevant — the app shell audits them
+    /// even though no handler ever runs.
+    var onRejected: ((BridgeProtocol.Request, BridgeProtocol.ErrorCode) -> Void)?
+
     private func executeValidated(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
         if let errorCode = BridgeProtocol.validate(request, expectedToken: token) {
+            onRejected?(request, errorCode)
             return BridgeProtocol.Response(
                 requestID: request.id,
                 ok: false,
