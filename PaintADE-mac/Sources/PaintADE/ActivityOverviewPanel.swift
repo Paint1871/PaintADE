@@ -98,8 +98,12 @@ final class ActivityOverviewPanel {
             root.addArrangedSubview(makeEmptyRow("Noch keine aktiven Agenten."))
         } else {
             root.addArrangedSubview(sectionLabel("TEAM"))
-            for agent in overview.agents {
+            let visibleAgents = Array(overview.agents.prefix(6))
+            for agent in visibleAgents {
                 root.addArrangedSubview(makeAgentRow(agent))
+            }
+            if overview.agents.count > visibleAgents.count {
+                root.addArrangedSubview(makeOverflowRow("+ \(overview.agents.count - visibleAgents.count) weitere Karten im Canvas"))
             }
         }
 
@@ -230,6 +234,15 @@ final class ActivityOverviewPanel {
         label.font = Theme.mono(11)
         label.textColor = Theme.textDim
         label.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return label
+    }
+
+    private func makeOverflowRow(_ text: String) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = Theme.mono(10)
+        label.textColor = Theme.textDim.withAlphaComponent(0.82)
+        label.alignment = .right
+        label.heightAnchor.constraint(equalToConstant: 17).isActive = true
         return label
     }
 
