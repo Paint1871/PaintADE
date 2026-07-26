@@ -49,6 +49,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
+    /// Builds the orchestrator contract at SEND time with the live team —
+    /// wired by the WindowManager, which owns the registry.
+    var orchestratorBriefingProvider: (() -> String)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -327,6 +330,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func setOrchestrator(_ enabled: Bool) {
         guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
+        if !enabled {
+            // Re-election must re-brief: the contract may have changed and
+            // the team certainly has.
+            didSendOrchestratorBriefing = false
+        }
         orchestratorButton.contentTintColor = enabled
             ? provider.accent.color.withAlphaComponent(0.95)
             : Theme.textDim.withAlphaComponent(0.72)
@@ -343,7 +351,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func enqueueOrchestratorBriefingIfNeeded() {
         guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
         didSendOrchestratorBriefing = true
-        sendInput(TerminalInput.submitting(OrchestratorBriefing.prompt))
+        let prompt = orchestratorBriefingProvider?()
+            ?? OrchestratorBriefing.prompt(agents: [], orchestratorName: name)
+        sendInput(TerminalInput.submitting(prompt))
     }
 
     private func flushPendingInputs() {

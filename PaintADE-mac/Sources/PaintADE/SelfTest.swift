@@ -62,12 +62,64 @@ enum SelfTest {
               BrowserNavigation.resolve("file:///etc/passwd") == nil)
 
         print("\nOrchestrator contract:")
+        let contractTeam = [
+            AgentRecord(id: "AAAA1111-0000-0000-0000-000000000001", name: "Chase", providerID: "codex", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+            AgentRecord(id: "BBBB2222-0000-0000-0000-000000000002", name: "Researcher", providerID: "claude", state: .created, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+        ]
+        let contract = OrchestratorBriefing.prompt(agents: contractTeam, orchestratorName: "Marshall")
         check("briefing names the local paintade command",
-              OrchestratorBriefing.prompt.contains("`paintade agent") &&
-              OrchestratorBriefing.prompt.contains("`paintade task"))
+              contract.contains("`paintade agent") &&
+              contract.contains("`paintade task"))
+        check("briefing exposes the full report protocol",
+              contract.contains("`paintade report") &&
+              contract.contains("`paintade block") &&
+              contract.contains("`paintade ack") &&
+              contract.contains("`paintade retry") &&
+              contract.contains("`paintade cancel") &&
+              contract.contains("`paintade status"))
         check("briefing exposes browser and focus controls",
-              OrchestratorBriefing.prompt.contains("`paintade browser") &&
-              OrchestratorBriefing.prompt.contains("`paintade focus"))
+              contract.contains("`paintade browser") &&
+              contract.contains("`paintade focus"))
+        check("contract forbids invented results",
+              contract.contains("erfinde niemals Ergebnisse"))
+        check("contract demands exact-ID addressing",
+              contract.contains("exakten IDs"))
+        check("contract lists the live team with stable ids",
+              contract.contains("Chase") && contract.contains("AAAA1111-0000-0000-0000-000000000001") &&
+              contract.contains("Researcher") && !contract.contains("Marshall · "))
+        check("empty team briefing still teaches the protocol and spawning",
+              OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("keine weiteren Agenten"))
+
+        print("\nWorker briefing:")
+        var workerTask = TaskActivity(
+            id: "task-xyz-123", targetName: "Researcher", sourceName: "Marshall",
+            text: "Recherchiere Primärquellen zur Kölner Stadtgeschichte",
+            state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1)
+        )
+        workerTask.sourceAgentID = "orchestrator-uuid"
+        workerTask.expectedOutput = "Drei geprüfte Quellen mit Links"
+        let workerPayload = WorkerBriefing.terminalPayload(for: workerTask)
+        check("worker briefing carries task id, parent and expected output",
+              workerPayload.contains("[PaintADE-Aufgabe · Task-ID task-xyz-123]") &&
+              workerPayload.contains("Von: Marshall") &&
+              workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
+              workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
+        check("worker briefing teaches the exact report path",
+              workerPayload.contains("`paintade ack task-xyz-123`") &&
+              workerPayload.contains("`paintade report task-xyz-123 done") &&
+              workerPayload.contains("`paintade block task-xyz-123"))
+        let humanTask = TaskActivity(
+            id: "task-human", targetName: "Chase", sourceName: nil,
+            text: "Bitte kurz aufräumen", state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1)
+        )
+        check("human-given tasks stay free of protocol noise",
+              WorkerBriefing.terminalPayload(for: humanTask) == "Bitte kurz aufräumen")
+        var retriedTask = workerTask
+        retriedTask.retryCount = 2
+        check("retries flag the earlier failed attempt",
+              WorkerBriefing.terminalPayload(for: retriedTask).contains("Retry 2"))
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)

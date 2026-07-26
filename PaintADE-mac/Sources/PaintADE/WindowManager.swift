@@ -296,6 +296,15 @@ final class WindowManager {
         controller.onLaunchStateChanged = { [weak self] state in
             self?.agentBecame(controller, state: state)
         }
+        controller.orchestratorBriefingProvider = { [weak self, weak controller] in
+            guard let self, let controller else {
+                return OrchestratorBriefing.prompt(agents: [], orchestratorName: "Orchestrator")
+            }
+            return OrchestratorBriefing.prompt(
+                agents: self.agentRecords(),
+                orchestratorName: controller.name
+            )
+        }
         controller.onProviderUnavailable = { [weak self] c in
             self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
@@ -610,6 +619,14 @@ final class WindowManager {
         if let byID = windows.first(where: { $0.agentID == needle }) {
             return byID
         }
+        // An id prefix (≥ 8 chars) counts only when it is UNIQUE — prefix
+        // comfort for orchestrators, never a guessing back door. Ambiguous
+        // prefixes deliberately match nothing.
+        if needle.count >= 8 {
+            let prefixMatches = windows.filter { $0.agentID.lowercased().hasPrefix(needle.lowercased()) }
+            if prefixMatches.count == 1 { return prefixMatches[0] }
+            if prefixMatches.count > 1 { return nil }
+        }
         let lower = needle.lowercased()
         if let exact = windows.first(where: { $0.name.lowercased() == lower }) {
             return exact
@@ -654,7 +671,9 @@ final class WindowManager {
 
     /// The shared delivery path for voice, URL and bridge hand-offs. Creates
     /// the task record (stable id, exact source/target agent ids when known),
-    /// submits the text to the terminal, and persists everything.
+    /// submits the text to the terminal, and persists everything. The record
+    /// stores the RAW assignment; agent-to-agent deliveries additionally get
+    /// the worker briefing block typed into the terminal (see WorkerBriefing).
     @discardableResult
     func deliverTask(
         to controller: AgentWindowController,
@@ -663,10 +682,6 @@ final class WindowManager {
         sourceAgentID: String? = nil,
         expectedOutput: String? = nil
     ) -> TaskActivity? {
-        // Interactive terminal UIs (Gemini et al.) submit on the physical
-        // Return byte, not a line-feed merely pasted into their editor.
-        controller.sendInput(TerminalInput.submitting(text))
-        controller.lastTask = text
         let now = Date()
         var activity = TaskActivity(
             id: UUID().uuidString,
@@ -680,6 +695,10 @@ final class WindowManager {
         activity.targetAgentID = controller.agentID
         activity.sourceAgentID = sourceAgentID
         activity.expectedOutput = expectedOutput
+        // Interactive terminal UIs (Gemini et al.) submit on the physical
+        // Return byte, not a line-feed merely pasted into their editor.
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity)))
+        controller.lastTask = text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
         // restart-safe history. Completed entries are pruned before active
@@ -695,7 +714,11 @@ final class WindowManager {
     // MARK: Task protocol operations (exact ids, real state transitions)
 
     func task(id: String) -> TaskActivity? {
-        taskActivities.first { $0.id == id }
+        if let exact = taskActivities.first(where: { $0.id == id }) { return exact }
+        // Same unique-prefix rule as agent addressing.
+        guard id.count >= 8 else { return nil }
+        let prefixMatches = taskActivities.filter { $0.id.lowercased().hasPrefix(id.lowercased()) }
+        return prefixMatches.count == 1 ? prefixMatches[0] : nil
     }
 
     func tasks() -> [TaskActivity] { taskActivities }
@@ -744,7 +767,9 @@ final class WindowManager {
         retry.nextStep = nil
         replaceTask(retry)
         controller.lastTask = retry.text
-        controller.sendInput(TerminalInput.submitting(retry.text))
+        // Retries re-send the full payload — a worker seeing "Retry N" knows
+        // the earlier attempt did not land.
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry)))
         return retry
     }
 

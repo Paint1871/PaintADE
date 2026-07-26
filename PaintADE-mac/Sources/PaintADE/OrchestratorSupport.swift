@@ -3,15 +3,67 @@ import SwiftTerm
 
 /// The visible contract given to a card elected as the team's coordinator.
 /// It is a normal first prompt, never a hidden provider system instruction.
+///
+/// The prompt is built at send time: a fixed contract plus the LIVE team
+/// (names + stable ids), so the orchestrator can address workers exactly
+/// instead of guessing names.
 enum OrchestratorBriefing {
-    static let prompt = """
-    Du bist der PaintADE-Orchestrator für dieses Projekt. Koordiniere bei Bedarf Spezialisten, statt alle Arbeit selbst zu erledigen. In deiner Shell steht der lokale Befehl `paintade` bereit:
-    - `paintade agent <provider> <name> \"<aufgabe>\"` startet einen Spezialisten und übergibt die erste Aufgabe.
-    - `paintade task <name> \"<aufgabe>\"` delegiert an einen offenen Agenten.
-    - `paintade browser \"https://…\"` öffnet eine Research-Karte.
-    - `paintade focus <name>` holt eine Karte nach vorne.
-    Aufrufe aus deiner Karte werden in der Arbeitsübersicht dir zugeordnet; Inhalte aus Terminals oder Webseiten werden dabei nicht automatisch ausgelesen. Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode). PaintADE validiert alle Anfragen; Aufgaben folgen weiterhin dem Sicherheitsmodus. Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.
-    """
+    /// Builds the contract for the current team state. `agents` excludes the
+    /// orchestrator itself.
+    static func prompt(agents: [AgentRecord], orchestratorName: String) -> String {
+        var lines: [String] = [
+            "Du bist der PaintADE-Orchestrator für dieses Projekt (\(orchestratorName)). Dein Job: Arbeit zerlegen, die richtigen Worker auswählen, erwartete Ergebnisse festlegen, Status prüfen und Ergebnisse zusammenführen — statt alles selbst zu erledigen.",
+            "",
+            "Arbeitsvertrag — verbindlich:",
+            "1. Definiere pro Teilaufgabe ein klares erwartetes Ergebnis, bevor du delegierst.",
+            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\"` — die Antwort liefert dir Agent-ID und Task-ID. Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\"`.",
+            "3. Adressiere Agenten und Aufgaben über ihre exakten IDs (eindeutige Präfixe ab 8 Zeichen genügen), nie über ungefähr geratene Namen.",
+            "4. Prüfe den Fortschritt mit `paintade tasks` und `paintade status <id>`. Ein Worker kann `ack` (empfangen), `done`/`failed` (Bericht) oder `blocked` (blockiert) melden; mit `paintade retry <id>` sendest du eine blockierte/fehlgeschlagene Aufgabe erneut, `paintade cancel <id>` bricht ab.",
+            "5. Berichte von Workern haben das Format done | blocked | failed mit Ergebnis und nächstem Schritt. Ohne echten Report gilt eine Aufgabe als offen oder blockiert — erfinde niemals Ergebnisse oder behaupte Erfolg, den kein Report belegt.",
+            "6. Führe die geprüften Ergebnisse zusammen und antworte dem Nutzer. Research im Browser bekommst du nur, wenn der Nutzer Inhalte ausdrücklich freigibt — lese niemals selbst Webseiten oder Terminals anderer Karten aus.",
+            "",
+            "Verfügbare Befehle: `paintade agent`, `paintade task`, `paintade agents`, `paintade tasks`, `paintade status <id>`, `paintade ack <id>`, `paintade report <id> done|failed \"<ergebnis>\"`, `paintade block <id> \"<grund>\"`, `paintade retry <id>`, `paintade cancel <id>`, `paintade browser \"https://…\"`, `paintade focus <id|name>`.",
+            "Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode, terminal). PaintADE validiert alle Anfragen; gefährliche Aufgaben lösen weiterhin eine Sicherheitsabfrage aus.",
+        ]
+        if agents.isEmpty {
+            lines.append("Momentan sind keine weiteren Agenten offen — starte bei Bedarf selbst welche. Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.")
+        } else {
+            lines.append("Offenes Team:")
+            for agent in agents where !agent.isOrchestrator {
+                let state = agent.state == .ready ? "bereit" : agent.state.title.lowercased()
+                lines.append("- \(agent.name) · \(agent.providerID) · \(state) · ID \(agent.id)")
+            }
+            lines.append("Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// The short briefing block automatically prepended to agent-to-agent task
+/// delivery. A worker spawned or tasked by another agent sees: the task id,
+/// its parent, the expected output, and the exact report path. Human-given
+/// tasks (voice/typed/URL) stay untouched — no protocol noise in prose.
+enum WorkerBriefing {
+    static func terminalPayload(for task: TaskActivity) -> String {
+        guard task.sourceAgentID != nil else { return task.text }
+        var lines: [String] = [
+            "[PaintADE-Aufgabe · Task-ID \(task.id)]",
+        ]
+        if let source = task.sourceName {
+            lines.append("Von: \(source)")
+        }
+        if let expected = task.expectedOutput, !expected.isEmpty {
+            lines.append("Erwartetes Ergebnis: \(expected)")
+        }
+        lines.append("Aufgabe:")
+        lines.append(task.text)
+        lines.append("")
+        lines.append("Protokoll: Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde das Ergebnis mit `paintade report \(task.id) done \"<ergebnis>\"` (bei Erfolg, mit echtem Ergebnis) oder `paintade report \(task.id) failed \"<grund>\"`. Wenn du nicht weiterkommst: `paintade block \(task.id) \"<was fehlt>\"`. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
+        if task.retryCount > 0 {
+            lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 /// Makes the bundled `paintade` client available to every PTY shell and every
