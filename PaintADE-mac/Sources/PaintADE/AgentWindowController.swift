@@ -19,10 +19,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
     private var closeButton: WindowCloseButton!
+    private var orchestratorButton: NSButton!
     private var isClosed = false
     private var expectsProviderLaunch = false
     private var didReportMissingProviderCLI = false
     private var recentLaunchOutput = ""
+    private var didSendOrchestratorBriefing = false
+    private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
     /// they terminate the underlying CLI process. Process termination itself
@@ -30,6 +33,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onCloseRequest: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
+    var onToggleOrchestrator: ((AgentWindowController) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -82,6 +86,21 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         titleBar.addSubview(closeButton)
 
+        orchestratorButton = NSButton(
+            image: NSImage(systemSymbolName: "person.3", accessibilityDescription: "Orchestrator umschalten")!
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))!,
+            target: self,
+            action: #selector(toggleOrchestrator)
+        )
+        orchestratorButton.isBordered = false
+        orchestratorButton.bezelStyle = .regularSquare
+        orchestratorButton.contentTintColor = Theme.textDim.withAlphaComponent(0.72)
+        orchestratorButton.toolTip = "Als Orchestrator festlegen"
+        orchestratorButton.setAccessibilityLabel("Als Orchestrator festlegen")
+        orchestratorButton.isHidden = provider.isPlainShell
+        orchestratorButton.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(orchestratorButton)
+
         let providerDot = NSView()
         providerDot.wantsLayer = true
         providerDot.layer?.cornerRadius = 2.5
@@ -96,7 +115,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleLabel.font = Theme.mono(12)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
-        setWindowTitle()
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
 
         let titleDivider = NSView()
         titleDivider.wantsLayer = true
@@ -126,7 +145,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
             self.isReadyForInput = true
-            guard !self.pendingInputs.isEmpty else { return }
             // Give the CLI a moment to boot before flushing queued input.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 self?.flushPendingInputs()
@@ -158,7 +176,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
             titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -8),
+
+            orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3),
+            orchestratorButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            orchestratorButton.widthAnchor.constraint(equalToConstant: 20),
+            orchestratorButton.heightAnchor.constraint(equalToConstant: 20),
 
             closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -7),
             closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
@@ -215,7 +238,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         expectsProviderLaunch = provider.command?.isEmpty == false
         terminal.setLaunchCommand(provider.command)
-        terminal.startProcess(executable: shell, currentDirectory: directory)
+        terminal.startProcess(
+            executable: shell,
+            environment: PaintADETooling.terminalEnvironment(),
+            currentDirectory: directory
+        )
         if expectsProviderLaunch {
             // Only interpret the shell response directly after our own launch
             // command. A later user command must not relabel the whole window.
@@ -258,6 +285,28 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
     }
 
+    func setOrchestrator(_ enabled: Bool) {
+        guard !provider.isPlainShell else { return }
+        isOrchestrator = enabled
+        orchestratorButton.contentTintColor = enabled
+            ? provider.accent.color.withAlphaComponent(0.95)
+            : Theme.textDim.withAlphaComponent(0.72)
+        orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
+        orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if enabled { enqueueOrchestratorBriefingIfNeeded() }
+    }
+
+    @objc private func toggleOrchestrator() {
+        onToggleOrchestrator?(self)
+    }
+
+    private func enqueueOrchestratorBriefingIfNeeded() {
+        guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
+        didSendOrchestratorBriefing = true
+        sendInput(TerminalInput.submitting(OrchestratorBriefing.prompt))
+    }
+
     private func flushPendingInputs() {
         let queued = pendingInputs
         pendingInputs = []
@@ -282,6 +331,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let result = NSMutableAttributedString(string: name.lowercased(), attributes: baseAttributes)
         result.append(NSAttributedString(string: "  /  ", attributes: separatorAttributes))
         result.append(NSAttributedString(string: provider.label.uppercased(), attributes: providerAttributes))
+        if isOrchestrator {
+            result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
+            ]))
+        }
         if missingCLI {
             result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),

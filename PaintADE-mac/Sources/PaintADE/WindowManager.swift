@@ -63,6 +63,7 @@ final class WindowManager {
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
     private var canvasViewport: CanvasViewport
+    private var orchestratorName: String?
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
@@ -75,6 +76,7 @@ final class WindowManager {
             offset: NSPoint(x: config.canvasOffsetX, y: config.canvasOffsetY),
             zoom: CGFloat(config.canvasZoom)
         )
+        orchestratorName = config.orchestratorName
         loadProjectsState()
     }
 
@@ -131,6 +133,11 @@ final class WindowManager {
             controller.show(frame: frame)
         }
         nameIndex = windows.count
+        if let orchestratorName,
+           !windows.contains(where: { $0.name.caseInsensitiveCompare(orchestratorName) == .orderedSame }) {
+            self.orchestratorName = nil
+            persistOrchestratorName()
+        }
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = windows.last?.name
@@ -183,12 +190,23 @@ final class WindowManager {
         controller.onDidBecomeKey = { [weak self] c in
             self?.lastFocused = c.name
         }
+        controller.onToggleOrchestrator = { [weak self] c in
+            _ = self?.toggleOrchestrator(named: c.name)
+        }
+        if let orchestratorName,
+           orchestratorName.caseInsensitiveCompare(name) == .orderedSame {
+            controller.setOrchestrator(true)
+        }
         return controller
     }
 
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
         windows.removeAll { $0 === controller }
+        if orchestratorName?.caseInsensitiveCompare(name) == .orderedSame {
+            orchestratorName = nil
+            persistOrchestratorName()
+        }
         saveNow()
         speech.speak("\(name) beendet")
     }
@@ -344,10 +362,28 @@ final class WindowManager {
         let name: String
         let provider: Provider
         let workspace: String?
+        let isOrchestrator: Bool
     }
 
     func agents() -> [AgentInfo] {
-        windows.map { AgentInfo(name: $0.name, provider: $0.provider, workspace: $0.workspace) }
+        windows.map {
+            AgentInfo(name: $0.name, provider: $0.provider, workspace: $0.workspace, isOrchestrator: $0.isOrchestrator)
+        }
+    }
+
+    /// Assign exactly one non-terminal agent as coordinator. The selected card
+    /// receives the visible briefing; all providers inherit `paintade` in PATH.
+    @discardableResult
+    func toggleOrchestrator(named name: String) -> Bool? {
+        guard let target = controller(named: name), !target.provider.isPlainShell else { return nil }
+        let enabling = !target.isOrchestrator
+        for controller in windows {
+            controller.setOrchestrator(enabling && controller === target)
+        }
+        orchestratorName = enabling ? target.name : nil
+        persistOrchestratorName()
+        speech.respond(enabling ? "\(target.name) ist jetzt Orchestrator." : "Orchestrator deaktiviert.")
+        return enabling
     }
 
     private func controller(named name: String) -> AgentWindowController? {
@@ -465,6 +501,16 @@ final class WindowManager {
             json["canvasOffsetX"] = Double(canvasViewport.offset.x)
             json["canvasOffsetY"] = Double(canvasViewport.offset.y)
             json["canvasZoom"] = Double(canvasViewport.zoom)
+        }
+    }
+
+    private func persistOrchestratorName() {
+        AppConfig.write { json in
+            if let orchestratorName {
+                json["orchestratorName"] = orchestratorName
+            } else {
+                json.removeValue(forKey: "orchestratorName")
+            }
         }
     }
 

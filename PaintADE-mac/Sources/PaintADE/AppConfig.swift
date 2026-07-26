@@ -51,6 +51,8 @@ struct AppConfig {
     var canvasOffsetX: Double
     var canvasOffsetY: Double
     var canvasZoom: Double
+    /// Exactly one card can own the coordinator briefing at a time.
+    var orchestratorName: String?
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -87,7 +89,8 @@ struct AppConfig {
             backgroundScrim: 0.42,
             canvasOffsetX: 0,
             canvasOffsetY: 0,
-            canvasZoom: Double(CanvasViewport.defaultZoom)
+            canvasZoom: Double(CanvasViewport.defaultZoom),
+            orchestratorName: nil
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -130,6 +133,7 @@ struct AppConfig {
                     max(Double(CanvasViewport.minimumZoom), zoom)
                 )
             }
+            config.orchestratorName = json["orchestratorName"] as? String
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

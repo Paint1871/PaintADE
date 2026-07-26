@@ -43,6 +43,14 @@ enum SelfTest {
               DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
         check("desktop bridge rejects unsafe browser schemes",
               DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
+
+        print("\nOrchestrator contract:")
+        check("briefing names the local paintade command",
+              OrchestratorBriefing.prompt.contains("`paintade agent") &&
+              OrchestratorBriefing.prompt.contains("`paintade task"))
+        check("briefing exposes browser and focus controls",
+              OrchestratorBriefing.prompt.contains("`paintade browser") &&
+              OrchestratorBriefing.prompt.contains("`paintade focus"))
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",

@@ -343,6 +343,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.resetCanvas()
     }
 
+    @objc private func toggleFocusedOrchestrator(_ sender: Any?) {
+        guard let name = windowManager.lastFocused else {
+            windowManager.speech.respond("Wähle zuerst einen Agenten aus.")
+            return
+        }
+        if windowManager.toggleOrchestrator(named: name) == nil {
+            windowManager.speech.respond("Ein normales Terminal kann kein Orchestrator sein.")
+        }
+    }
+
     private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
         guard let commandCenterItem else { return }
         commandCenterItem.title = "Spotlight-Suche (\(registeredCombo))"
@@ -494,6 +504,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newBrowserItem.keyEquivalentModifierMask = [.command]
         newBrowserItem.target = self
         windowMenu.addItem(newBrowserItem)
+        let orchestratorItem = NSMenuItem(
+            title: "Aktuellen Agenten als Orchestrator umschalten",
+            action: #selector(toggleFocusedOrchestrator(_:)),
+            keyEquivalent: ""
+        )
+        orchestratorItem.target = self
+        windowMenu.addItem(orchestratorItem)
         let arrangeItem = NSMenuItem(
             title: "Fenster automatisch anordnen",
             action: #selector(arrangeWindows(_:)),

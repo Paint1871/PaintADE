@@ -1,0 +1,73 @@
+#!/bin/sh
+# PaintADE's local agent-control client. It deliberately has no network
+# transport: `open` dispatches a URL only to the running local macOS app.
+set -eu
+
+usage() {
+  cat <<'EOF'
+PaintADE control client
+
+Usage:
+  paintade agent <provider> <name> [task]
+  paintade task <agent-name> <task>
+  paintade browser [https-url]
+  paintade focus <agent-name>
+
+Examples:
+  paintade agent claude Researcher "Recherchiere Primärquellen zu ..."
+  paintade task Researcher "Fasse die Quellen prägnant zusammen."
+  paintade browser "https://example.com"
+
+The PaintADE desktop validates each request. Task delivery still follows its
+confirmation mode; only the explicit YOLO mode confirms automatically.
+EOF
+}
+
+encode() {
+  # JXA ships with macOS and avoids depending on Python, Node, or Homebrew.
+  PAINTADE_VALUE=$1 /usr/bin/osascript -l JavaScript -e 'encodeURIComponent($.getenv("PAINTADE_VALUE"))'
+}
+
+send_url() {
+  /usr/bin/open "$1"
+}
+
+command=${1:-help}
+case "$command" in
+  agent)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    provider=$2
+    name=$3
+    shift 3
+    url="paintade://agent?provider=$(encode "$provider")&name=$(encode "$name")"
+    if [ "$#" -gt 0 ]; then
+      url="$url&task=$(encode "$*")"
+    fi
+    send_url "$url"
+    ;;
+  task)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    name=$2
+    shift 2
+    send_url "paintade://task?to=$(encode "$name")&text=$(encode "$*")"
+    ;;
+  browser)
+    if [ "$#" -gt 1 ]; then
+      send_url "paintade://browser?url=$(encode "$2")"
+    else
+      send_url "paintade://browser"
+    fi
+    ;;
+  focus)
+    [ "$#" -eq 2 ] || { usage >&2; exit 2; }
+    send_url "paintade://focus?name=$(encode "$2")"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "Unbekannter PaintADE-Befehl: $command" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
