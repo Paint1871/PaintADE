@@ -3,6 +3,7 @@ import Foundation
 /// A structured command parsed from a voice (or text) instruction.
 enum VoiceIntent: Equatable {
     case open(providerID: String?, name: String?)
+    case openBrowser
     case focus(name: String)
     case sendTask(name: String, text: String)
     /// "Sag ihm, er soll …" — address the most recently focused/open agent.
@@ -127,6 +128,7 @@ enum IntentParser {
 
     private static func parseIntent(_ original: String, text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
         if let intent = parseSendTask(original, words: words, knownNames: knownNames) { return intent }
+        if browserWords.contains(where: { words.contains($0) }) { return .openBrowser }
         if let intent = parseOpen(words: words, knownNames: knownNames) { return intent }
         if let intent = parseClose(words: words, knownNames: knownNames) { return intent }
         if let intent = parseShowAll(text: text, words: words, knownNames: knownNames) { return intent }
@@ -156,6 +158,10 @@ enum IntentParser {
     private static let openTriggers: Set<String> = [
         "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
     ]
+    /// Exact spoken/typed variants only. The browser is an app-level canvas
+    /// card, not a Provider, so it must never fall through to the Codex
+    /// default-provider path in `parseOpen`.
+    private static let browserWords: Set<String> = ["browser", "webbrowser", "browzer", "brower"]
     private static let closeTriggers: Set<String> = [
         "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
     ]

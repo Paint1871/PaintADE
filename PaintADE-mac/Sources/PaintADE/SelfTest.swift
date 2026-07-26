@@ -24,6 +24,10 @@ enum SelfTest {
               IntentParser.parse("Öffne einen Codex Agent namens Chase") == .open(providerID: "codex", name: "Chase"))
         check("open gemini without name (DE)",
               IntentParser.parse("starte gemini") == .open(providerID: "gemini", name: nil))
+        check("open browser as bare typed command",
+              IntentParser.parse("Browser") == .openBrowser)
+        check("open browser by voice phrasing",
+              IntentParser.parse("Öffne einen Browser") == .openBrowser)
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",

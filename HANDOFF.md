@@ -47,7 +47,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, SQLite/project round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and canvas navigation bounds (**163 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser-open intents, SQLite/project round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and canvas navigation bounds (**165 checks**).
 
 Key files:
 
@@ -85,7 +85,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (163 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (165 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -95,7 +95,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (163 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (165 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -157,7 +157,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
   - Existing terminal sessions stay as stable native windows while `CanvasViewport` turns them into a shared navigable workspace: empty-space scroll pans the team, pinch magnifies around the visible-frame center (**28–200%**), and the low-contrast grid moves/scales in sync. `⌘0` re-centres with a deterministic layout. Offset/zoom persist in `config.json`; self-test coverage is now **163 passed, 0 failed**.
 
 - **Browser canvas card — first vertical slice:**
-  - `BrowserWindowController` wraps a native `WKWebView` in the shared card chrome: address entry, back/forward, reload, page title and a clean close control. It opens from `+`, Spotlight, or ⌘B, follows Canvas pan/zoom, and intentionally does not persist yet. The next browser step is tab/context persistence plus controlled browser tools for the future orchestrator.
+  - `BrowserWindowController` wraps a native `WKWebView` in the shared card chrome: address entry, back/forward, reload, page title and a clean close control. It opens from `+`, Spotlight, ⌘B, typed `Browser`, or voice („Öffne einen Browser“); it follows Canvas pan/zoom and intentionally does not persist yet. The next browser step is tab/context persistence plus controlled browser tools for the future orchestrator.
 
 - **Command Center round — bar + Spotlight launcher + typed pipeline + projects (historical baseline, superseded visually by the refinement above):**
   - Command bar replaces the icon dock (DockController + ListenIndicator deleted): glass capsule (620×44, tint 0.38) with mic status (idle symbol → red dot + 1.4s pulse ring while listening), transcript/input field (placeholder = last transcript, cursor-colored caret, ↑/↓ recall ring of 20), project trigger + "+" provider menu (popping upward), and agent chips above (click = focus, right-click = confirm-gated close, focused chip accented, +N overflow). Panel keys only when the field needs it (becomesKeyOnlyIfNeeded); container hitTest passes through outside capsule/chips.

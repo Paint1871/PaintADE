@@ -255,6 +255,10 @@ final class VoiceCoordinator {
             // openWindow speaks "{name} gestartet" (duplicates get a suffix).
             windowManager.openWindow(for: provider, requestedName: name)
 
+        case .openBrowser:
+            windowManager.openBrowser()
+            feedback.respond("Browser geöffnet")
+
         case .focus(let name):
             if isNegated(transcript) {
                 feedback.respond("Okay, mache ich nicht.")
