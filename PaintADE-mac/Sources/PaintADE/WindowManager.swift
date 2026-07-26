@@ -10,10 +10,19 @@ final class WindowManager {
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
+        loadProjectsState()
     }
 
-    /// Called with the set of provider ids that currently have open windows.
-    var onWindowsChanged: ((Set<String>) -> Void)?
+    /// Called with the open agents and the currently focused name — drives
+    /// the command bar's chip row.
+    var onAgentsChanged: (([AgentInfo], _ focused: String?) -> Void)?
+    /// Project list / current project changed — refresh menus + bar label.
+    var onProjectsChanged: (() -> Void)?
+
+    private(set) var projects: [Project] = []
+    private(set) var currentProject: Project?
+    /// New windows open inside the current project's folder.
+    private var effectiveWorkspace: String? { currentProject?.path }
 
     /// The most recently opened or focused window — the target for pronoun
     /// commands like "sag ihm, er soll …".
@@ -28,10 +37,14 @@ final class WindowManager {
             return
         }
         for sw in stored {
-            guard let provider = providers.first(where: { $0.id == sw.providerID }) ?? providers.first else {
+            // Provider.resolve so persisted 'terminal' rows restore as plain
+            // shells, not silently as the first provider.
+            guard let provider = Provider.resolve(id: sw.providerID) ?? providers.first else {
                 continue
             }
-            let controller = makeController(provider: provider, name: sw.name)
+            // Restore with the STORED workspace — after a mid-session project
+            // switch + relaunch every window returns to the folder it ran in.
+            let controller = makeController(provider: provider, name: sw.name, workspace: sw.workspace)
             windows.append(controller)
             // Clamp to the minimum size so a stale or hand-edited frame can
             // never restore an unusably small window.
@@ -56,13 +69,17 @@ final class WindowManager {
         let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
             base = requestedName.trimmingCharacters(in: .whitespaces)
+        } else if provider.isPlainShell {
+            // Plain shells don't draw from the Paw Patrol pool — agent names
+            // double as STT vocabulary and shouldn't label dumb terminals.
+            base = "Terminal"
         } else {
             base = namePool[nameIndex % namePool.count]
             nameIndex += 1
         }
         let name = uniqueName(base)
 
-        let controller = makeController(provider: provider, name: name)
+        let controller = makeController(provider: provider, name: name, workspace: effectiveWorkspace)
         windows.append(controller)
 
         let size = controller.window.frame.size
@@ -86,11 +103,14 @@ final class WindowManager {
         return "\(name) \(suffix)"
     }
 
-    private func makeController(provider: Provider, name: String) -> AgentWindowController {
-        let controller = AgentWindowController(provider: provider, name: name)
+    private func makeController(provider: Provider, name: String, workspace: String?) -> AgentWindowController {
+        let controller = AgentWindowController(provider: provider, name: name, workspace: workspace)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
-        controller.onDidBecomeKey = { [weak self] c in self?.lastFocused = c.name }
+        controller.onDidBecomeKey = { [weak self] c in
+            self?.lastFocused = c.name
+            self?.notifyChanged() // highlight the focused chip on click-focus
+        }
         return controller
     }
 
@@ -113,10 +133,11 @@ final class WindowManager {
     struct AgentInfo {
         let name: String
         let provider: Provider
+        let workspace: String?
     }
 
     func agents() -> [AgentInfo] {
-        windows.map { AgentInfo(name: $0.name, provider: $0.provider) }
+        windows.map { AgentInfo(name: $0.name, provider: $0.provider, workspace: $0.workspace) }
     }
 
     private func controller(named name: String) -> AgentWindowController? {
@@ -158,10 +179,13 @@ final class WindowManager {
     }
 
     /// Status snapshot for voice answers (spec §7 Agent Awareness Light):
-    /// busy / waiting / idle plus the last output line.
-    func statusInfo(name: String) -> (activity: AgentActivity, lastLine: String?)? {
+    /// busy / waiting / idle, the last output line, and the project name.
+    func statusInfo(name: String) -> (activity: AgentActivity, lastLine: String?, project: String?)? {
         guard let controller = controller(named: name) else { return nil }
-        return (controller.recorder.activity(now: Date()), controller.recorder.lastLine)
+        let projectName = controller.workspace.flatMap { ws in
+            projects.first { $0.path == ws }?.name
+        }
+        return (controller.recorder.activity(now: Date()), controller.recorder.lastLine, projectName)
     }
 
     /// Short terminal excerpts for the LLM router — only sent when
@@ -192,8 +216,7 @@ final class WindowManager {
     }
 
     private func notifyChanged() {
-        let openIDs = Set(windows.map { $0.provider.id })
-        onWindowsChanged?(openIDs)
+        onAgentsChanged?(agents(), lastFocused)
     }
 
     // MARK: Persistence
@@ -214,7 +237,8 @@ final class WindowManager {
                 x: controller.window.frame.origin.x,
                 y: controller.window.frame.origin.y,
                 width: controller.window.frame.width,
-                height: controller.window.frame.height
+                height: controller.window.frame.height,
+                workspace: controller.workspace
             )
         }
         store.saveWindows(stored)
@@ -227,8 +251,8 @@ final class WindowManager {
         let step: CGFloat = 34
         let leftMargin: CGFloat = 32
         let topMargin: CGFloat = 24
-        // Dock: shelf 74 + magnification headroom 30 + float gap 8 + slack.
-        let dockReserve: CGFloat = 116
+        // Command bar: capsule 44 + gap 10 + chip row 26 + chip gap 6 + slack.
+        let dockReserve: CGFloat = 96
 
         let rangeX = max(1, screen.width - windowSize.width - leftMargin * 2)
         let rangeY = max(1, screen.height - windowSize.height - topMargin - dockReserve)
@@ -238,5 +262,99 @@ final class WindowManager {
         let topLeftY = screen.maxY - topMargin - offset.truncatingRemainder(dividingBy: rangeY)
         // Convert a top-left position to the bottom-left origin NSWindow expects.
         return NSPoint(x: x, y: topLeftY - windowSize.height)
+    }
+
+    // MARK: Projects
+
+    private func loadProjectsState() {
+        projects = store.loadProjects()
+        let currentID = store.currentProjectID()
+        currentProject = projects.first { $0.id == currentID }
+    }
+
+    /// Creates ~/Documents/PaintADE-Projekte/<name> (conflicts → "Name 2"),
+    /// registers it, and makes it current. Affects only NEW windows.
+    func createProject(name: String) {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("PaintADE-Projekte", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        var sanitized = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        if sanitized.isEmpty { sanitized = "Projekt" }
+
+        var folderName = sanitized
+        var folderURL = base.appendingPathComponent(folderName, isDirectory: true)
+        var n = 2
+        while FileManager.default.fileExists(atPath: folderURL.path) { // case-insensitive on APFS
+            folderName = "\(sanitized) \(n)"
+            folderURL = base.appendingPathComponent(folderName, isDirectory: true)
+            n += 1
+        }
+        do {
+            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[Project] could not create folder: \(error)")
+            speech.speak("Projektordner konnte nicht angelegt werden.")
+            return
+        }
+        let path = folderURL.resolvingSymlinksInPath().path
+        if let existing = projects.first(where: { $0.path.caseInsensitiveCompare(path) == .orderedSame }) {
+            switchProject(to: existing.id)
+            return
+        }
+        let project = Project(id: UUID().uuidString, name: folderName, path: path)
+        store.addProject(project)
+        store.setCurrentProject(id: project.id)
+        loadProjectsState()
+        onProjectsChanged?()
+        speech.speak("Projekt \(folderName) bereit. Neue Agenten öffnen dort.")
+    }
+
+    func presentOpenProjectPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Projektordner wählen — neue Agenten starten dort."
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.adoptProjectFolder(url)
+        }
+    }
+
+    private func adoptProjectFolder(_ url: URL) {
+        // Resolve symlinks (/tmp → /private/tmp) and NFD-normalize so
+        // dedupe/matching/restore stay consistent.
+        let resolved = url.resolvingSymlinksInPath()
+        let path = resolved.path.precomposedStringWithCanonicalMapping
+        if let existing = projects.first(where: { $0.path.caseInsensitiveCompare(path) == .orderedSame }) {
+            switchProject(to: existing.id)
+            return
+        }
+        let project = Project(id: UUID().uuidString, name: resolved.lastPathComponent, path: path)
+        store.addProject(project)
+        store.setCurrentProject(id: project.id)
+        loadProjectsState()
+        onProjectsChanged?()
+        speech.speak("Projekt \(project.name) aktiv. Neue Agenten öffnen dort.")
+    }
+
+    func switchProject(to id: String) {
+        store.setCurrentProject(id: id)
+        loadProjectsState()
+        onProjectsChanged?()
+        if let currentProject {
+            speech.speak("Projekt \(currentProject.name) aktiv. Laufende Fenster bleiben, wo sie sind.")
+        }
+    }
+
+    /// Removes the registry entry only — never touches the folder on disk.
+    func forgetProject(id: String) {
+        store.forgetProject(id: id)
+        loadProjectsState()
+        onProjectsChanged?()
     }
 }

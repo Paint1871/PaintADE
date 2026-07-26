@@ -1,16 +1,23 @@
 import AppKit
 
-/// Wires speech recognition to the agent-control primitives:
-/// transcript -> IntentParser -> (SafetyGate confirmation) -> WindowManager
-/// action -> spoken confirmation.
+/// The shared command pipeline for voice AND typed input:
+/// utterance -> (pending-gate answer) -> IntentParser -> typed provider
+/// shortcuts -> LLM router -> fallback, with spoken confirmations and the
+/// SafetyGate covering both modalities on the identical path.
+///
+/// Voice-specific pre-processing (TTS echo guard, cut-off fragment memory,
+/// task rewrite) stays in the voice entry; everything downstream is
+/// modality-agnostic via InputSource + FeedbackChannel.
 final class VoiceCoordinator {
     private let windowManager: WindowManager
     private let speechController: SpeechController
     private let config: AppConfig
 
-    /// Forwarded listening state (drives the menu checkmark and the on-screen
-    /// listening indicator).
+    /// Drives the menu checkmark / bar mic state.
     var onListeningChanged: ((Bool) -> Void)?
+    /// Bar placeholder feed — fired AFTER the echo guard, so a dropped TTS
+    /// echo never becomes the visible transcript.
+    var onVoiceTranscript: ((String) -> Void)?
 
     // MARK: Pending confirmation (spec Sicherheitsmodell)
 
@@ -20,29 +27,27 @@ final class VoiceCoordinator {
             case close(name: String)
         }
         let kind: Kind
+        /// The rewrite decision belongs to the TEXT's origin, not the
+        /// confirmation's — a typed task confirmed by spoken "ja" still
+        /// skips the rewrite.
+        let source: InputSource
     }
 
     private var pendingAction: PendingAction?
     private var pendingExpiry: DispatchWorkItem?
-    /// A pending destructive action expires silently after this long.
     private let confirmationTTL: TimeInterval = 20
 
-    // MARK: LLM routing (conversation layer)
+    // MARK: Conversation state
 
-    /// Bumped on every new transcript — an in-flight route decision from a
-    /// superseded utterance is dropped instead of executing late.
+    /// Bumped on every dispatch — a newer utterance drops in-flight routes.
     private var routeGeneration = 0
-    /// The last cut-off utterance, offered to the router so the next sentence
-    /// can complete it ("Kannst du einmal Chase die …" → "… Aufgabe geben").
     private var lastIncomplete: String?
-    /// One-turn conversation memory for the router context.
     private var lastExchange: (user: String, app: String)?
+    /// Per-target send chains keep tasks for the same agent in order.
+    private var sendChains: [String: Task<Void, Never>] = [:]
 
     private var bargeInMonitor: Any?
     private var proactiveTimer: DispatchSourceTimer?
-    /// Per-target send chains: tasks for the same agent stay in spoken order
-    /// even while the rewrite round-trip is in flight.
-    private var sendChains: [String: Task<Void, Never>] = [:]
 
     deinit {
         if let bargeInMonitor { NSEvent.removeMonitor(bargeInMonitor) }
@@ -70,7 +75,11 @@ final class VoiceCoordinator {
             if flags.contains(.control), let self {
                 self.windowManager.speech.interrupt()
                 self.routeGeneration += 1
-                self.clearPending()
+                // Deliberately NOT clearing the pending gate here: pressing
+                // Control is how the user ANSWERS a confirmation question —
+                // dispatch() classifies "ja"/"nein" against the gate, and a
+                // genuinely new utterance clears it via the .unclear branch
+                // (bounded by the 20s TTL regardless).
             }
             return event
         }
@@ -80,7 +89,6 @@ final class VoiceCoordinator {
         }
     }
 
-    /// Menu fallback: start a dictation session, or send a running one.
     func toggleDictation() {
         speechController.toggle()
     }
@@ -89,105 +97,26 @@ final class VoiceCoordinator {
         speechController.available
     }
 
+    // MARK: Voice entry (pre-processing only)
+
     private func handle(_ result: Result<String, SpeechController.SpeechFailure>) {
         let speech = windowManager.speech
-        routeGeneration += 1 // any in-flight router verdict is now stale
         switch result {
         case .failure(let failure):
             print("[Voice] transcription failed: \(failure.localizedDescription)")
             speech.speak(message(for: failure))
         case .success(let transcript):
             print("[Voice] transcript: '\(transcript)'")
-
-            // Self-hearing guard: if the app was speaking moments ago and the
-            // transcript is largely a verbatim copy, the mic picked up the TTS.
+            // Echo guard stays VOICE-ONLY — applying it to typed input would
+            // silently drop a user typing back "Chase ist fertig".
             if speech.wasSpeakingRecently(within: 1.0),
                let lastUtterance = speech.lastUtterance,
                EchoGuard.isEcho(transcript: transcript, spoken: lastUtterance) {
                 print("[Voice] dropping apparent TTS echo")
                 return
             }
-
-            // A confirmation answer binds to the pending action; anything
-            // else lets it expire and routes normally.
-            if pendingAction != nil {
-                switch SafetyGate.classifyConfirmation(transcript) {
-                case .yes:
-                    let action = pendingAction
-                    clearPending()
-                    if let action { perform(action, speech: speech) }
-                    return
-                case .no:
-                    clearPending()
-                    speech.speak("Okay, mache ich nicht.")
-                    return
-                case .unclear:
-                    clearPending()
-                }
-            }
-
-            let knownNames = windowManager.agents().map { $0.name }
-            switch IntentParser.parseResult(transcript, knownNames: knownNames) {
-            case .intent(let intent):
-                lastIncomplete = nil
-                lastExchange = (transcript, "Befehl ausgeführt")
-                execute(intent, transcript: transcript, speech: speech)
-            case .smallTalk(let kind):
-                let reply = CannedReplies.reply(for: kind)
-                lastIncomplete = nil
-                lastExchange = (transcript, reply)
-                speech.speak(reply)
-            case .incomplete:
-                lastIncomplete = transcript
-                speech.speak(CannedReplies.incompleteReply)
-            case .none:
-                // Parser miss: the LLM router handles novel phrasings and
-                // conversation (when enabled); offline we speak back what
-                // arrived so recognition problems stay debuggable.
-                if config.llmRouting && config.usesGroq {
-                    routeAsync(transcript, speech: speech)
-                } else {
-                    speakBack(transcript, speech: speech)
-                }
-            }
-        }
-    }
-
-    private func speakBack(_ transcript: String, speech: SpeechFeedback) {
-        let heard = transcript.count > 60
-            ? String(transcript.prefix(60)) + " …"
-            : transcript
-        lastExchange = (transcript, "Das passte zu keinem Befehl.")
-        speech.speak("Ich habe '\(heard)' gehört. Das passte zu keinem Befehl.")
-    }
-
-    private func routeAsync(_ transcript: String, speech: SpeechFeedback) {
-        let generation = routeGeneration
-        let context = IntentRouter.Context(
-            agents: windowManager.agents().map { $0.name },
-            lastFocused: windowManager.lastFocused,
-            lastIncomplete: lastIncomplete,
-            lastExchange: lastExchange,
-            agentOutputs: config.awarenessRouting ? windowManager.agentOutputSnippets() : []
-        )
-        Task { @MainActor in
-            let decision = await IntentRouter.route(transcript: transcript, context: context, config: self.config)
-            guard generation == self.routeGeneration else {
-                print("[Router] dropping stale route decision")
-                return
-            }
-            switch decision {
-            case .intent(let intent):
-                self.lastIncomplete = nil
-                self.lastExchange = (transcript, "Befehl ausgeführt")
-                self.execute(intent, transcript: transcript, speech: speech)
-            case .answer(let answer):
-                self.lastIncomplete = nil
-                self.lastExchange = (transcript, answer)
-                speech.speak(answer)
-            case .unknown:
-                self.speakBack(transcript, speech: speech)
-            }
+            onVoiceTranscript?(transcript)
+            dispatch(transcript, source: .voice, feedback: speech)
         }
     }
 
@@ -206,113 +135,214 @@ final class VoiceCoordinator {
         }
     }
 
-    /// Resolve a spoken name to an open window (exact, then fuzzy). If nothing
-    /// matches and exactly one agent is open, assume that one was meant.
+    // MARK: Shared dispatch (voice + typed)
+
+    func dispatch(_ raw: String, source: InputSource, feedback: FeedbackChannel) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return } // empty Enter must never type ""
+        routeGeneration += 1
+
+        // (1) Pending-gate answer FIRST: typed "ja" must confirm a pending
+        // action, not fall through to the chat fallback (which would type
+        // "ja" into an agent's terminal while the gate dangles). Both
+        // modalities may answer a gate raised by the other.
+        if pendingAction != nil {
+            switch SafetyGate.classifyConfirmation(trimmed) {
+            case .yes:
+                let action = pendingAction
+                clearPending()
+                if let action { perform(action, feedback: feedback) }
+                return
+            case .no:
+                clearPending()
+                feedback.respond("Okay, mache ich nicht.")
+                return
+            case .unclear:
+                // Ambiguous is not consent: clear the gate, do NOT let the
+                // ambiguous text fall through to the parser/router/typed
+                // fallback (it could end up typed into a live PTY).
+                clearPending()
+                feedback.respond("Das war kein klares Ja oder Nein — sicherheitshalber nicht ausgeführt. Sag einfach nochmal, was du willst.")
+                return
+            }
+        }
+
+        // (2) Parser (shared).
+        let knownNames = windowManager.agents().map { $0.name }
+        switch IntentParser.parseResult(trimmed, knownNames: knownNames) {
+        case .intent(let intent):
+            lastIncomplete = nil
+            execute(intent, transcript: trimmed, source: source, feedback: feedback)
+            return
+        case .smallTalk(let kind):
+            lastIncomplete = nil
+            lastExchange = (trimmed, "smalltalk")
+            feedback.respond(CannedReplies.reply(for: kind))
+            return
+        case .incomplete:
+            // Fragment memory drives SPOKEN completion only.
+            if source == .voice { lastIncomplete = trimmed }
+            feedback.respond(CannedReplies.incompleteReply)
+            return
+        case .none:
+            break
+        }
+
+        // (3) TYPED-ONLY provider shortcut — positioned after the parser so
+        // "sag chase codex" (parses as sendTask) can never open a window;
+        // the shortcut only sees bare tokens the parser rejected.
+        if source == .typed, let provider = ProviderShortcut.resolve(trimmed) {
+            windowManager.openWindow(for: provider)
+            return
+        }
+
+        // (4) Router (routes .unknown into speakBack / typedFallback).
+        if config.llmRouting && config.usesGroq {
+            routeAsync(trimmed, source: source, feedback: feedback)
+            return
+        }
+
+        // (5) Offline end of the line.
+        switch source {
+        case .voice:
+            speakBack(trimmed, feedback: feedback)
+        case .typed:
+            typedFallback(trimmed, feedback: feedback)
+        }
+    }
+
+    private func typedFallback(_ text: String, feedback: FeedbackChannel) {
+        // A bare confirmation word with nothing pending must never be sent.
+        if SafetyGate.classifyConfirmation(text) != .unclear {
+            feedback.respond("Es steht keine Bestätigung aus.")
+            return
+        }
+        let agents = windowManager.agents()
+        var target: String? = windowManager.lastFocused
+        if let focused = target, !agents.contains(where: { $0.name == focused }) {
+            target = nil
+        }
+        if target == nil, agents.count == 1 {
+            target = agents[0].name
+        }
+        guard let target else {
+            feedback.respond("Das passte zu keinem Befehl — und kein Agent hat den Fokus.")
+            return
+        }
+        sendWithGate(target: target, text: text, source: .typed, feedback: feedback)
+    }
+
+    /// Resolve a spoken/typed name to an open window (exact, then fuzzy). If
+    /// nothing matches and exactly one agent is open, assume that one.
     private func resolve(_ name: String) -> String? {
         if let match = windowManager.resolveAgentName(name) { return match }
         let agents = windowManager.agents()
         return agents.count == 1 ? agents[0].name : nil
     }
 
-    private func execute(_ intent: VoiceIntent, transcript: String, speech: SpeechFeedback) {
+    private func execute(_ intent: VoiceIntent, transcript: String, source: InputSource, feedback: FeedbackChannel) {
         switch intent {
         case .open(let providerID, let name):
-            let provider = providers.first { $0.id == providerID } ?? providers[0]
+            let provider = (providerID.flatMap { Provider.resolve(id: $0) }) ?? providers[0]
             // openWindow speaks "{name} gestartet" (duplicates get a suffix).
             windowManager.openWindow(for: provider, requestedName: name)
 
         case .focus(let name):
-            if let target = resolve(name), windowManager.focus(name: target) {
-                speech.speak("\(target) im Fokus")
+            if isNegated(transcript) {
+                feedback.respond("Okay, mache ich nicht.")
+            } else if let target = resolve(name), windowManager.focus(name: target) {
+                feedback.respond("\(target) im Fokus")
             } else {
-                speech.speak("Kein Agent namens \(name) gefunden")
+                feedback.respond("Kein Agent namens \(name) gefunden")
             }
 
         case .sendTask(let name, let text):
             if isNegated(transcript) {
-                speech.speak("Okay, mache ich nicht.")
+                feedback.respond("Okay, mache ich nicht.")
             } else if let target = resolve(name) {
-                sendWithGate(target: target, text: text, speech: speech)
+                sendWithGate(target: target, text: text, source: source, feedback: feedback)
             } else {
-                speech.speak("Kein Agent namens \(name) gefunden")
+                feedback.respond("Kein Agent namens \(name) gefunden")
             }
 
         case .sendTaskToFocused(let text):
-            // "Sag ihm …" — address the most recently focused/open agent.
             let agents = windowManager.agents()
             var target: String? = windowManager.lastFocused
             if let focused = target, !agents.contains(where: { $0.name == focused }) {
-                target = nil // the last-focused window was closed
+                target = nil
             }
             if target == nil, agents.count == 1 {
                 target = agents[0].name
             }
             if isNegated(transcript) {
-                speech.speak("Okay, mache ich nicht.")
+                feedback.respond("Okay, mache ich nicht.")
             } else if let target {
-                sendWithGate(target: target, text: text, speech: speech)
+                sendWithGate(target: target, text: text, source: source, feedback: feedback)
             } else {
-                speech.speak("Wem soll ich die Aufgabe geben?")
+                feedback.respond("Wem soll ich die Aufgabe geben?")
             }
 
         case .close(let name):
             if isNegated(transcript) {
-                speech.speak("Okay, mache ich nicht.")
+                feedback.respond("Okay, mache ich nicht.")
             } else if let target = resolve(name) {
                 if config.confirmMode == "never" {
                     _ = windowManager.closeAgent(named: target)
                 } else {
-                    // Closing kills a process — the spec always asks first.
-                    ask(PendingAction(kind: .close(name: target)),
+                    ask(PendingAction(kind: .close(name: target), source: source),
                         question: "\(target) beenden? Damit stoppe ich den Prozess.",
-                        speech: speech)
+                        feedback: feedback)
                 }
             } else {
-                speech.speak("Kein Agent namens \(name) gefunden")
+                feedback.respond("Kein Agent namens \(name) gefunden")
             }
 
         case .status(let name):
-            reportStatus(name: name, speech: speech)
+            reportStatus(name: name, feedback: feedback)
 
         case .showAll:
-            reportStatus(name: nil, speech: speech)
+            reportStatus(name: nil, feedback: feedback)
         }
     }
 
     // MARK: Safety gate
 
-    private func sendWithGate(target: String, text: String, speech: SpeechFeedback) {
+    private func sendWithGate(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         let mode = config.confirmMode
         guard mode != "never" else {
-            send(target: target, text: text, speech: speech)
+            send(target: target, text: text, source: source, feedback: feedback)
             return
         }
         if SafetyGate.classify(taskText: text) != nil || mode == "always" {
-            ask(PendingAction(kind: .sendTask(name: target, text: text)),
+            ask(PendingAction(kind: .sendTask(name: target, text: text), source: source),
                 question: "Das würde «\(text)» in \(target)s Terminal tippen. Soll ich das wirklich senden?",
-                speech: speech)
+                feedback: feedback)
             return
         }
-        send(target: target, text: text, speech: speech)
+        send(target: target, text: text, source: source, feedback: feedback)
     }
 
-    private func send(target: String, text: String, speech: SpeechFeedback) {
-        // Reformulate the spoken fragment into a clean imperative on the fly
-        // ("über Italien recherchieren" → "Recherchiere über Italien."), then
-        // type it. Fidelity fallback: any rewrite failure sends the original.
+    private func send(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         let previous = sendChains[target]
         sendChains[target] = Task { @MainActor in
             _ = await previous?.value
-            let finalText = await TaskRewriter.rewrite(text, config: self.config)
-            if self.windowManager.sendTask(toName: target, text: finalText) {
-                speech.speak("Aufgabe an \(target) gesendet")
+            // Rewrite only VOICE — typed text is deliberate prose; rewriting
+            // "git push origin main" into German imperative would corrupt it.
+            let finalText: String
+            if source == .voice {
+                finalText = await TaskRewriter.rewrite(text, config: self.config)
             } else {
-                speech.speak("Kein Agent namens \(target) gefunden")
+                finalText = text
+            }
+            if self.windowManager.sendTask(toName: target, text: finalText) {
+                feedback.respond("Aufgabe an \(target) gesendet")
+            } else {
+                feedback.respond("Kein Agent namens \(target) gefunden")
             }
         }
     }
 
-    private func ask(_ action: PendingAction, question: String, speech: SpeechFeedback) {
+    private func ask(_ action: PendingAction, question: String, feedback: FeedbackChannel) {
         pendingExpiry?.cancel()
         pendingAction = action
         let expiry = DispatchWorkItem { [weak self] in
@@ -322,7 +352,7 @@ final class VoiceCoordinator {
         }
         pendingExpiry = expiry
         DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTTL, execute: expiry)
-        speech.speak(question)
+        feedback.respond(question)
     }
 
     private func clearPending() {
@@ -331,10 +361,10 @@ final class VoiceCoordinator {
         pendingAction = nil
     }
 
-    private func perform(_ action: PendingAction, speech: SpeechFeedback) {
+    private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
         case .sendTask(let name, let text):
-            send(target: name, text: text, speech: speech)
+            send(target: name, text: text, source: action.source, feedback: feedback)
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)
@@ -359,9 +389,8 @@ final class VoiceCoordinator {
         return true
     }
 
-    /// Once per completed task: when an agent with a voice-given task stops
-    /// being busy, say so once ("Chase ist fertig mit der Aufgabe"). Opt-in
-    /// via config; never repeats (the task marker is cleared after speaking).
+    // MARK: Proactive completion watcher (opt-in)
+
     private func startProactiveWatcher() {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 5, repeating: 5)
@@ -382,31 +411,35 @@ final class VoiceCoordinator {
         }
     }
 
-    private func reportStatus(name: String?, speech: SpeechFeedback) {
+    // MARK: Status + router
+
+    private func reportStatus(name: String?, feedback: FeedbackChannel) {
         let agents = windowManager.agents()
         if let name {
-            guard let resolved = windowManager.resolveAgentName(name) else {
-                speech.speak("Kein Agent namens \(name) gefunden")
-                return
-            }
-            guard let info = windowManager.statusInfo(name: resolved) else {
-                speech.speak("\(resolved) ist aktiv")
-                return
-            }
-            switch info.activity {
-            case .busy:
-                if let line = info.lastLine, !line.isEmpty {
-                    speech.speak("\(resolved) arbeitet noch — zuletzt: \(line)")
-                } else {
-                    speech.speak("\(resolved) arbeitet noch.")
+            if let resolved = windowManager.resolveAgentName(name) {
+                let info = windowManager.statusInfo(name: resolved)
+                var suffix = ""
+                if let projectName = info?.project {
+                    let shown = projectName.count > 24 ? String(projectName.prefix(24)) + "…" : projectName
+                    suffix = " in Projekt \(shown)"
                 }
-            case .waiting:
-                speech.speak("\(resolved) ist fertig und wartet auf deine Antwort")
-            case .idle:
-                speech.speak("\(resolved) ist aktiv")
+                switch info?.activity {
+                case .busy:
+                    if let line = info?.lastLine, !line.isEmpty {
+                        feedback.respond("\(resolved) arbeitet noch\(suffix) — zuletzt: \(line)")
+                    } else {
+                        feedback.respond("\(resolved) arbeitet noch\(suffix).")
+                    }
+                case .waiting:
+                    feedback.respond("\(resolved) ist fertig und wartet auf deine Antwort\(suffix).")
+                case .idle, nil:
+                    feedback.respond("\(resolved) ist aktiv\(suffix).")
+                }
+            } else {
+                feedback.respond("Kein Agent namens \(name) gefunden")
             }
         } else if agents.isEmpty {
-            speech.speak("Keine Agenten geöffnet")
+            feedback.respond("Keine Agenten geöffnet")
         } else if agents.count <= 4 {
             let parts = agents.map { agent -> String in
                 guard let info = windowManager.statusInfo(name: agent.name) else { return agent.name }
@@ -416,10 +449,52 @@ final class VoiceCoordinator {
                 case .idle: return "\(agent.name) aktiv"
                 }
             }
-            speech.speak("Aktiv sind: " + parts.joined(separator: ", ") + ".")
+            feedback.respond("Aktiv sind: " + parts.joined(separator: ", ") + ".")
         } else {
             let names = agents.map { $0.name }.joined(separator: ", ")
-            speech.speak("Aktiv sind: \(names)")
+            feedback.respond("Aktiv sind: \(names)")
+        }
+    }
+
+    private func speakBack(_ transcript: String, feedback: FeedbackChannel) {
+        let heard = transcript.count > 60
+            ? String(transcript.prefix(60)) + " …"
+            : transcript
+        lastExchange = (transcript, "Das passte zu keinem Befehl.")
+        feedback.respond("Ich habe '\(heard)' gehört. Das passte zu keinem Befehl.")
+    }
+
+    private func routeAsync(_ transcript: String, source: InputSource, feedback: FeedbackChannel) {
+        let generation = routeGeneration
+        let context = IntentRouter.Context(
+            agents: windowManager.agents().map { $0.name },
+            lastFocused: windowManager.lastFocused,
+            lastIncomplete: lastIncomplete,
+            lastExchange: lastExchange,
+            agentOutputs: config.awarenessRouting ? windowManager.agentOutputSnippets() : [],
+            source: source
+        )
+        Task { @MainActor in
+            let decision = await IntentRouter.route(transcript: transcript, context: context, config: self.config)
+            guard generation == self.routeGeneration else {
+                print("[Router] dropping stale route decision")
+                return
+            }
+            switch decision {
+            case .intent(let intent):
+                self.lastIncomplete = nil
+                self.lastExchange = (transcript, "Befehl ausgeführt")
+                self.execute(intent, transcript: transcript, source: source, feedback: feedback)
+            case .answer(let answer):
+                self.lastIncomplete = nil
+                self.lastExchange = (transcript, answer)
+                feedback.respond(answer)
+            case .unknown:
+                switch source {
+                case .voice: self.speakBack(transcript, feedback: feedback)
+                case .typed: self.typedFallback(transcript, feedback: feedback)
+                }
+            }
         }
     }
 }

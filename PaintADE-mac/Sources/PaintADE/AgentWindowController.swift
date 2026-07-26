@@ -4,6 +4,9 @@ import SwiftTerm
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     let name: String
+    /// The folder this window's shell runs in (nil = home). Persisted per
+    /// window — the restore source of truth, independent of project switches.
+    let workspace: String?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -20,9 +23,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// The last task handed to this agent by voice — reported with status.
     var lastTask: String?
 
-    init(provider: Provider, name: String) {
+    init(provider: Provider, name: String, workspace: String? = nil) {
         self.provider = provider
         self.name = name
+        self.workspace = workspace
         super.init()
         build()
     }
@@ -154,8 +158,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         window.makeKeyAndOrderFront(nil)
         activateApp()
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        // Project cwd — a missing/trashed folder falls back to home, never
+        // refuses the window.
+        var directory = NSHomeDirectory()
+        if let workspace {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue {
+                directory = workspace
+            } else {
+                NSLog("[Window] workspace missing, falling back to home: \(workspace)")
+            }
+        }
         terminal.setLaunchCommand(provider.command)
-        terminal.startProcess(executable: shell, currentDirectory: NSHomeDirectory())
+        terminal.startProcess(executable: shell, currentDirectory: directory)
         window.makeFirstResponder(terminal)
         // Gentle fade-in (Reduce Motion: appear instantly).
         Theme.animate(
@@ -214,7 +229,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var pendingInputs: [String] = []
 
     func sendInput(_ text: String) {
-        guard isReadyForInput else {
+        // FIFO: while a pre-launch backlog is awaiting its deferred flush,
+        // new input queues behind it instead of cutting ahead.
+        guard isReadyForInput, pendingInputs.isEmpty else {
             pendingInputs.append(text)
             return
         }

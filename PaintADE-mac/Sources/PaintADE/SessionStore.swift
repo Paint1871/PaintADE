@@ -9,6 +9,17 @@ struct StoredWindow {
     var y: Double
     var width: Double
     var height: Double
+    /// The folder the window's shell runs in (nil = home). The restore source
+    /// of truth — survives project switches mid-session.
+    var workspace: String?
+}
+
+/// A project: a real folder on disk + a name. Windows opened while the
+/// project is current start inside it.
+struct Project {
+    let id: String
+    var name: String
+    var path: String
 }
 
 /// SQLite-backed persistence for the desktop layout (which agent windows are open
@@ -24,7 +35,7 @@ final class SessionStore {
     init(databaseURL: URL? = nil) {
         self.databaseURL = databaseURL ?? SessionStore.defaultURL()
         openDatabase()
-        createTable()
+        migrate()
     }
 
     private static func defaultURL() -> URL {
@@ -46,9 +57,12 @@ final class SessionStore {
         }
     }
 
-    private func createTable() {
+    /// Schema setup + legacy upgrade. Idempotent: fresh installs get the full
+    /// schema; pre-project databases get the workspace column added once
+    /// (the column-existence check survives half-finished attempts).
+    private func migrate() {
         guard let db else { return }
-        let sql = """
+        sqlite3_exec(db, """
             CREATE TABLE IF NOT EXISTS windows (
                 sort_order INTEGER PRIMARY KEY,
                 provider   TEXT NOT NULL,
@@ -56,19 +70,72 @@ final class SessionStore {
                 x          REAL NOT NULL,
                 y          REAL NOT NULL,
                 width      REAL NOT NULL,
-                height     REAL NOT NULL
+                height     REAL NOT NULL,
+                workspace  TEXT
             );
-            """
-        if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
-            log("could not create table")
+            """, nil, nil, nil)
+        sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS projects (
+                id         TEXT PRIMARY KEY,
+                name       TEXT NOT NULL,
+                path       TEXT NOT NULL UNIQUE,
+                sort_order INTEGER NOT NULL
+            );
+            """, nil, nil, nil)
+        sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS meta (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """, nil, nil, nil)
+
+        var version: Int32 = 0
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK {
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                version = sqlite3_column_int(stmt, 0)
+            }
         }
+        sqlite3_finalize(stmt)
+
+        if version == 0 {
+            // Gate the version bump on ALTER success: a failed ALTER leaves
+            // user_version at 0 so the next launch retries, instead of
+            // permanently killing layout persistence.
+            var ok = true
+            if !columnExists("windows", "workspace") {
+                if sqlite3_exec(db, "ALTER TABLE windows ADD COLUMN workspace TEXT;", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add workspace column — will retry on next launch")
+                }
+            }
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 1;", nil, nil, nil)
+            }
+        }
+    }
+
+    private func columnExists(_ table: String, _ column: String) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        var exists = false
+        if sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let name = sqlite3_column_text(stmt, 1), String(cString: name) == column {
+                    exists = true
+                    break
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return exists
     }
 
     func loadWindows() -> [StoredWindow] {
         guard let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT provider, name, x, y, width, height FROM windows ORDER BY sort_order;"
+        let sql = "SELECT provider, name, x, y, width, height, workspace FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let providerText = sqlite3_column_text(stmt, 0),
@@ -76,6 +143,9 @@ final class SessionStore {
                     log("skipping malformed row (NULL text column)")
                     continue
                 }
+                let workspace: String? = sqlite3_column_type(stmt, 6) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 6).map { String(cString: $0) }
                 result.append(
                     StoredWindow(
                         providerID: String(cString: providerText),
@@ -83,7 +153,8 @@ final class SessionStore {
                         x: sqlite3_column_double(stmt, 2),
                         y: sqlite3_column_double(stmt, 3),
                         width: sqlite3_column_double(stmt, 4),
-                        height: sqlite3_column_double(stmt, 5)
+                        height: sqlite3_column_double(stmt, 5),
+                        workspace: workspace
                     )
                 )
             }
@@ -104,7 +175,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
@@ -115,6 +186,11 @@ final class SessionStore {
                 sqlite3_bind_double(stmt, 5, w.y)
                 sqlite3_bind_double(stmt, 6, w.width)
                 sqlite3_bind_double(stmt, 7, w.height)
+                if let workspace = w.workspace {
+                    sqlite3_bind_text(stmt, 8, (workspace as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 8) // NULL, never empty string
+                }
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break
@@ -134,5 +210,117 @@ final class SessionStore {
     private func log(_ message: String) {
         let detail = db.map { String(cString: sqlite3_errmsg($0)) } ?? "database not open"
         print("[Store] \(message) (\(detail))")
+    }
+
+    // MARK: Projects
+
+    func loadProjects() -> [Project] {
+        guard let db else { return [] }
+        var result: [Project] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, name, path FROM projects ORDER BY sort_order;"
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0),
+                      let name = sqlite3_column_text(stmt, 1),
+                      let path = sqlite3_column_text(stmt, 2) else { continue }
+                result.append(Project(
+                    id: String(cString: id),
+                    name: String(cString: name),
+                    path: String(cString: path)
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return result
+    }
+
+    func addProject(_ project: Project) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin add-project transaction")
+            return
+        }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT INTO projects (id, name, path, sort_order)
+            VALUES (?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM projects));
+            """
+        var ok = false
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (project.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, (project.name as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, (project.path as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            ok = sqlite3_step(stmt) == SQLITE_DONE
+        }
+        sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            return
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("add project failed")
+    }
+
+    /// Removes the registry entry (and clears the current pointer when it
+    /// points at this project) in ONE transaction. Never touches the folder.
+    func forgetProject(id: String) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin forget-project transaction")
+            return
+        }
+        var stmt: OpaquePointer?
+        var ok = sqlite3_prepare_v2(db, "DELETE FROM projects WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK
+        if ok {
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            ok = sqlite3_step(stmt) == SQLITE_DONE
+        }
+        sqlite3_finalize(stmt)
+        stmt = nil
+        if ok, sqlite3_prepare_v2(db, "DELETE FROM meta WHERE key = 'current_project' AND value = ?;", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            ok = sqlite3_step(stmt) == SQLITE_DONE
+        }
+        sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            return
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("forget project failed")
+    }
+
+    func currentProjectID() -> String? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        var value: String?
+        if sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key = 'current_project';", -1, &stmt, nil) == SQLITE_OK {
+            if sqlite3_step(stmt) == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) {
+                value = String(cString: text)
+            }
+        }
+        sqlite3_finalize(stmt)
+        return value
+    }
+
+    func setCurrentProject(id: String?) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin set-current transaction")
+            return
+        }
+        var ok = sqlite3_exec(db, "DELETE FROM meta WHERE key = 'current_project';", nil, nil, nil) == SQLITE_OK
+        if ok, let id {
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "INSERT INTO meta (key, value) VALUES ('current_project', ?);", -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, (id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                ok = sqlite3_step(stmt) == SQLITE_DONE
+            }
+            sqlite3_finalize(stmt)
+        }
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            return
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("set current project failed")
     }
 }

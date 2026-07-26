@@ -424,9 +424,13 @@ enum IntentParser {
 
         // Match provider ids/labels as whole words only, so an unrelated word
         // that merely contains one (e.g. "qwentool") does not select a provider.
-        let providerID = providers.first { p in
+        // A bare "terminal" noun resolves to the plain shell — it must never
+        // fall through to the nil → providers[0] (Codex) fallback.
+        let realProviderID = providers.first { p in
             words.contains(p.id) || words.contains(p.label.lowercased())
         }?.id
+        let terminalNoun = words.contains("terminal")
+        let providerID = realProviderID ?? (terminalNoun ? Provider.plainTerminal.id : nil)
 
         var name: String?
         let nameKeys = ["namens", "named", "genannt", "called"]
@@ -436,15 +440,29 @@ enum IntentParser {
             name = capitalize(words[asIndex + 1])
         }
 
-        // "mach"/"mache" only counts as an open command with an explicit name
-        // or a noun that denotes a new agent instance — a provider token alone
-        // is not enough, because hyphens split words ("Mach den Codex-Ordner
-        // auf" contains "codex") and would otherwise open a stray window.
+        // "mach"/"mache" only counts as an open command with an explicit name,
+        // an agent noun, a genuine terminal request ("mach EIN Terminal auf"),
+        // or a provider that IS the launch target — i.e. the last content
+        // word ("mach codex auf"), not a modifier ("Mach den Codex-ORDNER
+        // auf"). So "mach das IM Terminal" (referential) and "mach Chase
+        // links groß" (layout) do not open stray windows either.
         if machTrigger, !words.contains(where: { openTriggers.contains($0) }) {
-            let agentNouns = ["agent", "agenten", "agents", "terminal"]
-            if name == nil, !words.contains(where: { agentNouns.contains($0) }) {
-                return nil
+            let agentNouns = ["agent", "agenten", "agents"]
+            let terminalLaunch = terminalNoun
+                && (words.contains("ein") || words.contains("neues") || words.contains("neuen") || words.contains("neuer"))
+            let providerWordIndex = words.firstIndex { w in
+                providers.contains { p in p.id == w || p.label.lowercased() == w }
             }
+            var providerIsTarget = false
+            if realProviderID != nil, let idx = providerWordIndex {
+                let rest = words[(idx + 1)...]
+                providerIsTarget = !rest.contains { !stopWords.contains($0) }
+            }
+            let allowed = name != nil
+                || words.contains(where: { agentNouns.contains($0) })
+                || terminalLaunch
+                || providerIsTarget
+            if !allowed { return nil }
         }
 
         // "Starte Chase" / "open Skye": an open trigger plus an agent name (no
@@ -549,7 +567,7 @@ enum IntentParser {
         // articles, prepositions, conjunctions
         "er", "to", "dass", "daß", "nach", "in", "on", "von", "of", "bei", "über", "für",
         "den", "die", "das", "dem", "der", "des", "the", "ein", "einen", "eine", "a", "an",
-        "auf", "zu", "und", "oder",
+        "auf", "zu", "und", "oder", "im", "am", "vorm",
         // name keys
         "namens", "named", "genannt", "called", "als", "as",
         // politeness / wrappers

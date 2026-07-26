@@ -16,6 +16,8 @@ enum Theme {
     static let rimTop  = NSColor(white: 1, alpha: 0.30)   // inner top specular band
     static let glassAlphaCard = 0.26                      // agent window scrim
     static let glassAlphaDock = 0.30                      // dock shelf scrim
+    static let glassAlphaBar = 0.38                       // command bar (text field over wallpaper)
+    static let glassAlphaPopup = 0.45                     // launcher popup (floats over terminal text)
     static let glassAlphaPill = 0.50                      // listen pill scrim (densest)
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
@@ -199,7 +201,7 @@ private final class RimView: NSView {
 // MARK: - Accent
 
 enum Accent {
-    case mint, blue, amber, red, cyan, purple
+    case mint, blue, amber, red, cyan, purple, slate
 
     var color: NSColor {
         switch self {
@@ -209,6 +211,7 @@ enum Accent {
         case .red:    return NSColor(srgbRed: 0.702, green: 0.384, blue: 0.384, alpha: 1) // #b36262
         case .cyan:   return NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1) // #6fb3c7
         case .purple: return NSColor(srgbRed: 0.659, green: 0.510, blue: 0.780, alpha: 1) // #a882c7
+        case .slate:  return NSColor(srgbRed: 0.541, green: 0.576, blue: 0.639, alpha: 1) // #8a93a3
         }
     }
 }
@@ -218,9 +221,30 @@ enum Accent {
 struct Provider {
     let id: String
     let label: String
-    let command: String
+    let command: String? // nil = plain shell, no CLI auto-launch
     let accent: Accent
     let symbol: String
+
+    var isPlainShell: Bool { command == nil }
+}
+
+extension Provider {
+    /// Plain shell windows are first-class but deliberately NOT in `providers`
+    /// — that array feeds the parser's word matching, the Whisper conditioning
+    /// prompt and SFSpeechRecognizer context, none of which should learn
+    /// "Terminal" as an invocable name ("mach das im Terminal" must not open
+    /// a window). Launchability/restore come from resolve(id:).
+    static let plainTerminal = Provider(
+        id: "terminal",
+        label: "Terminal",
+        command: nil,
+        accent: .slate,
+        symbol: "apple.terminal"
+    )
+
+    static func resolve(id: String) -> Provider? {
+        providers.first { $0.id == id } ?? (id == plainTerminal.id ? plainTerminal : nil)
+    }
 }
 
 let providers: [Provider] = [

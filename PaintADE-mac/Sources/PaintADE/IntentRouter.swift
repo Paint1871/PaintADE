@@ -13,6 +13,8 @@ enum IntentRouter {
         var lastExchange: (user: String, app: String)?
         /// Terminal excerpts — only populated when `awarenessRouting` is on.
         var agentOutputs: [(name: String, snippet: String)] = []
+        /// Voice vs typed — typed answers are written for a reader, not spoken.
+        var source: InputSource = .voice
     }
 
     enum RouteDecision: Equatable {
@@ -29,7 +31,7 @@ enum IntentRouter {
         let answer: String?
     }
 
-    private static let providerIDs = ["codex", "claude", "gemini", "grok", "qwen", "opencode"]
+    private static let providerIDs = ["codex", "claude", "gemini", "grok", "qwen", "opencode", "terminal"]
 
     static func systemPrompt(context: Context) -> String {
         let agentList = context.agents.isEmpty ? "(momentan keine)" : context.agents.joined(separator: ", ")
@@ -63,6 +65,9 @@ enum IntentRouter {
             for output in context.agentOutputs {
                 prompt += "\n- \(output.name): «\(output.snippet)»"
             }
+        }
+        if context.source == .typed {
+            prompt += "\nDie Eingabe ist GETIPPT, nicht gesprochen: antworte schriftlich knapp (der Benutzer liest, nicht hört); keine «ich habe gehört»-Formulierungen."
         }
         return prompt
     }

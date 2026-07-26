@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// A tiny self-test harness (run with `PaintADE --selftest`) that verifies the
 /// intent parser and the SQLite round-trip without launching the GUI.
@@ -173,6 +174,24 @@ enum SelfTest {
         check("'Gibt es einen Fehler bei Chase?' is NOT a task (declarative gibt)",
               IntentParser.parse("Gibt es einen Fehler bei Chase?") == nil)
 
+        print("\nCommand shortcuts (typed lane):")
+        check("shortcut 'codex' opens Codex",
+              ProviderShortcut.resolve("codex")?.id == "codex")
+        check("shortcut 'agy' opens Gemini (via command)",
+              ProviderShortcut.resolve("agy")?.id == "gemini")
+        check("shortcut 'Terminal' opens a plain shell",
+              ProviderShortcut.resolve("Terminal")?.id == "terminal")
+        check("shortcut 'zsh' opens a plain shell",
+              ProviderShortcut.resolve("zsh")?.id == "terminal")
+        check("sentences are not shortcuts ('sag chase codex')",
+              ProviderShortcut.resolve("sag chase codex") == nil)
+        check("plain terminal resolves + isPlainShell",
+              Provider.resolve(id: "terminal")?.isPlainShell == true)
+        check("typed negation 'ja mach es nicht' declines",
+              SafetyGate.classifyConfirmation("ja mach es nicht") == .no)
+        check("offline parser does not know bare 'codex' (shortcut lane)",
+              IntentParser.parse("codex") == nil)
+
         print("\nKölner Phonetik:")
         check("'Ski' and 'Skye' share a code",
               Phonetics.cologneCode("Ski") == Phonetics.cologneCode("Skye"))
@@ -271,8 +290,8 @@ enum SelfTest {
             .appendingPathComponent("paintade-selftest-\(UUID().uuidString).db")
         let store = SessionStore(databaseURL: tmp)
         let sample = [
-            StoredWindow(providerID: "codex", name: "Chase", x: 10, y: 20, width: 700, height: 440),
-            StoredWindow(providerID: "qwen", name: "Zuma", x: 50, y: 60, width: 640, height: 400),
+            StoredWindow(providerID: "codex", name: "Chase", x: 10, y: 20, width: 700, height: 440, workspace: nil),
+            StoredWindow(providerID: "qwen", name: "Zuma", x: 50, y: 60, width: 640, height: 400, workspace: nil),
         ]
         store.saveWindows(sample)
         let loaded = store.loadWindows()
@@ -281,7 +300,57 @@ enum SelfTest {
         check("name round-trips", loaded.last?.name == "Zuma")
         check("position round-trips", loaded.first?.x == 10 && loaded.first?.y == 20)
         check("size round-trips", loaded.last?.width == 640 && loaded.last?.height == 400)
+
+        print("\nWorkspace persistence + migration:")
+        let withWorkspace = [
+            StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: "/tmp/paintade-test"),
+            StoredWindow(providerID: "terminal", name: "Terminal", x: 3, y: 4, width: 640, height: 400, workspace: nil),
+        ]
+        store.saveWindows(withWorkspace)
+        let reloaded = store.loadWindows()
+        check("workspace round-trips (set)", reloaded.first?.workspace == "/tmp/paintade-test")
+        check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
+        let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
+        check("migration idempotent on reopen", reopened.loadWindows().count == 2)
         try? FileManager.default.removeItem(at: tmp)
+
+        // Legacy (pre-project) database: build the OLD schema by hand, then
+        // let SessionStore migrate it.
+        let legacyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-legacy-\(UUID().uuidString).db")
+        var legacyDb: OpaquePointer?
+        sqlite3_open(legacyURL.path, &legacyDb)
+        sqlite3_exec(legacyDb, """
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY,
+                provider   TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                x          REAL NOT NULL,
+                y          REAL NOT NULL,
+                width      REAL NOT NULL,
+                height     REAL NOT NULL
+            );
+            INSERT INTO windows (sort_order, provider, name, x, y, width, height)
+            VALUES (0, 'codex', 'Chase', 1, 2, 700, 440);
+            """, nil, nil, nil)
+        sqlite3_close(legacyDb)
+        let migrated = SessionStore(databaseURL: legacyURL)
+        let legacyRows = migrated.loadWindows()
+        check("legacy row survives migration", legacyRows.count == 1 && legacyRows.first?.name == "Chase")
+        check("legacy workspace reads as NULL", legacyRows.first?.workspace == nil)
+        let migratedAgain = SessionStore(databaseURL: legacyURL)
+        check("legacy migration idempotent", migratedAgain.loadWindows().count == 1)
+        try? FileManager.default.removeItem(at: legacyURL)
+
+        print("\nFuzzyMatcher (launcher):")
+        check("diacritic-insensitive ('schliesse' finds 'schließe Chase')",
+              FuzzyMatcher.rank("schliesse", in: ["schließe Chase", "Marshall"]) { $0 }.count >= 1)
+        check("subsequence match ('cha' finds 'Chase · Codex')",
+              FuzzyMatcher.rank("cha", in: ["Chase · Codex", "Terminal"]) { $0 }.contains { $0.item == "Chase · Codex" })
+        check("no match returns empty",
+              FuzzyMatcher.rank("xyzqq", in: ["Chase", "Marshall"]) { $0 }.isEmpty)
+        check("empty query matches everything",
+              FuzzyMatcher.rank("", in: ["a", "b"]) { $0 }.count == 2)
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

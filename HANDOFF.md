@@ -55,7 +55,13 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap (+ `--selftest`)
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menus, voice wiring
 - `PaintADE-mac/Sources/PaintADE/DesktopBackground.swift` — full-screen background window + ambient rendering
-- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade, persistence, agent-control primitives
+- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close/cascade, persistence, agent-control primitives, project state + flows (create/open/switch/forget, workspace threading)
+- `PaintADE-mac/Sources/PaintADE/CommandBarController.swift` — bottom command bar (mic state, input field, agent chips, project/+ menus) — replaces DockController
+- `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` — Spotlight-style launcher (fuzzy search, keyboard nav, ⌥Space)
+- `PaintADE-mac/Sources/PaintADE/HotKeyController.swift` — Carbon global hotkey (⌥Space, ⌃⌥⇧K fallback, permission-free)
+- `PaintADE-mac/Sources/PaintADE/FuzzyMatcher.swift` — diacritic-folded fuzzy ranking for the launcher
+- `PaintADE-mac/Sources/PaintADE/InputDispatch.swift` — InputSource + FeedbackChannel (shared voice/typed seam)
+- `PaintADE-mac/Sources/PaintADE/ProviderShortcut.swift` — typed-only exact provider shortcuts ("agy" → Gemini, terminal aliases)
 - `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal + sendInput)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
 - `PaintADE-mac/Sources/PaintADE/DockController.swift` — dock panel + items
@@ -87,7 +93,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router tests (108 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects tests (126 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -125,6 +131,14 @@ The dock launches these CLI commands (edit in `Theme.swift`):
 
 ## Recent Changes (post-handoff bugfix round)
 
+- **Command Center round — bar + Spotlight launcher + typed pipeline + projects (design panel → spec → 4 phases → adversarial review):**
+  - Command bar replaces the icon dock (DockController + ListenIndicator deleted): glass capsule (620×44, tint 0.38) with mic status (idle symbol → red dot + 1.4s pulse ring while listening), transcript/input field (placeholder = last transcript, cursor-colored caret, ↑/↓ recall ring of 20), project trigger + "+" provider menu (popping upward), and agent chips above (click = focus, right-click = confirm-gated close, focused chip accented, +N overflow). Panel keys only when the field needs it (becomesKeyOnlyIfNeeded); container hitTest passes through outside capsule/chips.
+  - Spotlight launcher (CommandCenterPopup): borderless key-capable panel at 20% screen height, glass tint 0.45, fuzzy search (FuzzyMatcher: diacritic-folded, word-boundary scored) over agents > providers+Terminal > projects > actions; ↑↓/Enter/Esc/Tab, ⌘Enter dispatches raw query, top-pinned resize, scale+fade show, restores the previously frontmost app on dismiss.
+  - Global hotkey (HotKeyController): Carbon RegisterEventHotKey via @_silgen_name (macOS 26 SDK removed the declarations; six-arg form with GetEventDispatcherTarget is load-bearing — the 4-arg form segfaults on Tahoe), ⌥Space default with ⌃⌥⇧K fallback, no Accessibility permission needed.
+  - Shared dispatch (InputDispatch/VoiceCoordinator): voice AND typed input run one pipeline — pending-gate answer first (typed "ja" confirms), IntentParser, typed-only exact provider shortcuts (ProviderShortcut: "agy"→Gemini via command, terminal aliases), LLM router (Context.source; typed answers are written-for-a-reader), then voice speakBack / typed chat-fallback to lastFocused. TaskRewriter runs only for voice; SafetyGate covers typed input identically; typed negation phrases added ("ja, mach es nicht" → .no).
+  - Plain terminals: Provider.command optional, Provider.plainTerminal deliberately OUTSIDE `providers` (parser/STT must not learn "Terminal"); launch fires onLaunchSent unconditionally (no stranded input queue); "Terminal"/"Terminal 2" naming outside the Paw Patrol pool; Fenster ▸ Neues Terminal (⌘T).
+  - Projects: SQLite projects/meta tables + windows.workspace column (migration via PRAGMA user_version, idempotent column check; workspace bound NULL never empty); WindowManager project flows (create under ~/Documents/PaintADE-Projekte with case-insensitive conflict suffix, open-existing with symlink-resolved + NFD-normalized paths, switch affects only new windows, forget never touches disk); cwd flows into AgentWindowController.launch with missing-folder fallback to home; status answers name the project.
+  - Self-test: 126 checks (was 119) incl. workspace round-trip, migration idempotency, FuzzyMatcher, provider shortcuts, typed negations.
 - **Design round — Liquid Glass + wallpaper + Mac dock (design panel research → implementation spec → adversarial review):**
   - Wallpaper: any photo becomes the desktop (View menu "Hintergrundbild wählen…"/"Hintergrundbild entfernen" or drag & drop). Copied to `~/Library/Application Support/PaintADE/backgrounds/background.<ext>` (only the filename is persisted — panel entitlements don't survive relaunch); decoded off-main (EXIF-aware, pixel-capped) and composited with a baked legibility treatment (flat black 0.42 scrim + 0.55→0.22 bottom-weighted gradient + 0.25 vignette); 0.35s crossfade; re-baked (debounced) on resize/display move; stale config keys auto-cleared; silent gradient fallback + transient note pill on failure. Config: `backgroundImage`, `backgroundScrim` (0.30–0.60).
   - Liquid Glass: `Theme.makeGlass` returns a `GlassSurface` — real `NSGlassEffectView` (cornerRadius/tintColor/contentView) on macOS 26, `.hudWindow/.behindWindow` material below, both with a 1px inner rim (white 0.30 top → 0.10 body) and outer hairline; Reduce Transparency → opaque anthracite. Caller subviews are routed into the glass content (legacy `addSubview` contract preserved). Alphas: card 0.26, dock 0.30, pill 0.50.

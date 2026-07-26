@@ -36,8 +36,11 @@ The native desktop is working:
 - Full-screen agent desktop in its own Space (no flicker on Space switch) with a **custom wallpaper**: pick any photo (View ▸ „Hintergrundbild wählen…" or drag & drop onto the desktop); a baked scrim/gradient/vignette keeps glass and text readable over any image, with the ambient gradient as fallback
 - **Liquid Glass** surfaces (Tahoe-style): real `NSGlassEffectView` on macOS 26 (material-based fallback below), translucent dark glass with a specular inner rim — agent windows, dock, and the listening pill
 - Freely draggable + resizable agent windows with hand-drawn traffic lights (close / zoom), each running a real PTY shell
-- A **Mac-style dock** to open agents (Codex, Claude, Gemini, Grok, Qwen, OpenCode): glass capsule, cursor-driven cosine magnification, hover labels, accent running dots
-- Clicking a provider opens a terminal that auto-launches that provider's CLI
+- **Command bar** at the bottom (replaces the old icon dock): mic status at a glance (pulsing dot while listening), a field that shows the last transcript and accepts typed commands, running-agent chips (click = focus, right-click = close), a project dropdown and a "+" menu for the six CLIs plus plain terminals
+- **Spotlight-style launcher** via **⌥Space** (no extra permissions): fuzzy search over open agents, CLIs, terminals, projects and actions — ↑↓/Enter/Esc/Tab, ⌘Enter sends the raw text
+- **Typed input** shares the voice pipeline: Enter dispatches smart — intent first ("fokussiere Chase"), then provider shortcut ("codex" → Codex CLI, "agy" → Gemini), then the LLM router, then chat-fallback to the focused agent; the SafetyGate covers typed input too
+- **Projects**: a project is a folder — new ones land in `~/Documents/PaintADE-Projekte/<name>` (or open any existing folder); new agent windows start inside the current project, and each window remembers its own folder across relaunches
+- **Plain terminals**: first-class windows with a bare shell (Fenster ▸ Neues Terminal, or type "terminal")
 - Push-to-talk voice control: **hold Control** to speak, release to send (a beep confirms; pressing another key cancels, so Ctrl+C & co. keep working). The Voice menu item (⌃⇧⌘V) toggles dictation as an alternative. Barge-in: pressing Control stops the app mid-sentence.
 - Natural German voice commands — inflected verbs ("Sagt Marshall, er soll …"), polite wrappers ("Kannst du bei Chase mal reintippen, dass …"), recipients anywhere in the sentence, pronouns ("Sag ihm, er soll …"), bare names ("Chase" → focus), with tiered fuzzy name matching incl. Kölner phonetics ("Ski" → Skye)
 - Conversation layer: what the keyword parser can't resolve goes to a Groq-hosted LLM intent router — novel phrasings work, greetings get a spoken answer ("Hallo!" → "Chase und Marshall sind offen — was kann ich für dich tun?"), and cut-off sentences can be finished in the next turn
@@ -45,7 +48,7 @@ The native desktop is working:
 - Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 108 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 126 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 

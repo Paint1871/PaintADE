@@ -72,6 +72,11 @@ enum SafetyGate {
     private static let noPhrases = [
         "lass es", "bloß nicht", "bloss nicht", "lieber nicht", "auf keinen fall",
         "halt stopp", "don't do it", "don't",
+        // Typed users type full negations far more than speakers say them —
+        // checked BEFORE yesPhrases, so "ja, mach es nicht" classifies .no
+        // instead of hitting the "mach es" yes-phrase.
+        "mach es nicht", "mach nicht", "mach ihn nicht", "mach sie nicht",
+        "tu es nicht", "tue es nicht",
     ]
 
     /// Whole-utterance matching only — "James Bond suchen" must never confirm

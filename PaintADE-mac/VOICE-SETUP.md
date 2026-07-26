@@ -117,6 +117,36 @@ spürbar besser.
 - Bei HTTP 404/429 wechselt die App automatisch auf `rewriteModelFallback`
   (wichtig, weil `qwen/qwen3.6-27b` Preview-Status hat und sich ändern kann).
 
+## Command Center (Bar + Launcher + Eingabe)
+
+### Die Bar (unten)
+
+- **Mikrofon-Zone** links: leer = idle, roter Punkt mit Pulsring = hört zu. Klick
+  startet/stoppert eine Diktat-Session (wie der Menüpunkt).
+- **Eingabefeld**: zeigt im Ruhezustand das letzte Transkript. Klicken → tippen →
+  **Enter** sendet smart: erst Intent („fokussiere Chase"), dann Provider-Shortcut
+  (`codex`, `claude`, `agy`, `grok`, `qwen`, `opencode`, `terminal`/`shell`/`zsh`/`bash`),
+  dann LLM-Router, dann Chat-Fallback an den fokussierten Agenten. **Esc** leert und
+  entfokusiert, **↑/↓** blättert durch die letzten 20 Eingaben. Leeres Enter öffnet den Launcher.
+- **Agent-Chips** über der Bar: Klick = fokussieren, Rechtsklick = Menü (fokussieren/beenden).
+- **Projekt-Dropdown** + **„+"-Menü**: Projekt wechseln/öffnen/anlegen, CLIs und Terminal starten.
+
+### Der Launcher (⌥Space)
+
+- **⌥Space** (Option+Leertaste) öffnet von überall eine Spotlight-artige Suche —
+  keine Extra-Berechtigungen nötig. Fallback-Kombo falls belegt: **⌃⌥⇧K** (im Log protokolliert).
+- Suchbegriff matcht fuzzy (umlaut-tolerant) über offene Agenten, CLIs, Terminal,
+  Projekte und Aktionen; ↑↓ wählen, Enter führt aus, **⌘Enter** sendet den rohen Text
+  durch die Pipeline, Tab vervollständigt, Esc schließt.
+
+### Projekte
+
+- **Neues Projekt…** legt `~/Documents/PaintADE-Projekte/<name>` an (Konflikt → „Name 2"),
+  **Projekt öffnen…** übernimmt einen beliebigen Ordner.
+- Neu geöffnete Agent-Fenster starten im aktuellen Projekt; laufende Fenster bleiben,
+  wo sie sind. Jedes Fenster merkt sich seinen Ordner über Neustarts hinweg.
+- „Aus Liste entfernen" löscht nur den Eintrag, **nie** den Ordner.
+
 ### Verhalten im Gespräch
 
 - **Unterbrechen (Barge-in):** Control drücken, während die App spricht →

@@ -62,6 +62,15 @@ final class SpeechFeedback {
     }
 }
 
+/// The butler speaks for both modalities — typed commands get spoken
+/// confirmations too (v1 identity; the FeedbackChannel seam makes a mute
+/// knob or visual channel a small later change).
+extension SpeechFeedback: FeedbackChannel {
+    func respond(_ text: String) {
+        speak(text)
+    }
+}
+
 /// Detects mic pickup of the app's own voice: a transcript that is mostly a
 /// verbatim copy of what the app just said is dropped as an echo.
 enum EchoGuard {

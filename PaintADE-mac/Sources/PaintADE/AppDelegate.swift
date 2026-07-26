@@ -4,12 +4,14 @@ import UniformTypeIdentifiers
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let config = AppConfig.load()
     private lazy var windowManager = WindowManager(config: config)
-    private let dock = DockController()
-    private let listenIndicator = ListenIndicator()
+    private let commandBar = CommandBarController()
+    private lazy var popup = CommandCenterPopup()
+    private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
+    private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
 
     private var backgroundView: DesktopBackgroundView? {
@@ -23,20 +25,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let voice = VoiceCoordinator(windowManager: windowManager, config: config)
         voice.onListeningChanged = { [weak self] listening in
             self?.updateDictationItem(listening: listening)
-            if listening {
-                self?.listenIndicator.show()
-            } else {
-                self?.listenIndicator.hide()
-            }
+            self?.commandBar.setListening(listening)
+        }
+        voice.onVoiceTranscript = { [weak self] transcript in
+            self?.commandBar.setLastTranscript(transcript)
         }
         self.voice = voice
 
-        dock.onOpenProvider = { [weak self] provider in
+        // Command bar wiring (replaces the icon dock + listening pill).
+        commandBar.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
         }
-        windowManager.onWindowsChanged = { [weak self] openIDs in
-            self?.dock.refreshIndicators(openIDs: openIDs)
+        commandBar.onRequestFocus = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
         }
+        commandBar.onTypedCommand = { [weak self] text in
+            guard let self else { return }
+            self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
+        }
+        commandBar.onMicClick = { [weak self] in
+            self?.voice?.toggleDictation()
+        }
+        commandBar.onRequestKeyReturn = { [weak self] in
+            guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
+            _ = self.windowManager.focus(name: name)
+        }
+        commandBar.onCloseAgent = { [weak self] name in
+            guard let self else { return }
+            if self.config.confirmMode == "never" {
+                _ = self.windowManager.closeAgent(named: name)
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "«\(name)» beenden?"
+            alert.informativeText = "Damit stoppe ich den Prozess."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Beenden")
+            alert.addButton(withTitle: "Abbrechen")
+            if alert.runModal() == .alertFirstButtonReturn {
+                _ = self.windowManager.closeAgent(named: name)
+            }
+        }
+        commandBar.onNewProject = { [weak self] in self?.showNewProjectDialog() }
+        commandBar.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
+        commandBar.onSwitchProject = { [weak self] id in self?.windowManager.switchProject(to: id) }
+        commandBar.projectMenuModel = { [weak self] in
+            guard let self else { return [.new, .open] }
+            var items: [ProjectItem] = self.windowManager.projects.map { p in
+                .project(id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
+            }
+            items.append(.separator)
+            items.append(.new)
+            items.append(.open)
+            return items
+        }
+        commandBar.setProjectLabel(windowManager.currentProject?.name ?? "(Standard)")
+        windowManager.onAgentsChanged = { [weak self] agents, focused in
+            self?.commandBar.setAgents(agents, focused: focused)
+        }
+        windowManager.onProjectsChanged = { [weak self] in
+            guard let self else { return }
+            self.rebuildProjektMenu()
+            self.commandBar.setProjectLabel(self.windowManager.currentProject?.name ?? "(Standard)")
+        }
+        rebuildProjektMenu()
+
+        // Spotlight-style launcher + global hotkey (⌥Space).
+        popup.agentsProvider = { [weak self] in self?.windowManager.agents() ?? [] }
+        popup.onFocusAgent = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
+        }
+        popup.onOpenProvider = { [weak self] provider in
+            self?.windowManager.openWindow(for: provider)
+        }
+        popup.onDispatchTyped = { [weak self] text in
+            guard let self else { return }
+            self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
+        }
+        popup.onNewProject = { [weak self] in self?.showNewProjectDialog() }
+        popup.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
+        popup.onSwitchProject = { [weak self] id in self?.windowManager.switchProject(to: id) }
+        popup.projectsProvider = { [weak self] in
+            guard let self else { return [] }
+            return self.windowManager.projects.map { p in
+                (id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
+            }
+        }
+        popup.onOpened = { [weak self] in
+            // Blur only — returning keys to the agent would resign the popup
+            // and dismiss it the instant it opens.
+            self?.commandBar.blurFieldOnly()
+        }
+        commandBar.onEmptyCommit = { [weak self] in
+            self?.popup.toggle()
+        }
+
+        let hotKey = HotKeyController()
+        hotKey.onFire = { [weak self] in
+            self?.popup.toggle()
+        }
+        self.hotKey = hotKey
 
         // Enter full-screen; the workspace is created once we are on the full-screen Space.
         DispatchQueue.main.async { [weak self] in
@@ -65,13 +153,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func ensureWorkspace() {
         if !didCreateWorkspace {
             didCreateWorkspace = true
-            dock.show()
+            commandBar.show()
             windowManager.restoreOrCreateDefaults()
         } else {
             // Re-anchor against the (possibly full-screen) visibleFrame —
             // fixes the race where full-screen completes after the safety net.
-            dock.positionAtBottom()
-            dock.panel.orderFront(nil)
+            commandBar.positionAtBottom()
+            commandBar.panel.orderFront(nil)
             windowManager.bringAllToFront()
         }
     }
@@ -111,6 +199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func backgroundNeedsRebake(_ notification: Notification) {
         backgroundView?.scheduleRebake()
+        // The bar's width changes with its chips — re-anchor on every
+        // resize/display move, not only in ensureWorkspace.
+        commandBar.positionAtBottom()
     }
 
     @objc private func toggleFullScreen(_ sender: Any?) {
@@ -136,6 +227,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func removeBackground(_ sender: Any?) {
         backgroundView?.removeBackground()
+    }
+
+    @objc private func openTerminal(_ sender: Any?) {
+        windowManager.openWindow(for: Provider.plainTerminal)
+    }
+
+    // MARK: Projects
+
+    private func rebuildProjektMenu() {
+        guard let projektMenu else { return }
+        projektMenu.removeAllItems()
+        for project in windowManager.projects {
+            let item = NSMenuItem(title: project.name, action: #selector(switchProjectPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.state = project.id == windowManager.currentProject?.id ? .on : .off
+            item.representedObject = project.id
+            projektMenu.addItem(item)
+        }
+        if !windowManager.projects.isEmpty {
+            projektMenu.addItem(NSMenuItem.separator())
+        }
+        let newItem = NSMenuItem(title: "Neues Projekt…", action: #selector(newProjectMenu(_:)), keyEquivalent: "")
+        newItem.target = self
+        projektMenu.addItem(newItem)
+        let openItem = NSMenuItem(title: "Projekt öffnen…", action: #selector(openProjectMenu(_:)), keyEquivalent: "")
+        openItem.target = self
+        projektMenu.addItem(openItem)
+        if let current = windowManager.currentProject {
+            projektMenu.addItem(NSMenuItem.separator())
+            let forget = NSMenuItem(
+                title: "«\(current.name)» aus Liste entfernen",
+                action: #selector(forgetCurrentProject(_:)),
+                keyEquivalent: ""
+            )
+            forget.target = self
+            projektMenu.addItem(forget)
+        }
+    }
+
+    private func showNewProjectDialog() {
+        let alert = NSAlert()
+        alert.messageText = "Neues Projekt"
+        alert.informativeText = "Name des Projektordners (unter ~/Documents/PaintADE-Projekte):"
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.placeholderString = "z. B. Website Relaunch"
+        alert.accessoryView = input
+        alert.addButton(withTitle: "Anlegen")
+        alert.addButton(withTitle: "Abbrechen")
+        alert.window.initialFirstResponder = input
+        if alert.runModal() == .alertFirstButtonReturn {
+            let name = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return }
+            windowManager.createProject(name: name)
+        }
+    }
+
+    @objc private func newProjectMenu(_ sender: Any?) {
+        showNewProjectDialog()
+    }
+
+    @objc private func openProjectMenu(_ sender: Any?) {
+        windowManager.presentOpenProjectPanel()
+    }
+
+    @objc private func switchProjectPicked(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        windowManager.switchProject(to: id)
+    }
+
+    @objc private func forgetCurrentProject(_ sender: Any?) {
+        guard let id = windowManager.currentProject?.id else { return }
+        windowManager.forgetProject(id: id)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -187,6 +350,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let viewMenuItem = NSMenuItem()
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
+
+        let windowMenu = NSMenu(title: "Fenster")
+        let newTerminalItem = NSMenuItem(
+            title: "Neues Terminal",
+            action: #selector(openTerminal(_:)),
+            keyEquivalent: "t"
+        )
+        newTerminalItem.target = self
+        windowMenu.addItem(newTerminalItem)
+        let windowMenuItem = NSMenuItem()
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        let projektMenu = NSMenu(title: "Projekt")
+        self.projektMenu = projektMenu
+        let projektMenuItem = NSMenuItem()
+        projektMenuItem.submenu = projektMenu
+        mainMenu.addItem(projektMenuItem)
 
         let voiceMenu = NSMenu(title: "Voice")
         let item = NSMenuItem(
