@@ -148,6 +148,17 @@ final class MicStatusView: NSView {
 
 // MARK: - Input field
 
+/// AppKit's stock field cell leaves single-line text optically high inside a
+/// compact transparent field. Center it from the cell itself so the placeholder
+/// and the live field editor share the same baseline.
+private final class CenteredCommandFieldCell: NSTextFieldCell {
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        var titleRect = super.titleRect(forBounds: rect)
+        titleRect.origin.y = rect.minY + floor((rect.height - titleRect.height) / 2)
+        return titleRect.integral
+    }
+}
+
 final class CommandField: NSTextField {
     var onCommit: ((String) -> Void)?
     var onEmptyCommit: (() -> Void)?
@@ -158,6 +169,7 @@ final class CommandField: NSTextField {
 
     init() {
         super.init(frame: .zero)
+        cell = CenteredCommandFieldCell(textCell: "")
         isEditable = true
         isSelectable = true
         isBordered = false
@@ -420,13 +432,13 @@ final class CommandBarController {
         capsule.addSubview(hairline)
 
         field = CommandField()
-        field.frame = NSRect(x: 46, y: 3, width: 318, height: 28)
+        field.frame = NSRect(x: 46, y: 2, width: 318, height: 30)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 3, width: 130, height: 28), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
 
         let search = NSImageView()
@@ -435,7 +447,7 @@ final class CommandBarController {
         search.contentTintColor = Theme.textDim
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 3, width: 28, height: 28), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
+        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
@@ -445,7 +457,7 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 3, width: 34, height: 28), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 2, width: 34, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
 
         updateHitRects()

@@ -1,6 +1,14 @@
 import AppKit
 import SwiftTerm
 
+/// PTY-backed interactive CLIs treat carriage return as the physical Return
+/// key. A line-feed can appear in the editor without committing its prompt.
+enum TerminalInput {
+    static func submitting(_ text: String) -> String {
+        text.hasSuffix("\r") ? text : text + "\r"
+    }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     let name: String
@@ -74,13 +82,27 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         titleBar.addSubview(closeButton)
 
-        // Provider identity remains quietly anchored at the top-left; actions
-        // intentionally live alone at the far right.
-        titleLabel = NSTextField(labelWithString: "\(name.lowercased()) · \(provider.label.lowercased())")
+        let providerDot = NSView()
+        providerDot.wantsLayer = true
+        providerDot.layer?.cornerRadius = 2.5
+        providerDot.layer?.backgroundColor = provider.accent.color.withAlphaComponent(0.90).cgColor
+        providerDot.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(providerDot)
+
+        // Name and provider are styled as separate pieces of metadata rather
+        // than one uniformly coloured sentence. It reads quieter and makes
+        // the provider recognisable at a glance without Mac-style traffic UI.
+        titleLabel = NSTextField(labelWithString: "")
         titleLabel.font = Theme.mono(12)
-        titleLabel.textColor = provider.accent.color.withAlphaComponent(0.85)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
+        setWindowTitle()
+
+        let titleDivider = NSView()
+        titleDivider.wantsLayer = true
+        titleDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.075).cgColor
+        titleDivider.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(titleDivider)
 
         // Terminal ink layer: enough contrast for code, but no longer a black
         // slab that hides the wallpaper and defeats the glass treatment.
@@ -127,9 +149,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 28),
+            titleBar.heightAnchor.constraint(equalToConstant: 30),
 
-            titleLabel.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 12),
+            providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
+            providerDot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            providerDot.widthAnchor.constraint(equalToConstant: 5),
+            providerDot.heightAnchor.constraint(equalToConstant: 5),
+
+            titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
 
@@ -137,6 +164,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 20),
             closeButton.heightAnchor.constraint(equalToConstant: 20),
+
+            titleDivider.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 10),
+            titleDivider.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -10),
+            titleDivider.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            titleDivider.heightAnchor.constraint(equalToConstant: 1),
 
             scrim.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             scrim.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -234,6 +266,31 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
     }
 
+    private func setWindowTitle(missingCLI: Bool = false) {
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: Theme.text.withAlphaComponent(0.92),
+        ]
+        let separatorAttributes: [NSAttributedString.Key: Any] = [
+            .font: Theme.mono(11),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.55),
+        ]
+        let providerAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.62 : 0.92),
+        ]
+        let result = NSMutableAttributedString(string: name.lowercased(), attributes: baseAttributes)
+        result.append(NSAttributedString(string: "  /  ", attributes: separatorAttributes))
+        result.append(NSAttributedString(string: provider.label.uppercased(), attributes: providerAttributes))
+        if missingCLI {
+            result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
+            ]))
+        }
+        titleLabel.attributedStringValue = result
+    }
+
     private func inspectProviderLaunchOutput(_ slice: ArraySlice<UInt8>) {
         guard expectsProviderLaunch,
               !didReportMissingProviderCLI,
@@ -244,8 +301,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
               recentLaunchOutput.contains("command not found") else { return }
         didReportMissingProviderCLI = true
         expectsProviderLaunch = false
-        titleLabel.stringValue = "\(name.lowercased()) · \(provider.label.lowercased()) · cli fehlt"
-        titleLabel.textColor = NSColor.systemRed.withAlphaComponent(0.78)
+        setWindowTitle(missingCLI: true)
     }
 
     // MARK: NSWindowDelegate
@@ -268,7 +324,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
         guard !didReportMissingProviderCLI else { return }
-        titleLabel.stringValue = "\(name.lowercased()) · \(title)"
+        // Provider metadata is more useful and consistent than the arbitrary
+        // terminal escape-sequence title (often only the current directory).
+        _ = title
     }
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}

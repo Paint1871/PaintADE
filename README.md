@@ -49,7 +49,7 @@ The native desktop is working:
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
 - Automatic arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. `Fenster ▸ Fenster automatisch anordnen` reapplies the layout; windows, command bar, and Spotlight stay on the active PaintADE display.
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 156 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 158 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 

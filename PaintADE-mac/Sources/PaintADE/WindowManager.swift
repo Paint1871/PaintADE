@@ -257,7 +257,9 @@ final class WindowManager {
     @discardableResult
     func sendTask(toName name: String, text: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
-        controller.sendInput(text + "\n")
+        // Interactive terminal UIs (Gemini et al.) submit on the physical
+        // Return byte, not a line-feed merely pasted into their editor.
+        controller.sendInput(TerminalInput.submitting(text))
         controller.lastTask = text
         return true
     }

@@ -353,6 +353,12 @@ enum SelfTest {
         check("empty query matches everything",
               FuzzyMatcher.rank("", in: ["a", "b"]) { $0 }.count == 2)
 
+        print("\nTerminal input:")
+        check("agent task uses carriage-return submit byte",
+              TerminalInput.submitting("über die Weltwirtschaft recherchieren") == "über die Weltwirtschaft recherchieren\r")
+        check("agent task does not duplicate carriage return",
+              TerminalInput.submitting("fertig\r") == "fertig\r")
+
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
         for count in 1...9 {
