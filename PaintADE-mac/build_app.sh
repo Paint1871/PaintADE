@@ -54,6 +54,19 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.paintade.app.command</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>paintade</string>
+            </array>
+        </dict>
+    </array>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>PaintADE nutzt Spracherkennung, um Agenten per Stimme zu steuern.</string>
     <key>NSMicrophoneUsageDescription</key>

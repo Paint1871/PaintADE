@@ -105,6 +105,17 @@ final class VoiceCoordinator {
         clearPending()
     }
 
+    /// A local agent can use the PaintADE URL bridge to hand work to another
+    /// card. This takes the same narrow path as typed work: fuzzy name
+    /// resolution plus the existing SafetyGate, never an unchecked PTY write.
+    func dispatchExternalTask(to name: String, text: String) {
+        guard let target = resolve(name) else {
+            windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
+            return
+        }
+        sendWithGate(target: target, text: text, source: .typed, feedback: windowManager.speech)
+    }
+
     // MARK: Voice entry (pre-processing only)
 
     private func handle(_ result: Result<String, SpeechController.SpeechFailure>) {

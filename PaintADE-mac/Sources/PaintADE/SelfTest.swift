@@ -28,6 +28,21 @@ enum SelfTest {
               IntentParser.parse("Browser") == .openBrowser)
         check("open browser by voice phrasing",
               IntentParser.parse("Öffne einen Browser") == .openBrowser)
+
+        print("\nDesktop command bridge:")
+        check("agent URL opens a validated provider with a task",
+              DesktopCommand.parse(URL(string: "paintade://agent?provider=claude&name=Researcher&task=Find%20primary%20sources")!) ==
+              .openAgent(providerID: "claude", name: "Researcher", task: "Find primary sources"))
+        check("task URL decodes target and task text",
+              DesktopCommand.parse(URL(string: "paintade://task?to=Researcher&text=Summarize%20the%20findings")!) ==
+              .sendTask(name: "Researcher", text: "Summarize the findings"))
+        check("browser URL accepts HTTPS research targets",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch")!) ==
+              .openBrowser(url: URL(string: "https://example.com/research")!))
+        check("desktop bridge rejects unknown providers",
+              DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
+        check("desktop bridge rejects unsafe browser schemes",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",

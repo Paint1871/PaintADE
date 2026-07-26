@@ -50,8 +50,9 @@ The native desktop is working:
 - Intentional arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. It runs on first launch or from `Fenster ▸ Fenster automatisch anordnen` — never automatically when a card opens/closes, so your Canvas camera remains untouched.
 - **Canvas navigation (foundation):** Scroll on empty desktop space to pan all cards together; pinch to zoom them around the workspace center (**28–200%** for a proper overview). The subtle grid follows the same transform and `Fenster ▸ Canvas zentrieren` (⌘0) restores the default view. Navigation persists across relaunches.
 - **In-app browser (first canvas card):** open it from `+`, `Fenster ▸ Neuer Browser`, Spotlight, typed `Browser`, or voice („Öffne einen Browser“); it has an address bar, back/forward, reload and native web gestures, and moves/zooms with the Canvas. Browser tab/research persistence follows in the next iteration.
+- **Agent-to-desktop bridge:** a local CLI can use `open 'paintade://…'` to ask the app to create an agent card (optionally with its first task), send work to an existing named agent, focus one, or open an in-app research browser. The app validates every URL; task delivery still uses PaintADE's existing confirmation gate (or explicit YOLO mode).
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 166 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 171 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 

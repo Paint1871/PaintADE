@@ -14,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
+    /// Finder / shell URL events can arrive before the full-screen workspace
+    /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
+    private var pendingDesktopURLs: [URL] = []
 
     private var backgroundView: DesktopBackgroundView? {
         backgroundWindow?.contentView as? DesktopBackgroundView
@@ -154,6 +157,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         false
     }
 
+    /// Local agent CLIs can ask the already-running desktop to create cards or
+    /// deliver a task via `open 'paintade://…'`. This is intentionally a
+    /// scheme handler rather than a network API: nothing listens on a port and
+    /// the app's normal validation / confirmation flow remains in charge.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard didCreateWorkspace else {
+            pendingDesktopURLs.append(contentsOf: urls)
+            return
+        }
+        urls.forEach(handleDesktopURL)
+    }
+
     // MARK: NSWindowDelegate
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -167,12 +182,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             didCreateWorkspace = true
             commandBar.show()
             windowManager.restoreOrCreateDefaults()
+            let queued = pendingDesktopURLs
+            pendingDesktopURLs.removeAll()
+            queued.forEach(handleDesktopURL)
         } else {
             // Re-anchor against the (possibly full-screen) visibleFrame —
             // fixes the race where full-screen completes after the safety net.
             commandBar.positionAtBottom()
             commandBar.panel.orderFront(nil)
             windowManager.bringAllToFront()
+        }
+    }
+
+    private func handleDesktopURL(_ url: URL) {
+        guard let command = DesktopCommand.parse(url) else {
+            windowManager.speech.respond("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
+            return
+        }
+
+        switch command {
+        case .openAgent(let providerID, let requestedName, let task):
+            guard let provider = Provider.resolve(id: providerID) else { return }
+            let name = windowManager.openWindow(for: provider, requestedName: requestedName)
+            if let task {
+                voice?.dispatchExternalTask(to: name, text: task)
+            }
+
+        case .sendTask(let name, let text):
+            voice?.dispatchExternalTask(to: name, text: text)
+
+        case .openBrowser(let url):
+            if let url {
+                windowManager.openBrowser(url: url)
+            } else {
+                windowManager.openBrowser()
+            }
+
+        case .focus(let name):
+            if !windowManager.focus(name: name) {
+                windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
+            }
         }
     }
 
