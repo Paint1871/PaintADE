@@ -78,6 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
         }
+        commandBar.onArrangeWindows = { [weak self] in
+            self?.windowManager.arrangeWindowsNow()
+        }
         commandBar.onRequestKeyReturn = { [weak self] in
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
             _ = self.windowManager.focus(name: name)
@@ -105,6 +108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         commandBar.onSelectAutoArrangeMode = { [weak self] mode in
             self?.selectAutoArrangeMode(mode)
+        }
+        commandBar.agentPermissionModeProvider = { [weak self] in
+            self?.windowManager.currentAgentPermissionMode ?? .defaultMode
+        }
+        commandBar.onSelectAgentPermissionMode = { [weak self] mode in
+            self?.selectAgentPermissionMode(mode)
         }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
@@ -363,6 +372,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard mode != windowManager.currentAutoArrangeMode else { return }
         windowManager.setAutoArrangeMode(mode)
         commandBar.setAutoArrangeMode(mode)
+    }
+
+    private func selectAgentPermissionMode(_ mode: AgentPermissionMode) {
+        guard mode != windowManager.currentAgentPermissionMode else { return }
+        if mode == .yolo {
+            let alert = NSAlert()
+            alert.messageText = "CLI-YOLO für neue Fenster aktivieren?"
+            alert.informativeText = "Neue Agenten überspringen Anbieter-Rückfragen. Codex startet dabei zusätzlich ohne Sandbox. Dieser Modus gilt nur für neue Fenster und verändert keine Anbieter-Konfiguration."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "CLI-YOLO aktivieren")
+            alert.addButton(withTitle: "Abbrechen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        windowManager.setAgentPermissionMode(mode)
+        config.agentPermissionMode = mode
+        AppConfig.write { $0["agentPermissionMode"] = mode.rawValue }
+        let response: String
+        switch mode {
+        case .normal: response = "Neue Agenten fragen wieder selbst nach."
+        case .automatic: response = "Neue Agenten starten im Anbieter-Auto-Modus, falls verfügbar."
+        case .yolo: response = "CLI-YOLO gilt für neue Agenten."
+        }
+        windowManager.speech.respond(response)
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {

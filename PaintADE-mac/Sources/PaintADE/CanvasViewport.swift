@@ -5,7 +5,9 @@ import AppKit
 /// canvas objects and the background grid follows the same world transform.
 struct CanvasViewport: Equatable {
     static let defaultZoom: CGFloat = 1
-    static let minimumZoom: CGFloat = 0.28
+    /// A real overview needs cards to become genuinely small; 0.28 still
+    /// left a full terminal visually dominant on a large display.
+    static let minimumZoom: CGFloat = 0.16
     static let maximumZoom: CGFloat = 2.00
 
     var offset: NSPoint = .zero

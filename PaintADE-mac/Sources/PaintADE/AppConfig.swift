@@ -56,6 +56,9 @@ struct AppConfig {
     /// Placement policy for agent cards; browser cards retain their own
     /// research position and are never reflowed implicitly.
     var autoArrangeMode: AutoArrangeMode
+    /// Applied only to newly launched CLI processes; never written into a
+    /// provider's own configuration file.
+    var agentPermissionMode: AgentPermissionMode
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -94,7 +97,8 @@ struct AppConfig {
             canvasOffsetY: 0,
             canvasZoom: Double(CanvasViewport.defaultZoom),
             orchestratorName: nil,
-            autoArrangeMode: .defaultMode
+            autoArrangeMode: .defaultMode,
+            agentPermissionMode: .defaultMode
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -139,6 +143,7 @@ struct AppConfig {
             }
             config.orchestratorName = json["orchestratorName"] as? String
             config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
+            config.agentPermissionMode = AgentPermissionMode.resolve(json["agentPermissionMode"] as? String)
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

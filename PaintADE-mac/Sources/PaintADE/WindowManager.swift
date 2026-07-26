@@ -65,6 +65,7 @@ final class WindowManager {
     private var canvasViewport: CanvasViewport
     private var orchestratorName: String?
     private var autoArrangeMode: AutoArrangeMode
+    private var agentPermissionMode: AgentPermissionMode
     private var taskActivities: [TaskActivity] = []
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
@@ -85,6 +86,7 @@ final class WindowManager {
         )
         orchestratorName = config.orchestratorName
         autoArrangeMode = config.autoArrangeMode
+        agentPermissionMode = config.agentPermissionMode
         loadProjectsState()
         taskActivities = store.loadTaskActivities()
     }
@@ -111,6 +113,13 @@ final class WindowManager {
     /// commands like "sag ihm, er soll …".
     private(set) var lastFocused: String?
     var currentAutoArrangeMode: AutoArrangeMode { autoArrangeMode }
+    var currentAgentPermissionMode: AgentPermissionMode { agentPermissionMode }
+
+    /// Existing sessions retain their own launch behavior. This is a default
+    /// only for cards opened after the setting is changed.
+    func setAgentPermissionMode(_ mode: AgentPermissionMode) {
+        agentPermissionMode = mode
+    }
 
     /// Restore the persisted desktop layout, or open two default agents on first launch.
     func restoreOrCreateDefaults() {
@@ -207,7 +216,13 @@ final class WindowManager {
     }
 
     private func makeController(provider: Provider, name: String, workspace: String?) -> AgentWindowController {
-        let controller = AgentWindowController(provider: provider, name: name, workspace: workspace)
+        let controller = AgentWindowController(
+            provider: provider,
+            name: name,
+            workspace: workspace,
+            permissionMode: agentPermissionMode
+        )
+        controller.setCanvasZoom(canvasViewport.zoom)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onCloseRequest = { [weak self] c in self?.requestClose(c) }
         controller.onFrameChanged = { [weak self] changed in
@@ -297,6 +312,7 @@ final class WindowManager {
         isApplyingCanvasProjection = true
         defer { isApplyingCanvasProjection = false }
         for controller in windows {
+            controller.setCanvasZoom(canvasViewport.zoom)
             if let world = agentWorldFrames[ObjectIdentifier(controller)] {
                 controller.window.setFrame(displayFrame(for: world), display: true, animate: animated)
             }
@@ -417,8 +433,10 @@ final class WindowManager {
         speech.respond("Automatische Anordnung: \(mode.title).")
     }
 
-    /// A conscious team reflow in world space. The current pan/zoom is
-    /// projected onto the resulting frames, so layout never resets the camera.
+    /// A conscious team reflow into the CURRENT visible canvas. The camera
+    /// stays exactly where it is; layout frames are converted back to world
+    /// coordinates before storage so an overview zoom cannot make a reflow
+    /// look like a no-op.
     private func arrangeWindows() {
         let frames = arrangedWorldFrames(count: windows.count)
         for (controller, frame) in zip(windows, frames) {
@@ -435,7 +453,9 @@ final class WindowManager {
             width: max(minWindowSize.width, visible.width - layoutMargin * 2),
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
-        return WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+        let visibleFrames = WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+        guard let canvasTransform else { return visibleFrames }
+        return visibleFrames.map { canvasTransform.unproject($0) }
     }
 
     /// New cards open close to the current visual center at the CURRENT zoom.

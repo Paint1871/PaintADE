@@ -39,6 +39,9 @@ enum SelfTest {
         check("browser URL accepts HTTPS research targets",
               DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch")!) ==
               .openBrowser(url: URL(string: "https://example.com/research")!, sourceName: nil))
+        check("browser URL retains encoded query parameters",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch%3Fq%3Dweltwirtschaft%26lang%3Dde")!) ==
+              .openBrowser(url: URL(string: "https://example.com/research?q=weltwirtschaft&lang=de")!, sourceName: nil))
         check("browser URL retains optional activity source",
               DesktopCommand.parse(URL(string: "paintade://browser?source=Lead")!) ==
               .openBrowser(url: nil, sourceName: "Lead"))
@@ -88,6 +91,30 @@ enum SelfTest {
         var shellReadiness = ProviderLaunchReadiness()
         shellReadiness.configure(command: nil)
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
+
+        print("\nProvider permission launch modes:")
+        check("Codex YOLO explicitly marks the sandbox bypass", {
+            let launch = providers.first { $0.id == "codex" }?.launchConfiguration(for: .yolo)
+            return launch?.command?.contains("--dangerously-bypass-approvals-and-sandbox") == true &&
+                launch?.badge?.contains("UNSANDBOXED") == true
+        }())
+        check("Claude Auto uses its scoped auto permission mode",
+              providers.first { $0.id == "claude" }?.launchConfiguration(for: .automatic).command == "claude --permission-mode auto")
+        check("Grok YOLO uses always approve",
+              providers.first { $0.id == "grok" }?.launchConfiguration(for: .yolo).command == "grok --always-approve")
+        check("Qwen YOLO uses its approval mode flag",
+              providers.first { $0.id == "qwen" }?.launchConfiguration(for: .yolo).command == "qwen --approval-mode=yolo")
+        check("OpenCode keeps its closest supported auto mode in YOLO",
+              providers.first { $0.id == "opencode" }?.launchConfiguration(for: .yolo).command == "opencode --auto")
+        check("unsupported Auto never guesses a Codex flag", {
+            let launch = providers.first { $0.id == "codex" }?.launchConfiguration(for: .automatic)
+            return launch?.command == "codex" && launch?.usesFallback == true
+        }())
+        check("plain terminal never receives provider permission flags",
+              Provider.plainTerminal.launchConfiguration(for: .yolo).command == nil)
+        check("permission modes safely resolve malformed persisted values",
+              AgentPermissionMode.resolve("definitely-not-a-mode") == .normal)
+
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",
@@ -472,6 +499,12 @@ enum SelfTest {
         check("agent task does not duplicate carriage return",
               TerminalInput.submitting("fertig\r") == "fertig\r")
 
+        print("\nSystem speech profile:")
+        check("system speech keeps ordinary feedback intact",
+              SystemSpeechProfile.speakable("Chase ist fertig.") == "Chase ist fertig.")
+        check("system speech spells technical initialisms",
+              SystemSpeechProfile.speakable("Die CLI öffnet eine URL.") == "Die C L I öffnet eine U R L.")
+
         print("\nCanvasViewport:")
         var viewport = CanvasViewport()
         viewport.pan(by: NSPoint(x: 42, y: -18))
@@ -483,6 +516,7 @@ enum SelfTest {
         check("canvas zoom is capped", viewport.zoom == CanvasViewport.maximumZoom)
         _ = viewport.magnify(by: -0.99)
         check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
+        check("canvas overview reaches a compact card scale", CanvasViewport.minimumZoom <= 0.16)
         viewport.reset()
         check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
         let transform = CanvasTransform(
@@ -492,6 +526,15 @@ enum SelfTest {
         let worldCard = NSRect(x: 180, y: 230, width: 700, height: 440)
         let roundTrip = transform.unproject(transform.project(worldCard))
         check("canvas world frame projects reversibly", abs(roundTrip.minX - worldCard.minX) < 0.001 && abs(roundTrip.minY - worldCard.minY) < 0.001 && abs(roundTrip.width - worldCard.width) < 0.001 && abs(roundTrip.height - worldCard.height) < 0.001)
+        let requestedVisibleLayout = WindowLayout.frames(
+            count: 3,
+            canvas: NSRect(x: 24, y: 64, width: 1_392, height: 746)
+        )
+        let projectedReflow = requestedVisibleLayout.map { transform.project(transform.unproject($0)) }
+        check("explicit reflow fills the current zoomed canvas", zip(requestedVisibleLayout, projectedReflow).allSatisfy { expected, actual in
+            abs(expected.minX - actual.minX) < 0.001 && abs(expected.minY - actual.minY) < 0.001 &&
+            abs(expected.width - actual.width) < 0.001 && abs(expected.height - actual.height) < 0.001
+        })
 
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)

@@ -15,9 +15,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// The folder this window's shell runs in (nil = home). Persisted per
     /// window — the restore source of truth, independent of project switches.
     let workspace: String?
+    /// Captured on creation: changing Settings affects only subsequently
+    /// opened cards, never a running provider process.
+    let permissionMode: AgentPermissionMode
+    private let launchConfiguration: ProviderLaunchConfiguration
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
+    private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
     private var orchestratorButton: NSButton!
     private var isClosed = false
@@ -25,6 +30,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var didReportMissingProviderCLI = false
     private var recentLaunchOutput = ""
     private var didSendOrchestratorBriefing = false
+    private var displayedCanvasScale: CGFloat = 1
     private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
@@ -41,10 +47,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// The last task handed to this agent by voice — reported with status.
     var lastTask: String?
 
-    init(provider: Provider, name: String, workspace: String? = nil) {
+    init(
+        provider: Provider,
+        name: String,
+        workspace: String? = nil,
+        permissionMode: AgentPermissionMode = .defaultMode
+    ) {
         self.provider = provider
         self.name = name
         self.workspace = workspace
+        self.permissionMode = permissionMode
+        self.launchConfiguration = provider.launchConfiguration(for: permissionMode)
         super.init()
         build()
     }
@@ -128,14 +141,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // slab that hides the wallpaper and defeats the glass treatment.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.16).cgColor
+        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.08).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.30)
+        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.18)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
@@ -160,6 +173,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(resizeHandle)
 
+        titleBarHeightConstraint = titleBar.heightAnchor.constraint(equalToConstant: 30)
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: contentView.topAnchor),
             card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -169,7 +183,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 30),
+            titleBarHeightConstraint,
 
             providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
             providerDot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
@@ -222,6 +236,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch()
     }
 
+    /// Native terminal windows cannot be layer-scaled like regular Canvas
+    /// views. At overview zoom levels, compact their chrome and glyph size so
+    /// a tiny card no longer reads like a full-size terminal.
+    func setCanvasZoom(_ zoom: CGFloat) {
+        let scale = min(1, max(0.35, zoom))
+        guard abs(scale - displayedCanvasScale) > 0.001 else { return }
+        displayedCanvasScale = scale
+        titleBarHeightConstraint.constant = max(20, 30 * scale)
+        terminal.font = Theme.mono(max(8, 13 * scale))
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
     private func launch() {
         window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
@@ -238,8 +264,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        expectsProviderLaunch = provider.command?.isEmpty == false
-        terminal.setLaunchCommand(provider.command)
+        expectsProviderLaunch = launchConfiguration.command?.isEmpty == false
+        terminal.setLaunchCommand(launchConfiguration.command)
         terminal.startProcess(
             executable: shell,
             environment: PaintADETooling.terminalEnvironment(agentName: name),
@@ -319,29 +345,38 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: Theme.text.withAlphaComponent(0.92),
+            .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: Theme.text.withAlphaComponent(0.84),
         ]
         let separatorAttributes: [NSAttributedString.Key: Any] = [
-            .font: Theme.mono(11),
-            .foregroundColor: Theme.textDim.withAlphaComponent(0.55),
+            .font: Theme.mono(max(8, 10 * displayedCanvasScale)),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.45),
         ]
         let providerAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
-            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.62 : 0.92),
+            .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.58 : 0.72),
         ]
-        let result = NSMutableAttributedString(string: name.lowercased(), attributes: baseAttributes)
-        result.append(NSAttributedString(string: "  /  ", attributes: separatorAttributes))
-        result.append(NSAttributedString(string: provider.label.uppercased(), attributes: providerAttributes))
+        let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
+        result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
+        result.append(NSAttributedString(string: provider.label.lowercased(), attributes: providerAttributes))
+        if let badge = launchConfiguration.badge {
+            let badgeColor: NSColor = badge.contains("UNSANDBOXED")
+                ? NSColor.systemRed.withAlphaComponent(0.90)
+                : provider.accent.color.withAlphaComponent(0.82)
+            result.append(NSAttributedString(string: "  ·  \(badge)", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .bold),
+                .foregroundColor: badgeColor,
+            ]))
+        }
         if isOrchestrator {
             result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
             ]))
         }
         if missingCLI {
             result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
             ]))
         }

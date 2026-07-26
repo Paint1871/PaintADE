@@ -26,7 +26,10 @@ EOF
 
 encode() {
   # JXA ships with macOS and avoids depending on Python, Node, or Homebrew.
-  PAINTADE_VALUE=$1 /usr/bin/osascript -l JavaScript -e 'encodeURIComponent($.getenv("PAINTADE_VALUE"))'
+  # Foundation's process environment is the portable JXA bridge. `$.getenv`
+  # does not exist on current macOS, which previously left every URL-encoded
+  # agent request empty (notably `paintade browser https://…`).
+  PAINTADE_VALUE=$1 /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation"); const value = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAINTADE_VALUE")); encodeURIComponent(value)'
 }
 
 send_url() {
