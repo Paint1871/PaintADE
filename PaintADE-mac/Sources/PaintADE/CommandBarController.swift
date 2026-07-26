@@ -144,9 +144,21 @@ final class MicStatusView: NSView {
     override func mouseDown(with event: NSEvent) {
         onClick?()
     }
+
 }
 
 // MARK: - Input field
+
+/// AppKit's stock field cell leaves single-line text optically high inside a
+/// compact transparent field. Center it from the cell itself so the placeholder
+/// and the live field editor share the same baseline.
+private final class CenteredCommandFieldCell: NSTextFieldCell {
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        var titleRect = super.titleRect(forBounds: rect)
+        titleRect.origin.y = rect.minY + floor((rect.height - titleRect.height) / 2)
+        return titleRect.integral
+    }
+}
 
 final class CommandField: NSTextField {
     var onCommit: ((String) -> Void)?
@@ -158,6 +170,7 @@ final class CommandField: NSTextField {
 
     init() {
         super.init(frame: .zero)
+        cell = CenteredCommandFieldCell(textCell: "")
         isEditable = true
         isSelectable = true
         isBordered = false
@@ -263,9 +276,11 @@ extension CommandField: NSTextFieldDelegate {
 private final class BarButton: NSView {
     var onClick: (() -> Void)?
     private let content: NSView
+    private let accessibilityLabelText: String
 
-    init(content: NSView, frame: NSRect, cornerRadius: CGFloat) {
+    init(content: NSView, frame: NSRect, cornerRadius: CGFloat, accessibilityLabel: String) {
         self.content = content
+        self.accessibilityLabelText = accessibilityLabel
         super.init(frame: frame)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
@@ -299,6 +314,19 @@ private final class BarButton: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onClick?()
+    }
+
+    func setPersistentAccent(_ color: NSColor?) {
+        layer?.borderWidth = color == nil ? 0 : 1
+        layer?.borderColor = color?.withAlphaComponent(0.72).cgColor
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { accessibilityLabelText }
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
     }
 }
 
@@ -342,91 +370,10 @@ private final class ProjectTriggerView: NSView {
     }
 }
 
-// MARK: - Agent chip
-
-final class AgentChipView: NSView {
-    let agentName: String
-    var onClick: (() -> Void)?
-    var onRightClick: (() -> Void)?
-
-    init(name: String, accent: Accent, isFocused: Bool) {
-        self.agentName = name
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 9
-        layer?.backgroundColor = NSColor.clear.cgColor
-        layer?.borderWidth = 1
-        layer?.borderColor = (isFocused ? accent.color.withAlphaComponent(0.50) : NSColor.clear).cgColor
-
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 2
-        dot.layer?.backgroundColor = accent.color.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dot)
-
-        let label = NSTextField(labelWithString: name.lowercased())
-        label.font = Theme.mono(11)
-        label.textColor = Theme.text
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-
-        NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 4),
-            dot.heightAnchor.constraint(equalToConstant: 4),
-            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 5),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-        updateTrackingAreas()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    static func preferredWidth(name: String) -> CGFloat {
-        let attrs: [NSAttributedString.Key: Any] = [.font: Theme.mono(11)]
-        let width = NSAttributedString(string: name.lowercased(), attributes: attrs).size().width
-        return 8 + 4 + 5 + ceil(width) + 8
-    }
-
-    override func updateTrackingAreas() {
-        for area in trackingAreas { removeTrackingArea(area) }
-        addTrackingArea(NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        ))
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onClick?()
-    }
-
-    // AppKit routes the secondary button (and Control-click) here, never to
-    // mouseDown — buttonNumber is always 0 there.
-    override func rightMouseDown(with event: NSEvent) {
-        onRightClick?()
-    }
-}
-
 // MARK: - Command bar controller
 
 /// The persistent glass bar at the bottom: mic state + transcript/input
-/// field + project menu + "+" provider menu + running-agent chips. Replaces
-/// the icon dock and the listening pill.
+/// field + project/search/+ menus. Replaces the icon dock and listening pill.
 final class CommandBarController {
     let panel: CommandBarPanel
     private let container: CommandBarContainer
@@ -436,22 +383,32 @@ final class CommandBarController {
     private let projectTrigger: BarButton
     private let projectTriggerContent = ProjectTriggerView()
     private let searchButton: BarButton
+    private let activityButton: BarButton
     private let plusButton: BarButton
-    private var chips: [AgentChipView] = []
+    private let settingsButton: BarButton
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
+    var onOpenBrowser: (() -> Void)?
     var onTypedCommand: ((String) -> Void)?
-    var onCloseAgent: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
     var onRequestKeyReturn: (() -> Void)?
     var onEmptyCommit: (() -> Void)?
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
+    var onOpenActivityOverview: (() -> Void)?
+    var onSelectConfirmationMode: ((String) -> Void)?
+    var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
+    var confirmationModeProvider: (() -> String)?
+    var autoArrangeModeProvider: (() -> AutoArrangeMode)?
+    var screenProvider: (() -> NSScreen?)?
 
-    private static let capsuleW: CGFloat = 600
+    private var isYoloMode = false
+    private var currentAutoArrangeMode = AutoArrangeMode.defaultMode
+
+    private static let capsuleW: CGFloat = 636
     private static let capsuleH: CGFloat = 34
 
     init() {
@@ -492,13 +449,13 @@ final class CommandBarController {
         capsule.addSubview(hairline)
 
         field = CommandField()
-        field.frame = NSRect(x: 46, y: 3, width: 318, height: 28)
+        field.frame = NSRect(x: 46, y: 2, width: 300, height: 30)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 3, width: 130, height: 28), cornerRadius: 6)
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 355, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
 
         let search = NSImageView()
@@ -507,9 +464,19 @@ final class CommandBarController {
         search.contentTintColor = Theme.textDim
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 3, width: 28, height: 28), cornerRadius: 6)
+        searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
+
+        let activity = NSImageView()
+        activity.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Arbeitsübersicht")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        activity.contentTintColor = Theme.textDim
+        activity.imageScaling = .scaleNone
+        activity.imageAlignment = .alignCenter
+        activityButton = BarButton(content: activity, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Arbeitsübersicht")
+        activityButton.toolTip = "Arbeitsübersicht"
+        capsule.addSubview(activityButton)
 
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
@@ -517,8 +484,18 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 3, width: 34, height: 28), cornerRadius: 6)
+        plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
+
+        let settings = NSImageView()
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Einstellungen")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        settings.contentTintColor = Theme.textDim
+        settings.imageScaling = .scaleNone
+        settings.imageAlignment = .alignCenter
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
+        settingsButton.toolTip = "Einstellungen"
+        capsule.addSubview(settingsButton)
 
         updateHitRects()
 
@@ -534,7 +511,9 @@ final class CommandBarController {
         field.onEscape = { [weak self] in self?.onRequestKeyReturn?() }
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
+        activityButton.onClick = { [weak self] in self?.onOpenActivityOverview?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
+        settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
     }
 
     // MARK: Public API
@@ -545,7 +524,7 @@ final class CommandBarController {
     }
 
     func positionAtBottom() {
-        guard let screen = NSScreen.main else { return }
+        guard let screen = screenProvider?() ?? NSScreen.main else { return }
         let f = screen.visibleFrame
         let x = f.minX + (f.width - panel.frame.width) / 2
         let y = f.minY + 10
@@ -568,6 +547,22 @@ final class CommandBarController {
         projectTriggerContent.setText(text)
     }
 
+    func setYoloMode(_ enabled: Bool) {
+        isYoloMode = enabled
+        refreshSettingsPresentation()
+    }
+
+    func setAutoArrangeMode(_ mode: AutoArrangeMode) {
+        currentAutoArrangeMode = mode
+        refreshSettingsPresentation()
+    }
+
+    private func refreshSettingsPresentation() {
+        settingsButton.setPersistentAccent(isYoloMode ? Accent.red.color : nil)
+        let yolo = isYoloMode ? " · YOLO aktiv" : ""
+        settingsButton.toolTip = "Einstellungen · Anordnung: \(currentAutoArrangeMode.title)\(yolo)"
+    }
+
     /// Release the bar's field editor only — used when the popup takes over
     /// (returning keys to the agent here would make the popup resign key and
     /// dismiss itself).
@@ -582,41 +577,8 @@ final class CommandBarController {
         onRequestKeyReturn?()
     }
 
-    func setAgents(_ agents: [WindowManager.AgentInfo], focused: String?) {
-        for chip in chips { chip.removeFromSuperview() }
-        chips.removeAll()
-        // Agent identity belongs on the windows themselves (title/accent) and
-        // in Spotlight. A second floating chip shelf made the dock feel like
-        // a separate app rather than a quiet terminal toolbar.
-        _ = (agents, focused)
-        resizePanel(chipsPresent: false)
-        positionAtBottom()
-    }
-
-    /// Extra closure: chip focus (wired separately from provider opening).
-    var onRequestFocus: ((String) -> Void)?
-
-    // MARK: Layout
-
-    private func layoutChips() {
-        updateHitRects()
-    }
-
-    private func resizePanel(chipsPresent: Bool) {
-        let chipsWidth = chips.reduce(CGFloat.zero) {
-            $0 + AgentChipView.preferredWidth(name: $1.agentName)
-        } + CGFloat(max(0, chips.count - 1)) * 6
-        let width = max(Self.capsuleW, chipsWidth + 16)
-        _ = chipsPresent
-        let height = Self.capsuleH
-        panel.setContentSize(NSSize(width: width, height: height))
-        container.frame = NSRect(origin: .zero, size: NSSize(width: width, height: height))
-        capsule.frame = NSRect(x: (width - Self.capsuleW) / 2, y: 0, width: Self.capsuleW, height: Self.capsuleH)
-        layoutChips()
-    }
-
     private func updateHitRects() {
-        container.hitRects = [capsule.frame] + chips.map { $0.frame }
+        container.hitRects = [capsule.frame]
     }
 
     // MARK: Menus (pop UPWARD — bar sits at the screen bottom)
@@ -674,7 +636,75 @@ final class CommandBarController {
         terminal.image = dotImage(color: Provider.plainTerminal.accent.color)
         terminal.representedObject = Provider.plainTerminal.id
         menu.addItem(terminal)
+        menu.addItem(NSMenuItem.separator())
+        let browser = NSMenuItem(title: "Browser öffnen", action: #selector(openBrowserFromMenu), keyEquivalent: "")
+        browser.target = self
+        browser.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
+        menu.addItem(browser)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: plusButton.bounds.maxY + 6), in: plusButton)
+    }
+
+    private func popSettingsMenu() {
+        let current = confirmationModeProvider?() ?? "dangerous"
+        let menu = NSMenu()
+
+        let heading = NSMenuItem(title: "Sicherheitsmodus", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+
+        let modes: [(id: String, title: String)] = [
+            ("dangerous", "Standard — nur Risiken bestätigen"),
+            ("always", "Strikt — alles bestätigen"),
+            ("yolo", "YOLO — alles automatisch bestätigen"),
+        ]
+        for mode in modes {
+            let item = NSMenuItem(title: mode.title, action: #selector(confirmationModePick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.id
+            item.state = current == mode.id ? .on : .off
+            if mode.id == "yolo" {
+                item.attributedTitle = NSAttributedString(
+                    string: mode.title,
+                    attributes: [.foregroundColor: NSColor.systemRed]
+                )
+            }
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let note = NSMenuItem(title: "YOLO überspringt alle Rückfragen.", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        menu.addItem(note)
+        menu.addItem(NSMenuItem.separator())
+
+        let layoutHeading = NSMenuItem(title: "Karten-Anordnung", action: nil, keyEquivalent: "")
+        layoutHeading.isEnabled = false
+        menu.addItem(layoutHeading)
+        let layoutMode = autoArrangeModeProvider?() ?? currentAutoArrangeMode
+        for mode in AutoArrangeMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(autoArrangeModePick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = layoutMode == mode ? .on : .off
+            menu.addItem(item)
+        }
+        let layoutNote = NSMenuItem(title: "„Fenster automatisch anordnen“ bleibt immer manuell verfügbar.", action: nil, keyEquivalent: "")
+        layoutNote.isEnabled = false
+        menu.addItem(layoutNote)
+        let canvasNote = NSMenuItem(title: "Canvas: Leerer Raum scrollt · Pinch zoomt · ⌘0 zentriert.", action: nil, keyEquivalent: "")
+        canvasNote.isEnabled = false
+        menu.addItem(canvasNote)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: settingsButton.bounds.maxY + 6), in: settingsButton)
+    }
+
+    @objc private func confirmationModePick(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        onSelectConfirmationMode?(mode)
+    }
+
+    @objc private func autoArrangeModePick(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AutoArrangeMode(rawValue: raw) else { return }
+        onSelectAutoArrangeMode?(mode)
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {
@@ -683,33 +713,8 @@ final class CommandBarController {
         onOpenProvider?(provider)
     }
 
-    private func popChipMenu(name: String) {
-        let menu = NSMenu()
-        let focus = NSMenuItem(title: "«\(name)» in den Vordergrund", action: #selector(chipMenuFocus(_:)), keyEquivalent: "")
-        focus.target = self
-        focus.representedObject = name
-        menu.addItem(focus)
-        let close = NSMenuItem(title: "«\(name)» beenden…", action: #selector(chipMenuClose(_:)), keyEquivalent: "")
-        close.target = self
-        close.representedObject = name
-        menu.addItem(close)
-        guard let chip = chips.first(where: { $0.agentName == name }) else { return }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: chip.bounds.maxY + 6), in: chip)
-    }
-
-    @objc private func chipMenuFocus(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onRequestFocus?(name)
-    }
-
-    @objc private func chipMenuClose(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String else { return }
-        onCloseAgent?(name)
-    }
-
-    private func popOverflowMenu(excluded: [String]) {
-        // Overflow chips focus hidden agents — Phase 2 keeps it simple: the
-        // chip itself is informational; the popup (Phase 3) is the fast path.
+    @objc private func openBrowserFromMenu() {
+        onOpenBrowser?()
     }
 
     private func dotImage(color: NSColor) -> NSImage {

@@ -1,6 +1,14 @@
 import AppKit
 import SwiftTerm
 
+/// PTY-backed interactive CLIs treat carriage return as the physical Return
+/// key. A line-feed can appear in the editor without committing its prompt.
+enum TerminalInput {
+    static func submitting(_ text: String) -> String {
+        text.hasSuffix("\r") ? text : text + "\r"
+    }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     let name: String
@@ -11,10 +19,22 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
     private var closeButton: WindowCloseButton!
+    private var orchestratorButton: NSButton!
     private var isClosed = false
+    private var expectsProviderLaunch = false
+    private var didReportMissingProviderCLI = false
+    private var recentLaunchOutput = ""
+    private var didSendOrchestratorBriefing = false
+    private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
+    /// User-initiated close requests can be confirmed by the app shell before
+    /// they terminate the underlying CLI process. Process termination itself
+    /// still calls `close()` directly.
+    var onCloseRequest: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
+    var onToggleOrchestrator: ((AgentWindowController) -> Void)?
+    var onProviderUnavailable: ((AgentWindowController) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -57,16 +77,52 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         closeButton = WindowCloseButton()
         closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.onClose = { [weak self] in self?.close() }
+        closeButton.onClose = { [weak self] in
+            guard let self else { return }
+            if let onCloseRequest {
+                onCloseRequest(self)
+            } else {
+                close()
+            }
+        }
         titleBar.addSubview(closeButton)
 
-        // Provider identity remains quietly anchored at the top-left; actions
-        // intentionally live alone at the far right.
-        titleLabel = NSTextField(labelWithString: "\(name.lowercased()) · \(provider.label.lowercased())")
+        orchestratorButton = NSButton(
+            image: NSImage(systemSymbolName: "person.3", accessibilityDescription: "Orchestrator umschalten")!
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))!,
+            target: self,
+            action: #selector(toggleOrchestrator)
+        )
+        orchestratorButton.isBordered = false
+        orchestratorButton.bezelStyle = .regularSquare
+        orchestratorButton.contentTintColor = Theme.textDim.withAlphaComponent(0.72)
+        orchestratorButton.toolTip = "Als Orchestrator festlegen"
+        orchestratorButton.setAccessibilityLabel("Als Orchestrator festlegen")
+        orchestratorButton.isHidden = provider.isPlainShell
+        orchestratorButton.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(orchestratorButton)
+
+        let providerDot = NSView()
+        providerDot.wantsLayer = true
+        providerDot.layer?.cornerRadius = 2.5
+        providerDot.layer?.backgroundColor = provider.accent.color.withAlphaComponent(0.90).cgColor
+        providerDot.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(providerDot)
+
+        // Name and provider are styled as separate pieces of metadata rather
+        // than one uniformly coloured sentence. It reads quieter and makes
+        // the provider recognisable at a glance without Mac-style traffic UI.
+        titleLabel = NSTextField(labelWithString: "")
         titleLabel.font = Theme.mono(12)
-        titleLabel.textColor = provider.accent.color.withAlphaComponent(0.85)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+
+        let titleDivider = NSView()
+        titleDivider.wantsLayer = true
+        titleDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.075).cgColor
+        titleDivider.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(titleDivider)
 
         // Terminal ink layer: enough contrast for code, but no longer a black
         // slab that hides the wallpaper and defeats the glass treatment.
@@ -83,15 +139,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
-        terminal.onOutput = { [weak self] slice in self?.recorder.append(slice) }
+        terminal.onOutput = { [weak self] slice in
+            self?.recorder.append(slice)
+            self?.inspectProviderLaunchOutput(slice)
+        }
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
-            self.isReadyForInput = true
-            guard !self.pendingInputs.isEmpty else { return }
-            // Give the CLI a moment to boot before flushing queued input.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.flushPendingInputs()
+            guard !self.didReportMissingProviderCLI else {
+                self.pendingInputs.removeAll()
+                return
             }
+            self.isReadyForInput = true
+            self.flushPendingInputs()
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
@@ -110,16 +169,31 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 28),
+            titleBar.heightAnchor.constraint(equalToConstant: 30),
 
-            titleLabel.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 12),
+            providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
+            providerDot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            providerDot.widthAnchor.constraint(equalToConstant: 5),
+            providerDot.heightAnchor.constraint(equalToConstant: 5),
+
+            titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -8),
+
+            orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3),
+            orchestratorButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            orchestratorButton.widthAnchor.constraint(equalToConstant: 20),
+            orchestratorButton.heightAnchor.constraint(equalToConstant: 20),
 
             closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -7),
             closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 20),
             closeButton.heightAnchor.constraint(equalToConstant: 20),
+
+            titleDivider.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 10),
+            titleDivider.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -10),
+            titleDivider.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            titleDivider.heightAnchor.constraint(equalToConstant: 1),
 
             scrim.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             scrim.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -164,8 +238,21 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
+        expectsProviderLaunch = provider.command?.isEmpty == false
         terminal.setLaunchCommand(provider.command)
-        terminal.startProcess(executable: shell, currentDirectory: directory)
+        terminal.startProcess(
+            executable: shell,
+            environment: PaintADETooling.terminalEnvironment(agentName: name),
+            currentDirectory: directory
+        )
+        if expectsProviderLaunch {
+            // Only interpret the shell response directly after our own launch
+            // command. A later user command must not relabel the whole window.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                self?.expectsProviderLaunch = false
+                self?.recentLaunchOutput = ""
+            }
+        }
         window.makeFirstResponder(terminal)
         // Gentle fade-in (Reduce Motion: appear instantly).
         Theme.animate(
@@ -200,12 +287,82 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
     }
 
+    func setOrchestrator(_ enabled: Bool) {
+        guard !provider.isPlainShell else { return }
+        isOrchestrator = enabled
+        orchestratorButton.contentTintColor = enabled
+            ? provider.accent.color.withAlphaComponent(0.95)
+            : Theme.textDim.withAlphaComponent(0.72)
+        orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
+        orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if enabled { enqueueOrchestratorBriefingIfNeeded() }
+    }
+
+    @objc private func toggleOrchestrator() {
+        onToggleOrchestrator?(self)
+    }
+
+    private func enqueueOrchestratorBriefingIfNeeded() {
+        guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
+        didSendOrchestratorBriefing = true
+        sendInput(TerminalInput.submitting(OrchestratorBriefing.prompt))
+    }
+
     private func flushPendingInputs() {
         let queued = pendingInputs
         pendingInputs = []
         for text in queued {
             terminal.process.send(data: ArraySlice(Array(text.utf8)))
         }
+    }
+
+    private func setWindowTitle(missingCLI: Bool = false) {
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: Theme.text.withAlphaComponent(0.92),
+        ]
+        let separatorAttributes: [NSAttributedString.Key: Any] = [
+            .font: Theme.mono(11),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.55),
+        ]
+        let providerAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.62 : 0.92),
+        ]
+        let result = NSMutableAttributedString(string: name.lowercased(), attributes: baseAttributes)
+        result.append(NSAttributedString(string: "  /  ", attributes: separatorAttributes))
+        result.append(NSAttributedString(string: provider.label.uppercased(), attributes: providerAttributes))
+        if isOrchestrator {
+            result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
+            ]))
+        }
+        if missingCLI {
+            result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
+            ]))
+        }
+        titleLabel.attributedStringValue = result
+    }
+
+    private func inspectProviderLaunchOutput(_ slice: ArraySlice<UInt8>) {
+        guard expectsProviderLaunch,
+              !didReportMissingProviderCLI,
+              let command = provider.command?.lowercased() else { return }
+        let chunk = String(decoding: slice, as: UTF8.self).lowercased()
+        recentLaunchOutput = String((recentLaunchOutput + chunk).suffix(600))
+        guard recentLaunchOutput.contains(command),
+              recentLaunchOutput.contains("command not found") else { return }
+        didReportMissingProviderCLI = true
+        expectsProviderLaunch = false
+        // Never let a queued task / orchestration prompt fall through to the
+        // raw shell after a missing provider command.
+        pendingInputs.removeAll()
+        setWindowTitle(missingCLI: true)
+        onProviderUnavailable?(self)
     }
 
     // MARK: NSWindowDelegate
@@ -227,7 +384,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
 
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        titleLabel.stringValue = "\(name.lowercased()) · \(title)"
+        guard !didReportMissingProviderCLI else { return }
+        // Provider metadata is more useful and consistent than the arbitrary
+        // terminal escape-sequence title (often only the current directory).
+        _ = title
     }
 
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}

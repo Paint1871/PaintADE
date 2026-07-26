@@ -207,16 +207,22 @@ final class CommandCenterPopup {
     /// intentionally independent from `NSWindow.isVisible`, so two delivery
     /// paths for the same shortcut cannot immediately undo one another.
     private var isPresented = false
+    private var outsideClickMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
     // Data + actions (wired by AppDelegate)
     var agentsProvider: (() -> [WindowManager.AgentInfo])?
     var projectsProvider: (() -> [(id: String, name: String, isCurrent: Bool)])?
     var onFocusAgent: ((String) -> Void)?
     var onOpenProvider: ((Provider) -> Void)?
+    var onOpenBrowser: (() -> Void)?
     var onSwitchProject: ((String) -> Void)?
     var onDispatchTyped: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
+    /// Uses the workspace display instead of jumping to the primary display
+    /// when PaintADE is running on a second monitor.
+    var screenProvider: (() -> NSScreen?)?
 
     private static let width: CGFloat = 560
     private static let searchRowH: CGFloat = 40
@@ -291,7 +297,9 @@ final class CommandCenterPopup {
         }
     }
 
-    deinit {}
+    deinit {
+        removeDismissObservers()
+    }
 
     // MARK: Show / hide
 
@@ -308,6 +316,7 @@ final class CommandCenterPopup {
             return
         }
         isPresented = true
+        installDismissObservers()
         searchField.stringValue = ""
         rebuildResults()
         sizeAndPosition(rowsVisible: rowViews.count)
@@ -326,6 +335,7 @@ final class CommandCenterPopup {
     func hide() {
         guard isPresented else { return }
         isPresented = false
+        removeDismissObservers()
         panel.orderOut(nil)
         panel.alphaValue = 0
     }
@@ -339,7 +349,7 @@ final class CommandCenterPopup {
         for agent in agentsProvider?() ?? [] {
             candidates.append(PopupResult(
                 kind: .agent,
-                title: "\(agent.name) · \(agent.provider.label)",
+                title: "\(agent.name) · \(agent.provider.label)\(agent.isOrchestrator ? " · Orchestrator" : "")",
                 subtitle: agent.provider.label,
                 hint: "↵ fokus",
                 symbol: agent.provider.symbol,
@@ -369,6 +379,11 @@ final class CommandCenterPopup {
                 action: { [weak self] in self?.onSwitchProject?(project.id) }
             ))
         }
+        candidates.append(PopupResult(
+            kind: .action, title: "Browser öffnen", subtitle: "Recherche", hint: "canvas",
+            symbol: "safari", accent: .cyan,
+            action: { [weak self] in self?.onOpenBrowser?() }
+        ))
         candidates.append(PopupResult(
             kind: .action, title: "Neues Projekt…", subtitle: "Ordner anlegen", hint: "",
             symbol: "folder.badge.plus", accent: .slate,
@@ -439,7 +454,7 @@ final class CommandCenterPopup {
     }
 
     private func sizeAndPosition(rowsVisible: Int) {
-        guard let screen = NSScreen.main?.visibleFrame else { return }
+        guard let screen = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
         let rowsH = CGFloat(rowsVisible) * Self.rowH + (rowsVisible > 0 ? 8 : 0)
         let height = Self.searchRowH + rowsH
         let x = screen.midX - Self.width / 2
@@ -447,6 +462,35 @@ final class CommandCenterPopup {
         panel.setFrame(NSRect(x: x, y: topY - height, width: Self.width, height: height), display: false)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: height))
         layoutRows()
+    }
+
+    // MARK: Dismissal
+
+    private func installDismissObservers() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isPresented, event.window !== self.panel else { return event }
+            self.hide()
+            return event
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            self?.hide()
+        }
+    }
+
+    private func removeDismissObservers() {
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
     }
 
     // MARK: Actions

@@ -17,7 +17,8 @@ struct AppConfig {
     var piperModel: String?
     /// "dangerous" (ask before dangerous tasks / closing agents — the spec's
     /// Sicherheitsmodell), "always" (ask before every task), "never"
-    /// (power-user valve, at your own risk).
+    /// (legacy power-user valve), or "yolo" (explicitly labelled full
+    /// automatic confirmation mode).
     var confirmMode: String
     /// Route parser misses through a Groq-hosted LLM (conversation layer).
     var llmRouting: Bool
@@ -46,6 +47,15 @@ struct AppConfig {
     var backgroundImage: String?
     /// Flat black scrim alpha baked under the wallpaper, clamped 0.30…0.60.
     var backgroundScrim: Double
+    /// Persisted navigation state for the shared agent canvas.
+    var canvasOffsetX: Double
+    var canvasOffsetY: Double
+    var canvasZoom: Double
+    /// Exactly one card can own the coordinator briefing at a time.
+    var orchestratorName: String?
+    /// Placement policy for agent cards; browser cards retain their own
+    /// research position and are never reflowed implicitly.
+    var autoArrangeMode: AutoArrangeMode
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -53,6 +63,14 @@ struct AppConfig {
 
     var usesPiper: Bool {
         ttsEngine == "piper" && !(piperBinary ?? "").isEmpty && !(piperModel ?? "").isEmpty
+    }
+
+    static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
+
+    /// Both names bypass today's confirmation gates. "yolo" is the visible,
+    /// opt-in UI mode; "never" remains compatible with existing config files.
+    var bypassesConfirmations: Bool {
+        confirmMode == "never" || confirmMode == "yolo"
     }
 
     static func load() -> AppConfig {
@@ -71,7 +89,12 @@ struct AppConfig {
             rewriteModel: "qwen/qwen3.6-27b",
             rewriteModelFallback: "openai/gpt-oss-20b",
             backgroundImage: nil,
-            backgroundScrim: 0.42
+            backgroundScrim: 0.42,
+            canvasOffsetX: 0,
+            canvasOffsetY: 0,
+            canvasZoom: Double(CanvasViewport.defaultZoom),
+            orchestratorName: nil,
+            autoArrangeMode: .defaultMode
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -81,8 +104,10 @@ struct AppConfig {
             config.piperBinary = json["piperBinary"] as? String
             config.piperModel = json["piperModel"] as? String
             if let mode = json["confirmMode"] as? String,
-               ["dangerous", "always", "never"].contains(mode) {
-                config.confirmMode = mode
+               confirmationModes.contains(mode) {
+                // Surface the older "never" spelling as the explicit UI
+                // choice so a silent no-confirmation state is never hidden.
+                config.confirmMode = mode == "never" ? "yolo" : mode
             }
             config.llmRouting = (json["llmRouting"] as? Bool) ?? true
             if let model = json["intentModel"] as? String, !model.isEmpty {
@@ -104,6 +129,16 @@ struct AppConfig {
             if let scrim = json["backgroundScrim"] as? Double {
                 config.backgroundScrim = min(max(scrim, 0.30), 0.60)
             }
+            config.canvasOffsetX = (json["canvasOffsetX"] as? Double) ?? 0
+            config.canvasOffsetY = (json["canvasOffsetY"] as? Double) ?? 0
+            if let zoom = json["canvasZoom"] as? Double {
+                config.canvasZoom = min(
+                    Double(CanvasViewport.maximumZoom),
+                    max(Double(CanvasViewport.minimumZoom), zoom)
+                )
+            }
+            config.orchestratorName = json["orchestratorName"] as? String
+            config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

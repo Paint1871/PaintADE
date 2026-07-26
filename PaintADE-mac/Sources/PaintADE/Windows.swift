@@ -1,6 +1,9 @@
 import AppKit
 
 let minWindowSize = NSSize(width: 380, height: 260)
+/// Overview zoom may shrink a card beyond its interactive resize minimum,
+/// while retaining enough room for recognisable terminal/browser content.
+let canvasMinimumWindowSize = NSSize(width: 180, height: 120)
 
 // MARK: - Floating window (borderless, but key-capable so the terminal receives keyboard input)
 
@@ -40,6 +43,14 @@ final class WindowCloseButton: NSView {
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
     override func mouseDown(with event: NSEvent) { onClose?() }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { "Fenster schließen" }
+    override func accessibilityPerformPress() -> Bool {
+        onClose?()
+        return true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }

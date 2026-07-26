@@ -112,7 +112,14 @@ enum BackgroundRenderer {
 final class DesktopBackgroundView: NSView {
     override var isFlipped: Bool { false }
 
+    /// Canvas gestures are intentionally handled only on empty desktop space;
+    /// terminal cards keep their normal selection, drag, and scroll behavior.
+    var onCanvasPan: ((NSPoint) -> Void)?
+    var onCanvasMagnify: ((CGFloat) -> Void)?
+    private var canvasViewport = CanvasViewport()
+
     private let imageLayer = CALayer()
+    private let gridLayer = CAShapeLayer()
     private var currentImageURL: URL?
     private var rebakeWork: DispatchWorkItem?
     // Bake sequencing (main-thread only): one in-flight composite plus at
@@ -128,6 +135,11 @@ final class DesktopBackgroundView: NSView {
         wantsLayer = true
         imageLayer.contentsGravity = .resizeAspectFill
         layer?.addSublayer(imageLayer)
+        gridLayer.fillColor = nil
+        gridLayer.strokeColor = NSColor.white.withAlphaComponent(0.028).cgColor
+        gridLayer.lineWidth = 1
+        gridLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        layer?.addSublayer(gridLayer)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -140,22 +152,48 @@ final class DesktopBackgroundView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.frame = bounds
+        gridLayer.frame = bounds
         CATransaction.commit()
+        updateGridLayer()
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func setCanvasViewport(_ viewport: CanvasViewport) {
+        guard canvasViewport != viewport else { return }
+        canvasViewport = viewport
+        updateGridLayer()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let delta = NSPoint(x: event.scrollingDeltaX, y: event.scrollingDeltaY)
+        guard delta != .zero else { return }
+        onCanvasPan?(delta)
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard event.magnification != 0 else { return }
+        onCanvasMagnify?(event.magnification)
     }
 
     /// Gradient fallback — only visible while no wallpaper is installed.
     override func draw(_ dirtyRect: NSRect) {
-        guard imageLayer.contents == nil else { return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let rect = bounds
 
-        ctx.setFillColor(Theme.bg.cgColor)
-        ctx.fill(rect)
+        if imageLayer.contents == nil {
+            ctx.setFillColor(Theme.bg.cgColor)
+            ctx.fill(rect)
 
-        let span = max(rect.width, rect.height)
-        drawGlow(ctx, center: CGPoint(x: rect.width * 0.12, y: rect.height * 1.04), radius: span * 0.62, color: Accent.mint.color)
-        drawGlow(ctx, center: CGPoint(x: rect.width * 0.88, y: -rect.height * 0.04), radius: span * 0.58, color: Accent.cyan.color)
-        drawGrid(ctx, rect: rect)
+            let span = max(rect.width, rect.height)
+            drawGlow(ctx, center: CGPoint(x: rect.width * 0.12, y: rect.height * 1.04), radius: span * 0.62, color: Accent.mint.color)
+            drawGlow(ctx, center: CGPoint(x: rect.width * 0.88, y: -rect.height * 0.04), radius: span * 0.58, color: Accent.cyan.color)
+        }
     }
 
     private func drawGlow(_ ctx: CGContext, center: CGPoint, radius: CGFloat, color: NSColor) {
@@ -171,23 +209,27 @@ final class DesktopBackgroundView: NSView {
         ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
     }
 
-    private func drawGrid(_ ctx: CGContext, rect: NSRect) {
-        let spacing: CGFloat = 44
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.022).cgColor)
-        ctx.setLineWidth(1)
-        var x: CGFloat = 0
-        while x <= rect.width {
-            ctx.move(to: CGPoint(x: x, y: 0))
-            ctx.addLine(to: CGPoint(x: x, y: rect.height))
+    /// A separate layer intentionally sits ABOVE the wallpaper image. Drawing
+    /// the grid in `draw(_:)` would place it behind the image sublayer.
+    private func updateGridLayer() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let spacing: CGFloat = 44 * canvasViewport.zoom
+        let path = CGMutablePath()
+        var x = canvasViewport.offset.x.truncatingRemainder(dividingBy: spacing)
+        if x > 0 { x -= spacing }
+        while x <= bounds.width {
+            path.move(to: CGPoint(x: x, y: 0))
+            path.addLine(to: CGPoint(x: x, y: bounds.height))
             x += spacing
         }
-        var y: CGFloat = 0
-        while y <= rect.height {
-            ctx.move(to: CGPoint(x: 0, y: y))
-            ctx.addLine(to: CGPoint(x: rect.width, y: y))
+        var y = canvasViewport.offset.y.truncatingRemainder(dividingBy: spacing)
+        if y > 0 { y -= spacing }
+        while y <= bounds.height {
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addLine(to: CGPoint(x: bounds.width, y: y))
             y += spacing
         }
-        ctx.strokePath()
+        gridLayer.path = path
     }
 
     // MARK: Wallpaper management

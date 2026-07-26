@@ -2,10 +2,11 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let config = AppConfig.load()
+    private var config = AppConfig.load()
     private lazy var windowManager = WindowManager(config: config)
     private let commandBar = CommandBarController()
     private lazy var popup = CommandCenterPopup()
+    private lazy var activityOverview = ActivityOverviewPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var backgroundWindow: DesktopBackgroundWindow?
@@ -14,6 +15,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
+    /// Finder / shell URL events can arrive before the full-screen workspace
+    /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
+    private var pendingDesktopURLs: [URL] = []
 
     private var backgroundView: DesktopBackgroundView? {
         backgroundWindow?.contentView as? DesktopBackgroundView
@@ -22,6 +26,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
         setupBackground()
+
+        // Keep every floating surface on the workspace display. This avoids
+        // opening a launcher or bar on the primary monitor when the full-
+        // screen PaintADE workspace lives on another display.
+        let workspaceScreen: () -> NSScreen? = { [weak self] in
+            self?.backgroundWindow?.screen ?? NSScreen.main
+        }
+        windowManager.screenProvider = workspaceScreen
+        commandBar.screenProvider = workspaceScreen
+        popup.screenProvider = workspaceScreen
+        activityOverview.screenProvider = workspaceScreen
+        windowManager.onCanvasViewportChanged = { [weak self] viewport in
+            self?.backgroundView?.setCanvasViewport(viewport)
+        }
+        backgroundView?.onCanvasPan = { [weak self] delta in
+            self?.windowManager.panCanvas(by: delta)
+        }
+        backgroundView?.onCanvasMagnify = { [weak self] magnification in
+            self?.windowManager.magnifyCanvas(by: magnification)
+        }
+        backgroundView?.setCanvasViewport(windowManager.currentCanvasViewport)
 
         let voice = VoiceCoordinator(windowManager: windowManager, config: config)
         voice.onListeningChanged = { [weak self] listening in
@@ -37,8 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
         }
-        commandBar.onRequestFocus = { [weak self] name in
-            _ = self?.windowManager.focus(name: name)
+        commandBar.onOpenBrowser = { [weak self] in
+            self?.windowManager.openBrowser()
         }
         commandBar.onTypedCommand = { [weak self] text in
             guard let self else { return }
@@ -50,25 +75,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenCommandCenter = { [weak self] in
             self?.popup.toggle()
         }
+        commandBar.onOpenActivityOverview = { [weak self] in
+            self?.activityOverview.toggle()
+        }
         commandBar.onRequestKeyReturn = { [weak self] in
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
             _ = self.windowManager.focus(name: name)
-        }
-        commandBar.onCloseAgent = { [weak self] name in
-            guard let self else { return }
-            if self.config.confirmMode == "never" {
-                _ = self.windowManager.closeAgent(named: name)
-                return
-            }
-            let alert = NSAlert()
-            alert.messageText = "«\(name)» beenden?"
-            alert.informativeText = "Damit stoppe ich den Prozess."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Beenden")
-            alert.addButton(withTitle: "Abbrechen")
-            if alert.runModal() == .alertFirstButtonReturn {
-                _ = self.windowManager.closeAgent(named: name)
-            }
         }
         commandBar.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         commandBar.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
@@ -84,8 +96,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return items
         }
         commandBar.setProjectLabel(windowManager.currentProject?.name ?? "(Standard)")
-        windowManager.onAgentsChanged = { [weak self] agents, focused in
-            self?.commandBar.setAgents(agents, focused: focused)
+        commandBar.confirmationModeProvider = { [weak self] in self?.config.confirmMode ?? "dangerous" }
+        commandBar.onSelectConfirmationMode = { [weak self] mode in
+            self?.selectConfirmationMode(mode)
+        }
+        commandBar.autoArrangeModeProvider = { [weak self] in
+            self?.windowManager.currentAutoArrangeMode ?? .defaultMode
+        }
+        commandBar.onSelectAutoArrangeMode = { [weak self] mode in
+            self?.selectAutoArrangeMode(mode)
+        }
+        commandBar.setYoloMode(config.confirmMode == "yolo")
+        commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
+        windowManager.onCloseRequest = { [weak self] name in
+            self?.confirmCloseAgent(named: name)
+        }
+        windowManager.onActivityChanged = { [weak self] in
+            self?.activityOverview.refreshIfVisible()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -102,6 +129,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
         }
+        popup.onOpenBrowser = { [weak self] in
+            self?.windowManager.openBrowser()
+        }
         popup.onDispatchTyped = { [weak self] text in
             guard let self else { return }
             self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
@@ -114,6 +144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return self.windowManager.projects.map { p in
                 (id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
             }
+        }
+        activityOverview.overviewProvider = { [weak self] in
+            self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+        }
+        activityOverview.onFocusAgent = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
         }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()
@@ -142,6 +178,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         false
     }
 
+    /// Local agent CLIs can ask the already-running desktop to create cards or
+    /// deliver a task via `open 'paintade://…'`. This is intentionally a
+    /// scheme handler rather than a network API: nothing listens on a port and
+    /// the app's normal validation / confirmation flow remains in charge.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard didCreateWorkspace else {
+            pendingDesktopURLs.append(contentsOf: urls)
+            return
+        }
+        urls.forEach(handleDesktopURL)
+    }
+
     // MARK: NSWindowDelegate
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -155,6 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             didCreateWorkspace = true
             commandBar.show()
             windowManager.restoreOrCreateDefaults()
+            let queued = pendingDesktopURLs
+            pendingDesktopURLs.removeAll()
+            queued.forEach(handleDesktopURL)
         } else {
             // Re-anchor against the (possibly full-screen) visibleFrame —
             // fixes the race where full-screen completes after the safety net.
@@ -162,6 +213,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             commandBar.panel.orderFront(nil)
             windowManager.bringAllToFront()
         }
+    }
+
+    private func handleDesktopURL(_ url: URL) {
+        guard let command = DesktopCommand.parse(url) else {
+            windowManager.speech.respond("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
+            return
+        }
+
+        switch command {
+        case .openAgent(let providerID, let requestedName, let task, let sourceName):
+            guard let provider = Provider.resolve(id: providerID) else { return }
+            let name = windowManager.openWindow(for: provider, requestedName: requestedName)
+            if let task {
+                voice?.dispatchExternalTask(to: name, text: task, sourceName: trustedActivitySource(sourceName))
+            }
+
+        case .sendTask(let name, let text, let sourceName):
+            voice?.dispatchExternalTask(to: name, text: text, sourceName: trustedActivitySource(sourceName))
+
+        case .openBrowser(let url, let sourceName):
+            if let url {
+                windowManager.openBrowser(url: url, sourceName: trustedActivitySource(sourceName))
+            } else {
+                windowManager.openBrowser(sourceName: trustedActivitySource(sourceName))
+            }
+
+        case .focus(let name):
+            if !windowManager.focus(name: name) {
+                windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
+            }
+        }
+    }
+
+    /// URL events are local but still untrusted input. Attribute activity only
+    /// to a currently open card, so arbitrary `source=` text cannot pretend
+    /// to be an agent in the overview.
+    private func trustedActivitySource(_ candidate: String?) -> String? {
+        candidate.flatMap { windowManager.resolveAgentName($0) }
     }
 
     private func setupBackground() {
@@ -199,8 +288,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func backgroundNeedsRebake(_ notification: Notification) {
         backgroundView?.scheduleRebake()
-        // The bar's width changes with its chips — re-anchor on every
-        // resize/display move, not only in ensureWorkspace.
+        // Re-anchor on every resize/display move, not only in ensureWorkspace.
         commandBar.positionAtBottom()
     }
 
@@ -233,12 +321,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.openWindow(for: Provider.plainTerminal)
     }
 
+    @objc private func openBrowser(_ sender: Any?) {
+        windowManager.openBrowser()
+    }
+
+    private func confirmCloseAgent(named name: String) {
+        if config.bypassesConfirmations {
+            _ = windowManager.closeAgent(named: name)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "«\(name)» beenden?"
+        alert.informativeText = "Damit stoppe ich den Prozess."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Beenden")
+        alert.addButton(withTitle: "Abbrechen")
+        if alert.runModal() == .alertFirstButtonReturn {
+            _ = windowManager.closeAgent(named: name)
+        }
+    }
+
+    private func selectConfirmationMode(_ mode: String) {
+        guard AppConfig.confirmationModes.contains(mode), mode != config.confirmMode else { return }
+        if mode == "yolo" {
+            let alert = NSAlert()
+            alert.messageText = "YOLO-Modus aktivieren?"
+            alert.informativeText = "PaintADE bestätigt Aufgaben und das Schließen von Agenten automatisch. Nutze ihn nur für vertrauenswürdige Projekte."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "YOLO aktivieren")
+            alert.addButton(withTitle: "Abbrechen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        config.confirmMode = mode
+        AppConfig.write { $0["confirmMode"] = mode }
+        voice?.setConfirmationMode(mode)
+        commandBar.setYoloMode(mode == "yolo")
+        windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
+    }
+
+    private func selectAutoArrangeMode(_ mode: AutoArrangeMode) {
+        guard mode != windowManager.currentAutoArrangeMode else { return }
+        windowManager.setAutoArrangeMode(mode)
+        commandBar.setAutoArrangeMode(mode)
+    }
+
     @objc private func toggleCommandCenter(_ sender: Any?) {
         popup.toggle()
     }
 
     @objc private func arrangeWindows(_ sender: Any?) {
         windowManager.arrangeWindowsNow()
+    }
+
+    @objc private func resetCanvas(_ sender: Any?) {
+        windowManager.resetCanvas()
+    }
+
+    @objc private func toggleFocusedOrchestrator(_ sender: Any?) {
+        guard let name = windowManager.lastFocused else {
+            windowManager.speech.respond("Wähle zuerst einen Agenten aus.")
+            return
+        }
+        if windowManager.toggleOrchestrator(named: name) == nil {
+            windowManager.speech.respond("Ein normales Terminal kann kein Orchestrator sein.")
+        }
     }
 
     private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
@@ -384,6 +530,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         newTerminalItem.target = self
         windowMenu.addItem(newTerminalItem)
+        let newBrowserItem = NSMenuItem(
+            title: "Neuer Browser",
+            action: #selector(openBrowser(_:)),
+            keyEquivalent: "b"
+        )
+        newBrowserItem.keyEquivalentModifierMask = [.command]
+        newBrowserItem.target = self
+        windowMenu.addItem(newBrowserItem)
+        let orchestratorItem = NSMenuItem(
+            title: "Aktuellen Agenten als Orchestrator umschalten",
+            action: #selector(toggleFocusedOrchestrator(_:)),
+            keyEquivalent: ""
+        )
+        orchestratorItem.target = self
+        windowMenu.addItem(orchestratorItem)
         let arrangeItem = NSMenuItem(
             title: "Fenster automatisch anordnen",
             action: #selector(arrangeWindows(_:)),
@@ -391,6 +552,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         arrangeItem.target = self
         windowMenu.addItem(arrangeItem)
+        let resetCanvasItem = NSMenuItem(
+            title: "Canvas zentrieren",
+            action: #selector(resetCanvas(_:)),
+            keyEquivalent: "0"
+        )
+        resetCanvasItem.keyEquivalentModifierMask = [.command]
+        resetCanvasItem.target = self
+        windowMenu.addItem(resetCanvasItem)
         let windowMenuItem = NSMenuItem()
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)

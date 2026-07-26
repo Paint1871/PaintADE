@@ -128,13 +128,12 @@ spürbar besser.
   (`codex`, `claude`, `agy`, `grok`, `qwen`, `opencode`, `terminal`/`shell`/`zsh`/`bash`),
   dann LLM-Router, dann Chat-Fallback an den fokussierten Agenten. **Esc** leert und
   entfokusiert, **↑/↓** blättert durch die letzten 20 Eingaben. Leeres Enter öffnet den Launcher.
-- **Agent-Chips** über der Bar: Klick = fokussieren, Rechtsklick = Menü (fokussieren/beenden).
-- **Projekt-Dropdown** + **„+"-Menü**: Projekt wechseln/öffnen/anlegen, CLIs und Terminal starten.
+- **Projekt-Dropdown**, **Lupe** und **„+"-Menü**: Projekt wechseln/öffnen/anlegen, die Spotlight-Suche öffnen sowie CLIs und Terminal starten. Die Identität offener Agenten steht bewusst an den Fenstern und in Spotlight, nicht mehr in einer zweiten Chip-Leiste.
 
 ### Der Launcher (⌥Space)
 
-- **⌥Space** (Option+Leertaste) öffnet von überall eine Spotlight-artige Suche —
-  keine Extra-Berechtigungen nötig. Fallback-Kombo falls belegt: **⌃⌥⇧K** (im Log protokolliert).
+- **⌥Space** (Option+Leertaste) öffnet von überall eine kompakte Spotlight-artige Suche —
+  keine Extra-Berechtigungen nötig. Fallback-Kombo falls belegt: **⌃⌥⇧K** (im Log protokolliert). Der globale Carbon-Hotkey ist die einzige Tastenkombination dafür; der Menüeintrag zeigt sie nur an, damit kein zweites Toggle entsteht.
 - Suchbegriff matcht fuzzy (umlaut-tolerant) über offene Agenten, CLIs, Terminal,
   Projekte und Aktionen; ↑↓ wählen, Enter führt aus, **⌘Enter** sendet den rohen Text
   durch die Pipeline, Tab vervollständigt, Esc schließt.

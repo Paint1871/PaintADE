@@ -28,6 +28,8 @@ echo "==> Assembling $BUNDLE_DIR..."
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
+cp "Tools/paintade" "$RESOURCES_DIR/paintade"
+chmod 755 "$RESOURCES_DIR/paintade"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +56,19 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>CFBundleURLName</key>
+            <string>com.paintade.app.command</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>paintade</string>
+            </array>
+        </dict>
+    </array>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>PaintADE nutzt Spracherkennung, um Agenten per Stimme zu steuern.</string>
     <key>NSMicrophoneUsageDescription</key>

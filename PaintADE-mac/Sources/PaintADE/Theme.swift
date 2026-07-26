@@ -15,21 +15,10 @@ enum Theme {
     static let rimBody = NSColor(white: 1, alpha: 0.09)   // inner 1px rim, sides/bottom
     static let rimTop  = NSColor(white: 1, alpha: 0.28)   // inner top specular band
     static let glassAlphaCard = 0.08                      // agent window scrim
-    static let glassAlphaDock = 0.10                      // quiet status/details over wallpaper
     static let glassAlphaBar = 0.10                       // command bar (text field over wallpaper)
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
-    static let glassAlphaPill = 0.50                      // listen pill scrim (densest)
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
-
-    // Traffic-light control cluster
-    static let trafficClose    = NSColor(srgbRed: 0.937, green: 0.396, blue: 0.373, alpha: 1) // #EF655F
-    static let trafficMinimize = NSColor(srgbRed: 0.839, green: 0.627, blue: 0.196, alpha: 1) // #D6A032
-    static let trafficZoom     = NSColor(srgbRed: 0.341, green: 0.722, blue: 0.302, alpha: 1) // #57B84D
-    static let trafficRing     = NSColor(white: 0, alpha: 0.12)
-    static let trafficHighlight = NSColor(white: 1, alpha: 0.25)
-    static let trafficGlyph    = NSColor(white: 0, alpha: 0.50)
-    static let trafficInactive = NSColor(white: 0, alpha: 0.15)
 
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)

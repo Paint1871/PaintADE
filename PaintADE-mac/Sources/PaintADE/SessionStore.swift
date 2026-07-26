@@ -12,6 +12,32 @@ struct StoredWindow {
     /// The folder the window's shell runs in (nil = home). The restore source
     /// of truth — survives project switches mid-session.
     var workspace: String?
+    /// Canonical Canvas frame. Nil denotes a legacy screen-space record that
+    /// is converted exactly once by WindowManager on its first restore.
+    var worldX: Double? = nil
+    var worldY: Double? = nil
+    var worldWidth: Double? = nil
+    var worldHeight: Double? = nil
+}
+
+/// Persisted research card. Browser state intentionally stores only the page
+/// URL/title and geometry — never cookies, form entries, or page contents.
+struct StoredBrowser {
+    var id: String
+    var url: String
+    var title: String
+    /// The agent that explicitly opened this research card, if any. This is
+    /// attribution only; no terminal output, cookies, or page contents are
+    /// persisted.
+    var sourceName: String?
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    var worldX: Double? = nil
+    var worldY: Double? = nil
+    var worldWidth: Double? = nil
+    var worldHeight: Double? = nil
 }
 
 /// A project: a real folder on disk + a name. Windows opened while the
@@ -71,7 +97,11 @@ final class SessionStore {
                 y          REAL NOT NULL,
                 width      REAL NOT NULL,
                 height     REAL NOT NULL,
-                workspace  TEXT
+                workspace  TEXT,
+                world_x    REAL,
+                world_y    REAL,
+                world_width REAL,
+                world_height REAL
             );
             """, nil, nil, nil)
         sqlite3_exec(db, """
@@ -86,6 +116,34 @@ final class SessionStore {
             CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            """, nil, nil, nil)
+        sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS browser_cards (
+                id         TEXT PRIMARY KEY,
+                url        TEXT NOT NULL,
+                title      TEXT NOT NULL,
+                source_name TEXT,
+                x          REAL NOT NULL,
+                y          REAL NOT NULL,
+                width      REAL NOT NULL,
+                height     REAL NOT NULL,
+                world_x    REAL,
+                world_y    REAL,
+                world_width REAL,
+                world_height REAL,
+                sort_order INTEGER NOT NULL
+            );
+            """, nil, nil, nil)
+        sqlite3_exec(db, """
+            CREATE TABLE IF NOT EXISTS task_activity (
+                id          TEXT PRIMARY KEY,
+                target_name TEXT NOT NULL,
+                source_name TEXT,
+                text        TEXT NOT NULL,
+                state       TEXT NOT NULL,
+                created_at  REAL NOT NULL,
+                updated_at  REAL NOT NULL
             );
             """, nil, nil, nil)
 
@@ -111,7 +169,50 @@ final class SessionStore {
             }
             if ok {
                 sqlite3_exec(db, "PRAGMA user_version = 1;", nil, nil, nil)
+                version = 1
             }
+        }
+        // Browser cards are a fresh table, so this migration is naturally
+        // idempotent and cannot alter or discard the agent-session rows.
+        if version < 2 {
+            sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil)
+            version = 2
+        }
+        // Attribution was added after the initial browser-card schema. It is
+        // optional and migration-safe, so existing research cards remain
+        // untouched on upgrade.
+        if version < 3 {
+            var ok = true
+            if !columnExists("browser_cards", "source_name"),
+               sqlite3_exec(db, "ALTER TABLE browser_cards ADD COLUMN source_name TEXT;", nil, nil, nil) != SQLITE_OK {
+                ok = false
+                log("could not add browser source column — will retry on next launch")
+            }
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 3;", nil, nil, nil)
+            }
+        }
+        // Version 4 separates persistent Canvas world coordinates from the
+        // native frame currently projected onto a particular display. Keeping
+        // these nullable makes the migration lossless: legacy x/y records
+        // are still restored, then WindowManager writes their world frame on
+        // the next normal save.
+        if version < 4 {
+            var ok = true
+            for (table, columns) in [
+                ("windows", ["world_x", "world_y", "world_width", "world_height"]),
+                ("browser_cards", ["world_x", "world_y", "world_width", "world_height"]),
+            ] {
+                for column in columns where !columnExists(table, column) {
+                    if sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) REAL;", nil, nil, nil) != SQLITE_OK {
+                        ok = false
+                        log("could not add \(table).\(column) — will retry on next launch")
+                        break
+                    }
+                }
+                if !ok { break }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 4;", nil, nil, nil) }
         }
     }
 
@@ -131,11 +232,23 @@ final class SessionStore {
         return exists
     }
 
+    private func optionalDouble(_ statement: OpaquePointer?, index: Int32) -> Double? {
+        sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : sqlite3_column_double(statement, index)
+    }
+
+    private func bindOptionalDouble(_ statement: OpaquePointer?, index: Int32, value: Double?) {
+        if let value {
+            sqlite3_bind_double(statement, index, value)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+
     func loadWindows() -> [StoredWindow] {
         guard let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT provider, name, x, y, width, height, workspace FROM windows ORDER BY sort_order;"
+        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let providerText = sqlite3_column_text(stmt, 0),
@@ -154,7 +267,11 @@ final class SessionStore {
                         y: sqlite3_column_double(stmt, 3),
                         width: sqlite3_column_double(stmt, 4),
                         height: sqlite3_column_double(stmt, 5),
-                        workspace: workspace
+                        workspace: workspace,
+                        worldX: optionalDouble(stmt, index: 7),
+                        worldY: optionalDouble(stmt, index: 8),
+                        worldWidth: optionalDouble(stmt, index: 9),
+                        worldHeight: optionalDouble(stmt, index: 10)
                     )
                 )
             }
@@ -175,7 +292,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace) VALUES (?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
@@ -191,6 +308,10 @@ final class SessionStore {
                 } else {
                     sqlite3_bind_null(stmt, 8) // NULL, never empty string
                 }
+                bindOptionalDouble(stmt, index: 9, value: w.worldX)
+                bindOptionalDouble(stmt, index: 10, value: w.worldY)
+                bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
+                bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break
@@ -205,6 +326,153 @@ final class SessionStore {
         }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("save failed — rolled back, previous layout preserved")
+    }
+
+    // MARK: Browser research cards
+
+    func loadBrowsers() -> [StoredBrowser] {
+        guard let db else { return [] }
+        var result: [StoredBrowser] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height FROM browser_cards ORDER BY sort_order;"
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0),
+                      let url = sqlite3_column_text(stmt, 1),
+                      let title = sqlite3_column_text(stmt, 2) else { continue }
+                result.append(StoredBrowser(
+                    id: String(cString: id),
+                    url: String(cString: url),
+                    title: String(cString: title),
+                    sourceName: sqlite3_column_type(stmt, 3) == SQLITE_NULL
+                        ? nil
+                        : sqlite3_column_text(stmt, 3).map { String(cString: $0) },
+                    x: sqlite3_column_double(stmt, 4),
+                    y: sqlite3_column_double(stmt, 5),
+                    width: sqlite3_column_double(stmt, 6),
+                    height: sqlite3_column_double(stmt, 7),
+                    worldX: optionalDouble(stmt, index: 8),
+                    worldY: optionalDouble(stmt, index: 9),
+                    worldWidth: optionalDouble(stmt, index: 10),
+                    worldHeight: optionalDouble(stmt, index: 11)
+                ))
+            }
+        } else {
+            log("could not prepare browser-card load")
+        }
+        sqlite3_finalize(stmt)
+        return result
+    }
+
+    func saveBrowsers(_ browsers: [StoredBrowser]) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin browser-card save")
+            return
+        }
+        var ok = sqlite3_exec(db, "DELETE FROM browser_cards;", nil, nil, nil) == SQLITE_OK
+        var stmt: OpaquePointer?
+        let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for (index, browser) in browsers.enumerated() {
+                sqlite3_reset(stmt)
+                sqlite3_bind_text(stmt, 1, (browser.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, (browser.url as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 3, (browser.title as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                if let sourceName = browser.sourceName {
+                    sqlite3_bind_text(stmt, 4, (sourceName as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 4)
+                }
+                sqlite3_bind_double(stmt, 5, browser.x)
+                sqlite3_bind_double(stmt, 6, browser.y)
+                sqlite3_bind_double(stmt, 7, browser.width)
+                sqlite3_bind_double(stmt, 8, browser.height)
+                bindOptionalDouble(stmt, index: 9, value: browser.worldX)
+                bindOptionalDouble(stmt, index: 10, value: browser.worldY)
+                bindOptionalDouble(stmt, index: 11, value: browser.worldWidth)
+                bindOptionalDouble(stmt, index: 12, value: browser.worldHeight)
+                sqlite3_bind_int(stmt, 13, Int32(index))
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    ok = false
+                    break
+                }
+            }
+        } else {
+            ok = false
+        }
+        sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK { return }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("browser-card save failed — rolled back")
+    }
+
+    // MARK: Task activity
+
+    func loadTaskActivities() -> [TaskActivity] {
+        guard let db else { return [] }
+        var result: [TaskActivity] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT id, target_name, source_name, text, state, created_at, updated_at FROM task_activity ORDER BY created_at DESC;"
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let id = sqlite3_column_text(stmt, 0),
+                      let target = sqlite3_column_text(stmt, 1),
+                      let text = sqlite3_column_text(stmt, 3),
+                      let stateRaw = sqlite3_column_text(stmt, 4),
+                      let state = TaskActivityState(rawValue: String(cString: stateRaw)) else { continue }
+                let source = sqlite3_column_type(stmt, 2) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                result.append(TaskActivity(
+                    id: String(cString: id),
+                    targetName: String(cString: target),
+                    sourceName: source,
+                    text: String(cString: text),
+                    state: state,
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
+                ))
+            }
+        } else {
+            log("could not prepare task-activity load")
+        }
+        sqlite3_finalize(stmt)
+        return result
+    }
+
+    func saveTaskActivities(_ activities: [TaskActivity]) {
+        guard let db else { return }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin task-activity save")
+            return
+        }
+        var ok = sqlite3_exec(db, "DELETE FROM task_activity;", nil, nil, nil) == SQLITE_OK
+        var stmt: OpaquePointer?
+        let sql = "INSERT INTO task_activity (id, target_name, source_name, text, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for activity in activities {
+                sqlite3_reset(stmt)
+                sqlite3_bind_text(stmt, 1, (activity.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, (activity.targetName as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                if let source = activity.sourceName {
+                    sqlite3_bind_text(stmt, 3, (source as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(stmt, 3)
+                }
+                sqlite3_bind_text(stmt, 4, (activity.text as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 5, (activity.state.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(stmt, 6, activity.createdAt.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 7, activity.updatedAt.timeIntervalSince1970)
+                if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
+            }
+        } else {
+            ok = false
+        }
+        sqlite3_finalize(stmt)
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK { return }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("task-activity save failed — rolled back")
     }
 
     private func log(_ message: String) {

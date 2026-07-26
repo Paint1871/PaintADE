@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SQLite3
 
@@ -23,6 +24,70 @@ enum SelfTest {
               IntentParser.parse("Öffne einen Codex Agent namens Chase") == .open(providerID: "codex", name: "Chase"))
         check("open gemini without name (DE)",
               IntentParser.parse("starte gemini") == .open(providerID: "gemini", name: nil))
+        check("open browser as bare typed command",
+              IntentParser.parse("Browser") == .openBrowser)
+        check("open browser by voice phrasing",
+              IntentParser.parse("Öffne einen Browser") == .openBrowser)
+
+        print("\nDesktop command bridge:")
+        check("agent URL opens a validated provider with a task",
+              DesktopCommand.parse(URL(string: "paintade://agent?provider=claude&name=Researcher&task=Find%20primary%20sources")!) ==
+              .openAgent(providerID: "claude", name: "Researcher", task: "Find primary sources", sourceName: nil))
+        check("task URL decodes target and task text",
+              DesktopCommand.parse(URL(string: "paintade://task?to=Researcher&text=Summarize%20the%20findings")!) ==
+              .sendTask(name: "Researcher", text: "Summarize the findings", sourceName: nil))
+        check("browser URL accepts HTTPS research targets",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch")!) ==
+              .openBrowser(url: URL(string: "https://example.com/research")!, sourceName: nil))
+        check("browser URL retains optional activity source",
+              DesktopCommand.parse(URL(string: "paintade://browser?source=Lead")!) ==
+              .openBrowser(url: nil, sourceName: "Lead"))
+        check("desktop bridge retains optional activity source",
+              DesktopCommand.parse(URL(string: "paintade://task?to=Researcher&text=Summarize&source=Lead")!) ==
+              .sendTask(name: "Researcher", text: "Summarize", sourceName: "Lead"))
+        check("desktop bridge rejects unknown providers",
+              DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
+        check("desktop bridge rejects unsafe browser schemes",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
+
+        print("\nBrowser navigation:")
+        check("plain browser text becomes a search",
+              BrowserNavigation.resolve("swift appkit canvas")?.host == "www.google.com")
+        check("browser keeps explicit HTTPS URLs",
+              BrowserNavigation.resolve("https://example.com/research") == URL(string: "https://example.com/research"))
+        check("browser rejects local-file URLs",
+              BrowserNavigation.resolve("file:///etc/passwd") == nil)
+
+        print("\nOrchestrator contract:")
+        check("briefing names the local paintade command",
+              OrchestratorBriefing.prompt.contains("`paintade agent") &&
+              OrchestratorBriefing.prompt.contains("`paintade task"))
+        check("briefing exposes browser and focus controls",
+              OrchestratorBriefing.prompt.contains("`paintade browser") &&
+              OrchestratorBriefing.prompt.contains("`paintade focus"))
+        check("source-tree paintade client is executable",
+              PaintADETooling.helperDirectory.map {
+                  FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)
+              } == true)
+
+        print("\nAuto-arrange policy:")
+        check("unknown auto-arrange policy stays manual",
+              AutoArrangeMode.resolve("surprise") == .manual)
+        check("all auto-arrange policies round-trip",
+              AutoArrangeMode.allCases.allSatisfy { AutoArrangeMode.resolve($0.rawValue) == $0 })
+        check("automatic policy is explicitly opt-in",
+              AutoArrangeMode.defaultMode == .manual)
+
+        print("\nProvider launch readiness:")
+        var providerReadiness = ProviderLaunchReadiness()
+        providerReadiness.configure(command: "codex")
+        check("provider waits for shell output before launch", providerReadiness.receivedOutput() == .sendProviderCommand)
+        check("provider does not become ready before command is sent", providerReadiness.receivedOutput() == .none)
+        providerReadiness.providerCommandDidSend()
+        check("provider becomes ready only after provider output", providerReadiness.receivedOutput() == .ready)
+        var shellReadiness = ProviderLaunchReadiness()
+        shellReadiness.configure(command: nil)
+        check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",
@@ -303,15 +368,40 @@ enum SelfTest {
 
         print("\nWorkspace persistence + migration:")
         let withWorkspace = [
-            StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: "/tmp/paintade-test"),
+            StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: "/tmp/paintade-test", worldX: -120, worldY: 88, worldWidth: 700, worldHeight: 440),
             StoredWindow(providerID: "terminal", name: "Terminal", x: 3, y: 4, width: 640, height: 400, workspace: nil),
         ]
         store.saveWindows(withWorkspace)
         let reloaded = store.loadWindows()
         check("workspace round-trips (set)", reloaded.first?.workspace == "/tmp/paintade-test")
         check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
+        check("canvas world frame round-trips", reloaded.first?.worldX == -120 && reloaded.first?.worldY == 88 && reloaded.first?.worldWidth == 700 && reloaded.first?.worldHeight == 440)
+        let browserSample = [
+            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520, worldX: 210, worldY: -40, worldWidth: 760, worldHeight: 520),
+        ]
+        store.saveBrowsers(browserSample)
+        let loadedBrowsers = store.loadBrowsers()
+        check("browser research card round-trips", loadedBrowsers.first?.id == "research-1" && loadedBrowsers.first?.title == "Example")
+        check("browser research geometry round-trips", loadedBrowsers.first?.x == 12 && loadedBrowsers.first?.height == 520)
+        check("browser research source round-trips", loadedBrowsers.first?.sourceName == "Lead")
+        check("browser canvas world frame round-trips", loadedBrowsers.first?.worldX == 210 && loadedBrowsers.first?.worldY == -40 && loadedBrowsers.first?.worldWidth == 760 && loadedBrowsers.first?.worldHeight == 520)
+        let taskSample = TaskActivity(
+            id: "task-1",
+            targetName: "Researcher",
+            sourceName: "Lead",
+            text: "Find primary sources",
+            state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_010)
+        )
+        store.saveTaskActivities([taskSample])
+        let loadedTasks = store.loadTaskActivities()
+        check("task activity round-trips", loadedTasks.first?.targetName == "Researcher" && loadedTasks.first?.text == "Find primary sources")
+        check("task activity preserves source and state", loadedTasks.first?.sourceName == "Lead" && loadedTasks.first?.state == .assigned)
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
+        check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
+        check("task activity migration is idempotent", reopened.loadTaskActivities().count == 1)
         try? FileManager.default.removeItem(at: tmp)
 
         // Legacy (pre-project) database: build the OLD schema by hand, then
@@ -342,6 +432,30 @@ enum SelfTest {
         check("legacy migration idempotent", migratedAgain.loadWindows().count == 1)
         try? FileManager.default.removeItem(at: legacyURL)
 
+        // Schema v3 had browser persistence/attribution but no canonical
+        // world frame. Upgrade it in place and prove the research card stays.
+        let browserV3URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-browser-v3-\(UUID().uuidString).db")
+        var browserV3Db: OpaquePointer?
+        sqlite3_open(browserV3URL.path, &browserV3Db)
+        sqlite3_exec(browserV3Db, """
+            CREATE TABLE browser_cards (
+                id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+                source_name TEXT, x REAL NOT NULL, y REAL NOT NULL,
+                width REAL NOT NULL, height REAL NOT NULL, sort_order INTEGER NOT NULL
+            );
+            INSERT INTO browser_cards VALUES ('v3', 'https://example.com', 'Example', 'Lead', 1, 2, 760, 520, 0);
+            PRAGMA user_version = 3;
+            """, nil, nil, nil)
+        sqlite3_close(browserV3Db)
+        let browserV4 = SessionStore(databaseURL: browserV3URL)
+        let upgradedBrowser = browserV4.loadBrowsers().first
+        check("browser v3 card survives world-frame migration", upgradedBrowser?.id == "v3" && upgradedBrowser?.sourceName == "Lead" && upgradedBrowser?.worldX == nil)
+        browserV4.saveBrowsers([StoredBrowser(id: "v3", url: "https://example.com", title: "Example", sourceName: "Lead", x: 1, y: 2, width: 760, height: 520, worldX: 44, worldY: 55, worldWidth: 760, worldHeight: 520)])
+        let browserV4Again = SessionStore(databaseURL: browserV3URL)
+        check("browser v3 migration accepts saved world frame", browserV4Again.loadBrowsers().first?.worldX == 44 && browserV4Again.loadBrowsers().first?.worldY == 55)
+        try? FileManager.default.removeItem(at: browserV3URL)
+
         print("\nFuzzyMatcher (launcher):")
         check("diacritic-insensitive ('schliesse' finds 'schließe Chase')",
               FuzzyMatcher.rank("schliesse", in: ["schließe Chase", "Marshall"]) { $0 }.count >= 1)
@@ -351,6 +465,45 @@ enum SelfTest {
               FuzzyMatcher.rank("xyzqq", in: ["Chase", "Marshall"]) { $0 }.isEmpty)
         check("empty query matches everything",
               FuzzyMatcher.rank("", in: ["a", "b"]) { $0 }.count == 2)
+
+        print("\nTerminal input:")
+        check("agent task uses carriage-return submit byte",
+              TerminalInput.submitting("über die Weltwirtschaft recherchieren") == "über die Weltwirtschaft recherchieren\r")
+        check("agent task does not duplicate carriage return",
+              TerminalInput.submitting("fertig\r") == "fertig\r")
+
+        print("\nCanvasViewport:")
+        var viewport = CanvasViewport()
+        viewport.pan(by: NSPoint(x: 42, y: -18))
+        check("canvas pan tracks world offset", viewport.offset == NSPoint(x: 42, y: -18))
+        let zoomFactor = viewport.magnify(by: 0.25)
+        check("canvas magnify returns applied factor", abs(zoomFactor - 1.25) < 0.001)
+        check("canvas magnify updates zoom", abs(viewport.zoom - 1.25) < 0.001)
+        _ = viewport.magnify(by: 10)
+        check("canvas zoom is capped", viewport.zoom == CanvasViewport.maximumZoom)
+        _ = viewport.magnify(by: -0.99)
+        check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
+        viewport.reset()
+        check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
+        let transform = CanvasTransform(
+            viewport: CanvasViewport(offset: NSPoint(x: 120, y: -45), zoom: 0.62),
+            center: NSPoint(x: 720, y: 450)
+        )
+        let worldCard = NSRect(x: 180, y: 230, width: 700, height: 440)
+        let roundTrip = transform.unproject(transform.project(worldCard))
+        check("canvas world frame projects reversibly", abs(roundTrip.minX - worldCard.minX) < 0.001 && abs(roundTrip.minY - worldCard.minY) < 0.001 && abs(roundTrip.width - worldCard.width) < 0.001 && abs(roundTrip.height - worldCard.height) < 0.001)
+
+        print("\nWindowLayout:")
+        let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
+        for count in 1...9 {
+            let frames = WindowLayout.frames(count: count, canvas: layoutCanvas)
+            check("layout \(count) returns one frame per window", frames.count == count)
+            check("layout \(count) stays inside the workspace", frames.allSatisfy(layoutCanvas.contains))
+            let hasOverlap = frames.enumerated().contains { index, frame in
+                frames.dropFirst(index + 1).contains { frame.intersects($0) }
+            }
+            check("layout \(count) keeps windows separate", !hasOverlap)
+        }
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1
