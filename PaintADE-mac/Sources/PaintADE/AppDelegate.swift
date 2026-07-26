@@ -385,7 +385,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 data["kind"] = "agent"
                 return bridgeResponse(request, message: "\(record.name): \(record.state.title).", data: data)
             }
-            return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe noch Agent mit dieser ID gefunden.", data: nil)
+            if let browser = windowManager.researchCard(id: reference) {
+                var data: [String: Any] = [
+                    "kind": "research",
+                    "id": browser.id,
+                    "title": browser.pageTitle,
+                    "url": browser.currentURL.absoluteString,
+                    "releasedCount": browser.releasedCount,
+                ]
+                if let source = browser.sourceName { data["source"] = source }
+                let state = browser.releasedCount > 0 ? "freigegeben (\(browser.releasedCount)×)" : "offen"
+                return bridgeResponse(request, message: "Research-Karte: \(state).", data: data)
+            }
+            return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
 
         case .ack:
             guard let id = cleanArg(request.args["id"], max: 80) else {

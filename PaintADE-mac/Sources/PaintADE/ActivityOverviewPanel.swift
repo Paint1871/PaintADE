@@ -227,11 +227,12 @@ final class ActivityOverviewPanel {
     private func makeBrowserRow(_ browser: WorkspaceActivityOverview.Browser) -> NSView {
         let host = browser.url.host ?? browser.url.absoluteString
         let source = browser.sourceName.map { "von \($0)" } ?? "Research-Karte"
+        let released = browser.releasedCount > 0
         return compactRow(
             title: truncated(browser.title, at: 48),
             subtitle: "\(source) · \(host)",
-            trailing: "Browser",
-            color: Accent.cyan.color,
+            trailing: released ? "Freigegeben" : "Browser",
+            color: released ? Accent.mint.color : Accent.cyan.color,
             symbol: "safari"
         )
     }

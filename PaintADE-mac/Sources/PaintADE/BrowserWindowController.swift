@@ -60,11 +60,19 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// visible context only; the browser never exposes page contents back to
     /// that agent automatically.
     let sourceName: String?
+    /// How often the user explicitly released a summary from this card, and
+    /// when last. Releases are the only content path to agents.
+    private(set) var releasedCount = 0
+    private(set) var lastReleasedAt: Date?
+    private var releaseButton: BrowserToolbarButton!
 
     var onClose: ((BrowserWindowController) -> Void)?
     var onFrameChanged: ((BrowserWindowController) -> Void)?
     var onDidBecomeKey: ((BrowserWindowController) -> Void)?
     var onNavigationChanged: ((BrowserWindowController) -> Void)?
+    /// User clicked the release control — the app shell presents the
+    /// explicit release dialog.
+    var onReleaseRequested: ((BrowserWindowController) -> Void)?
 
     init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil) {
         self.id = id
@@ -141,6 +149,12 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         reload.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(reload)
 
+        releaseButton = BrowserToolbarButton(symbol: "paperplane", label: "Zusammenfassung freigeben")
+        releaseButton.target = self
+        releaseButton.action = #selector(requestRelease)
+        releaseButton.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(releaseButton)
+
         let addressWell = NSView()
         addressWell.wantsLayer = true
         addressWell.layer?.cornerRadius = 7
@@ -203,8 +217,12 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             reload.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             reload.widthAnchor.constraint(equalToConstant: 28),
             reload.heightAnchor.constraint(equalToConstant: 28),
+            releaseButton.leadingAnchor.constraint(equalTo: reload.trailingAnchor),
+            releaseButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+            releaseButton.widthAnchor.constraint(equalToConstant: 28),
+            releaseButton.heightAnchor.constraint(equalToConstant: 28),
 
-            addressWell.leadingAnchor.constraint(equalTo: reload.trailingAnchor, constant: 7),
+            addressWell.leadingAnchor.constraint(equalTo: releaseButton.trailingAnchor, constant: 7),
             addressWell.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
             addressWell.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             addressWell.heightAnchor.constraint(equalToConstant: 27),
@@ -256,6 +274,16 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     @objc private func goBack() { if webView.canGoBack { webView.goBack() } }
     @objc private func goForward() { if webView.canGoForward { webView.goForward() } }
     @objc private func reloadPage() { webView.reload() }
+    @objc private func requestRelease() { onReleaseRequested?(self) }
+
+    /// Called by the app shell after a successful explicit release.
+    func markReleased() {
+        releasedCount += 1
+        lastReleasedAt = Date()
+        releaseButton.contentTintColor = Accent.mint.color
+        releaseButton.toolTip = "Zusammenfassung freigeben (\(releasedCount)× freigegeben)"
+        titleLabel.stringValue = titleText()
+    }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if let url = webView.url, BrowserNavigation.isWebURL(url) {
@@ -283,6 +311,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
     private func titleText() -> String {
         let source = sourceName.map { "  ·  \($0.uppercased())" } ?? ""
-        return "browser  /  \(pageTitle.uppercased())\(source)"
+        let released = releasedCount > 0 ? "  ·  FREIGEGEBEN" : ""
+        return "browser  /  \(pageTitle.uppercased())\(source)\(released)"
     }
 }

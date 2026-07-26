@@ -120,6 +120,30 @@ enum SelfTest {
         retriedTask.retryCount = 2
         check("retries flag the earlier failed attempt",
               WorkerBriefing.terminalPayload(for: retriedTask).contains("Retry 2"))
+
+        print("\nResearch release:")
+        let releasePayload = ResearchRelease.payload(
+            researchID: "research-77",
+            pageTitle: "Weltwirtschaft 2026",
+            url: URL(string: "https://example.com/report")!,
+            summary: "Drei belastbare Quellen gefunden.",
+            taskID: "task-99"
+        )
+        check("release carries card id, public metadata and the user summary",
+              releasePayload.contains("[Research-Freigabe · Karte research-77]") &&
+              releasePayload.contains("Seite: Weltwirtschaft 2026") &&
+              releasePayload.contains("Adresse: https://example.com/report") &&
+              releasePayload.contains("Drei belastbare Quellen gefunden."))
+        check("release references the task it answers",
+              releasePayload.contains("Bezug: Task task-99"))
+        check("release states the explicit-consent boundary",
+              releasePayload.contains("ausdrücklich freigegeben"))
+        check("release without task reference omits the Bezug line",
+              !ResearchRelease.payload(
+                  researchID: "r", pageTitle: "t",
+                  url: URL(string: "https://example.com")!,
+                  summary: "s", taskID: nil
+              ).contains("Bezug:"))
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)

@@ -433,6 +433,9 @@ final class WindowManager {
             self.scheduleSave()
         }
         controller.onNavigationChanged = { [weak self] _ in self?.scheduleSave() }
+        controller.onReleaseRequested = { [weak self] browser in
+            self?.presentResearchRelease(for: browser)
+        }
         browserWindows.append(controller)
         let initialFrame = frame ?? spawnCanvasFrame(
             size: controller.window.frame.size,
@@ -443,6 +446,80 @@ final class WindowManager {
         saveNow()
         onActivityChanged?()
         return id
+    }
+
+    /// Research cards by stable id (bridge `status`, release flow).
+    func researchCard(id: String) -> BrowserWindowController? {
+        browserWindows.first { $0.id == id }
+    }
+
+    // MARK: Controlled research release
+
+    private var releasePanel: ResearchReleasePanel?
+
+    private func presentResearchRelease(for browser: BrowserWindowController) {
+        let panel = ResearchReleasePanel(
+            researchID: browser.id,
+            pageTitle: browser.pageTitle,
+            url: browser.currentURL,
+            agents: windows.map { (id: $0.agentID, name: $0.name, isOrchestrator: $0.isOrchestrator) }
+        )
+        panel.onRelease = { [weak self, weak panel, weak browser] release in
+            panel?.orderOut(nil)
+            self?.releasePanel = nil
+            guard let browser else { return }
+            self?.releaseResearch(from: browser, summary: release.summary, targetAgentID: release.targetAgentID, taskID: release.taskID)
+        }
+        panel.onCancel = { [weak panel, weak self] in
+            panel?.orderOut(nil)
+            self?.releasePanel = nil
+        }
+        releasePanel = panel
+        // Center on the research card itself — the release belongs to it.
+        let cardFrame = browser.window.frame
+        let origin = NSPoint(
+            x: cardFrame.midX - panel.frame.width / 2,
+            y: cardFrame.midY - panel.frame.height / 2
+        )
+        panel.setFrameOrigin(origin)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    /// Delivers a user-written summary to one agent as a clearly labeled
+    /// research release. `summary` is what the user typed — page content is
+    /// never read out by the app itself. An explicit target wins; otherwise
+    /// the release goes to the agent owning the referenced task.
+    private func releaseResearch(from browser: BrowserWindowController, summary: String, targetAgentID: String?, taskID: String?) {
+        // A dangling task reference would mislead the orchestrator, so it is
+        // validated before anything is delivered.
+        var referencedTask: TaskActivity?
+        if let taskID {
+            guard let task = task(id: taskID) else {
+                speech.respond("Diese Task-ID kenne ich nicht — Freigabe abgebrochen.")
+                return
+            }
+            referencedTask = task
+        }
+        let target = targetAgentID.flatMap { id in windows.first { $0.agentID == id } }
+            ?? referencedTask.flatMap { controllerForTask($0) }
+        guard let target else {
+            speech.respond("Kein Zielagent für die Freigabe gefunden.")
+            return
+        }
+        let payload = ResearchRelease.payload(
+            researchID: browser.id,
+            pageTitle: browser.pageTitle,
+            url: browser.currentURL,
+            summary: summary,
+            taskID: referencedTask?.id
+        )
+        guard deliverTask(to: target, text: payload, sourceName: "Research") != nil else {
+            speech.respond("Freigabe fehlgeschlagen.")
+            return
+        }
+        browser.markReleased()
+        onActivityChanged?()
+        speech.respond("Research an \(target.name) freigegeben.")
     }
 
     private func restoreBrowsers() {
@@ -892,9 +969,11 @@ final class WindowManager {
             tasks: taskActivities,
             browsers: browserWindows.map { browser in
                 WorkspaceActivityOverview.Browser(
+                    id: browser.id,
                     title: browser.pageTitle,
                     url: browser.currentURL,
-                    sourceName: browser.sourceName
+                    sourceName: browser.sourceName,
+                    releasedCount: browser.releasedCount
                 )
             }
         )

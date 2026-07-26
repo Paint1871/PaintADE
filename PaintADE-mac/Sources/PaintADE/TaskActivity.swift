@@ -114,9 +114,12 @@ struct WorkspaceActivityOverview {
     }
 
     struct Browser {
+        let id: String
         let title: String
         let url: URL
         let sourceName: String?
+        /// User-controlled content releases to agents (0 = nothing left the card).
+        let releasedCount: Int
     }
 
     let agents: [Agent]
