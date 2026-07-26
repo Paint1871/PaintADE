@@ -60,6 +60,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// The provider CLI reported missing — this card will never accept
     /// provider work in this session; new deliveries are refused.
     var isProviderMissing: Bool { didReportMissingProviderCLI }
+    /// Per-card capability token minted by the app's agent registry; set by
+    /// the WindowManager before launch. Provider cards only — plain shells
+    /// stay user-equivalent (no identity vars in their PTY).
+    var agentToken: String?
 
     init(
         provider: Provider,
@@ -285,7 +289,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.setLaunchCommand(launchConfiguration.command)
         terminal.startProcess(
             executable: shell,
-            environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID),
+            environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
             currentDirectory: directory
         )
         if expectsProviderLaunch {

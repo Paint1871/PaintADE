@@ -158,11 +158,13 @@ enum BridgeProtocol {
     }
 }
 
-/// Per-launch session facts shared by the server and the PTY environment.
-/// The token is created lazily on first access and never leaves the process
-/// except through env injection into app-spawned PTYs.
+/// Per-launch session facts. The USER capability token is created lazily on
+/// first access and lives ONLY in session.json (0600) — it is never injected
+/// into any PTY environment. App-spawned provider cards authenticate with
+/// their own per-card agent tokens instead (see BridgeAgentRegistry); plain
+/// terminal cards and external user terminals take the session.json path.
 enum BridgeSession {
-    static let token = BridgeProtocol.makeToken()
+    static let userToken = BridgeProtocol.makeToken()
 
     static var directory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -234,10 +236,14 @@ enum BridgeFilePermissions {
 /// response file. One request file = exactly one execution (unlink before
 /// handling), so a double event can never double-spawn an agent.
 final class BridgeServer {
-    typealias Handler = (BridgeProtocol.Request) -> BridgeProtocol.Response
+    /// Handlers receive the RESOLVED authority — identity decided server-side
+    /// from the presented secret, never from request fields.
+    typealias Handler = (BridgeProtocol.Request, CallerAuthority) -> BridgeProtocol.Response
+    typealias AuthorityResolver = (String) -> CallerAuthority
 
     private let directory: URL
-    private let token: String
+    private let userToken: String
+    private let resolveAuthority: AuthorityResolver
     private let handler: Handler
     private let ioQueue = DispatchQueue(label: "PaintADE.bridge.io")
     private var directoryFD: Int32 = -1
@@ -246,13 +252,19 @@ final class BridgeServer {
     private var isSweeping = false
 
     /// Injected for tests / non-default layouts.
-    init(directory: URL? = nil, token: String = BridgeSession.token, handler: @escaping Handler) {
+    init(
+        directory: URL? = nil,
+        userToken: String = BridgeSession.userToken,
+        resolveAuthority: @escaping AuthorityResolver,
+        handler: @escaping Handler
+    ) {
         self.directory = directory ?? BridgeSession.directory
-        self.token = token
+        self.userToken = userToken
+        self.resolveAuthority = resolveAuthority
         self.handler = handler
     }
 
-    var sessionToken: String { token }
+    var sessionToken: String { userToken }
 
     func start() {
         let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
@@ -365,19 +377,26 @@ final class BridgeServer {
     var onRejected: ((BridgeProtocol.Request, BridgeProtocol.ErrorCode) -> Void)?
 
     private func executeValidated(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
-        if let errorCode = BridgeProtocol.validate(request, expectedToken: token) {
-            onRejected?(request, errorCode)
+        // THE SECURITY CORE: authority comes from the presented secret,
+        // resolved server-side. .none denies everything — an absent or
+        // unknown identity never falls through to user rights.
+        let authority = resolveAuthority(request.token)
+        guard authority != .none else {
+            onRejected?(request, .unauthorized)
             return BridgeProtocol.Response(
-                requestID: request.id,
-                ok: false,
-                errorCode: errorCode,
-                message: errorCode == .unauthorized
-                    ? "Zugriff verweigert: ungültiges Sitzungs-Token."
-                    : "Unbekannter Befehl.",
+                requestID: request.id, ok: false, errorCode: .unauthorized,
+                message: "Zugriff verweigert: kein gültiges Token — ohne Berechtigung keine Benutzerrechte.",
                 dataJSON: nil
             )
         }
-        return handler(request)
+        guard BridgeProtocol.Command(rawValue: request.cmd) != nil else {
+            onRejected?(request, .unknownCommand)
+            return BridgeProtocol.Response(
+                requestID: request.id, ok: false, errorCode: .unknownCommand,
+                message: "Unbekannter Befehl.", dataJSON: nil
+            )
+        }
+        return handler(request, authority)
     }
 
     private func writeResponse(_ response: BridgeProtocol.Response) {
@@ -389,7 +408,9 @@ final class BridgeServer {
     private func writeSessionFile() {
         let session: [String: Any] = [
             "v": BridgeProtocol.version,
-            "token": token,
+            // Key stays "token": the session file publishes the USER
+            // capability exclusively. Agent tokens never touch disk here.
+            "token": userToken,
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
         ]
         let url = directory.appendingPathComponent("session.json")

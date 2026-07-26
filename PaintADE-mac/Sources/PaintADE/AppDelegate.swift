@@ -63,24 +63,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // The token-protected request/response bridge for the `paintade`
         // CLI. Starts immediately so agent cards can call back even before
         // the full-screen workspace exists; mutating commands wait for it.
-        let server = BridgeServer { [weak self] request in
+        // Identity is resolved server-side from the presented secret — the
+        // handler only ever sees the authority the token actually proves.
+        let server = BridgeServer(
+            resolveAuthority: { [weak self] token in
+                self?.windowManager.bridgeAuthority(forToken: token) ?? .none
+            }
+        ) { [weak self] request, authority in
             guard let self else {
                 return BridgeProtocol.Response(
                     requestID: request.id, ok: false, errorCode: .unavailable,
                     message: "Die App beendet sich gerade.", dataJSON: nil
                 )
             }
-            let response = self.handleBridgeRequest(request)
-            // Every external action is audited — who, what, outcome; never
-            // the task content itself. Attribution is an EXACT registry id
-            // match: no fuzzy names, so a caller cannot audit as another
-            // agent by claiming a near-match.
-            let sourceName = request.agentID.flatMap { claimed in
-                self.windowManager.agentRecords().first { $0.id == claimed }?.name
+            let response = self.handleBridgeRequest(request, authority: authority)
+            // Every action is audited with the RESOLVED principal — never
+            // the client-claimed agentID. Content-free as always.
+            let sourceName: String
+            if case .agent(let identity) = authority {
+                sourceName = identity.name
+            } else {
+                sourceName = "user"
             }
             self.audit.record(AuditEvent(
                 action: "bridge." + request.cmd,
-                source: sourceName ?? "extern",
+                source: sourceName,
                 target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
                 outcome: response.ok ? "ok" : "error:" + (response.errorCode?.rawValue ?? "unknown")
             ))
@@ -296,14 +303,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Bridge handler (token-protected CLI protocol)
 
-    private func handleBridgeRequest(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
-        // Attribution, not authentication: a claimed agent id only counts
-        // when it belongs to THIS session's registry. Stale ids (a terminal
-        // that outlived the app launch) degrade to "external caller" —
-        // never to elevated rights. The capability token remains the actual
-        // guard.
-        let sourceRecord: AgentRecord? = request.agentID.flatMap { claimedID in
-            windowManager.agentRecords().first { $0.id == claimedID }
+    private func handleBridgeRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
+        // IDENTITY IS SERVER-DERIVED: the caller is whatever the presented
+        // token proves (resolved by BridgeServer before this runs). The
+        // request's agentID field is an untrusted advisory label — used only
+        // for spoof DETECTION, never for authorization or attribution.
+        let sourceIdentity: AgentIdentity?
+        if case .agent(let identity) = authority {
+            sourceIdentity = identity
+            if let claimed = request.agentID, claimed != identity.agentID {
+                audit.record(AuditEvent(
+                    action: "bridge.identity-mismatch",
+                    source: identity.name,
+                    target: identity.agentID,
+                    outcome: "spoof-attempt",
+                    detail: "claimed:" + claimed
+                ))
+            }
+        } else {
+            sourceIdentity = nil
         }
 
         guard let command = BridgeProtocol.Command(rawValue: request.cmd) else {
@@ -330,10 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
                 }
                 let result = windowManager.spawnAgent(provider: provider, requestedName: name)
-                voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: expect)
+                voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect)
                 return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt; sie entsteht erst bei Bestätigung.", data: agentLaunchData(result))
             }
-            let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: request.agentID, expectedOutput: expect)
+            let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect)
             let message = result.taskID != nil
                 ? "\(result.name) gestartet, Aufgabe übergeben."
                 : "\(result.name) gestartet."
@@ -353,14 +371,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard voice?.hasPendingConfirmation != true else {
                     return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
                 }
-                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: expect)
+                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect)
                 return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt — die Aufgabe entsteht erst bei Bestätigung.", data: nil)
             }
             guard let task = windowManager.deliverTask(
                 toIDOrName: target.id,
                 text: text,
-                sourceName: sourceRecord?.name,
-                sourceAgentID: request.agentID,
+                sourceName: sourceIdentity?.name,
+                sourceAgentID: sourceIdentity?.agentID,
                 expectedOutput: expect
             ) else {
                 return bridgeResponse(request, ok: false, error: .unavailable, message: "Aufgabe konnte nicht übergeben werden (Agent geschlossen oder CLI fehlt).", data: nil)
@@ -437,7 +455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let existing = windowManager.task(id: id) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
             }
-            guard mayReportOn(existing, source: sourceRecord) else {
+            guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
             }
             guard let task = windowManager.acknowledgeTask(id: existing.id) else {
@@ -456,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let existing = windowManager.task(id: id) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
             }
-            guard mayReportOn(existing, source: sourceRecord) else {
+            guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
             }
             // Over-long values are an error, never a silent drop: a failed
@@ -486,7 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let existing = windowManager.task(id: id) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
             }
-            guard mayReportOn(existing, source: sourceRecord) else {
+            guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
             }
             let rawReason = request.args["reason"]
@@ -504,7 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
-            if let existing = windowManager.task(id: id), !mayReportOn(existing, source: sourceRecord) {
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe erneut senden.", data: nil)
             }
             guard let task = windowManager.retryTask(id: id) else {
@@ -519,7 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
-            if let existing = windowManager.task(id: id), !mayReportOn(existing, source: sourceRecord) {
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe abbrechen.", data: nil)
             }
             guard let task = windowManager.cancelTask(id: id) else {
@@ -540,7 +558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 target = URL(string: "https://www.google.com")!
             }
-            guard let researchID = windowManager.openBrowser(url: target, sourceName: sourceRecord?.name) else {
+            guard let researchID = windowManager.openBrowser(url: target, sourceName: sourceIdentity?.name) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
             }
             return bridgeResponse(request, message: "Research-Karte geöffnet.", data: ["researchID": researchID, "url": target.absoluteString])
@@ -569,12 +587,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return SafetyGate.classify(taskText: combined) != nil || config.confirmMode == "always"
     }
 
-    /// Reports about a task may only come from the task's own agent, from
-    /// the orchestrator, or from a plain user terminal (no agent identity).
-    /// A worker cannot ack/report/block someone else's task.
-    private func mayReportOn(_ task: TaskActivity, source: AgentRecord?) -> Bool {
-        guard let source else { return true }
-        return task.targetAgentID == source.id || source.isOrchestrator
+    /// Task ACL on the resolved authority (pure core in BridgeACL).
+    private func mayReportOn(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
+        BridgeACL.mayReport(on: task, as: authority)
     }
 
     private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {

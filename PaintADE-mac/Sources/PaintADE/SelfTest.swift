@@ -99,6 +99,8 @@ enum SelfTest {
               contract.contains("`paintade focus"))
         check("contract forbids invented results",
               contract.contains("erfinde niemals Ergebnisse"))
+        check("contract documents the --expect and --next flags exactly",
+              contract.contains("--expect") && contract.contains("--next"))
         check("contract demands exact-ID addressing",
               contract.contains("exakten IDs"))
         check("contract lists the live team with stable ids",
@@ -126,6 +128,8 @@ enum SelfTest {
               workerPayload.contains("`paintade ack task-xyz-123`") &&
               workerPayload.contains("`paintade report task-xyz-123 done") &&
               workerPayload.contains("`paintade block task-xyz-123"))
+        check("worker briefing offers the --next flag for recommendations",
+              workerPayload.contains("--next"))
         let humanTask = TaskActivity(
             id: "task-human", targetName: "Chase", sourceName: nil,
             text: "Bitte kurz aufräumen", state: .assigned,
@@ -223,12 +227,24 @@ enum SelfTest {
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)
               } == true)
-        check("PTY environment injects the per-launch capability token and agent id", {
-            let environment = PaintADETooling.terminalEnvironment(agentName: "Chase", agentID: "agent-uuid-1")
+        check("provider PTY carries the per-card agent token + display labels", {
+            let agentToken = String(repeating: "ab", count: 32)
+            let environment = PaintADETooling.terminalEnvironment(agentName: "Chase", agentID: "agent-uuid-1", agentToken: agentToken)
             let token = environment.first { $0.hasPrefix("PAINTADE_TOKEN=") }
+            let dualName = environment.contains("PAINTADE_AGENT_TOKEN=" + agentToken)
             let agentID = environment.contains("PAINTADE_AGENT_ID=agent-uuid-1")
             let name = environment.contains("PAINTADE_AGENT_NAME=Chase")
-            return token?.count == "PAINTADE_TOKEN=".count + 64 && agentID && name
+            let notUserToken = !environment.contains("PAINTADE_TOKEN=" + BridgeSession.userToken)
+            return token == "PAINTADE_TOKEN=" + agentToken && dualName && agentID && name && notUserToken
+        }())
+        check("plain terminal PTY carries NO identity variables (user-equivalent)", {
+            let environment = PaintADETooling.terminalEnvironment()
+            return !environment.contains { entry in
+                entry.hasPrefix("PAINTADE_TOKEN=") ||
+                entry.hasPrefix("PAINTADE_AGENT_TOKEN=") ||
+                entry.hasPrefix("PAINTADE_AGENT_ID=") ||
+                entry.hasPrefix("PAINTADE_AGENT_NAME=")
+            }
         }())
 
         print("\nAuto-arrange policy:")
@@ -748,6 +764,71 @@ enum SelfTest {
               (errorRoundTrip?["ok"] as? Bool) == false &&
               (errorRoundTrip?["error"] as? String) == "unauthorized")
 
+        print("\nCapability authority & task ACL:")
+        let userToken = String(repeating: "ab", count: 32)
+        let registry = BridgeAgentRegistry()
+        let workerToken = registry.register(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)
+        let orchToken = registry.register(agentID: "agent-orch", name: "Lead", isOrchestrator: true)
+        func resolve(_ token: String) -> CallerAuthority {
+            BridgeAuthorityResolver.resolve(token: token, userToken: userToken, registry: registry)
+        }
+        check("user capability resolves to .user", resolve(userToken) == .user)
+        check("agent capabilities resolve to THEIR registry identity",
+              resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)) &&
+              resolve(orchToken) == .agent(AgentIdentity(agentID: "agent-orch", name: "Lead", isOrchestrator: true)))
+        check("mixed-case tokens resolve via canonical lowercasing",
+              resolve(workerToken.uppercased()) == resolve(workerToken))
+        check("unknown / malformed / empty tokens resolve to .none",
+              resolve(String(repeating: "f", count: 64)) == .none &&
+              resolve("short") == .none &&
+              resolve("") == .none &&
+              resolve(String(repeating: "g", count: 63)) == .none)
+        check("role is registry-minted, not wire-claimable (worker stays worker)",
+              resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)))
+        check("registry stores hashes — the raw token is not a registry key",
+              registry.storedValuesExcludeRawToken(workerToken))
+        // THE ESCALATION PIN: a caller presenting an agent token is an AGENT
+        // even when claiming no id (env stripped) — never user.
+        check("token identity wins over any claimed agentID (spoof-resistant)",
+              resolve(workerToken) != .user)
+        let ownTask = TaskActivity(id: "t-own", targetName: "Researcher", sourceName: nil, text: "x", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-worker", sourceAgentID: nil, expectedOutput: nil, result: nil, nextStep: nil, retryCount: 0)
+        var foreignTask = ownTask
+        foreignTask = TaskActivity(id: "t-foreign", targetName: "Other", sourceName: nil, text: "y", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-other", sourceAgentID: nil, expectedOutput: nil, result: nil, nextStep: nil, retryCount: 0)
+        check("ACL: .none denies everything — omitting identity never grants user rights",
+              !BridgeACL.mayReport(on: ownTask, as: .none) &&
+              !BridgeACL.mayReport(on: foreignTask, as: .none))
+        check("ACL: proven .user keeps full rights",
+              BridgeACL.mayReport(on: foreignTask, as: .user))
+        check("ACL: worker reaches only its OWN target tasks",
+              BridgeACL.mayReport(on: ownTask, as: resolve(workerToken)) &&
+              !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
+        check("ACL: orchestrator keeps documented team-wide reach",
+              BridgeACL.mayReport(on: foreignTask, as: resolve(orchToken)))
+        check("ACL: sibling token + foreign claim grants nothing over the claimed agent",
+              !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
+        check("revocation kills the token (replay after close fails)",
+              {
+                  let token = registry.register(agentID: "agent-temp", name: "Temp", isOrchestrator: false)
+                  let before = resolve(token) != .none
+                  registry.revoke(agentID: "agent-temp")
+                  return before && resolve(token) == .none
+              }())
+        check("orchestrator toggle mirrors into the registry role",
+              {
+                  registry.setOrchestrator(agentID: "agent-worker", true)
+                  let promoted = resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: true))
+                  registry.setOrchestrator(agentID: "agent-worker", false)
+                  let demoted = resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false))
+                  return promoted && demoted
+              }())
+        check("relaunch rotation: a fresh registry + user token invalidate old secrets",
+              {
+                  let freshRegistry = BridgeAgentRegistry()
+                  let freshUser = String(repeating: "e9", count: 32)
+                  return BridgeAuthorityResolver.resolve(token: workerToken, userToken: freshUser, registry: freshRegistry) == .none &&
+                      BridgeAuthorityResolver.resolve(token: userToken, userToken: freshUser, registry: freshRegistry) == .none
+              }())
+
         print("\nOrchestration persistence (schema v5):")
         let protoURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-selftest-proto-\(UUID().uuidString).db")
@@ -866,6 +947,107 @@ enum SelfTest {
                 frames.dropFirst(index + 1).contains { frame.intersects($0) }
             }
             check("layout \(count) keeps windows separate", !hasOverlap)
+        }
+
+        print("\nCLI bridge integration:")
+        // End-to-end against the REAL shell client: the test plays the app
+        // side (reads inbox requests, writes outbox responses). Pins token
+        // selection, the agent-context hard error, and --expect/--next.
+        if let cliDir = PaintADETooling.helperDirectory {
+            let cliPath = cliDir.appendingPathComponent("paintade").path
+            let bridgeRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("paintade-selftest-cli-\(UUID().uuidString)", isDirectory: true)
+            let inbox = bridgeRoot.appendingPathComponent("inbox", isDirectory: true)
+            let outbox = bridgeRoot.appendingPathComponent("outbox", isDirectory: true)
+            try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true)
+            let sessionToken = String(repeating: "c7", count: 32)
+            let sessionJSON = "{\"token\":\"\(sessionToken)\",\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"v\":1}"
+            try? sessionJSON.write(to: bridgeRoot.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
+
+            struct CLIResult {
+                let exit: Int32
+                let stdout: String
+                let stderr: String
+                let request: [String: Any]?
+            }
+            func runCLI(_ arguments: [String], extras: [String: String] = [:]) -> CLIResult {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = [cliPath] + arguments
+                var env = ProcessInfo.processInfo.environment
+                for key in ["PAINTADE_TOKEN", "PAINTADE_AGENT_TOKEN", "PAINTADE_AGENT_ID", "PAINTADE_AGENT_NAME"] {
+                    env.removeValue(forKey: key)
+                }
+                env["PAINTADE_BRIDGE_DIR"] = bridgeRoot.path
+                for (key, value) in extras { env[key] = value }
+                process.environment = env
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                process.standardOutput = outPipe
+                process.standardError = errPipe
+                do { try process.run() } catch { return CLIResult(exit: -1, stdout: "", stderr: "\(error)", request: nil) }
+                var requestData: Data?
+                var requestURL: URL?
+                for _ in 0..<160 {
+                    if let first = (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil))?
+                        .first(where: { $0.path.hasSuffix(".req.json") }) {
+                        requestURL = first
+                        requestData = try? Data(contentsOf: first)
+                        break
+                    }
+                    if !process.isRunning { break }
+                    usleep(50_000)
+                }
+                if let requestURL {
+                    try? FileManager.default.removeItem(at: requestURL)
+                    let requestID = requestURL.lastPathComponent.replacingOccurrences(of: ".req.json", with: "")
+                    let response = "{\"v\":1,\"id\":\"\(requestID)\",\"ok\":true,\"message\":\"Test-OK\",\"data\":{\"echo\":\"pong\"}}"
+                    try? response.write(to: outbox.appendingPathComponent(requestID + ".res.json"), atomically: true, encoding: .utf8)
+                }
+                process.waitUntilExit()
+                let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let request = requestData.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+                return CLIResult(exit: process.terminationStatus, stdout: stdout, stderr: stderr, request: request)
+            }
+
+            let agentToken = String(repeating: "a5", count: 32)
+            let user = runCLI(["agents"])
+            check("user context authenticates with the session.json capability",
+                  user.exit == 0 && (user.request?["token"] as? String) == sessionToken && user.request != nil)
+            let agent = runCLI(["agents"], extras: ["PAINTADE_AGENT_TOKEN": agentToken, "PAINTADE_AGENT_ID": "agent-y", "PAINTADE_AGENT_NAME": "Researcher"])
+            check("agent context presents the per-card token, never the user token",
+                  agent.exit == 0 && (agent.request?["token"] as? String) == agentToken && (agent.request?["agentID"] as? String) == "agent-y")
+            let stripped = runCLI(["agents"], extras: ["PAINTADE_AGENT_ID": "agent-y"])
+            check("agent context WITHOUT token fails hard — no fall-through to user",
+                  stripped.exit == 1 && stripped.request == nil && stripped.stderr.contains("Agent-Kontext ohne Token"))
+            let expect = runCLI(["agent", "claude", "Ed", "schreibe einen Test", "--expect", "Zwei Absätze"])
+            let expectArgs = expect.request?["args"] as? [String: Any]
+            check("--expect is transmitted separately and kept out of the task text",
+                  expect.exit == 0 && (expectArgs?["expect"] as? String) == "Zwei Absätze" && (expectArgs?["task"] as? String) == "schreibe einen Test")
+            let expectFirst = runCLI(["--expect", "Zwei Absätze", "task", "Chase", "prüfe die Quellen"])
+            let expectFirstArgs = expectFirst.request?["args"] as? [String: Any]
+            check("--expect works in any flag position",
+                  expectFirst.exit == 0 && (expectFirstArgs?["expect"] as? String) == "Zwei Absätze" && (expectFirstArgs?["text"] as? String) == "prüfe die Quellen")
+            let next = runCLI(["report", "task-1", "done", "Ergebnis steht", "--next", "danach zusammenfassen"])
+            let nextArgs = next.request?["args"] as? [String: Any]
+            check("--next is transmitted for reports without polluting the result",
+                  next.exit == 0 && (nextArgs?["next"] as? String) == "danach zusammenfassen" && (nextArgs?["result"] as? String) == "Ergebnis steht")
+            let literal = runCLI(["task", "Chase", "sag --expect wörtlich"])
+            let literalArgs = literal.request?["args"] as? [String: Any]
+            check("a task containing the literal flag text round-trips intact",
+                  literal.exit == 0 && (literalArgs?["text"] as? String) == "sag --expect wörtlich" && literalArgs?["expect"] == nil)
+            let envelope = runCLI(["--json", "agents"])
+            let envelopeJSON = (try? JSONSerialization.jsonObject(with: Data(envelope.stdout.utf8))) as? [String: Any]
+            check("--json prints the full response envelope",
+                  envelope.exit == 0 && (envelopeJSON?["ok"] as? Bool) == true && ((envelopeJSON?["data"] as? [String: Any])?["echo"] as? String) == "pong")
+            let dangling = runCLI(["agent", "claude", "Ed", "task", "--expect"])
+            check("--expect without a value is a usage error",
+                  dangling.exit == 2 && dangling.request == nil)
+            try? FileManager.default.removeItem(at: bridgeRoot)
+        } else {
+            check("paintade CLI is available for integration tests", false)
         }
 
         print("\n\(passed) passed, \(failed) failed")

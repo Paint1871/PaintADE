@@ -16,13 +16,13 @@ enum OrchestratorBriefing {
             "",
             "Arbeitsvertrag — verbindlich:",
             "1. Definiere pro Teilaufgabe ein klares erwartetes Ergebnis, bevor du delegierst.",
-            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\"` — die Antwort liefert dir Agent-ID und Task-ID (löst eine Aufgabe eine Sicherheitsabfrage aus, entsteht sie erst bei Bestätigung; eine Antwort ohne Task-ID bedeutet: nicht gesendet). Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\"`.",
+            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"` — die Antwort liefert dir Agent-ID und Task-ID (löst eine Aufgabe eine Sicherheitsabfrage aus, entsteht sie erst bei Bestätigung; eine Antwort ohne Task-ID bedeutet: nicht gesendet). Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"`.",
             "3. Adressiere Agenten und Aufgaben über ihre exakten IDs (eindeutige Präfixe ab 8 Zeichen genügen), nie über ungefähr geratene Namen.",
             "4. Prüfe den Fortschritt mit `paintade tasks` und `paintade status <id>`. Ein Worker kann `ack` (empfangen), `done`/`failed` (Bericht) oder `blocked` (blockiert) melden; mit `paintade retry <id>` sendest du eine blockierte/fehlgeschlagene Aufgabe erneut, `paintade cancel <id>` bricht ab.",
             "5. Berichte von Workern haben das Format done | blocked | failed mit Ergebnis und nächstem Schritt. Ohne echten Report gilt eine Aufgabe als offen oder blockiert — erfinde niemals Ergebnisse oder behaupte Erfolg, den kein Report belegt.",
             "6. Führe die geprüften Ergebnisse zusammen und antworte dem Nutzer. Research im Browser bekommst du nur, wenn der Nutzer Inhalte ausdrücklich freigibt — lese niemals selbst Webseiten oder Terminals anderer Karten aus.",
             "",
-            "Verfügbare Befehle: `paintade agent`, `paintade task`, `paintade agents`, `paintade tasks`, `paintade status <id>`, `paintade ack <id>`, `paintade report <id> done|failed \"<ergebnis>\"`, `paintade block <id> \"<grund>\"`, `paintade retry <id>`, `paintade cancel <id>`, `paintade browser \"https://…\"`, `paintade focus <id|name>`.",
+            "Verfügbare Befehle: `paintade agent`, `paintade task`, `paintade agents`, `paintade tasks`, `paintade status <id>`, `paintade ack <id>`, `paintade report <id> done|failed \"<ergebnis>\" [--next \"<nächster Schritt>\"]`, `paintade block <id> \"<grund>\" [--next \"<nächster Schritt>\"]`, `paintade retry <id>`, `paintade cancel <id>`, `paintade browser \"https://…\"`, `paintade focus <id|name>`. Bei agent/task übergibt `--expect \"<text>\"` das erwartete Ergebnis.",
             "Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode, terminal). PaintADE validiert alle Anfragen; gefährliche Aufgaben lösen weiterhin eine Sicherheitsabfrage aus.",
         ]
         if agents.isEmpty {
@@ -58,7 +58,7 @@ enum WorkerBriefing {
         lines.append("Aufgabe:")
         lines.append(task.text)
         lines.append("")
-        lines.append("Protokoll: Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde das Ergebnis mit `paintade report \(task.id) done \"<ergebnis>\"` (bei Erfolg, mit echtem Ergebnis) oder `paintade report \(task.id) failed \"<grund>\"`. Wenn du nicht weiterkommst: `paintade block \(task.id) \"<was fehlt>\"`. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
+        lines.append("Protokoll: Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde das Ergebnis mit `paintade report \(task.id) done \"<ergebnis>\"` (bei Erfolg, mit echtem Ergebnis) oder `paintade report \(task.id) failed \"<grund>\"`. Wenn du nicht weiterkommst: `paintade block \(task.id) \"<was fehlt>\"`. Optional übergibt `--next \"<nächster Schritt>\"` dem Orchestrator eine Empfehlung. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
         if task.retryCount > 0 {
             lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
         }
@@ -72,7 +72,10 @@ enum WorkerBriefing {
 enum PaintADETooling {
     static var helperDirectory: URL? {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("paintade"),
-           FileManager.default.isExecutableFile(atPath: bundled.path) {
+           FileManager.default.isExecutableFile(atPath: bundled.path),
+           // Case-insensitive volumes resolve "paintade" to the PaintADE app
+           // binary itself when running unbundled — that is not the client.
+           bundled.path.caseInsensitiveCompare(Bundle.main.executableURL?.path ?? "") != .orderedSame {
             return bundled.deletingLastPathComponent()
         }
         let sourceRoot = URL(fileURLWithPath: #filePath)
@@ -85,7 +88,18 @@ enum PaintADETooling {
             : nil
     }
 
-    static func terminalEnvironment(agentName: String? = nil, agentID: String? = nil) -> [String] {
+    /// Builds the PTY environment. IDENTITY IS TIERED:
+    /// - Provider cards (`agentToken` non-nil) carry their per-card AGENT
+    ///   capability under `PAINTADE_AGENT_TOKEN` AND `PAINTADE_TOKEN` (the
+    ///   classic name, now deliberately decoupled in VALUE from the user
+    ///   token in session.json — an old CLI inside a card presents the agent
+    ///   token and gets scoped rights, never user rights). `PAINTADE_AGENT_ID`
+    ///   and `PAINTADE_AGENT_NAME` are DISPLAY-ONLY labels; the server never
+    ///   reads them for authorization.
+    /// - Plain terminal cards and everything else get NO identity vars — the
+    ///   CLI authenticates through session.json as the real user.
+    /// The per-launch USER capability is never injected anywhere.
+    static func terminalEnvironment(agentName: String? = nil, agentID: String? = nil, agentToken: String? = nil) -> [String] {
         var values: [String: String] = [:]
         for entry in Terminal.getEnvironmentVariables(termName: "xterm-256color") {
             let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
@@ -95,14 +109,15 @@ enum PaintADETooling {
             ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         values["PATH"] = helperDirectory.map { $0.path + ":" + inheritedPath } ?? inheritedPath
         values["PAINTADE_DESKTOP_PROTOCOL"] = "1"
-        // Capability token for the local request/response bridge: only
-        // processes inside a PTY spawned by THIS app launch carry it.
-        values["PAINTADE_TOKEN"] = BridgeSession.token
-        if let agentName, !agentName.isEmpty {
-            values["PAINTADE_AGENT_NAME"] = agentName
-        }
-        if let agentID, !agentID.isEmpty {
-            values["PAINTADE_AGENT_ID"] = agentID
+        if let agentToken, !agentToken.isEmpty {
+            values["PAINTADE_TOKEN"] = agentToken
+            values["PAINTADE_AGENT_TOKEN"] = agentToken
+            if let agentName, !agentName.isEmpty {
+                values["PAINTADE_AGENT_NAME"] = agentName
+            }
+            if let agentID, !agentID.isEmpty {
+                values["PAINTADE_AGENT_ID"] = agentID
+            }
         }
         return values.map { "\($0.key)=\($0.value)" }
     }

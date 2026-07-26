@@ -70,6 +70,9 @@ final class WindowManager {
     /// Session registry: stable id → live agent facts. Closed agents leave
     /// the registry; their persisted window id survives for restore.
     private var agentRegistry: [String: AgentRecord] = [:]
+    /// Capability registry: per-card agent tokens (SHA256-keyed, in-memory,
+    /// per-launch). Provider cards only — plain terminals stay user-equal.
+    let agentCapabilities = BridgeAgentRegistry()
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
@@ -336,6 +339,13 @@ final class WindowManager {
             self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
         }
+        // Provider cards authenticate with their own per-card capability —
+        // never with the user token, never self-asserted. Plain shells get
+        // no identity vars and act as the user via session.json.
+        if !provider.isPlainShell {
+            let isOrchestratorCard = orchestratorName.map { $0.caseInsensitiveCompare(name) == .orderedSame } ?? false
+            controller.agentToken = agentCapabilities.register(agentID: agentID, name: name, isOrchestrator: isOrchestratorCard)
+        }
         if let orchestratorName,
            orchestratorName.caseInsensitiveCompare(name) == .orderedSame {
             controller.setOrchestrator(true, sendBriefing: sendOrchestratorBriefing)
@@ -363,6 +373,9 @@ final class WindowManager {
         windows.removeAll { $0 === controller }
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
         agentRegistry.removeValue(forKey: controller.agentID)
+        // The card's capability dies with the card: a surviving PTY (if any)
+        // can no longer authenticate as this agent.
+        agentCapabilities.revoke(agentID: controller.agentID)
         if orchestratorName?.caseInsensitiveCompare(name) == .orderedSame {
             orchestratorName = nil
             persistOrchestratorName()
@@ -712,12 +725,22 @@ final class WindowManager {
         guard let target = controller(named: name), !target.provider.isPlainShell else { return nil }
         let enabling = !target.isOrchestrator
         for controller in windows {
-            controller.setOrchestrator(enabling && controller === target)
+            let isTheOne = enabling && controller === target
+            controller.setOrchestrator(isTheOne)
+            // The role a capability token confers mirrors the user-driven
+            // toggle — it is never controllable from the wire.
+            agentCapabilities.setOrchestrator(agentID: controller.agentID, isTheOne)
         }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
         speech.respond(enabling ? "\(target.name) ist jetzt Orchestrator." : "Orchestrator deaktiviert.")
         return enabling
+    }
+
+    /// The bridge's authority decision, injected into BridgeServer: identity
+    /// is resolved server-side from the presented secret.
+    func bridgeAuthority(forToken token: String) -> CallerAuthority {
+        BridgeAuthorityResolver.resolve(token: token, userToken: BridgeSession.userToken, registry: agentCapabilities)
     }
 
     private func controller(named name: String) -> AgentWindowController? {
