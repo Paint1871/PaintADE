@@ -17,7 +17,8 @@ struct AppConfig {
     var piperModel: String?
     /// "dangerous" (ask before dangerous tasks / closing agents — the spec's
     /// Sicherheitsmodell), "always" (ask before every task), "never"
-    /// (power-user valve, at your own risk).
+    /// (legacy power-user valve), or "yolo" (explicitly labelled full
+    /// automatic confirmation mode).
     var confirmMode: String
     /// Route parser misses through a Groq-hosted LLM (conversation layer).
     var llmRouting: Bool
@@ -55,6 +56,14 @@ struct AppConfig {
         ttsEngine == "piper" && !(piperBinary ?? "").isEmpty && !(piperModel ?? "").isEmpty
     }
 
+    static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
+
+    /// Both names bypass today's confirmation gates. "yolo" is the visible,
+    /// opt-in UI mode; "never" remains compatible with existing config files.
+    var bypassesConfirmations: Bool {
+        confirmMode == "never" || confirmMode == "yolo"
+    }
+
     static func load() -> AppConfig {
         var config = AppConfig(
             groqApiKey: nil,
@@ -81,8 +90,10 @@ struct AppConfig {
             config.piperBinary = json["piperBinary"] as? String
             config.piperModel = json["piperModel"] as? String
             if let mode = json["confirmMode"] as? String,
-               ["dangerous", "always", "never"].contains(mode) {
-                config.confirmMode = mode
+               confirmationModes.contains(mode) {
+                // Surface the older "never" spelling as the explicit UI
+                // choice so a silent no-confirmation state is never hidden.
+                config.confirmMode = mode == "never" ? "yolo" : mode
             }
             config.llmRouting = (json["llmRouting"] as? Bool) ?? true
             if let model = json["intentModel"] as? String, !model.isEmpty {

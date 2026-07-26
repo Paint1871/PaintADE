@@ -144,6 +144,7 @@ final class MicStatusView: NSView {
     override func mouseDown(with event: NSEvent) {
         onClick?()
     }
+
 }
 
 // MARK: - Input field
@@ -315,6 +316,11 @@ private final class BarButton: NSView {
         onClick?()
     }
 
+    func setPersistentAccent(_ color: NSColor?) {
+        layer?.borderWidth = color == nil ? 0 : 1
+        layer?.borderColor = color?.withAlphaComponent(0.72).cgColor
+    }
+
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
     override func accessibilityLabel() -> String? { accessibilityLabelText }
@@ -378,6 +384,7 @@ final class CommandBarController {
     private let projectTriggerContent = ProjectTriggerView()
     private let searchButton: BarButton
     private let plusButton: BarButton
+    private let settingsButton: BarButton
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
@@ -388,7 +395,9 @@ final class CommandBarController {
     var onEmptyCommit: (() -> Void)?
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
+    var onSelectConfirmationMode: ((String) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
+    var confirmationModeProvider: (() -> String)?
     var screenProvider: (() -> NSScreen?)?
 
     private static let capsuleW: CGFloat = 600
@@ -432,13 +441,13 @@ final class CommandBarController {
         capsule.addSubview(hairline)
 
         field = CommandField()
-        field.frame = NSRect(x: 46, y: 2, width: 318, height: 30)
+        field.frame = NSRect(x: 46, y: 2, width: 300, height: 30)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 373, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 355, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
 
         let search = NSImageView()
@@ -447,7 +456,7 @@ final class CommandBarController {
         search.contentTintColor = Theme.textDim
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 512, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
+        searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
@@ -457,8 +466,18 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 552, y: 2, width: 34, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
+
+        let settings = NSImageView()
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Einstellungen")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        settings.contentTintColor = Theme.textDim
+        settings.imageScaling = .scaleNone
+        settings.imageAlignment = .alignCenter
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 564, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
+        settingsButton.toolTip = "Einstellungen"
+        capsule.addSubview(settingsButton)
 
         updateHitRects()
 
@@ -475,6 +494,7 @@ final class CommandBarController {
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
+        settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
     }
 
     // MARK: Public API
@@ -506,6 +526,11 @@ final class CommandBarController {
 
     func setProjectLabel(_ text: String) {
         projectTriggerContent.setText(text)
+    }
+
+    func setYoloMode(_ enabled: Bool) {
+        settingsButton.setPersistentAccent(enabled ? Accent.red.color : nil)
+        settingsButton.toolTip = enabled ? "Einstellungen · YOLO aktiv" : "Einstellungen"
     }
 
     /// Release the bar's field editor only — used when the popup takes over
@@ -582,6 +607,44 @@ final class CommandBarController {
         terminal.representedObject = Provider.plainTerminal.id
         menu.addItem(terminal)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: plusButton.bounds.maxY + 6), in: plusButton)
+    }
+
+    private func popSettingsMenu() {
+        let current = confirmationModeProvider?() ?? "dangerous"
+        let menu = NSMenu()
+
+        let heading = NSMenuItem(title: "Sicherheitsmodus", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+
+        let modes: [(id: String, title: String)] = [
+            ("dangerous", "Standard — nur Risiken bestätigen"),
+            ("always", "Strikt — alles bestätigen"),
+            ("yolo", "YOLO — alles automatisch bestätigen"),
+        ]
+        for mode in modes {
+            let item = NSMenuItem(title: mode.title, action: #selector(confirmationModePick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.id
+            item.state = current == mode.id ? .on : .off
+            if mode.id == "yolo" {
+                item.attributedTitle = NSAttributedString(
+                    string: mode.title,
+                    attributes: [.foregroundColor: NSColor.systemRed]
+                )
+            }
+            menu.addItem(item)
+        }
+        menu.addItem(NSMenuItem.separator())
+        let note = NSMenuItem(title: "YOLO überspringt alle Rückfragen.", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        menu.addItem(note)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: settingsButton.bounds.maxY + 6), in: settingsButton)
+    }
+
+    @objc private func confirmationModePick(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        onSelectConfirmationMode?(mode)
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {

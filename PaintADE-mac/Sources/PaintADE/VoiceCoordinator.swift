@@ -11,7 +11,7 @@ import AppKit
 final class VoiceCoordinator {
     private let windowManager: WindowManager
     private let speechController: SpeechController
-    private let config: AppConfig
+    private var config: AppConfig
 
     /// Drives the menu checkmark / bar mic state.
     var onListeningChanged: ((Bool) -> Void)?
@@ -95,6 +95,14 @@ final class VoiceCoordinator {
 
     var isAvailable: Bool {
         speechController.available
+    }
+
+    /// Settings changes apply to the next command immediately; no restart is
+    /// required to enter or leave the explicit YOLO confirmation mode.
+    func setConfirmationMode(_ mode: String) {
+        guard AppConfig.confirmationModes.contains(mode) else { return }
+        config.confirmMode = mode
+        clearPending()
     }
 
     // MARK: Voice entry (pre-processing only)
@@ -286,7 +294,7 @@ final class VoiceCoordinator {
             if isNegated(transcript) {
                 feedback.respond("Okay, mache ich nicht.")
             } else if let target = resolve(name) {
-                if config.confirmMode == "never" {
+                if config.bypassesConfirmations {
                     _ = windowManager.closeAgent(named: target)
                 } else {
                     ask(PendingAction(kind: .close(name: target), source: source),
@@ -309,7 +317,7 @@ final class VoiceCoordinator {
 
     private func sendWithGate(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         let mode = config.confirmMode
-        guard mode != "never" else {
+        guard !config.bypassesConfirmations else {
             send(target: target, text: text, source: source, feedback: feedback)
             return
         }

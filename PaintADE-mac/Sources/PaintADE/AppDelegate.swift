@@ -2,7 +2,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let config = AppConfig.load()
+    private var config = AppConfig.load()
     private lazy var windowManager = WindowManager(config: config)
     private let commandBar = CommandBarController()
     private lazy var popup = CommandCenterPopup()
@@ -75,6 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return items
         }
         commandBar.setProjectLabel(windowManager.currentProject?.name ?? "(Standard)")
+        commandBar.confirmationModeProvider = { [weak self] in self?.config.confirmMode ?? "dangerous" }
+        commandBar.onSelectConfirmationMode = { [weak self] mode in
+            self?.selectConfirmationMode(mode)
+        }
+        commandBar.setYoloMode(config.confirmMode == "yolo")
         windowManager.onCloseRequest = { [weak self] name in
             self?.confirmCloseAgent(named: name)
         }
@@ -224,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func confirmCloseAgent(named name: String) {
-        if config.confirmMode == "never" {
+        if config.bypassesConfirmations {
             _ = windowManager.closeAgent(named: name)
             return
         }
@@ -237,6 +242,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             _ = windowManager.closeAgent(named: name)
         }
+    }
+
+    private func selectConfirmationMode(_ mode: String) {
+        guard AppConfig.confirmationModes.contains(mode), mode != config.confirmMode else { return }
+        if mode == "yolo" {
+            let alert = NSAlert()
+            alert.messageText = "YOLO-Modus aktivieren?"
+            alert.informativeText = "PaintADE bestätigt Aufgaben und das Schließen von Agenten automatisch. Nutze ihn nur für vertrauenswürdige Projekte."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "YOLO aktivieren")
+            alert.addButton(withTitle: "Abbrechen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        config.confirmMode = mode
+        AppConfig.write { $0["confirmMode"] = mode }
+        voice?.setConfirmationMode(mode)
+        commandBar.setYoloMode(mode == "yolo")
+        windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {
