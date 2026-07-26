@@ -432,6 +432,30 @@ enum SelfTest {
         check("legacy migration idempotent", migratedAgain.loadWindows().count == 1)
         try? FileManager.default.removeItem(at: legacyURL)
 
+        // Schema v3 had browser persistence/attribution but no canonical
+        // world frame. Upgrade it in place and prove the research card stays.
+        let browserV3URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-browser-v3-\(UUID().uuidString).db")
+        var browserV3Db: OpaquePointer?
+        sqlite3_open(browserV3URL.path, &browserV3Db)
+        sqlite3_exec(browserV3Db, """
+            CREATE TABLE browser_cards (
+                id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+                source_name TEXT, x REAL NOT NULL, y REAL NOT NULL,
+                width REAL NOT NULL, height REAL NOT NULL, sort_order INTEGER NOT NULL
+            );
+            INSERT INTO browser_cards VALUES ('v3', 'https://example.com', 'Example', 'Lead', 1, 2, 760, 520, 0);
+            PRAGMA user_version = 3;
+            """, nil, nil, nil)
+        sqlite3_close(browserV3Db)
+        let browserV4 = SessionStore(databaseURL: browserV3URL)
+        let upgradedBrowser = browserV4.loadBrowsers().first
+        check("browser v3 card survives world-frame migration", upgradedBrowser?.id == "v3" && upgradedBrowser?.sourceName == "Lead" && upgradedBrowser?.worldX == nil)
+        browserV4.saveBrowsers([StoredBrowser(id: "v3", url: "https://example.com", title: "Example", sourceName: "Lead", x: 1, y: 2, width: 760, height: 520, worldX: 44, worldY: 55, worldWidth: 760, worldHeight: 520)])
+        let browserV4Again = SessionStore(databaseURL: browserV3URL)
+        check("browser v3 migration accepts saved world frame", browserV4Again.loadBrowsers().first?.worldX == 44 && browserV4Again.loadBrowsers().first?.worldY == 55)
+        try? FileManager.default.removeItem(at: browserV3URL)
+
         print("\nFuzzyMatcher (launcher):")
         check("diacritic-insensitive ('schliesse' finds 'schließe Chase')",
               FuzzyMatcher.rank("schliesse", in: ["schließe Chase", "Marshall"]) { $0 }.count >= 1)

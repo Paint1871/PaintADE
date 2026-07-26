@@ -53,7 +53,7 @@ The native desktop is working:
 - **Orchestrator role + agent client:** mark a provider card through its `person.3` title-bar control or `Fenster ▸ Aktuellen Agenten als Orchestrator umschalten`. That one card receives a visible operating brief and every provider shell gets the local `paintade` client in its `PATH`: `paintade agent claude Researcher "…"`, `paintade task Researcher "…"`, `paintade browser "https://…"`, and `paintade focus Researcher`. It reaches the same local, URL-validated bridge; task delivery still uses PaintADE's existing confirmation gate (or explicit YOLO mode). The client is executable in both the bundled app and the source-tree development run.
 - **Arbeitsübersicht:** the new `rectangle.3.group` button in the Command Bar opens a compact, read-only map of live agent state, recent local task hand-offs and research cards. Task source/target/status and browser attribution persist locally; terminal output and web-page content do not.
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 196 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 198 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 
