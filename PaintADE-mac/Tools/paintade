@@ -63,7 +63,9 @@ Flags:
   --json                              Print the full response envelope
                                       {ok, error, message, data} to stdout
   Flags may appear anywhere on the command line and never leak into the
-  task/result text.
+  task/result text. A standalone --expect/--next/--json inside literal
+  text: quote it as one argument ("sag --expect dies") or terminate flag
+  parsing with -- before the text.
 
 Output: without --json, data (JSON) or the message goes to stdout and
 errors to stderr. Exit codes: 0 success, 1 app-side/auth error, 2 usage.
@@ -167,8 +169,12 @@ bridge_call() {
   req="$BRIDGE_DIR/inbox/$id.req.json"
   res="$BRIDGE_DIR/outbox/$id.res.json"
   tmp="$req.tmp.$$"
+  # A failure between the redirect and the rename (set -e) must not leave
+  # an orphaned stub in the inbox.
+  trap 'rm -f "$tmp"' EXIT
   build_payload "$id" "$1" "$2" "$token" > "$tmp"
   mv "$tmp" "$req"
+  trap - EXIT
 
   waited=0
   while [ ! -f "$res" ] && [ "$waited" -lt 100 ]; do
@@ -230,6 +236,9 @@ json_escape() {
 
 args_object() {
   # key=value pairs; empty values are dropped. Values are JSON-escaped.
+  # printf %s, never echo: macOS /bin/sh (bash 3.2 in POSIX mode) makes
+  # echo interpret backslash escapes, which would corrupt the JSON for
+  # values containing newlines, tabs, or backslash sequences.
   out="{"
   sep=""
   for pair in "$@"; do
@@ -239,7 +248,7 @@ args_object() {
     out="$out$sep$(json_escape "$key"):$(json_escape "$value")"
     sep=","
   done
-  echo "$out}"
+  printf '%s\n' "$out}"
 }
 
 # --- flag parsing -----------------------------------------------------------
@@ -252,6 +261,17 @@ args_object() {
 remaining=$#
 while [ "$remaining" -gt 0 ]; do
   case "$1" in
+    --)
+      # Explicit terminator: everything after it is positional, even if it
+      # looks like a flag — the escape hatch for literal "--expect" text.
+      shift
+      remaining=$((remaining - 1))
+      while [ "$remaining" -gt 0 ]; do
+        set -- "$@" "$1"
+        shift
+        remaining=$((remaining - 1))
+      done
+      ;;
     --json)
       JSON_MODE=1
       shift

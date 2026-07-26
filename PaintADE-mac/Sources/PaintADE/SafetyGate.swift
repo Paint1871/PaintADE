@@ -51,6 +51,13 @@ enum SafetyGate {
         return nil
     }
 
+    /// The expected-output field is typed into the worker's terminal too
+    /// (worker briefing), so it is classified TOGETHER with the task text.
+    /// The single classifier both gate sites call — they cannot drift.
+    static func classify(taskText: String, expectedOutput: String?) -> Danger? {
+        classify(taskText: [taskText, expectedOutput ?? ""].joined(separator: " "))
+    }
+
     // MARK: Confirmation answers
 
     enum Confirmation { case yes, no, unclear }

@@ -486,10 +486,13 @@ final class BridgeServer {
         ]
         let url = directory.appendingPathComponent("session.json")
         guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return }
-        // Fail closed: a session file that is not guaranteed 0600 is not
-        // published at all — external CLI calls then fail cleanly instead of
-        // trusting a token other local users could read.
-        guard BridgeFilePermissions.writeRestricted(data, to: url) else {
+        // One publish path for everything (tmp + rename): a CLI polling
+        // during startup can never observe a truncated/half-written
+        // session.json, and the file is 0600-verified before rename.
+        // Fail closed: not guaranteed restricted ⇒ not published — external
+        // CLI calls then fail cleanly instead of trusting a token other
+        // local users could read.
+        guard BridgeFilePermissions.atomicWriteRestricted(data, to: url) else {
             NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
             try? FileManager.default.removeItem(at: url)
             onPermissionsFailure?("session.json nicht auf 0600 verifiziert — nicht veröffentlicht")

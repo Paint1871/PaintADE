@@ -92,6 +92,19 @@ enum BridgeAuthorityResolver {
     }
 }
 
+extension CallerAuthority {
+    /// Audit attribution: the resolved agent's exact registry name, or
+    /// "user" for the proven user capability. ".none" never reaches audit
+    /// paths (it is refused first), but maps to "extern" defensively.
+    var auditName: String {
+        switch self {
+        case .agent(let identity): return identity.name
+        case .user: return "user"
+        case .none: return "extern"
+        }
+    }
+}
+
 /// Task ACL built on resolved authority. THE INVERSION that closes the
 /// escalation: `.none` (missing/unknown/stripped identity) denies all task
 /// operations — omitting an identity costs rights, it never confers user
@@ -109,5 +122,13 @@ enum BridgeACL {
         case .none:
             return false
         }
+    }
+
+    /// Reads mirror the write ACL: a worker card can only see its OWN tasks
+    /// (ids, state, text, results — a user may put secrets into one worker's
+    /// briefing that another worker should not read); the orchestrator keeps
+    /// its documented team-wide view; users see everything.
+    static func mayRead(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
+        mayReport(on: task, as: authority)
     }
 }

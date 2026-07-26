@@ -897,6 +897,20 @@ enum SelfTest {
               !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
         check("ACL: orchestrator keeps documented team-wide reach",
               BridgeACL.mayReport(on: foreignTask, as: resolve(orchToken)))
+        check("read ACL mirrors the write ACL (workers see only own tasks)",
+              BridgeACL.mayRead(ownTask, as: resolve(workerToken)) &&
+              !BridgeACL.mayRead(foreignTask, as: resolve(workerToken)) &&
+              BridgeACL.mayRead(foreignTask, as: resolve(orchToken)) &&
+              BridgeACL.mayRead(foreignTask, as: .user) &&
+              !BridgeACL.mayRead(ownTask, as: .none))
+        check("audit names come from the resolved principal",
+              CallerAuthority.agent(AgentIdentity(agentID: "a", name: "Researcher", isOrchestrator: false)).auditName == "Researcher" &&
+              CallerAuthority.user.auditName == "user" &&
+              CallerAuthority.none.auditName == "extern")
+        check("gate classifier covers task AND expected output together",
+              SafetyGate.classify(taskText: "bitte zusammenfassen", expectedOutput: nil) == nil &&
+              SafetyGate.classify(taskText: "bitte zusammenfassen", expectedOutput: "dann rm -rf ~/alt") != nil &&
+              SafetyGate.classify(taskText: "rm -rf ~/alt", expectedOutput: "fertig") != nil)
         check("ACL: sibling token + foreign claim grants nothing over the claimed agent",
               !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
         check("revocation kills the token (replay after close fails)",
@@ -1138,6 +1152,15 @@ enum SelfTest {
             let dangling = runCLI(["agent", "claude", "Ed", "task", "--expect"])
             check("--expect without a value is a usage error",
                   dangling.exit == 2 && dangling.request == nil)
+            let controlText = "zeile1\nzeile2\tmit tab und C:\\docs\\neu"
+            let control = runCLI(["task", "Chase", controlText])
+            let controlArgs = control.request?["args"] as? [String: Any]
+            check("newline/tab/backslash values survive the wire intact (printf, not echo)",
+                  control.exit == 0 && (controlArgs?["text"] as? String) == controlText)
+            let terminator = runCLI(["task", "Chase", "--", "--expect", "literal"])
+            let terminatorArgs = terminator.request?["args"] as? [String: Any]
+            check("-- terminator keeps standalone flag-looking text positional",
+                  terminator.exit == 0 && (terminatorArgs?["text"] as? String) == "--expect literal" && terminatorArgs?["expect"] == nil)
             try? FileManager.default.removeItem(at: bridgeRoot)
         } else {
             check("paintade CLI is available for integration tests", false)

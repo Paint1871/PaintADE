@@ -344,9 +344,17 @@ final class VoiceCoordinator {
             send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, feedback: feedback)
             return
         }
-        if SafetyGate.classify(taskText: text) != nil || mode == "always" {
+        // The SAME classifier the bridge routing uses: task AND expected
+        // output are classified together, because the briefing types both
+        // into the target terminal. The question quotes everything that will
+        // actually be typed, so consent is never taken on a partial quote.
+        if SafetyGate.classify(taskText: text, expectedOutput: expectedOutput) != nil || mode == "always" {
+            var quoted = "«\(text)»"
+            if let expectedOutput, !expectedOutput.isEmpty {
+                quoted += " (erwartet: «\(expectedOutput)»)"
+            }
             ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput), source: source),
-                question: "Das würde «\(text)» in \(target)s Terminal tippen. Soll ich das wirklich senden?",
+                question: "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?",
                 feedback: feedback)
             return
         }

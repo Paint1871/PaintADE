@@ -160,7 +160,13 @@ struct AppConfig {
         // SessionStore/BridgeServer chmods, so the invariant does not depend
         // on initialization order.
         BridgeFilePermissions.ensureRestrictedDirectory(dir)
-        return dir.appendingPathComponent("config.json")
+        let url = dir.appendingPathComponent("config.json")
+        // Pre-hardening installs left config.json 0644; writes publish 0600,
+        // and this tightens the file even for installs that never write.
+        if FileManager.default.fileExists(atPath: url.path) {
+            chmod(url.path, 0o600)
+        }
+        return url
     }
 
     /// Read-modify-write on the RAW JSON dictionary — unknown keys survive,

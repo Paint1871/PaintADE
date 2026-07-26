@@ -79,15 +79,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let response = self.handleBridgeRequest(request, authority: authority)
             // Every action is audited with the RESOLVED principal — never
             // the client-claimed agentID. Content-free as always.
-            let sourceName: String
-            if case .agent(let identity) = authority {
-                sourceName = identity.name
-            } else {
-                sourceName = "user"
-            }
             self.audit.record(AuditEvent(
                 action: "bridge." + request.cmd,
-                source: sourceName,
+                source: authority.auditName,
                 target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
                 outcome: response.ok ? "ok" : "error:" + (response.errorCode?.rawValue ?? "unknown")
             ))
@@ -272,8 +266,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pendingDesktopURLs.append(contentsOf: urls)
             // Bounded: a long pre-workspace window must not grow the queue
             // without limit (oldest dropped — each URL is only refused).
+            // The trim itself leaves ONE coalesced, content-free audit event
+            // (a count, never URL data) so "every attempt is audited" holds
+            // in aggregate without rewarding a spray with event volume.
             if pendingDesktopURLs.count > 20 {
-                pendingDesktopURLs.removeFirst(pendingDesktopURLs.count - 20)
+                let dropped = pendingDesktopURLs.count - 20
+                pendingDesktopURLs.removeFirst(dropped)
+                audit.record(AuditEvent(
+                    action: "url.rejected",
+                    source: "url",
+                    target: "queue",
+                    outcome: "dropped",
+                    detail: "count:\(dropped)"
+                ))
             }
             return
         }
@@ -376,7 +381,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let name = cleanArg(request.args["name"], max: 80)
             let task = cleanArg(request.args["task"], max: 12_000)
-            let expect = cleanArg(request.args["expect"], max: 2_000)
+            let rawExpect = request.args["expect"]
+            let expect = cleanArg(rawExpect, max: 2_000)
+            // Over-long values are an error, never a silent drop (the CLI
+            // would exit 0 claiming success with a discarded expectation).
+            if rawExpect != nil, expect == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
+            }
 
             // Dangerous first tasks still go through the app's confirmation
             // gate — token or not, the user stays in charge of risky input.
@@ -405,7 +416,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let target = windowManager.agentRecord(idOrName: to) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(to) gefunden.", data: nil)
             }
-            let expect = cleanArg(request.args["expect"], max: 2_000)
+            let rawExpect = request.args["expect"]
+            let expect = cleanArg(rawExpect, max: 2_000)
+            if rawExpect != nil, expect == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
+            }
             if taskRequiresGate(text, expect: expect) {
                 guard voice?.hasPendingConfirmation != true else {
                     return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
@@ -456,6 +471,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 tasks = tasks.filter { $0.state == state }
             }
+            // Read ACL mirrors the write ACL: a worker sees only its own
+            // tasks, the orchestrator sees the team, users see everything.
+            tasks = tasks.filter { BridgeACL.mayRead($0, as: authority) }
             let rows = tasks.map { taskData($0, fullText: false) }
             return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
 
@@ -464,6 +482,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "ID fehlt.", data: nil)
             }
             if let task = windowManager.task(id: reference) {
+                // Foreign tasks answer "not found" — same shape as a truly
+                // unknown id, so existence is not leaked across the ACL.
+                guard BridgeACL.mayRead(task, as: authority) else {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
+                }
                 var data = taskData(task, fullText: true)
                 data["kind"] = "task"
                 return bridgeResponse(request, message: "Aufgabe \(task.state.title).", data: data)
@@ -497,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
             }
-            guard let task = windowManager.acknowledgeTask(id: existing.id) else {
+            guard let task = windowManager.acknowledgeTask(id: existing.id, actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
@@ -531,7 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if outcome == .done, result == nil {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
             }
-            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next) else {
+            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next, actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
@@ -552,7 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let message = rawReason != nil ? "Grund zu lang (max. 12000 Zeichen)." : "Grund fehlt."
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
             }
-            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
+            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000), actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
@@ -564,7 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe erneut senden.", data: nil)
             }
-            guard let task = windowManager.retryTask(id: id) else {
+            guard let task = windowManager.retryTask(id: id, actorName: authority.auditName) else {
                 if windowManager.task(id: id) == nil {
                     return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
                 }
@@ -579,7 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe abbrechen.", data: nil)
             }
-            guard let task = windowManager.cancelTask(id: id) else {
+            guard let task = windowManager.cancelTask(id: id, actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: id)
             }
             return bridgeResponse(request, message: "Aufgabe abgebrochen.", data: taskData(task, fullText: false))
@@ -619,11 +642,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// App confirmations (the PaintADE-side YOLO boundary) still apply to
     /// bridge-delivered work unless the user consciously enabled YOLO. The
     /// expected-output text joins the check because it lands in the worker's
-    /// terminal as part of the briefing.
+    /// terminal as part of the briefing — via the SAME classifier the
+    /// confirmation prompt uses, so the decision and the asking can never
+    /// diverge.
     private func taskRequiresGate(_ text: String, expect: String? = nil) -> Bool {
         guard !config.bypassesConfirmations else { return false }
-        let combined = [text, expect ?? ""].joined(separator: " ")
-        return SafetyGate.classify(taskText: combined) != nil || config.confirmMode == "always"
+        return SafetyGate.classify(taskText: text, expectedOutput: expect) != nil || config.confirmMode == "always"
     }
 
     /// Task ACL on the resolved authority (pure core in BridgeACL).

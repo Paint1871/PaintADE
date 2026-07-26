@@ -724,15 +724,24 @@ final class WindowManager {
     func toggleOrchestrator(named name: String) -> Bool? {
         guard let target = controller(named: name), !target.provider.isPlainShell else { return nil }
         let enabling = !target.isOrchestrator
+        // Pass 1: both registries first — session records (bridge agents/
+        // status, team lists) AND capability roles must be fresh before any
+        // briefing is built from them.
         for controller in windows {
             let isTheOne = enabling && controller === target
-            controller.setOrchestrator(isTheOne)
+            agentRegistry[controller.agentID]?.isOrchestrator = isTheOne
             // The role a capability token confers mirrors the user-driven
             // toggle — it is never controllable from the wire.
             agentCapabilities.setOrchestrator(agentID: controller.agentID, isTheOne)
         }
+        // Pass 2: controllers (the new orchestrator's briefing fires here,
+        // against the fully updated registry).
+        for controller in windows {
+            controller.setOrchestrator(enabling && controller === target)
+        }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
+        onActivityChanged?()
         speech.respond(enabling ? "\(target.name) ist jetzt Orchestrator." : "Orchestrator deaktiviert.")
         return enabling
     }
@@ -868,20 +877,20 @@ final class WindowManager {
 
     /// Agent confirms receipt (`paintade ack`). assigned → acknowledged.
     @discardableResult
-    func acknowledgeTask(id: String) -> TaskActivity? {
-        transitionTask(id: id, to: .acknowledged)
+    func acknowledgeTask(id: String, actorName: String? = nil) -> TaskActivity? {
+        transitionTask(id: id, to: .acknowledged, actorName: actorName)
     }
 
     /// The binding report: done | failed with a result and optional next
     /// step. A done without a real report text is refused — the protocol
     /// does not allow inventing results.
     @discardableResult
-    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil) -> TaskActivity? {
+    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil, actorName: String? = nil) -> TaskActivity? {
         guard outcome == .done || outcome == .failed else { return nil }
         if outcome == .done, (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return nil // no success without an actual result
         }
-        return transitionTask(id: id, to: outcome) { task in
+        return transitionTask(id: id, to: outcome, actorName: actorName) { task in
             task.result = result
             task.nextStep = nextStep
         }
@@ -890,8 +899,8 @@ final class WindowManager {
     /// blocked carries the reason in `result` so the overview and the
     /// orchestrator see WHAT is missing.
     @discardableResult
-    func blockTask(id: String, reason: String, nextStep: String? = nil) -> TaskActivity? {
-        transitionTask(id: id, to: .blocked) { task in
+    func blockTask(id: String, reason: String, nextStep: String? = nil, actorName: String? = nil) -> TaskActivity? {
+        transitionTask(id: id, to: .blocked, actorName: actorName) { task in
             task.result = reason
             task.nextStep = nextStep
         }
@@ -900,10 +909,10 @@ final class WindowManager {
     /// Re-delivers the assignment to the same agent and re-opens the task
     /// (blocked/failed → assigned), incrementing retryCount.
     @discardableResult
-    func retryTask(id: String) -> TaskActivity? {
+    func retryTask(id: String, actorName: String? = nil) -> TaskActivity? {
         guard let existing = task(id: id) else { return nil }
         guard let controller = controllerForTask(existing) else { return nil }
-        guard let updated = transitionTask(id: id, to: .assigned) else { return nil }
+        guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName) else { return nil }
         var retry = updated
         retry.retryCount += 1
         retry.result = nil
@@ -919,8 +928,8 @@ final class WindowManager {
     /// Cancelled tasks are NOT re-sent. If the payload is still queued
     /// (provider booting), it is withdrawn from the terminal backlog too.
     @discardableResult
-    func cancelTask(id: String) -> TaskActivity? {
-        guard let cancelled = transitionTask(id: id, to: .cancelled) else { return nil }
+    func cancelTask(id: String, actorName: String? = nil) -> TaskActivity? {
+        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName) else { return nil }
         controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
         return cancelled
     }
@@ -933,6 +942,7 @@ final class WindowManager {
     private func transitionTask(
         id: String,
         to newState: TaskActivityState,
+        actorName: String? = nil,
         mutate: ((inout TaskActivity) -> Void)? = nil
     ) -> TaskActivity? {
         guard let canonicalID = task(id: id)?.id else { return nil }
@@ -943,10 +953,13 @@ final class WindowManager {
         mutate?(&taskActivities[index])
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
+        // Audit the ACTOR who performed the transition (the resolved bridge
+        // principal), not the task's creator — app-internal sweeps pass no
+        // actor and fall back to the creator/system attribution.
         auditEvent?(AuditEvent(
             action: "task." + newState.rawValue,
-            source: taskActivities[index].sourceName ?? "user",
-            target: id,
+            source: actorName ?? taskActivities[index].sourceName ?? "user",
+            target: canonicalID,
             outcome: newState.rawValue
         ))
         return taskActivities[index]
