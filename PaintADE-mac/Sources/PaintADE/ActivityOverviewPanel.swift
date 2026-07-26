@@ -204,13 +204,20 @@ final class ActivityOverviewPanel {
         let source = task.sourceName.map { "\($0) → \(task.targetName)" } ?? "→ \(task.targetName)"
         let stateColor: NSColor = switch task.state {
         case .assigned: Accent.cyan.color
-        case .completed: Accent.mint.color
+        case .acknowledged: Accent.purple.color
+        case .done: Accent.mint.color
+        case .blocked: Accent.amber.color
         case .interrupted: Theme.textDim
+        case .cancelled: Theme.textDim
         case .failed: Accent.red.color
         }
+        // Reported results/blocking reasons are the point of the protocol —
+        // show them in place of the bare assignment once present.
+        let detail = task.result ?? task.text
+        let retryNote = task.retryCount > 0 ? " · Retry \(task.retryCount)" : ""
         return compactRow(
-            title: truncated(task.text, at: 56),
-            subtitle: source,
+            title: truncated(detail, at: 56),
+            subtitle: source + retryNote,
             trailing: task.state.title,
             color: stateColor,
             symbol: "arrow.turn.down.right"

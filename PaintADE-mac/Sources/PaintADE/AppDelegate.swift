@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var activityOverview = ActivityOverviewPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
+    private var bridgeServer: BridgeServer?
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
@@ -57,6 +58,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.commandBar.setLastTranscript(transcript)
         }
         self.voice = voice
+
+        // The token-protected request/response bridge for the `paintade`
+        // CLI. Starts immediately so agent cards can call back even before
+        // the full-screen workspace exists; mutating commands wait for it.
+        let server = BridgeServer { [weak self] request in
+            guard let self else {
+                return BridgeProtocol.Response(
+                    requestID: request.id, ok: false, errorCode: .unavailable,
+                    message: "Die App beendet sich gerade.", dataJSON: nil
+                )
+            }
+            return self.handleBridgeRequest(request)
+        }
+        server.start()
+        bridgeServer = server
 
         // Command bar wiring (replaces the icon dock + listening pill).
         commandBar.onOpenProvider = { [weak self] provider in
@@ -260,6 +276,283 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// to be an agent in the overview.
     private func trustedActivitySource(_ candidate: String?) -> String? {
         candidate.flatMap { windowManager.resolveAgentName($0) }
+    }
+
+    // MARK: Bridge handler (token-protected CLI protocol)
+
+    private func handleBridgeRequest(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
+        // Attribution, not authentication: a claimed agent id only counts
+        // when it belongs to THIS session's registry. Stale ids (a terminal
+        // that outlived the app launch) degrade to "external caller" — the
+        // same rule the URL bridge applies via trustedActivitySource. The
+        // capability token remains the actual guard.
+        let sourceRecord: AgentRecord? = request.agentID.flatMap { claimedID in
+            windowManager.agentRecords().first { $0.id == claimedID }
+        }
+
+        guard let command = BridgeProtocol.Command(rawValue: request.cmd) else {
+            return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Befehl.", data: nil)
+        }
+
+        switch command {
+        case .agent:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let providerID = cleanArg(request.args["provider"], max: 40),
+                  let provider = Provider.resolve(id: providerID) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder ist unbekannt (verfügbar: codex, claude, gemini, grok, qwen, opencode, terminal).", data: nil)
+            }
+            let name = cleanArg(request.args["name"], max: 80)
+            let task = cleanArg(request.args["task"], max: 12_000)
+            let expect = cleanArg(request.args["expect"], max: 2_000)
+
+            // Dangerous first tasks still go through the app's confirmation
+            // gate — token or not, the user stays in charge of risky input.
+            if let task, taskRequiresGate(task) {
+                let result = windowManager.spawnAgent(provider: provider, requestedName: name)
+                voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: expect)
+                return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt.", data: agentLaunchData(result))
+            }
+            let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: request.agentID, expectedOutput: expect)
+            let message = result.taskID != nil
+                ? "\(result.name) gestartet, Aufgabe übergeben."
+                : "\(result.name) gestartet."
+            return bridgeResponse(request, message: message, data: agentLaunchData(result))
+
+        case .task:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let to = cleanArg(request.args["to"], max: 80),
+                  let text = cleanArg(request.args["text"], max: 12_000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel (to) und Text fehlen.", data: nil)
+            }
+            guard let target = windowManager.agentRecord(idOrName: to) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(to) gefunden.", data: nil)
+            }
+            if taskRequiresGate(text) {
+                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceRecord?.name, sourceAgentID: request.agentID, expectedOutput: cleanArg(request.args["expect"], max: 2_000))
+                return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt.", data: nil)
+            }
+            guard let task = windowManager.deliverTask(
+                toIDOrName: target.id,
+                text: text,
+                sourceName: sourceRecord?.name,
+                sourceAgentID: request.agentID,
+                expectedOutput: cleanArg(request.args["expect"], max: 2_000)
+            ) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Aufgabe konnte nicht übergeben werden.", data: nil)
+            }
+            return bridgeResponse(request, message: "Aufgabe an \(target.name) gesendet.", data: taskData(task, fullText: false))
+
+        case .agents:
+            let records = windowManager.agentRecords()
+            let rows: [[String: Any]] = records.map { record in
+                var row: [String: Any] = [
+                    "id": record.id,
+                    "name": record.name,
+                    "provider": record.providerID,
+                    "state": record.state.rawValue,
+                    "orchestrator": record.isOrchestrator,
+                ]
+                if let workspace = record.workspace { row["workspace"] = workspace }
+                if let reason = record.failureReason { row["failureReason"] = reason }
+                return row
+            }
+            return bridgeResponse(request, message: "\(records.count) Agenten offen.", data: rows)
+
+        case .tasks:
+            var tasks = windowManager.tasks()
+            if let agentFilter = cleanArg(request.args["agent"], max: 80),
+               let record = windowManager.agentRecord(idOrName: agentFilter) {
+                tasks = tasks.filter { $0.targetAgentID == record.id || $0.targetName == record.name }
+            }
+            if let stateFilter = cleanArg(request.args["state"], max: 20),
+               let state = TaskActivityState(rawValue: stateFilter) {
+                tasks = tasks.filter { $0.state == state }
+            }
+            let rows = tasks.map { taskData($0, fullText: false) }
+            return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
+
+        case .status:
+            guard let reference = cleanArg(request.args["id"], max: 80) ?? cleanArg(request.args["ref"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "ID fehlt.", data: nil)
+            }
+            if let task = windowManager.task(id: reference) {
+                var data = taskData(task, fullText: true)
+                data["kind"] = "task"
+                return bridgeResponse(request, message: "Aufgabe \(task.state.title).", data: data)
+            }
+            if let record = windowManager.agentRecord(idOrName: reference) {
+                var data = agentRecordData(record)
+                data["kind"] = "agent"
+                return bridgeResponse(request, message: "\(record.name): \(record.state.title).", data: data)
+            }
+            return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe noch Agent mit dieser ID gefunden.", data: nil)
+
+        case .ack:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            guard let task = windowManager.acknowledgeTask(id: id) else {
+                return taskTransitionFailure(request, id: id)
+            }
+            return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
+
+        case .report:
+            guard let id = cleanArg(request.args["id"], max: 80),
+                  let outcomeRaw = cleanArg(request.args["outcome"], max: 10) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Ergebnis (done|failed) fehlen.", data: nil)
+            }
+            guard let outcome = TaskActivityState(rawValue: outcomeRaw), outcome == .done || outcome == .failed else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis muss done oder failed sein.", data: nil)
+            }
+            guard windowManager.task(id: id) != nil else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            let result = cleanArg(request.args["result"], max: 12_000)
+            if outcome == .done, result == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
+            }
+            guard let task = windowManager.reportTask(id: id, outcome: outcome, result: result, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
+                return taskTransitionFailure(request, id: id)
+            }
+            return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
+
+        case .block:
+            guard let id = cleanArg(request.args["id"], max: 80),
+                  let reason = cleanArg(request.args["reason"], max: 12_000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Grund fehlen.", data: nil)
+            }
+            guard let task = windowManager.blockTask(id: id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000)) else {
+                return taskTransitionFailure(request, id: id)
+            }
+            return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
+
+        case .retry:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            guard let task = windowManager.retryTask(id: id) else {
+                if windowManager.task(id: id) == nil {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+                }
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status oder Agent geschlossen).", data: nil)
+            }
+            return bridgeResponse(request, message: "Aufgabe erneut an \(task.targetName) gesendet (Retry \(task.retryCount)).", data: taskData(task, fullText: false))
+
+        case .cancel:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            guard let task = windowManager.cancelTask(id: id) else {
+                return taskTransitionFailure(request, id: id)
+            }
+            return bridgeResponse(request, message: "Aufgabe abgebrochen.", data: taskData(task, fullText: false))
+
+        case .browser:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            let target: URL
+            if let rawURL = cleanArg(request.args["url"], max: 12_000) {
+                guard let parsed = URL(string: rawURL),
+                      let scheme = parsed.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http" else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Nur http/https-Adressen sind erlaubt.", data: nil)
+                }
+                target = parsed
+            } else {
+                target = URL(string: "https://www.google.com")!
+            }
+            guard let researchID = windowManager.openBrowser(url: target, sourceName: sourceRecord?.name) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
+            }
+            return bridgeResponse(request, message: "Research-Karte geöffnet.", data: ["researchID": researchID, "url": target.absoluteString])
+
+        case .focus:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let reference = cleanArg(request.args["name"], max: 80) ?? cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name oder ID fehlt.", data: nil)
+            }
+            // ID-first resolution happens inside focus via the registry.
+            let resolved = windowManager.agentRecord(idOrName: reference)?.name ?? reference
+            guard windowManager.focus(name: resolved) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
+            }
+            return bridgeResponse(request, message: "\(resolved) im Fokus.", data: nil)
+        }
+    }
+
+    /// App confirmations (the PaintADE-side YOLO boundary) still apply to
+    /// bridge-delivered work unless the user consciously enabled YOLO.
+    private func taskRequiresGate(_ text: String) -> Bool {
+        guard !config.bypassesConfirmations else { return false }
+        return SafetyGate.classify(taskText: text) != nil || config.confirmMode == "always"
+    }
+
+    private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
+        bridgeResponse(request, ok: false, error: .unavailable, message: "Die Arbeitsfläche startet gerade — bitte kurz warten und erneut versuchen.", data: nil)
+    }
+
+    private func taskTransitionFailure(_ request: BridgeProtocol.Request, id: String) -> BridgeProtocol.Response {
+        if let task = windowManager.task(id: id) {
+            return bridgeResponse(request, ok: false, error: .conflict, message: "Im Status «\(task.state.title)» ist diese Aktion nicht erlaubt.", data: taskData(task, fullText: false))
+        }
+        return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+    }
+
+    private func cleanArg(_ value: String?, max: Int) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= max else { return nil }
+        return trimmed
+    }
+
+    private func bridgeResponse(_ request: BridgeProtocol.Request, ok: Bool = true, error: BridgeProtocol.ErrorCode? = nil, message: String?, data: Any?) -> BridgeProtocol.Response {
+        var dataJSON: String?
+        if let data, let encoded = try? JSONSerialization.data(withJSONObject: data) {
+            dataJSON = String(data: encoded, encoding: .utf8)
+        }
+        return BridgeProtocol.Response(requestID: request.id, ok: ok, errorCode: error, message: message, dataJSON: dataJSON)
+    }
+
+    private func agentLaunchData(_ result: AgentLaunchResult) -> [String: Any] {
+        var data: [String: Any] = [
+            "agentID": result.agentID,
+            "name": result.name,
+            "provider": result.providerID,
+            "state": result.state.rawValue,
+        ]
+        if let taskID = result.taskID { data["taskID"] = taskID }
+        return data
+    }
+
+    private func agentRecordData(_ record: AgentRecord) -> [String: Any] {
+        var data: [String: Any] = [
+            "id": record.id,
+            "name": record.name,
+            "provider": record.providerID,
+            "state": record.state.rawValue,
+            "orchestrator": record.isOrchestrator,
+        ]
+        if let workspace = record.workspace { data["workspace"] = workspace }
+        if let reason = record.failureReason { data["failureReason"] = reason }
+        return data
+    }
+
+    private func taskData(_ task: TaskActivity, fullText: Bool) -> [String: Any] {
+        let text = fullText || task.text.count <= 300 ? task.text : String(task.text.prefix(300)) + " …"
+        var data: [String: Any] = [
+            "id": task.id,
+            "target": task.targetName,
+            "state": task.state.rawValue,
+            "text": text,
+            "retryCount": task.retryCount,
+            "updatedAt": task.updatedAt.timeIntervalSince1970,
+        ]
+        if let source = task.sourceName { data["source"] = source }
+        if let targetAgentID = task.targetAgentID { data["targetAgentID"] = targetAgentID }
+        if let sourceAgentID = task.sourceAgentID { data["sourceAgentID"] = sourceAgentID }
+        if let expected = task.expectedOutput { data["expectedOutput"] = expected }
+        if let result = task.result { data["result"] = fullText || result.count <= 300 ? result : String(result.prefix(300)) + " …" }
+        if let nextStep = task.nextStep { data["nextStep"] = nextStep }
+        return data
     }
 
     private func setupBackground() {

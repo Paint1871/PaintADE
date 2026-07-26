@@ -1,78 +1,274 @@
 #!/bin/sh
-# PaintADE's local agent-control client. It deliberately has no network
-# transport: `open` dispatches a URL only to the running local macOS app.
+# PaintADE's local agent-control client.
+#
+# Transport: a token-protected request/response protocol over atomic files
+# under ~/Library/Application Support/PaintADE/bridge/ (inbox/ + outbox/).
+# The app generates a fresh capability token on every launch and injects it
+# into every PTY it spawns (PAINTADE_TOKEN), plus the caller's stable id
+# (PAINTADE_AGENT_ID). Arbitrary local processes from other sessions cannot
+# steer the app: stale or missing tokens are rejected.
+#
+# The app stays the authority: it validates providers, resolves ids/names,
+# applies the confirmation gate to dangerous tasks, and returns the REAL
+# agent/task ids. `--json` prints the raw machine-readable payload.
 set -eu
+
+BRIDGE_DIR="${PAINTADE_BRIDGE_DIR:-$HOME/Library/Application Support/PaintADE/bridge}"
+JSON_MODE=0
 
 usage() {
   cat <<'EOF'
 PaintADE control client
 
-Usage:
-  paintade agent <provider> <name> [task]
-  paintade task <agent-name> <task>
-  paintade browser [https-url]
-  paintade focus <agent-name>
+Agents & tasks:
+  paintade agent <provider> <name> [task]     Start a specialist, hand it a first task
+  paintade task <agent-id|name> <task>        Delegate to an open agent
+  paintade agents                             List open agents (ids, states)
+  paintade tasks [agent <id|name>] [state s]  List tasks
+  paintade status <task-id|agent-id|name>     One task or agent in detail
 
-Examples:
-  paintade agent claude Researcher "Recherchiere Primärquellen zu ..."
-  paintade task Researcher "Fasse die Quellen prägnant zusammen."
-  paintade browser "https://example.com"
+Report protocol (worker → app):
+  paintade ack <task-id>                      Confirm a task was received
+  paintade report <task-id> done "<result>"   Report success WITH a result
+  paintade report <task-id> failed "<reason>" Report failure
+  paintade block <task-id> "<reason>"         Report a blocker
+  paintade retry <task-id>                    Re-send a blocked/failed task
+  paintade cancel <task-id>                   Cancel an open task
 
-The PaintADE desktop validates each request. Calls issued inside an agent card
-carry that card as activity context; task delivery still follows the
-confirmation mode, and only the explicit YOLO mode confirms automatically.
+Desktop:
+  paintade browser [https-url]                Open a research card
+  paintade focus <agent-id|name>              Bring a card to the front
+
+Flags:
+  --json                                      Print the raw JSON payload
+
+Providers: codex, claude, gemini, grok, qwen, opencode, terminal.
+Calls from inside an agent card are attributed to that card; dangerous
+tasks still trigger PaintADE's confirmation unless app-YOLO is enabled.
 EOF
 }
 
-encode() {
+jxa() {
   # JXA ships with macOS and avoids depending on Python, Node, or Homebrew.
-  # Foundation's process environment is the portable JXA bridge. `$.getenv`
-  # does not exist on current macOS, which previously left every URL-encoded
-  # agent request empty (notably `paintade browser https://…`).
-  PAINTADE_VALUE=$1 /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation"); const value = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAINTADE_VALUE")); encodeURIComponent(value)'
+  # Foundation's process environment is the portable bridge: `$.getenv` does
+  # not exist on current macOS.
+  /usr/bin/osascript -l JavaScript -e "$1"
 }
 
-send_url() {
-  /usr/bin/open "$1"
+read_token() {
+  if [ -n "${PAINTADE_TOKEN:-}" ]; then
+    printf '%s' "$PAINTADE_TOKEN"
+    return 0
+  fi
+  session="$BRIDGE_DIR/session.json"
+  [ -f "$session" ] || return 1
+  PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
+    const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    if (data.isNil()) { "" } else { JSON.parse(ObjC.unwrap(data)).token || "" }'
 }
 
-source_query() {
-  if [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
-    printf '&source=%s' "$(encode "$PAINTADE_AGENT_NAME")"
+request_id() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr 'A-Z' 'a-z'
+  else
+    echo "req-$$-$(date +%s)"
   fi
 }
 
+build_payload() {
+  # $1=id  $2=cmd  $3=args-json — the id MUST match the response file the
+  # caller polls for, so it is generated once in bridge_call and passed in.
+  PAINTADE_BRIDGE_ID="$1" \
+  PAINTADE_BRIDGE_CMD="$2" \
+  PAINTADE_BRIDGE_ARGS="$3" \
+  PAINTADE_BRIDGE_TOKEN="$(read_token || true)" \
+  PAINTADE_BRIDGE_AGENT_ID="${PAINTADE_AGENT_ID:-}" \
+  PAINTADE_BRIDGE_JSON="$JSON_MODE" \
+  jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const get = k => { const v = env.objectForKey(k); return v.isNil() ? null : ObjC.unwrap(v); };
+    JSON.stringify({
+      v: 1,
+      id: get("PAINTADE_BRIDGE_ID"),
+      token: get("PAINTADE_BRIDGE_TOKEN") || "",
+      agentID: get("PAINTADE_BRIDGE_AGENT_ID"),
+      cmd: get("PAINTADE_BRIDGE_CMD"),
+      args: JSON.parse(get("PAINTADE_BRIDGE_ARGS")),
+      json: get("PAINTADE_BRIDGE_JSON") === "1"
+    })'
+}
+
+bridge_call() {
+  # $1=cmd  $2=args-json — writes the request atomically, polls for the
+  # response, prints it. Exits non-zero on app-side errors so CLIs and
+  # orchestrator scripts can branch on the outcome.
+  token=$(read_token) || {
+    echo "PaintADE läuft nicht (keine Bridge-Sitzung gefunden)." >&2
+    exit 1
+  }
+  [ -n "$token" ] || {
+    echo "PaintADE läuft nicht (keine Bridge-Sitzung gefunden)." >&2
+    exit 1
+  }
+  mkdir -p "$BRIDGE_DIR/inbox" "$BRIDGE_DIR/outbox"
+  id=$(request_id)
+  req="$BRIDGE_DIR/inbox/$id.req.json"
+  res="$BRIDGE_DIR/outbox/$id.res.json"
+  tmp="$req.tmp.$$"
+  build_payload "$id" "$1" "$2" > "$tmp"
+  mv "$tmp" "$req"
+
+  waited=0
+  while [ ! -f "$res" ] && [ "$waited" -lt 100 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  [ -f "$res" ] || {
+    echo "Keine Antwort von PaintADE (Timeout). Läuft die App?" >&2
+    exit 1
+  }
+  status=0
+  PAINTADE_BRIDGE_RES="$res" jxa 'ObjC.import("Foundation");
+    ObjC.import("stdlib");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_BRIDGE_RES"));
+    const write = (handle, msg) => {
+      const data = $.NSString.alloc.initWithUTF8String(msg + "\n");
+      handle.writeData(data.dataUsingEncoding($.NSUTF8StringEncoding));
+    };
+    // osascript sends console.log to STDERR — orchestrator scripts capture
+    // stdout, so data goes through NSFileHandle explicitly.
+    const stdout = msg => write($.NSFileHandle.fileHandleWithStandardOutput, msg);
+    const stderr = msg => write($.NSFileHandle.fileHandleWithStandardError, msg);
+    const raw = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    if (raw.isNil()) {
+      stderr("Antwort war nicht lesbar.");
+      $.exit(1);
+    }
+    const reply = JSON.parse(ObjC.unwrap(raw));
+    if (reply.ok) {
+      if (reply.data !== undefined && reply.data !== null) {
+        stdout(JSON.stringify(reply.data));
+      } else if (reply.message) {
+        stdout(reply.message);
+      }
+      $.exit(0);
+    }
+    stderr(reply.message || ("Fehler: " + (reply.error || "unbekannt")));
+    $.exit(1);' || status=$?
+  rm -f "$res"
+  exit "$status"
+}
+
+# --- argument → JSON helpers ------------------------------------------------
+
+json_escape() {
+  PAINTADE_VALUE="$1" jxa 'ObjC.import("Foundation");
+    const v = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAINTADE_VALUE"));
+    JSON.stringify(v)'
+}
+
+args_object() {
+  # key=value pairs; empty values are dropped. Values are JSON-escaped.
+  out="{"
+  sep=""
+  for pair in "$@"; do
+    key=${pair%%=*}
+    value=${pair#*=}
+    [ -n "$value" ] || continue
+    out="$out$sep$(json_escape "$key"):$(json_escape "$value")"
+    sep=","
+  done
+  echo "$out}"
+}
+
+# --- flag parsing -----------------------------------------------------------
+# Pull --json out of the arguments wherever it stands, keeping every other
+# argument (including spaces) exactly as given. POSIX sh has no arrays, so
+# this rotates the list: each original argument is re-appended once while a
+# counter bounds the loop.
+total=$#
+i=0
+while [ "$i" -lt "$total" ]; do
+  if [ "$1" = "--json" ]; then
+    JSON_MODE=1
+  else
+    set -- "$@" "$1"
+  fi
+  shift
+  i=$((i + 1))
+done
+
 command=${1:-help}
+[ "$#" -gt 0 ] && shift || true
+
 case "$command" in
   agent)
-    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
-    provider=$2
-    name=$3
-    shift 3
-    url="paintade://agent?provider=$(encode "$provider")&name=$(encode "$name")$(source_query)"
-    if [ "$#" -gt 0 ]; then
-      url="$url&task=$(encode "$*")"
-    fi
-    send_url "$url"
-    ;;
-  task)
-    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    provider=$1
     name=$2
     shift 2
-    send_url "paintade://task?to=$(encode "$name")&text=$(encode "$*")$(source_query)"
+    task="$*"
+    bridge_call agent "$(args_object "provider=$provider" "name=$name" "task=$task")"
+    ;;
+  task)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    to=$1
+    shift
+    bridge_call task "$(args_object "to=$to" "text=$*")"
+    ;;
+  agents)
+    bridge_call agents "{}"
+    ;;
+  tasks)
+    agent_filter=""
+    state_filter=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        agent) agent_filter=${2:-}; shift 2 || shift ;;
+        state) state_filter=${2:-}; shift 2 || shift ;;
+        *) shift ;;
+      esac
+    done
+    bridge_call tasks "$(args_object "agent=$agent_filter" "state=$state_filter")"
+    ;;
+  status)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call status "$(args_object "id=$1")"
+    ;;
+  ack)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call ack "$(args_object "id=$1")"
+    ;;
+  report)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    id=$1
+    outcome=$2
+    shift 2
+    bridge_call report "$(args_object "id=$id" "outcome=$outcome" "result=$*")"
+    ;;
+  block)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    id=$1
+    shift
+    bridge_call block "$(args_object "id=$id" "reason=$*")"
+    ;;
+  retry)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call retry "$(args_object "id=$1")"
+    ;;
+  cancel)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call cancel "$(args_object "id=$1")"
     ;;
   browser)
-    if [ "$#" -gt 1 ]; then
-      send_url "paintade://browser?url=$(encode "$2")$(source_query)"
-    elif [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
-      send_url "paintade://browser?source=$(encode "$PAINTADE_AGENT_NAME")"
-    else
-      send_url "paintade://browser"
-    fi
+    bridge_call browser "$(args_object "url=${1:-}")"
     ;;
   focus)
-    [ "$#" -eq 2 ] || { usage >&2; exit 2; }
-    send_url "paintade://focus?name=$(encode "$2")"
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call focus "$(args_object "name=$1")"
     ;;
   help|-h|--help)
     usage

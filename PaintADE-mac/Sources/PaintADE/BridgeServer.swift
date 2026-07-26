@@ -1,0 +1,356 @@
+import Foundation
+
+/// The wire protocol between the `paintade` CLI and the desktop app.
+///
+/// Transport: atomic files under `~/Library/Application Support/PaintADE/bridge/`
+/// (requests in `inbox/`, responses in `outbox/`). Chosen over XPC (needs a
+/// separate bundle) and a unix socket (peer-credential plumbing) because a
+/// temp-file + rename is race-free, trivially observable, and the app stays
+/// the authority: every request carries the per-launch capability token that
+/// only processes spawned by THIS app session (env-injected) can present.
+///
+/// Trust boundary, stated plainly: the user login session. A 0600 session
+/// file keeps other users and stale previous launches out; a malicious
+/// process running as the same user with file access is outside what any
+/// local file token can prevent. Attribution (agentID) is verified against
+/// the live registry, so a stale agent id from an earlier launch is rejected.
+enum BridgeProtocol {
+    static let version = 1
+    /// Requests are one-shot: if the app crashes mid-handling the request is
+    /// gone (already unlinked) and the CLI times out with a clear error.
+    static let requestSuffix = ".req.json"
+    static let responseSuffix = ".res.json"
+
+    struct Request: Equatable {
+        let id: String
+        let token: String
+        /// The calling agent's stable id (env-injected), if any. Verified
+        /// against the registry; nil = a plain user terminal.
+        let agentID: String?
+        let cmd: String
+        let args: [String: String]
+        let wantsJSON: Bool
+    }
+
+    enum Command: String, CaseIterable {
+        case agent, task, agents, tasks, status
+        case report, block, ack, retry, cancel
+        case browser, focus
+    }
+
+    enum ErrorCode: String, Equatable {
+        case malformed        // unreadable / wrong-shape JSON
+        case unauthorized     // missing or wrong capability token
+        case unknownCommand
+        case invalidArgs      // missing/over-long/invalid values
+        case notFound         // agent/task/id unknown
+        case conflict         // illegal state transition
+        case unavailable      // app starting up, provider missing, …
+    }
+
+    struct Response: Equatable {
+        let requestID: String
+        let ok: Bool
+        let errorCode: ErrorCode?
+        /// Human-readable German message — the thin CLI prints this.
+        let message: String?
+        /// Machine-readable payload, already serialized JSON text
+        /// (object or array). Printed verbatim with --json.
+        let dataJSON: String?
+    }
+
+    // MARK: Codec
+
+    static func decodeRequest(_ data: Data) -> Request? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        guard (json["v"] as? Int) == version,
+              let id = json["id"] as? String, !id.isEmpty, id.count <= 64,
+              let token = json["token"] as? String,
+              let cmd = json["cmd"] as? String else { return nil }
+        var args: [String: String] = [:]
+        if let rawArgs = json["args"] as? [String: Any] {
+            for (key, value) in rawArgs {
+                if let string = value as? String { args[key] = string }
+                else if let number = value as? NSNumber { args[key] = number.stringValue }
+            }
+        }
+        return Request(
+            id: id,
+            token: token,
+            // Empty strings count as absent — shells export empty env vars
+            // readily, and attribution must be exact or nil, never "".
+            agentID: (json["agentID"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            cmd: cmd,
+            args: args,
+            wantsJSON: (json["json"] as? Bool) ?? false
+        )
+    }
+
+    static func encodeRequest(_ request: Request) -> Data {
+        var json: [String: Any] = [
+            "v": version,
+            "id": request.id,
+            "token": request.token,
+            "cmd": request.cmd,
+            "json": request.wantsJSON,
+        ]
+        if let agentID = request.agentID { json["agentID"] = agentID }
+        json["args"] = request.args
+        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data()
+    }
+
+    static func encodeResponse(_ response: Response) -> Data {
+        var json: [String: Any] = [
+            "v": version,
+            "id": response.requestID,
+            "ok": response.ok,
+        ]
+        if let errorCode = response.errorCode { json["error"] = errorCode.rawValue }
+        if let message = response.message { json["message"] = message }
+        if let dataJSON = response.dataJSON,
+           let payload = try? JSONSerialization.jsonObject(with: Data(dataJSON.utf8)) {
+            json["data"] = payload
+        }
+        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data()
+    }
+
+    // MARK: Validation
+
+    /// Token check first, shape second — a wrong token gets `unauthorized`
+    /// regardless of what else is wrong with the request.
+    static func validate(_ request: Request, expectedToken: String) -> ErrorCode? {
+        guard tokenMatches(request.token, expectedToken) else { return .unauthorized }
+        guard Command(rawValue: request.cmd) != nil else { return .unknownCommand }
+        return nil
+    }
+
+    // MARK: Token
+
+    /// 32 cryptographically random bytes, hex-encoded. Generated once per app
+    /// launch; injected into every PTY the app spawns.
+    static func makeToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else {
+            // SecRandomCopyBytes only fails for invalid inputs (not the case
+            // here); UUID concatenation is the paranoid fallback.
+            return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Constant-time comparison so the token cannot be brute-forced one byte
+    /// at a time via timing. Equal non-empty length, then XOR-accumulate.
+    static func tokenMatches(_ presented: String, _ expected: String) -> Bool {
+        let presentedBytes = Array(presented.utf8)
+        let expectedBytes = Array(expected.utf8)
+        guard !expectedBytes.isEmpty, presentedBytes.count == expectedBytes.count else { return false }
+        var difference: UInt8 = 0
+        for index in 0..<expectedBytes.count {
+            difference |= presentedBytes[index] ^ expectedBytes[index]
+        }
+        return difference == 0
+    }
+}
+
+/// Per-launch session facts shared by the server and the PTY environment.
+/// The token is created lazily on first access and never leaves the process
+/// except through env injection into app-spawned PTYs.
+enum BridgeSession {
+    static let token = BridgeProtocol.makeToken()
+
+    static var directory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport.appendingPathComponent("PaintADE", isDirectory: true)
+            .appendingPathComponent("bridge", isDirectory: true)
+    }
+}
+
+/// Watches `bridge/inbox/`, validates + executes requests on the main queue,
+/// and writes atomic responses to `bridge/outbox/`. The CLI polls for its
+/// response file. One request file = exactly one execution (unlink before
+/// handling), so a double event can never double-spawn an agent.
+final class BridgeServer {
+    typealias Handler = (BridgeProtocol.Request) -> BridgeProtocol.Response
+
+    private let directory: URL
+    private let token: String
+    private let handler: Handler
+    private let ioQueue = DispatchQueue(label: "PaintADE.bridge.io")
+    private var directoryFD: Int32 = -1
+    private var source: DispatchSourceFileSystemObject?
+    private var sweepTimer: Timer?
+    private var isSweeping = false
+
+    /// Injected for tests / non-default layouts.
+    init(directory: URL? = nil, token: String = BridgeSession.token, handler: @escaping Handler) {
+        self.directory = directory ?? BridgeSession.directory
+        self.token = token
+        self.handler = handler
+    }
+
+    var sessionToken: String { token }
+
+    func start() {
+        let fm = FileManager.default
+        let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
+        let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
+        try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: outbox, withIntermediateDirectories: true)
+
+        // Leftovers belong to earlier sessions whose token no longer exists.
+        clearDirectory(inbox)
+        clearDirectory(outbox)
+        writeSessionFile()
+
+        // Vnode events for promptness + a slow timer as a belt-and-braces
+        // sweep (directory event sources can coalesce or miss edge cases).
+        directoryFD = open(inbox.path, O_EVTONLY)
+        if directoryFD >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD, eventMask: [.write, .rename, .delete], queue: ioQueue)
+            source.setEventHandler { [weak self] in self?.scheduleSweep() }
+            source.setCancelHandler { [fd = directoryFD] in close(fd) }
+            source.resume()
+            self.source = source
+        }
+        sweepTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.scheduleSweep()
+        }
+        scheduleSweep()
+    }
+
+    func stop() {
+        sweepTimer?.invalidate()
+        sweepTimer = nil
+        source?.cancel()
+        source = nil
+    }
+
+    deinit {
+        sweepTimer?.invalidate()
+        source?.cancel()
+    }
+
+    /// Coalesces bursts of inode events into one sweep.
+    private func scheduleSweep() {
+        ioQueue.async { [weak self] in
+            guard let self, !self.isSweeping else { return }
+            self.isSweeping = true
+            defer { self.isSweeping = false }
+            self.sweepInbox()
+        }
+    }
+
+    private func sweepInbox() {
+        let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: inbox,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let requests = entries
+            .filter { $0.path.hasSuffix(BridgeProtocol.requestSuffix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for requestURL in requests {
+            handleRequestFile(requestURL)
+        }
+    }
+
+    private func handleRequestFile(_ url: URL) {
+        let requestID = url.lastPathComponent
+            .replacingOccurrences(of: BridgeProtocol.requestSuffix, with: "")
+        // Unlink FIRST: exactly-once execution even under duplicate events.
+        guard let data = try? Data(contentsOf: url) else {
+            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async { [weak self] in
+                self?.writeResponse(BridgeProtocol.Response(
+                    requestID: requestID,
+                    ok: false,
+                    errorCode: .malformed,
+                    message: "Anfrage war nicht lesbar.",
+                    dataJSON: nil
+                ))
+            }
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+
+        // App state mutations belong on the main queue; the CLI just polls.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let response: BridgeProtocol.Response
+            if let request = BridgeProtocol.decodeRequest(data) {
+                response = self.executeValidated(request)
+            } else {
+                response = BridgeProtocol.Response(
+                    requestID: requestID,
+                    ok: false,
+                    errorCode: .malformed,
+                    message: "Anfrage war nicht lesbar.",
+                    dataJSON: nil
+                )
+            }
+            self.writeResponse(response)
+        }
+    }
+
+    private func executeValidated(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
+        if let errorCode = BridgeProtocol.validate(request, expectedToken: token) {
+            return BridgeProtocol.Response(
+                requestID: request.id,
+                ok: false,
+                errorCode: errorCode,
+                message: errorCode == .unauthorized
+                    ? "Zugriff verweigert: ungültiges Sitzungs-Token."
+                    : "Unbekannter Befehl.",
+                dataJSON: nil
+            )
+        }
+        return handler(request)
+    }
+
+    private func writeResponse(_ response: BridgeProtocol.Response) {
+        let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
+        let destination = outbox.appendingPathComponent(response.requestID + BridgeProtocol.responseSuffix)
+        atomicWrite(BridgeProtocol.encodeResponse(response), to: destination)
+    }
+
+    private func writeSessionFile() {
+        let session: [String: Any] = [
+            "v": BridgeProtocol.version,
+            "token": token,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+        ]
+        let url = directory.appendingPathComponent("session.json")
+        atomicWrite((try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys])) ?? Data(), to: url)
+        chmod(url.path, 0o600)
+    }
+
+    /// tmp file in the same directory + POSIX rename(2) = the poller either
+    /// sees the old state or the complete file, never a partial write.
+    private func atomicWrite(_ data: Data, to destination: URL) {
+        let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        do {
+            try data.write(to: temporary)
+        } catch {
+            NSLog("[Bridge] could not stage \(destination.lastPathComponent): \(error)")
+            return
+        }
+        let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
+            guard let source else { return false }
+            return destination.withUnsafeFileSystemRepresentation { (target: UnsafePointer<CChar>?) -> Bool in
+                guard let target else { return false }
+                return rename(source, target) == 0
+            }
+        }
+        if !renamed {
+            try? FileManager.default.removeItem(at: temporary)
+            NSLog("[Bridge] could not publish \(destination.lastPathComponent)")
+        }
+    }
+
+    private func clearDirectory(_ url: URL) {
+        let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        for entry in entries { try? FileManager.default.removeItem(at: entry) }
+    }
+}

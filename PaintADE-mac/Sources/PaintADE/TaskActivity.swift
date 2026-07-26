@@ -1,21 +1,81 @@
 import Foundation
 
-/// A deliberately small, durable audit trail for work handed to an agent.
-/// It is not a second project-management product: PaintADE only records the
-/// hand-off, its origin, and a clear terminal state so the Canvas remains
-/// understandable after a relaunch.
+/// A deliberately small, durable audit trail for work handed to an agent,
+/// extended into the orchestration protocol: stable IDs, a report format
+/// (done | blocked | failed with result + next step), ACK, retry and cancel
+/// as real state transitions. It is still not a project-management product:
+/// PaintADE records the hand-off, its origin, and a clear terminal state so
+/// the Canvas remains understandable after a relaunch.
 enum TaskActivityState: String, CaseIterable, Equatable {
+    /// Delivered into the agent's terminal.
     case assigned
-    case completed
-    case interrupted
+    /// The agent confirmed receipt via `paintade ack`.
+    case acknowledged
+    /// Reported done with a result.
+    case done
+    /// Reported blocked with a reason.
+    case blocked
+    /// Reported failed, or the provider CLI was unavailable.
     case failed
+    /// Cancelled by the user or orchestrator before completion.
+    case cancelled
+    /// The agent window closed while the task was open.
+    case interrupted
+
+    /// Pre-protocol databases stored "completed"; it maps onto `done` on load
+    /// and is rewritten on the next save.
+    init?(stored: String) {
+        if stored == "completed" {
+            self = .done
+            return
+        }
+        self.init(rawValue: stored)
+    }
 
     var title: String {
         switch self {
         case .assigned: return "Gesendet"
-        case .completed: return "Erledigt"
-        case .interrupted: return "Unterbrochen"
+        case .acknowledged: return "Bestätigt"
+        case .done: return "Erledigt"
+        case .blocked: return "Blockiert"
         case .failed: return "Fehler"
+        case .cancelled: return "Abgebrochen"
+        case .interrupted: return "Unterbrochen"
+        }
+    }
+
+    var isTerminal: Bool {
+        switch self {
+        case .done, .cancelled, .interrupted: return true
+        case .assigned, .acknowledged, .blocked, .failed: return false
+        }
+    }
+}
+
+/// The only legal transitions. `done`, `cancelled` and `interrupted` are
+/// terminal; `blocked` and `failed` can be revived through a retry, which
+/// re-delivers the assignment and bumps `retryCount`.
+enum TaskTransitions {
+    static func allows(from: TaskActivityState, to: TaskActivityState) -> Bool {
+        if from == to { return false }
+        switch from {
+        case .assigned:
+            switch to {
+            case .acknowledged, .done, .blocked, .failed, .cancelled, .interrupted: return true
+            case .assigned: return false
+            }
+        case .acknowledged:
+            switch to {
+            case .done, .blocked, .failed, .cancelled, .interrupted: return true
+            case .assigned, .acknowledged: return false
+            }
+        case .blocked, .failed:
+            switch to {
+            case .assigned, .cancelled, .interrupted: return true // retry or give up
+            case .acknowledged, .done, .blocked, .failed: return false
+            }
+        case .done, .cancelled, .interrupted:
+            return false
         }
     }
 }
@@ -28,6 +88,17 @@ struct TaskActivity: Equatable {
     var state: TaskActivityState
     let createdAt: Date
     var updatedAt: Date
+
+    // Orchestration protocol: exact-ID addressing and the report format.
+    // All optional so voice/URL hand-offs (names only) stay valid.
+    var targetAgentID: String? = nil
+    var sourceAgentID: String? = nil
+    /// What the requester expects back — part of the worker briefing.
+    var expectedOutput: String? = nil
+    /// The reported result (done) or blocking reason (blocked).
+    var result: String? = nil
+    var nextStep: String? = nil
+    var retryCount: Int = 0
 }
 
 /// Compact cross-card representation rendered by the workspace overview.

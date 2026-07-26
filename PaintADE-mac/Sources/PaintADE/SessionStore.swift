@@ -18,6 +18,9 @@ struct StoredWindow {
     var worldY: Double? = nil
     var worldWidth: Double? = nil
     var worldHeight: Double? = nil
+    /// Stable agent id (UUID). Nil only for legacy rows, which are assigned
+    /// a fresh id on first restore and rewritten by the next save.
+    var id: String? = nil
 }
 
 /// Persisted research card. Browser state intentionally stores only the page
@@ -101,7 +104,8 @@ final class SessionStore {
                 world_x    REAL,
                 world_y    REAL,
                 world_width REAL,
-                world_height REAL
+                world_height REAL,
+                id         TEXT
             );
             """, nil, nil, nil)
         sqlite3_exec(db, """
@@ -143,7 +147,13 @@ final class SessionStore {
                 text        TEXT NOT NULL,
                 state       TEXT NOT NULL,
                 created_at  REAL NOT NULL,
-                updated_at  REAL NOT NULL
+                updated_at  REAL NOT NULL,
+                target_agent_id TEXT,
+                source_agent_id TEXT,
+                expected_output TEXT,
+                result      TEXT,
+                next_step   TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0
             );
             """, nil, nil, nil)
 
@@ -214,6 +224,29 @@ final class SessionStore {
             }
             if ok { sqlite3_exec(db, "PRAGMA user_version = 4;", nil, nil, nil) }
         }
+
+        if version < 5 {
+            // Orchestration protocol: stable window ids + full task records.
+            // Column-existence checks keep a half-finished attempt resumable.
+            var ok = true
+            let additions: [(String, String, String)] = [
+                ("windows", "id", "TEXT"),
+                ("task_activity", "target_agent_id", "TEXT"),
+                ("task_activity", "source_agent_id", "TEXT"),
+                ("task_activity", "expected_output", "TEXT"),
+                ("task_activity", "result", "TEXT"),
+                ("task_activity", "next_step", "TEXT"),
+                ("task_activity", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for (table, column, type) in additions where !columnExists(table, column) {
+                if sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) \(type);", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add \(table).\(column) — will retry on next launch")
+                    break
+                }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 5;", nil, nil, nil) }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -244,11 +277,25 @@ final class SessionStore {
         }
     }
 
+    private func bindOptionalText(_ statement: OpaquePointer?, index: Int32, value: String?) {
+        if let value {
+            sqlite3_bind_text(statement, index, (value as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+
+    private func optionalText(_ statement: OpaquePointer?, index: Int32) -> String? {
+        sqlite3_column_type(statement, index) == SQLITE_NULL
+            ? nil
+            : sqlite3_column_text(statement, index).map { String(cString: $0) }
+    }
+
     func loadWindows() -> [StoredWindow] {
         guard let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height FROM windows ORDER BY sort_order;"
+        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let providerText = sqlite3_column_text(stmt, 0),
@@ -259,6 +306,9 @@ final class SessionStore {
                 let workspace: String? = sqlite3_column_type(stmt, 6) == SQLITE_NULL
                     ? nil
                     : sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+                let id: String? = sqlite3_column_type(stmt, 11) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 11).map { String(cString: $0) }
                 result.append(
                     StoredWindow(
                         providerID: String(cString: providerText),
@@ -271,7 +321,8 @@ final class SessionStore {
                         worldX: optionalDouble(stmt, index: 7),
                         worldY: optionalDouble(stmt, index: 8),
                         worldWidth: optionalDouble(stmt, index: 9),
-                        worldHeight: optionalDouble(stmt, index: 10)
+                        worldHeight: optionalDouble(stmt, index: 10),
+                        id: id
                     )
                 )
             }
@@ -292,7 +343,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
@@ -312,6 +363,7 @@ final class SessionStore {
                 bindOptionalDouble(stmt, index: 10, value: w.worldY)
                 bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
                 bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
+                bindOptionalText(stmt, index: 13, value: w.id)
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break
@@ -413,26 +465,35 @@ final class SessionStore {
         guard let db else { return [] }
         var result: [TaskActivity] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT id, target_name, source_name, text, state, created_at, updated_at FROM task_activity ORDER BY created_at DESC;"
+        let sql = """
+            SELECT id, target_name, source_name, text, state, created_at, updated_at,
+                   target_agent_id, source_agent_id, expected_output, result, next_step, retry_count
+            FROM task_activity ORDER BY created_at DESC;
+            """
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let id = sqlite3_column_text(stmt, 0),
                       let target = sqlite3_column_text(stmt, 1),
                       let text = sqlite3_column_text(stmt, 3),
                       let stateRaw = sqlite3_column_text(stmt, 4),
-                      let state = TaskActivityState(rawValue: String(cString: stateRaw)) else { continue }
-                let source = sqlite3_column_type(stmt, 2) == SQLITE_NULL
-                    ? nil
-                    : sqlite3_column_text(stmt, 2).map { String(cString: $0) }
-                result.append(TaskActivity(
+                      // Legacy "completed" rows map onto .done on load.
+                      let state = TaskActivityState(stored: String(cString: stateRaw)) else { continue }
+                var activity = TaskActivity(
                     id: String(cString: id),
                     targetName: String(cString: target),
-                    sourceName: source,
+                    sourceName: optionalText(stmt, index: 2),
                     text: String(cString: text),
                     state: state,
                     createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
                     updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
-                ))
+                )
+                activity.targetAgentID = optionalText(stmt, index: 7)
+                activity.sourceAgentID = optionalText(stmt, index: 8)
+                activity.expectedOutput = optionalText(stmt, index: 9)
+                activity.result = optionalText(stmt, index: 10)
+                activity.nextStep = optionalText(stmt, index: 11)
+                activity.retryCount = Int(sqlite3_column_int(stmt, 12))
+                result.append(activity)
             }
         } else {
             log("could not prepare task-activity load")
@@ -449,21 +510,28 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM task_activity;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO task_activity (id, target_name, source_name, text, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        let sql = """
+            INSERT INTO task_activity
+                (id, target_name, source_name, text, state, created_at, updated_at,
+                 target_agent_id, source_agent_id, expected_output, result, next_step, retry_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for activity in activities {
                 sqlite3_reset(stmt)
                 sqlite3_bind_text(stmt, 1, (activity.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 2, (activity.targetName as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                if let source = activity.sourceName {
-                    sqlite3_bind_text(stmt, 3, (source as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                } else {
-                    sqlite3_bind_null(stmt, 3)
-                }
+                bindOptionalText(stmt, index: 3, value: activity.sourceName)
                 sqlite3_bind_text(stmt, 4, (activity.text as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 5, (activity.state.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_double(stmt, 6, activity.createdAt.timeIntervalSince1970)
                 sqlite3_bind_double(stmt, 7, activity.updatedAt.timeIntervalSince1970)
+                bindOptionalText(stmt, index: 8, value: activity.targetAgentID)
+                bindOptionalText(stmt, index: 9, value: activity.sourceAgentID)
+                bindOptionalText(stmt, index: 10, value: activity.expectedOutput)
+                bindOptionalText(stmt, index: 11, value: activity.result)
+                bindOptionalText(stmt, index: 12, value: activity.nextStep)
+                sqlite3_bind_int(stmt, 13, Int32(activity.retryCount))
                 if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
             }
         } else {

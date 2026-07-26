@@ -11,6 +11,11 @@ enum TerminalInput {
 
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
+    /// Stable identity for agent-to-agent addressing, independent of the
+    /// visible name. Persisted with the window layout and injected into the
+    /// PTY environment (PAINTADE_AGENT_ID) so bridge calls can attribute
+    /// themselves exactly.
+    let agentID: String
     let name: String
     /// The folder this window's shell runs in (nil = home). Persisted per
     /// window — the restore source of truth, independent of project switches.
@@ -41,6 +46,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
+    /// Lifecycle observations for the session registry (created happens
+    /// implicitly at init; ready/failed are terminal-observed best effort).
+    var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -50,10 +58,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     init(
         provider: Provider,
         name: String,
+        agentID: String = UUID().uuidString,
         workspace: String? = nil,
         permissionMode: AgentPermissionMode = .defaultMode
     ) {
         self.provider = provider
+        self.agentID = agentID
         self.name = name
         self.workspace = workspace
         self.permissionMode = permissionMode
@@ -163,6 +173,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 return
             }
             self.isReadyForInput = true
+            self.onLaunchStateChanged?(.ready)
             self.flushPendingInputs()
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
@@ -268,7 +279,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.setLaunchCommand(launchConfiguration.command)
         terminal.startProcess(
             executable: shell,
-            environment: PaintADETooling.terminalEnvironment(agentName: name),
+            environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID),
             currentDirectory: directory
         )
         if expectsProviderLaunch {
@@ -397,6 +408,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // raw shell after a missing provider command.
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
+        onLaunchStateChanged?(.failed)
         onProviderUnavailable?(self)
     }
 

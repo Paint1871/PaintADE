@@ -33,7 +33,7 @@ enum PaintADETooling {
             : nil
     }
 
-    static func terminalEnvironment(agentName: String? = nil) -> [String] {
+    static func terminalEnvironment(agentName: String? = nil, agentID: String? = nil) -> [String] {
         var values: [String: String] = [:]
         for entry in Terminal.getEnvironmentVariables(termName: "xterm-256color") {
             let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
@@ -43,8 +43,14 @@ enum PaintADETooling {
             ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         values["PATH"] = helperDirectory.map { $0.path + ":" + inheritedPath } ?? inheritedPath
         values["PAINTADE_DESKTOP_PROTOCOL"] = "1"
+        // Capability token for the local request/response bridge: only
+        // processes inside a PTY spawned by THIS app launch carry it.
+        values["PAINTADE_TOKEN"] = BridgeSession.token
         if let agentName, !agentName.isEmpty {
             values["PAINTADE_AGENT_NAME"] = agentName
+        }
+        if let agentID, !agentID.isEmpty {
+            values["PAINTADE_AGENT_ID"] = agentID
         }
         return values.map { "\($0.key)=\($0.value)" }
     }

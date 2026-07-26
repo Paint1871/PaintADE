@@ -72,6 +72,13 @@ enum SelfTest {
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)
               } == true)
+        check("PTY environment injects the per-launch capability token and agent id", {
+            let environment = PaintADETooling.terminalEnvironment(agentName: "Chase", agentID: "agent-uuid-1")
+            let token = environment.first { $0.hasPrefix("PAINTADE_TOKEN=") }
+            let agentID = environment.contains("PAINTADE_AGENT_ID=agent-uuid-1")
+            let name = environment.contains("PAINTADE_AGENT_NAME=Chase")
+            return token?.count == "PAINTADE_TOKEN=".count + 64 && agentID && name
+        }())
 
         print("\nAuto-arrange policy:")
         check("unknown auto-arrange policy stays manual",
@@ -482,6 +489,163 @@ enum SelfTest {
         let browserV4Again = SessionStore(databaseURL: browserV3URL)
         check("browser v3 migration accepts saved world frame", browserV4Again.loadBrowsers().first?.worldX == 44 && browserV4Again.loadBrowsers().first?.worldY == 55)
         try? FileManager.default.removeItem(at: browserV3URL)
+
+        print("\nAgent protocol & task state machine:")
+        check("agent launch states cover created/ready/failed",
+              AgentLaunchState.allCases == [.created, .ready, .failed])
+        check("launch states have German titles",
+              AgentLaunchState.ready.title == "Bereit" && AgentLaunchState.failed.title == "Fehlgeschlagen")
+        check("delivered task may be acknowledged, reported, blocked or cancelled",
+              TaskTransitions.allows(from: .assigned, to: .acknowledged) &&
+              TaskTransitions.allows(from: .assigned, to: .done) &&
+              TaskTransitions.allows(from: .assigned, to: .blocked) &&
+              TaskTransitions.allows(from: .assigned, to: .failed) &&
+              TaskTransitions.allows(from: .assigned, to: .cancelled))
+        check("acknowledged task may be reported or cancelled",
+              TaskTransitions.allows(from: .acknowledged, to: .done) &&
+              TaskTransitions.allows(from: .acknowledged, to: .failed) &&
+              TaskTransitions.allows(from: .acknowledged, to: .cancelled))
+        check("blocked and failed tasks revive only through retry (back to assigned)",
+              TaskTransitions.allows(from: .blocked, to: .assigned) &&
+              TaskTransitions.allows(from: .failed, to: .assigned) &&
+              !TaskTransitions.allows(from: .blocked, to: .done) &&
+              !TaskTransitions.allows(from: .failed, to: .done))
+        check("terminal states never transition again",
+              !TaskTransitions.allows(from: .done, to: .assigned) &&
+              !TaskTransitions.allows(from: .cancelled, to: .assigned) &&
+              !TaskTransitions.allows(from: .interrupted, to: .assigned))
+        check("self-transitions are rejected",
+              !TaskTransitions.allows(from: .assigned, to: .assigned) &&
+              !TaskTransitions.allows(from: .done, to: .done))
+        check("legacy 'completed' rows map onto done",
+              TaskActivityState(stored: "completed") == .done &&
+              TaskActivityState(stored: "assigned") == .assigned &&
+              TaskActivityState(stored: "invented-state") == nil)
+        check("terminal classification drives the interrupted/failed sweep",
+              TaskActivityState.done.isTerminal &&
+              TaskActivityState.cancelled.isTerminal &&
+              TaskActivityState.interrupted.isTerminal &&
+              !TaskActivityState.assigned.isTerminal &&
+              !TaskActivityState.blocked.isTerminal)
+        var reportTask = TaskActivity(
+            id: "t-proto", targetName: "Researcher", sourceName: "Lead",
+            text: "Quellen prüfen", state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        reportTask.targetAgentID = "agent-uuid"
+        reportTask.sourceAgentID = "lead-uuid"
+        reportTask.expectedOutput = "Drei geprüfte Primärquellen"
+        reportTask.result = "Erledigt: 3 Quellen"
+        reportTask.nextStep = "Zusammenfassung schreiben"
+        reportTask.retryCount = 2
+        check("task carries exact source/target ids and the full report format",
+              reportTask.targetAgentID == "agent-uuid" &&
+              reportTask.sourceAgentID == "lead-uuid" &&
+              reportTask.expectedOutput == "Drei geprüfte Primärquellen" &&
+              reportTask.result == "Erledigt: 3 Quellen" &&
+              reportTask.nextStep == "Zusammenfassung schreiben" &&
+              reportTask.retryCount == 2)
+
+        print("\nBridge protocol:")
+        let tokenA = BridgeProtocol.makeToken()
+        let tokenB = BridgeProtocol.makeToken()
+        check("capability token is 32 random bytes (64 hex chars), fresh per call",
+              tokenA.count == 64 && tokenB.count == 64 && tokenA != tokenB &&
+              tokenA.allSatisfy { $0.isHexDigit })
+        check("token comparison accepts the exact token only",
+              BridgeProtocol.tokenMatches(tokenA, tokenA) &&
+              !BridgeProtocol.tokenMatches(tokenB, tokenA) &&
+              !BridgeProtocol.tokenMatches(String(tokenA.dropLast()), tokenA) &&
+              !BridgeProtocol.tokenMatches("", tokenA))
+        let sampleRequest = BridgeProtocol.Request(
+            id: "req-1", token: tokenA, agentID: "agent-7",
+            cmd: "task", args: ["to": "Chase", "text": "Quelle prüfen"], wantsJSON: true
+        )
+        let decodedRequest = BridgeProtocol.decodeRequest(BridgeProtocol.encodeRequest(sampleRequest))
+        check("request round-trips through the wire codec",
+              decodedRequest == sampleRequest)
+        check("decoder rejects wrong protocol version",
+              BridgeProtocol.decodeRequest(Data(#"{"v":99,"id":"x","token":"t","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects missing id or token",
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"token":"t","cmd":"task"}"#.utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"x","cmd":"task"}"#.utf8)) == nil)
+        check("validation fails the token before anything else",
+              BridgeProtocol.validate(sampleRequest, expectedToken: tokenB) == .unauthorized)
+        let badCommand = BridgeProtocol.Request(id: "req-2", token: tokenA, agentID: nil, cmd: "explode", args: [:], wantsJSON: false)
+        check("validation rejects unknown commands with a valid token",
+              BridgeProtocol.validate(badCommand, expectedToken: tokenA) == .unknownCommand)
+        check("validation accepts a well-formed authenticated request",
+              BridgeProtocol.validate(sampleRequest, expectedToken: tokenA) == nil)
+        let sampleResponse = BridgeProtocol.Response(
+            requestID: "req-1", ok: true, errorCode: nil,
+            message: "Aufgabe gesendet.", dataJSON: #"{"taskID":"t-1"}"#
+        )
+        let responseRoundTrip = (try? JSONSerialization.jsonObject(with: BridgeProtocol.encodeResponse(sampleResponse))) as? [String: Any]
+        check("response encodes ok/message/data for the CLI",
+              (responseRoundTrip?["ok"] as? Bool) == true &&
+              (responseRoundTrip?["message"] as? String) == "Aufgabe gesendet." &&
+              ((responseRoundTrip?["data"] as? [String: Any])?["taskID"] as? String) == "t-1")
+        let errorResponse = BridgeProtocol.Response(requestID: "req-2", ok: false, errorCode: .unauthorized, message: "Nein.", dataJSON: nil)
+        let errorRoundTrip = (try? JSONSerialization.jsonObject(with: BridgeProtocol.encodeResponse(errorResponse))) as? [String: Any]
+        check("error responses carry the machine-readable error code",
+              (errorRoundTrip?["ok"] as? Bool) == false &&
+              (errorRoundTrip?["error"] as? String) == "unauthorized")
+
+        print("\nOrchestration persistence (schema v5):")
+        let protoURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-proto-\(UUID().uuidString).db")
+        var protoDb: OpaquePointer?
+        sqlite3_open(protoURL.path, &protoDb)
+        // The v4 schema: world frames exist, but no agent ids on windows and
+        // no protocol columns on task_activity; includes a legacy "completed"
+        // row that must map onto done during load.
+        sqlite3_exec(protoDb, """
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY, provider TEXT NOT NULL, name TEXT NOT NULL,
+                x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL, height REAL NOT NULL,
+                workspace TEXT, world_x REAL, world_y REAL, world_width REAL, world_height REAL
+            );
+            INSERT INTO windows VALUES (0, 'codex', 'Chase', 1, 2, 700, 440, NULL, 1, 2, 700, 440);
+            CREATE TABLE task_activity (
+                id TEXT PRIMARY KEY, target_name TEXT NOT NULL, source_name TEXT,
+                text TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010);
+            PRAGMA user_version = 4;
+            """, nil, nil, nil)
+        sqlite3_close(protoDb)
+        let protoStore = SessionStore(databaseURL: protoURL)
+        check("v4 window survives v5 migration (id assigned later by the app)",
+              protoStore.loadWindows().first?.name == "Chase" && protoStore.loadWindows().first?.id == nil)
+        let legacyTask = protoStore.loadTaskActivities().first
+        check("legacy completed task loads as done with zero retries",
+              legacyTask?.state == .done && legacyTask?.retryCount == 0 && legacyTask?.result == nil)
+        var fullTask = TaskActivity(
+            id: "new-1", targetName: "Researcher", sourceName: "Lead",
+            text: "Primärquellen suchen", state: .blocked,
+            createdAt: Date(timeIntervalSince1970: 1_700_001_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_001_500)
+        )
+        fullTask.targetAgentID = "target-uuid"
+        fullTask.sourceAgentID = "source-uuid"
+        fullTask.expectedOutput = "Liste von Quellen"
+        fullTask.result = "Zugriff hinter Login"
+        fullTask.nextStep = "Login freigeben"
+        fullTask.retryCount = 3
+        protoStore.saveTaskActivities([fullTask])
+        let protoReopen = SessionStore(databaseURL: protoURL)
+        let storedFull = protoReopen.loadTaskActivities().first
+        check("full protocol task round-trips through SQLite",
+              storedFull?.id == "new-1" && storedFull?.state == .blocked &&
+              storedFull?.targetAgentID == "target-uuid" && storedFull?.sourceAgentID == "source-uuid" &&
+              storedFull?.expectedOutput == "Liste von Quellen" && storedFull?.result == "Zugriff hinter Login" &&
+              storedFull?.nextStep == "Login freigeben" && storedFull?.retryCount == 3)
+        let storedWithID = [StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: nil, worldX: 1, worldY: 2, worldWidth: 700, worldHeight: 440, id: "stable-agent-uuid")]
+        protoReopen.saveWindows(storedWithID)
+        check("stable agent id persists with the window layout",
+              SessionStore(databaseURL: protoURL).loadWindows().first?.id == "stable-agent-uuid")
+        try? FileManager.default.removeItem(at: protoURL)
 
         print("\nFuzzyMatcher (launcher):")
         check("diacritic-insensitive ('schliesse' finds 'schließe Chase')",

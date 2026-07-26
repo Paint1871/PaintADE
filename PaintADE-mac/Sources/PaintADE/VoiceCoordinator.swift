@@ -23,7 +23,7 @@ final class VoiceCoordinator {
 
     private struct PendingAction {
         enum Kind {
-            case sendTask(name: String, text: String, sourceName: String?)
+            case sendTask(name: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil)
             case close(name: String)
         }
         let kind: Kind
@@ -114,6 +114,21 @@ final class VoiceCoordinator {
             return
         }
         sendWithGate(target: target, text: text, source: .typed, sourceName: sourceName, feedback: windowManager.speech)
+    }
+
+    /// The token-authenticated file bridge delivers by exact agent id and
+    /// carries the protocol fields (source id, expected output). Same gate,
+    /// same send ordering — only the addressing is exact.
+    func dispatchBridgedTask(targetName: String, text: String, sourceName: String?, sourceAgentID: String?, expectedOutput: String?) {
+        sendWithGate(
+            target: targetName,
+            text: text,
+            source: .typed,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            feedback: windowManager.speech
+        )
     }
 
     // MARK: Voice entry (pre-processing only)
@@ -330,22 +345,22 @@ final class VoiceCoordinator {
 
     // MARK: Safety gate
 
-    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
+    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, feedback: FeedbackChannel) {
         let mode = config.confirmMode
         guard !config.bypassesConfirmations else {
-            send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
+            send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, feedback: feedback)
             return
         }
         if SafetyGate.classify(taskText: text) != nil || mode == "always" {
-            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName), source: source),
+            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput), source: source),
                 question: "Das würde «\(text)» in \(target)s Terminal tippen. Soll ich das wirklich senden?",
                 feedback: feedback)
             return
         }
-        send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
+        send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, feedback: feedback)
     }
 
-    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
+    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, feedback: FeedbackChannel) {
         let previous = sendChains[target]
         sendChains[target] = Task { @MainActor in
             _ = await previous?.value
@@ -357,7 +372,7 @@ final class VoiceCoordinator {
             } else {
                 finalText = text
             }
-            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName) {
+            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput) {
                 feedback.respond("Aufgabe an \(target) gesendet")
             } else {
                 feedback.respond("Kein Agent namens \(target) gefunden")
@@ -386,8 +401,8 @@ final class VoiceCoordinator {
 
     private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
-        case .sendTask(let name, let text, let sourceName):
-            send(target: name, text: text, source: action.source, sourceName: sourceName, feedback: feedback)
+        case .sendTask(let name, let text, let sourceName, let sourceAgentID, let expectedOutput):
+            send(target: name, text: text, source: action.source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, feedback: feedback)
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)

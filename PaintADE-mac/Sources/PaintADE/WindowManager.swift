@@ -67,6 +67,9 @@ final class WindowManager {
     private var autoArrangeMode: AutoArrangeMode
     private var agentPermissionMode: AgentPermissionMode
     private var taskActivities: [TaskActivity] = []
+    /// Session registry: stable id → live agent facts. Closed agents leave
+    /// the registry; their persisted window id survives for restore.
+    private var agentRegistry: [String: AgentRecord] = [:]
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
@@ -140,9 +143,13 @@ final class WindowManager {
             guard let provider = Provider.resolve(id: sw.providerID) ?? providers.first else {
                 continue
             }
+            // Legacy rows without a stored id get a fresh one; the next save
+            // persists it so the id is stable from then on.
+            let agentID = sw.id ?? UUID().uuidString
             // Restore with the STORED workspace — after a mid-session project
             // switch + relaunch every window returns to the folder it ran in.
-            let controller = makeController(provider: provider, name: sw.name, workspace: sw.workspace)
+            let controller = makeController(provider: provider, name: sw.name, agentID: agentID, workspace: sw.workspace)
+            registerAgent(controller, state: .created)
             windows.append(controller)
             // Clamp to the minimum size so a stale or hand-edited frame can
             // never restore an unusably small window.
@@ -170,6 +177,21 @@ final class WindowManager {
 
     @discardableResult
     func openWindow(for provider: Provider, requestedName: String? = nil) -> String {
+        spawnAgent(provider: provider, requestedName: requestedName).name
+    }
+
+    /// The protocol-level spawn used by the bridge: returns the REAL id, the
+    /// REAL (possibly de-duplicated) name, the launch state, and — when a
+    /// first task was included — its task id. Voice/UI callers keep using
+    /// `openWindow`, which delegates here.
+    @discardableResult
+    func spawnAgent(
+        provider: Provider,
+        requestedName: String?,
+        task: String? = nil,
+        sourceAgentID: String? = nil,
+        expectedOutput: String? = nil
+    ) -> AgentLaunchResult {
         let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
             base = requestedName.trimmingCharacters(in: .whitespaces)
@@ -183,7 +205,8 @@ final class WindowManager {
         }
         let name = uniqueName(base)
 
-        let controller = makeController(provider: provider, name: name, workspace: effectiveWorkspace)
+        let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: effectiveWorkspace)
+        registerAgent(controller, state: .created)
         windows.append(controller)
 
         let initialFrame: NSRect
@@ -202,7 +225,38 @@ final class WindowManager {
         lastFocused = name
         onActivityChanged?()
         speech.speak("\(name) gestartet")
-        return name
+
+        var taskID: String?
+        if let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            taskID = deliverTask(
+                to: controller,
+                text: task,
+                sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
+                sourceAgentID: sourceAgentID,
+                expectedOutput: expectedOutput
+            )?.id
+        }
+        return AgentLaunchResult(
+            agentID: controller.agentID,
+            name: name,
+            providerID: provider.id,
+            state: agentRegistry[controller.agentID]?.state ?? .created,
+            taskID: taskID
+        )
+    }
+
+    private func registerAgent(_ controller: AgentWindowController, state: AgentLaunchState) {
+        agentRegistry[controller.agentID] = AgentRecord(
+            id: controller.agentID,
+            name: controller.name,
+            providerID: controller.provider.id,
+            state: state,
+            failureReason: nil,
+            isOrchestrator: controller.isOrchestrator,
+            workspace: controller.workspace,
+            createdAt: Date(),
+            readyAt: nil
+        )
     }
 
     /// Suffix duplicate names ("Chase" -> "Chase 2") so every open window can
@@ -215,10 +269,11 @@ final class WindowManager {
         return "\(name) \(suffix)"
     }
 
-    private func makeController(provider: Provider, name: String, workspace: String?) -> AgentWindowController {
+    private func makeController(provider: Provider, name: String, agentID: String, workspace: String?) -> AgentWindowController {
         let controller = AgentWindowController(
             provider: provider,
             name: name,
+            agentID: agentID,
             workspace: workspace,
             permissionMode: agentPermissionMode
         )
@@ -238,8 +293,11 @@ final class WindowManager {
         controller.onToggleOrchestrator = { [weak self] c in
             _ = self?.toggleOrchestrator(named: c.name)
         }
+        controller.onLaunchStateChanged = { [weak self] state in
+            self?.agentBecame(controller, state: state)
+        }
         controller.onProviderUnavailable = { [weak self] c in
-            self?.setLatestTaskState(for: c.name, to: .failed)
+            self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
         }
         if let orchestratorName,
@@ -249,16 +307,29 @@ final class WindowManager {
         return controller
     }
 
+    private func agentBecame(_ controller: AgentWindowController, state: AgentLaunchState) {
+        guard var record = agentRegistry[controller.agentID] else { return }
+        // Terminal observations are best effort; a terminal state is final
+        // for the session.
+        guard record.state != .failed else { return }
+        record.state = state
+        if state == .ready { record.readyAt = Date() }
+        if state == .failed { record.failureReason = "\(controller.provider.label)-CLI fehlt" }
+        agentRegistry[controller.agentID] = record
+        onActivityChanged?()
+    }
+
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
         windows.removeAll { $0 === controller }
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
+        agentRegistry.removeValue(forKey: controller.agentID)
         if orchestratorName?.caseInsensitiveCompare(name) == .orderedSame {
             orchestratorName = nil
             persistOrchestratorName()
         }
         if autoArrangeMode == .automatic { arrangeWindows() }
-        setLatestTaskState(for: name, to: .interrupted)
+        interruptOpenTasks(of: controller)
         saveNow()
         onActivityChanged?()
         speech.speak("\(name) beendet")
@@ -327,14 +398,17 @@ final class WindowManager {
     /// Opens a persisted research card. It is still intentionally one tab per
     /// card; that maps directly to a task/research context without importing a
     /// browser's private profile, cookies, or arbitrary history.
+    /// Returns the stable research-card id (for the bridge), nil when the URL
+    /// was rejected.
+    @discardableResult
     func openBrowser(
         url: URL = URL(string: "https://www.google.com")!,
         id: String = UUID().uuidString,
         title: String = "Research",
         sourceName: String? = nil,
         frame: NSRect? = nil
-    ) {
-        guard BrowserNavigation.isWebURL(url) else { return }
+    ) -> String? {
+        guard BrowserNavigation.isWebURL(url) else { return nil }
         let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName)
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
@@ -359,6 +433,7 @@ final class WindowManager {
         controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)))
         saveNow()
         onActivityChanged?()
+        return id
     }
 
     private func restoreBrowsers() {
@@ -481,6 +556,7 @@ final class WindowManager {
     // MARK: Agent control (used by the voice layer)
 
     struct AgentInfo {
+        let id: String
         let name: String
         let provider: Provider
         let workspace: String?
@@ -489,8 +565,26 @@ final class WindowManager {
 
     func agents() -> [AgentInfo] {
         windows.map {
-            AgentInfo(name: $0.name, provider: $0.provider, workspace: $0.workspace, isOrchestrator: $0.isOrchestrator)
+            AgentInfo(id: $0.agentID, name: $0.name, provider: $0.provider, workspace: $0.workspace, isOrchestrator: $0.isOrchestrator)
         }
+    }
+
+    /// Session registry snapshot for the bridge (`paintade agents`, status).
+    func agentRecords() -> [AgentRecord] {
+        windows.compactMap { agentRegistry[$0.agentID] }
+    }
+
+    func agentRecord(idOrName: String) -> AgentRecord? {
+        let needle = idOrName.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return nil }
+        if let record = agentRegistry[needle] { return record }
+        return controller(named: needle).flatMap { agentRegistry[$0.agentID] }
+    }
+
+    /// Exact-id registry check for attributing bridge requests: only ids of
+    /// cards open in THIS session are accepted.
+    func hasAgent(id: String) -> Bool {
+        agentRegistry[id] != nil
     }
 
     /// Assign exactly one non-terminal agent as coordinator. The selected card
@@ -511,6 +605,11 @@ final class WindowManager {
     private func controller(named name: String) -> AgentWindowController? {
         let needle = name.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return nil }
+        // Exact stable ids win over any name resolution — agent-to-agent
+        // calls address each other by id, never by fuzzy name.
+        if let byID = windows.first(where: { $0.agentID == needle }) {
+            return byID
+        }
         let lower = needle.lowercased()
         if let exact = windows.first(where: { $0.name.lowercased() == lower }) {
             return exact
@@ -539,22 +638,49 @@ final class WindowManager {
     }
 
     @discardableResult
-    func sendTask(toName name: String, text: String, sourceName: String? = nil) -> Bool {
+    func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil) -> Bool {
         guard let controller = controller(named: name) else { return false }
+        // A source that does not resolve to a real open card is dropped —
+        // activity attribution is trust-bound, never free text.
+        return deliverTask(to: controller, text: text, sourceName: sourceName.flatMap { resolveAgentName($0) }, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput) != nil
+    }
+
+    /// Bridge delivery by exact id or (fallback) name.
+    @discardableResult
+    func deliverTask(toIDOrName target: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil) -> TaskActivity? {
+        guard let controller = controller(named: target) else { return nil }
+        return deliverTask(to: controller, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput)
+    }
+
+    /// The shared delivery path for voice, URL and bridge hand-offs. Creates
+    /// the task record (stable id, exact source/target agent ids when known),
+    /// submits the text to the terminal, and persists everything.
+    @discardableResult
+    func deliverTask(
+        to controller: AgentWindowController,
+        text: String,
+        sourceName: String?,
+        sourceAgentID: String? = nil,
+        expectedOutput: String? = nil
+    ) -> TaskActivity? {
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
         controller.sendInput(TerminalInput.submitting(text))
         controller.lastTask = text
         let now = Date()
-        taskActivities.insert(TaskActivity(
+        var activity = TaskActivity(
             id: UUID().uuidString,
             targetName: controller.name,
-            sourceName: sourceName.flatMap { resolveAgentName($0) },
+            sourceName: sourceName,
             text: text,
             state: .assigned,
             createdAt: now,
             updatedAt: now
-        ), at: 0)
+        )
+        activity.targetAgentID = controller.agentID
+        activity.sourceAgentID = sourceAgentID
+        activity.expectedOutput = expectedOutput
+        taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
         // restart-safe history. Completed entries are pruned before active
         // hand-offs, never the other way around.
@@ -563,7 +689,136 @@ final class WindowManager {
         }
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
-        return true
+        return activity
+    }
+
+    // MARK: Task protocol operations (exact ids, real state transitions)
+
+    func task(id: String) -> TaskActivity? {
+        taskActivities.first { $0.id == id }
+    }
+
+    func tasks() -> [TaskActivity] { taskActivities }
+
+    /// Agent confirms receipt (`paintade ack`). assigned → acknowledged.
+    @discardableResult
+    func acknowledgeTask(id: String) -> TaskActivity? {
+        transitionTask(id: id, to: .acknowledged)
+    }
+
+    /// The binding report: done | failed with a result and optional next
+    /// step. A done without a real report text is refused — the protocol
+    /// does not allow inventing results.
+    @discardableResult
+    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil) -> TaskActivity? {
+        guard outcome == .done || outcome == .failed else { return nil }
+        if outcome == .done, (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return nil // no success without an actual result
+        }
+        return transitionTask(id: id, to: outcome) { task in
+            task.result = result
+            task.nextStep = nextStep
+        }
+    }
+
+    /// blocked carries the reason in `result` so the overview and the
+    /// orchestrator see WHAT is missing.
+    @discardableResult
+    func blockTask(id: String, reason: String, nextStep: String? = nil) -> TaskActivity? {
+        transitionTask(id: id, to: .blocked) { task in
+            task.result = reason
+            task.nextStep = nextStep
+        }
+    }
+
+    /// Re-delivers the assignment to the same agent and re-opens the task
+    /// (blocked/failed → assigned), incrementing retryCount.
+    @discardableResult
+    func retryTask(id: String) -> TaskActivity? {
+        guard let existing = task(id: id) else { return nil }
+        guard let controller = controllerForTask(existing) else { return nil }
+        guard let updated = transitionTask(id: id, to: .assigned) else { return nil }
+        var retry = updated
+        retry.retryCount += 1
+        retry.result = nil
+        retry.nextStep = nil
+        replaceTask(retry)
+        controller.lastTask = retry.text
+        controller.sendInput(TerminalInput.submitting(retry.text))
+        return retry
+    }
+
+    /// Cancelled tasks are NOT re-sent; the transition is the whole effect.
+    @discardableResult
+    func cancelTask(id: String) -> TaskActivity? {
+        transitionTask(id: id, to: .cancelled)
+    }
+
+    /// Single choke point for state transitions: the transition table decides,
+    /// everything else (persistence, overview refresh) happens exactly once.
+    private func transitionTask(
+        id: String,
+        to newState: TaskActivityState,
+        mutate: ((inout TaskActivity) -> Void)? = nil
+    ) -> TaskActivity? {
+        guard let index = taskActivities.firstIndex(where: { $0.id == id }) else { return nil }
+        guard TaskTransitions.allows(from: taskActivities[index].state, to: newState) else { return nil }
+        taskActivities[index].state = newState
+        taskActivities[index].updatedAt = Date()
+        mutate?(&taskActivities[index])
+        store.saveTaskActivities(taskActivities)
+        onActivityChanged?()
+        return taskActivities[index]
+    }
+
+    private func replaceTask(_ activity: TaskActivity) {
+        guard let index = taskActivities.firstIndex(where: { $0.id == activity.id }) else { return }
+        taskActivities[index] = activity
+        taskActivities[index].updatedAt = Date()
+        store.saveTaskActivities(taskActivities)
+        onActivityChanged?()
+    }
+
+    private func controllerForTask(_ task: TaskActivity) -> AgentWindowController? {
+        if let targetAgentID = task.targetAgentID,
+           let controller = windows.first(where: { $0.agentID == targetAgentID }) {
+            return controller
+        }
+        return controller(named: task.targetName)
+    }
+
+    /// Window closed with open work: every non-terminal task of this agent
+    /// becomes interrupted (assigned, acknowledged, blocked and failed are
+    /// all still "open" in the sense that nobody will ever report on them).
+    private func interruptOpenTasks(of agent: AgentWindowController) {
+        var changed = false
+        for index in taskActivities.indices where taskActivities[index].targetAgentID == agent.agentID
+            && !taskActivities[index].state.isTerminal {
+            taskActivities[index].state = .interrupted
+            taskActivities[index].updatedAt = Date()
+            changed = true
+        }
+        if changed {
+            store.saveTaskActivities(taskActivities)
+            onActivityChanged?()
+        }
+    }
+
+    /// The provider CLI is missing: open tasks of this agent cannot ever be
+    /// delivered — fail them with a reason instead of leaving them pending.
+    private func failOpenTasks(of agent: AgentWindowController, reason: String) {
+        var changed = false
+        for index in taskActivities.indices where taskActivities[index].targetAgentID == agent.agentID
+            && (taskActivities[index].state == .assigned || taskActivities[index].state == .acknowledged) {
+            taskActivities[index].state = .failed
+            taskActivities[index].result = reason
+            taskActivities[index].updatedAt = Date()
+            changed = true
+        }
+        if changed {
+            store.saveTaskActivities(taskActivities)
+            onActivityChanged?()
+        }
     }
 
     /// Status snapshot for voice answers (spec §7 Agent Awareness Light):
@@ -595,7 +850,7 @@ final class WindowManager {
     func clearPendingTask(name: String) {
         guard let controller = controller(named: name) else { return }
         controller.lastTask = nil
-        setLatestTaskState(for: controller.name, to: .completed)
+        setLatestTaskState(for: controller.name, to: .done)
     }
 
     func activityOverview() -> WorkspaceActivityOverview {
@@ -669,7 +924,8 @@ final class WindowManager {
                 worldX: world.minX,
                 worldY: world.minY,
                 worldWidth: world.width,
-                worldHeight: world.height
+                worldHeight: world.height,
+                id: controller.agentID
             )
         }
         store.saveWindows(stored)
