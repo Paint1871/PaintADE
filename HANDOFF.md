@@ -48,7 +48,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**291 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**307 checks**).
 
 Key files:
 
@@ -100,7 +100,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + append-only jsonl recorder
 - `PaintADE-mac/Sources/PaintADE/ResearchRelease.swift` / `ResearchReleasePanel.swift` — explicit user-controlled browser research release
 - `PaintADE-mac/Tools/paintade` — POSIX-sh CLI: 12 verbs over the bridge, `--json` envelope, exit-code contract
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (291 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (307 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -111,7 +111,7 @@ cd PaintADE-mac
 swift build                    # compiles (debug)
 swift build -c release         # release build
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless protocol/parser/persistence/CLI-integration tests (291 checks)
+swift run PaintADE --selftest  # headless protocol/parser/persistence/CLI-integration tests (307 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 ./PaintADE.app/Contents/MacOS/PaintADE --selftest  # bundle self-test
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
@@ -170,7 +170,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
   - *Finding #3 (high):* the CLI expresses the full contract — `--expect "<text>"` (agent/task) and `--next "<text>"` (report/block), position-independent, never leaking into task/result text; help, README, HANDOFF, and the orchestrator/worker briefings now show the exact syntax.
   - *Finding #4 (medium):* bridge directories 0700 (explicit chmod defeats any umask), `session.json` and temp files created 0600 via open(2)+fchmod before any content is written, fail-closed when restriction fails (session not published → external calls fail cleanly). No silent ignoring — every failure logs with a SECURITY prefix.
   - Latent bug fixed: on case-insensitive volumes an unbundled run resolved the `paintade` client to the PaintADE app binary itself (`helperDirectory`).
-  - Self-test: 256 → **291 checks** (capability authority matrix, ACL inversion = the escalation pin, spoof/revocation/rotation, env tiers, permissions modes, Process-based CLI integration running the real shell client). Verified live against the bundle: plain-card env carries no identity vars, fake tokens refused, user rights intact, --expect/--next persisted, resolved principals in audit.
+  - Self-test: 256 → **307 checks** (capability authority matrix, ACL inversion = the escalation pin, spoof/revocation/rotation, env tiers, permissions modes, Process-based CLI integration running the real shell client). Verified live against the bundle: plain-card env carries no identity vars, fake tokens refused, user rights intact, --expect/--next persisted, resolved principals in audit.
 
 
 - **Multi-agent orchestration (commits b8f6d2f → this round):** PaintADE grew from a delegation bridge into an orchestration system, phase by phase (each built, self-tested and committed separately):
