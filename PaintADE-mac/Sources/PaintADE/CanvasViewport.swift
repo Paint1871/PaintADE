@@ -5,8 +5,8 @@ import AppKit
 /// canvas objects and the background grid follows the same world transform.
 struct CanvasViewport: Equatable {
     static let defaultZoom: CGFloat = 1
-    static let minimumZoom: CGFloat = 0.60
-    static let maximumZoom: CGFloat = 1.60
+    static let minimumZoom: CGFloat = 0.28
+    static let maximumZoom: CGFloat = 2.00
 
     var offset: NSPoint = .zero
     var zoom: CGFloat = defaultZoom

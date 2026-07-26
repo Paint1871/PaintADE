@@ -57,6 +57,7 @@ enum WindowLayout {
 
 final class WindowManager {
     private var windows: [AgentWindowController] = []
+    private var browserWindows: [BrowserWindowController] = []
     private var nameIndex = 0
     private let store = SessionStore()
     let speech: SpeechFeedback
@@ -188,20 +189,34 @@ final class WindowManager {
     }
 
     func bringAllToFront() {
-        for controller in windows {
-            controller.window.orderFront(nil)
-        }
+        for window in canvasWindows { window.orderFront(nil) }
     }
 
     var currentCanvasViewport: CanvasViewport { canvasViewport }
 
+    /// Opens the first browser canvas card. Browser sessions intentionally do
+    /// not restore yet; persistence lands with browser tabs/research context.
+    func openBrowser(url: URL = URL(string: "https://www.google.com")!) {
+        let controller = BrowserWindowController(url: url)
+        controller.onClose = { [weak self] browser in
+            self?.browserWindows.removeAll { $0 === browser }
+        }
+        controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
+        browserWindows.append(controller)
+        controller.show(frame: browserFrame(index: browserWindows.count - 1))
+    }
+
+    private var canvasWindows: [NSWindow] {
+        windows.map(\.window) + browserWindows.map(\.window)
+    }
+
     /// Scroll on empty desktop space translates all agent cards together.
     func panCanvas(by delta: NSPoint) {
         guard delta != .zero else { return }
-        for controller in windows {
-            controller.window.setFrameOrigin(NSPoint(
-                x: controller.window.frame.minX + delta.x,
-                y: controller.window.frame.minY + delta.y
+        for window in canvasWindows {
+            window.setFrameOrigin(NSPoint(
+                x: window.frame.minX + delta.x,
+                y: window.frame.minY + delta.y
             ))
         }
         canvasViewport.pan(by: delta)
@@ -218,17 +233,17 @@ final class WindowManager {
         let factor = canvasViewport.magnify(by: magnification)
         guard factor != 1 else { return }
         let center = NSPoint(x: visible.midX, y: visible.midY)
-        for controller in windows {
-            let frame = controller.window.frame
+        for window in canvasWindows {
+            let frame = window.frame
             let size = NSSize(
-                width: max(minWindowSize.width, frame.width * factor),
-                height: max(minWindowSize.height, frame.height * factor)
+                width: max(canvasMinimumWindowSize.width, frame.width * factor),
+                height: max(canvasMinimumWindowSize.height, frame.height * factor)
             )
             let origin = NSPoint(
                 x: center.x + (frame.minX - center.x) * factor,
                 y: center.y + (frame.minY - center.y) * factor
             )
-            controller.window.setFrame(NSRect(origin: origin, size: size), display: true)
+            window.setFrame(NSRect(origin: origin, size: size), display: true)
         }
         saveCanvasViewport()
         saveNow()
@@ -240,6 +255,9 @@ final class WindowManager {
     func resetCanvas() {
         canvasViewport.reset()
         arrangeWindows()
+        for (index, browser) in browserWindows.enumerated() {
+            browser.window.setFrame(browserFrame(index: index), display: true, animate: true)
+        }
         saveCanvasViewport()
         saveNow()
         onCanvasViewportChanged?(canvasViewport)
@@ -270,6 +288,20 @@ final class WindowManager {
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
         return WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+    }
+
+    private func browserFrame(index: Int) -> NSRect {
+        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else {
+            return NSRect(x: 200, y: 160, width: 760, height: 520)
+        }
+        let step = CGFloat(index % 5) * 24
+        let size = NSSize(width: min(760, visible.width - 48), height: min(520, visible.height - 110))
+        return NSRect(
+            x: visible.midX - size.width / 2 + step,
+            y: visible.midY - size.height / 2 - step,
+            width: size.width,
+            height: size.height
+        )
     }
 
     // MARK: Agent control (used by the voice layer)

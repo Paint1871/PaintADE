@@ -388,6 +388,7 @@ final class CommandBarController {
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
+    var onOpenBrowser: (() -> Void)?
     var onTypedCommand: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
@@ -606,6 +607,11 @@ final class CommandBarController {
         terminal.image = dotImage(color: Provider.plainTerminal.accent.color)
         terminal.representedObject = Provider.plainTerminal.id
         menu.addItem(terminal)
+        menu.addItem(NSMenuItem.separator())
+        let browser = NSMenuItem(title: "Browser öffnen", action: #selector(openBrowserFromMenu), keyEquivalent: "")
+        browser.target = self
+        browser.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
+        menu.addItem(browser)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: plusButton.bounds.maxY + 6), in: plusButton)
     }
 
@@ -651,6 +657,10 @@ final class CommandBarController {
         guard let id = sender.representedObject as? String,
               let provider = Provider.resolve(id: id) else { return }
         onOpenProvider?(provider)
+    }
+
+    @objc private func openBrowserFromMenu() {
+        onOpenBrowser?()
     }
 
     private func dotImage(color: NSColor) -> NSImage {

@@ -215,6 +215,7 @@ final class CommandCenterPopup {
     var projectsProvider: (() -> [(id: String, name: String, isCurrent: Bool)])?
     var onFocusAgent: ((String) -> Void)?
     var onOpenProvider: ((Provider) -> Void)?
+    var onOpenBrowser: (() -> Void)?
     var onSwitchProject: ((String) -> Void)?
     var onDispatchTyped: ((String) -> Void)?
     var onNewProject: (() -> Void)?
@@ -378,6 +379,11 @@ final class CommandCenterPopup {
                 action: { [weak self] in self?.onSwitchProject?(project.id) }
             ))
         }
+        candidates.append(PopupResult(
+            kind: .action, title: "Browser öffnen", subtitle: "Recherche", hint: "canvas",
+            symbol: "safari", accent: .cyan,
+            action: { [weak self] in self?.onOpenBrowser?() }
+        ))
         candidates.append(PopupResult(
             kind: .action, title: "Neues Projekt…", subtitle: "Ordner anlegen", hint: "",
             symbol: "folder.badge.plus", accent: .slate,

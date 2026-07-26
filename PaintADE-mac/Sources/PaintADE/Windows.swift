@@ -1,6 +1,9 @@
 import AppKit
 
 let minWindowSize = NSSize(width: 380, height: 260)
+/// Overview zoom may shrink a card beyond its interactive resize minimum,
+/// while retaining enough room for recognisable terminal/browser content.
+let canvasMinimumWindowSize = NSSize(width: 180, height: 120)
 
 // MARK: - Floating window (borderless, but key-capable so the terminal receives keyboard input)
 

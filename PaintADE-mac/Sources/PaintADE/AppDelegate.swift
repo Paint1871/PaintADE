@@ -57,6 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
         }
+        commandBar.onOpenBrowser = { [weak self] in
+            self?.windowManager.openBrowser()
+        }
         commandBar.onTypedCommand = { [weak self] text in
             guard let self else { return }
             self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
@@ -107,6 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         popup.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
+        }
+        popup.onOpenBrowser = { [weak self] in
+            self?.windowManager.openBrowser()
         }
         popup.onDispatchTyped = { [weak self] text in
             guard let self else { return }
@@ -236,6 +242,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openTerminal(_ sender: Any?) {
         windowManager.openWindow(for: Provider.plainTerminal)
+    }
+
+    @objc private func openBrowser(_ sender: Any?) {
+        windowManager.openBrowser()
     }
 
     private func confirmCloseAgent(named name: String) {
@@ -427,6 +437,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         newTerminalItem.target = self
         windowMenu.addItem(newTerminalItem)
+        let newBrowserItem = NSMenuItem(
+            title: "Neuer Browser",
+            action: #selector(openBrowser(_:)),
+            keyEquivalent: "b"
+        )
+        newBrowserItem.keyEquivalentModifierMask = [.command]
+        newBrowserItem.target = self
+        windowMenu.addItem(newBrowserItem)
         let arrangeItem = NSMenuItem(
             title: "Fenster automatisch anordnen",
             action: #selector(arrangeWindows(_:)),
