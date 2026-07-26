@@ -47,11 +47,11 @@ The native desktop is working:
 - Safety: dangerous task text (`rm`, `git push`, `sudo`, `löschen`, …) and closing agents ask for spoken confirmation first ("Ja, mach." / "Nein") — the spec's Sicherheitsmodell
 - Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
-- Automatic arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. `Fenster ▸ Fenster automatisch anordnen` reapplies the layout; windows, command bar, and Spotlight stay on the active PaintADE display.
+- Intentional arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. It runs on first launch or from `Fenster ▸ Fenster automatisch anordnen` — never automatically when a card opens/closes, so your Canvas camera remains untouched.
 - **Canvas navigation (foundation):** Scroll on empty desktop space to pan all cards together; pinch to zoom them around the workspace center (**28–200%** for a proper overview). The subtle grid follows the same transform and `Fenster ▸ Canvas zentrieren` (⌘0) restores the default view. Navigation persists across relaunches.
 - **In-app browser (first canvas card):** open it from `+`, `Fenster ▸ Neuer Browser`, Spotlight, typed `Browser`, or voice („Öffne einen Browser“); it has an address bar, back/forward, reload and native web gestures, and moves/zooms with the Canvas. Browser tab/research persistence follows in the next iteration.
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 165 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 166 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 

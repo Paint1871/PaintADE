@@ -34,7 +34,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - Freely draggable (title bar) and resizable (bottom-right corner) agent windows with a subtle, VoiceOver-labelled top-right `X` close control; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`. The `X` uses the same confirmation gate as voice/menu close actions; when its provider CLI is absent, the title changes quietly to `cli fehlt` while leaving the shell usable.
 - A compact command bar opens the six providers (Codex, Claude, Gemini, Grok, Qwen, OpenCode), plain terminals, projects, and Spotlight; it replaces both the historical icon dock and the temporary agent-chip shelf. Its project, Spotlight, new-window and settings controls are VoiceOver-labelled. The settings gear exposes confirmation modes; explicit **YOLO** persists `confirmMode: "yolo"`, shows a red gear outline, and bypasses today's task/close confirmations after a one-time activation warning.
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
-- Automatic window arrangement: opening/closing windows applies a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. `Fenster ▸ Fenster automatisch anordnen` reapplies it. **Canvas foundation:** scroll over empty desktop space pans all native agent/browser cards together; pinch magnifies them around the workspace center (**28–200%**); a subtle overlay grid follows the same transform; `Fenster ▸ Canvas zentrieren` (⌘0) restores it. The viewport is persisted in config alongside the normal SQLite window frames. First launch falls back to two default agents. Saves are debounced during drag/resize.
+- Intentional window arrangement: first launch uses a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. `Fenster ▸ Fenster automatisch anordnen` reapplies it only when explicitly requested; opening/closing a card never changes the camera or reflows the rest. **Canvas foundation:** scroll over empty desktop space pans all native agent/browser cards together; pinch magnifies them around the workspace center (**28–200%**); a subtle overlay grid follows the same transform; `Fenster ▸ Canvas zentrieren` (⌘0) restores it. New cards spawn near the visible center at the current zoom. The viewport is persisted in config alongside the normal SQLite window frames. Saves are debounced during drag/resize.
 - **In-app browser:** `BrowserWindowController` is the first browser Canvas card, opened from the command-bar `+` menu, `Fenster ▸ Neuer Browser` (⌘B), or Spotlight. It is a native `WKWebView` card with address field, back/forward, reload and built-in web gestures; it participates in canvas pan/zoom but is deliberately not persisted until tab/research context has a stable schema.
 - Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
 - Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY. Names are resolved exact-first, then fuzzy against the *actually open* window names (covers custom names and STT drift); duplicate names get a suffix ("Chase 2") so every window stays addressable.
@@ -47,7 +47,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser-open intents, SQLite/project round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and canvas navigation bounds (**165 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser-open intents, SQLite/project round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and canvas navigation bounds (**166 checks**).
 
 Key files:
 
@@ -85,7 +85,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (165 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (166 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -95,7 +95,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (165 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (166 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -154,7 +154,10 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
   - The dock now includes a settings gear with `dangerous` (default), `always`, and `yolo` confirmation modes. Changing it persists to `config.json` and updates `VoiceCoordinator` immediately; leaving YOLO returns to normal confirmation behavior immediately. Future browser and orchestrator tools must route external side effects through the same mode rather than creating a second approval mechanism.
 
 - **Canvas foundation — native-window bridge:**
-  - Existing terminal sessions stay as stable native windows while `CanvasViewport` turns them into a shared navigable workspace: empty-space scroll pans the team, pinch magnifies around the visible-frame center (**28–200%**), and the low-contrast grid moves/scales in sync. `⌘0` re-centres with a deterministic layout. Offset/zoom persist in `config.json`; self-test coverage is now **163 passed, 0 failed**.
+  - Existing terminal sessions stay as stable native windows while `CanvasViewport` turns them into a shared navigable workspace: empty-space scroll pans the team, pinch magnifies around the visible-frame center (**28–200%**), and the low-contrast grid moves/scales in sync. `⌘0` re-centres with a deterministic layout. Offset/zoom persist in `config.json`; self-test coverage is now **166 passed, 0 failed**.
+
+- **Canvas camera correction:**
+  - Opening or closing an agent/browser no longer invokes auto-layout. New cards spawn in the visible canvas center at the current zoom, while first-launch and the explicit arrange command use the deterministic world layout projected through the existing camera. This prevents a far-zoomed overview from snapping back to full-screen card sizes; viewport lower bound is covered by the **166 passed, 0 failed** self-test.
 
 - **Browser canvas card — first vertical slice:**
   - `BrowserWindowController` wraps a native `WKWebView` in the shared card chrome: address entry, back/forward, reload, page title and a clean close control. It opens from `+`, Spotlight, ⌘B, typed `Browser`, or voice („Öffne einen Browser“); it follows Canvas pan/zoom and intentionally does not persist yet. The next browser step is tab/context persistence plus controlled browser tools for the future orchestrator.

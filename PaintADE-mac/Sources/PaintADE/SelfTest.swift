@@ -372,6 +372,8 @@ enum SelfTest {
         check("canvas magnify updates zoom", abs(viewport.zoom - 1.25) < 0.001)
         _ = viewport.magnify(by: 10)
         check("canvas zoom is capped", viewport.zoom == CanvasViewport.maximumZoom)
+        _ = viewport.magnify(by: -0.99)
+        check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
         viewport.reset()
         check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
 

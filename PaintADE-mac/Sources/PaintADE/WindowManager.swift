@@ -104,6 +104,10 @@ final class WindowManager {
         if stored.isEmpty {
             openWindow(for: providers[0]) // Codex / Chase
             openWindow(for: providers[1]) // Claude / Marshall
+            // First launch gets a helpful team layout once. After that, the
+            // canvas camera is never changed implicitly by open/close events.
+            arrangeWindows()
+            saveNow()
             return
         }
         for sw in stored {
@@ -150,9 +154,11 @@ final class WindowManager {
         let controller = makeController(provider: provider, name: name, workspace: effectiveWorkspace)
         windows.append(controller)
 
-        let initialFrame = arrangedFrames(count: windows.count).last ?? controller.window.frame
+        let initialFrame = spawnCanvasFrame(
+            size: controller.window.frame.size,
+            index: canvasWindows.count - 1
+        )
         controller.show(frame: initialFrame)
-        arrangeWindows()
         saveNow()
         lastFocused = name
         speech.speak("\(name) gestartet")
@@ -183,7 +189,6 @@ final class WindowManager {
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
         windows.removeAll { $0 === controller }
-        arrangeWindows()
         saveNow()
         speech.speak("\(name) beendet")
     }
@@ -203,7 +208,10 @@ final class WindowManager {
         }
         controller.onFrameChanged = { [weak self] _ in self?.scheduleSave() }
         browserWindows.append(controller)
-        controller.show(frame: browserFrame(index: browserWindows.count - 1))
+        controller.show(frame: spawnCanvasFrame(
+            size: controller.window.frame.size,
+            index: canvasWindows.count - 1
+        ))
     }
 
     private var canvasWindows: [NSWindow] {
@@ -256,22 +264,26 @@ final class WindowManager {
         canvasViewport.reset()
         arrangeWindows()
         for (index, browser) in browserWindows.enumerated() {
-            browser.window.setFrame(browserFrame(index: index), display: true, animate: true)
+            browser.window.setFrame(
+                spawnCanvasFrame(size: browser.window.frame.size, index: windows.count + index),
+                display: true,
+                animate: true
+            )
         }
         saveCanvasViewport()
         saveNow()
         onCanvasViewportChanged?(canvasViewport)
     }
 
-    /// Explicit user-facing reflow, used after manual rearrangement.
+    /// Explicit user-facing reflow. Open/close events deliberately do not call
+    /// this: a Canvas camera must stay where the user left it.
     func arrangeWindowsNow() {
         arrangeWindows()
         saveNow()
     }
 
-    /// Reflow windows after an open or close. A manual move stays intact until
-    /// that next lifecycle event, so the desktop feels organized without
-    /// fighting the user's placement while they work.
+    /// A conscious team reflow in world space. The current pan/zoom is
+    /// projected onto the resulting frames, so layout never resets the camera.
     private func arrangeWindows() {
         let frames = arrangedFrames(count: windows.count)
         for (controller, frame) in zip(windows, frames) {
@@ -287,18 +299,40 @@ final class WindowManager {
             width: max(minWindowSize.width, visible.width - layoutMargin * 2),
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
-        return WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+        let baseFrames = WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+        let center = NSPoint(x: visible.midX, y: visible.midY)
+        return baseFrames.map { projectCanvasFrame($0, around: center) }
     }
 
-    private func browserFrame(index: Int) -> NSRect {
+    /// New cards open close to the current visual center at the CURRENT zoom.
+    /// This is intentionally separate from auto-layout: a new card must not
+    /// zoom the whole workspace back to a full-screen desktop arrangement.
+    private func spawnCanvasFrame(size: NSSize, index: Int) -> NSRect {
         guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else {
-            return NSRect(x: 200, y: 160, width: 760, height: 520)
+            return NSRect(origin: .zero, size: size)
         }
-        let step = CGFloat(index % 5) * 24
-        let size = NSSize(width: min(760, visible.width - 48), height: min(520, visible.height - 110))
+        let zoomedSize = NSSize(
+            width: max(canvasMinimumWindowSize.width, size.width * canvasViewport.zoom),
+            height: max(canvasMinimumWindowSize.height, size.height * canvasViewport.zoom)
+        )
+        let step = CGFloat(index % 5) * 18 * canvasViewport.zoom
         return NSRect(
-            x: visible.midX - size.width / 2 + step,
-            y: visible.midY - size.height / 2 - step,
+            x: visible.midX - zoomedSize.width / 2 + step,
+            y: visible.midY - zoomedSize.height / 2 - step,
+            width: zoomedSize.width,
+            height: zoomedSize.height
+        )
+    }
+
+    private func projectCanvasFrame(_ frame: NSRect, around center: NSPoint) -> NSRect {
+        let zoom = canvasViewport.zoom
+        let size = NSSize(
+            width: max(canvasMinimumWindowSize.width, frame.width * zoom),
+            height: max(canvasMinimumWindowSize.height, frame.height * zoom)
+        )
+        return NSRect(
+            x: center.x + (frame.minX - center.x) * zoom + canvasViewport.offset.x,
+            y: center.y + (frame.minY - center.y) * zoom + canvasViewport.offset.y,
             width: size.width,
             height: size.height
         )
