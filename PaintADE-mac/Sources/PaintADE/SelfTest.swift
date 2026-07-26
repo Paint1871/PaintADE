@@ -359,6 +359,18 @@ enum SelfTest {
         check("agent task does not duplicate carriage return",
               TerminalInput.submitting("fertig\r") == "fertig\r")
 
+        print("\nCanvasViewport:")
+        var viewport = CanvasViewport()
+        viewport.pan(by: NSPoint(x: 42, y: -18))
+        check("canvas pan tracks world offset", viewport.offset == NSPoint(x: 42, y: -18))
+        let zoomFactor = viewport.magnify(by: 0.25)
+        check("canvas magnify returns applied factor", abs(zoomFactor - 1.25) < 0.001)
+        check("canvas magnify updates zoom", abs(viewport.zoom - 1.25) < 0.001)
+        _ = viewport.magnify(by: 10)
+        check("canvas zoom is capped", viewport.zoom == CanvasViewport.maximumZoom)
+        viewport.reset()
+        check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
+
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
         for count in 1...9 {

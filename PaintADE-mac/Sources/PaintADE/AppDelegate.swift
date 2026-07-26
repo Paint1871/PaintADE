@@ -32,6 +32,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.screenProvider = workspaceScreen
         commandBar.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
+        windowManager.onCanvasViewportChanged = { [weak self] viewport in
+            self?.backgroundView?.setCanvasViewport(viewport)
+        }
+        backgroundView?.onCanvasPan = { [weak self] delta in
+            self?.windowManager.panCanvas(by: delta)
+        }
+        backgroundView?.onCanvasMagnify = { [weak self] magnification in
+            self?.windowManager.magnifyCanvas(by: magnification)
+        }
+        backgroundView?.setCanvasViewport(windowManager.currentCanvasViewport)
 
         let voice = VoiceCoordinator(windowManager: windowManager, config: config)
         voice.onListeningChanged = { [weak self] listening in
@@ -270,6 +280,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.arrangeWindowsNow()
     }
 
+    @objc private func resetCanvas(_ sender: Any?) {
+        windowManager.resetCanvas()
+    }
+
     private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
         guard let commandCenterItem else { return }
         commandCenterItem.title = "Spotlight-Suche (\(registeredCombo))"
@@ -420,6 +434,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         arrangeItem.target = self
         windowMenu.addItem(arrangeItem)
+        let resetCanvasItem = NSMenuItem(
+            title: "Canvas zentrieren",
+            action: #selector(resetCanvas(_:)),
+            keyEquivalent: "0"
+        )
+        resetCanvasItem.keyEquivalentModifierMask = [.command]
+        resetCanvasItem.target = self
+        windowMenu.addItem(resetCanvasItem)
         let windowMenuItem = NSMenuItem()
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)

@@ -34,7 +34,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - Freely draggable (title bar) and resizable (bottom-right corner) agent windows with a subtle, VoiceOver-labelled top-right `X` close control; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`. The `X` uses the same confirmation gate as voice/menu close actions; when its provider CLI is absent, the title changes quietly to `cli fehlt` while leaving the shell usable.
 - A compact command bar opens the six providers (Codex, Claude, Gemini, Grok, Qwen, OpenCode), plain terminals, projects, and Spotlight; it replaces both the historical icon dock and the temporary agent-chip shelf. Its project, Spotlight, new-window and settings controls are VoiceOver-labelled. The settings gear exposes confirmation modes; explicit **YOLO** persists `confirmMode: "yolo"`, shows a red gear outline, and bypasses today's task/close confirmations after a one-time activation warning.
 - Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
-- Automatic window arrangement: opening/closing windows applies a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. `Fenster ▸ Fenster automatisch anordnen` reapplies it. Session persistence (SQLite): open windows (provider, name, position, size) are saved to `~/Library/Application Support/PaintADE/sessions.db` and restored on launch; first launch falls back to two default agents. Saves are debounced during drag/resize.
+- Automatic window arrangement: opening/closing windows applies a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. `Fenster ▸ Fenster automatisch anordnen` reapplies it. **Canvas foundation:** scroll over empty desktop space pans all native agent windows together; pinch magnifies them around the workspace center; a subtle overlay grid follows the same transform; `Fenster ▸ Canvas zentrieren` (⌘0) restores it. The viewport is persisted in config alongside the normal SQLite window frames. First launch falls back to two default agents. Saves are debounced during drag/resize.
 - Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
 - Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY. Names are resolved exact-first, then fuzzy against the *actually open* window names (covers custom names and STT drift); duplicate names get a suffix ("Chase 2") so every window stays addressable.
 - Voice input (STT): **push-to-talk by holding the Control key** (0.25 s arm delay, beep confirms, release to send; pressing another key cancels so Ctrl+C keeps working; 60 s safety cap). The Voice menu item (Ctrl+Shift+Cmd+V) toggles a dictation session as an alternative. Transcription runs through **Groq Whisper** (cloud) when a key is configured, with automatic fallback to the on-device `SFSpeechRecognizer` if the network call fails. Distinct spoken error messages for mic-denied / speech-auth-denied / network / nothing-heard. Setup: `PaintADE-mac/VOICE-SETUP.md`. Requires the bundled app + granted mic/speech permissions.
@@ -46,7 +46,7 @@ The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
 - **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
 - Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
 - `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, SQLite/project round-trip, deterministic layouts for 1–9 windows, and terminal Return submission (**158 checks**).
+- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, SQLite/project round-trip, deterministic layouts for 1–9 windows, terminal Return submission, and canvas navigation bounds (**163 checks**).
 
 Key files:
 
@@ -55,6 +55,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/main.swift` — app bootstrap (+ `--selftest`)
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — window/delegate setup, full-screen, menus, voice wiring
 - `PaintADE-mac/Sources/PaintADE/DesktopBackground.swift` — full-screen background window + ambient rendering
+- `PaintADE-mac/Sources/PaintADE/CanvasViewport.swift` — persisted pan/zoom state for the native-window canvas bridge
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close, automatic window arrangement, persistence, agent-control primitives, project state + flows (create/open/switch/forget, workspace threading)
 - `PaintADE-mac/Sources/PaintADE/CommandBarController.swift` — compact bottom command bar (mic state, input field, project/search/+ menus) — replaces DockController
 - `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` — compact Spotlight-style launcher (fuzzy search, keyboard nav, stable presentation state, ⌥Space, click-outside/app-switch dismissal)
@@ -82,7 +83,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (158 checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (163 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 
@@ -92,7 +93,7 @@ Key files:
 cd PaintADE-mac
 swift build                    # compiles
 swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout tests (158 checks)
+swift run PaintADE --selftest  # headless parser/phonetics/gate/router/projects/layout/canvas tests (163 checks)
 ./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
 open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
 ```
@@ -149,6 +150,9 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 
 - **Canvas foundation — settings first:**
   - The dock now includes a settings gear with `dangerous` (default), `always`, and `yolo` confirmation modes. Changing it persists to `config.json` and updates `VoiceCoordinator` immediately; leaving YOLO returns to normal confirmation behavior immediately. Future browser and orchestrator tools must route external side effects through the same mode rather than creating a second approval mechanism.
+
+- **Canvas foundation — native-window bridge:**
+  - Existing terminal sessions stay as stable native windows while `CanvasViewport` turns them into a shared navigable workspace: empty-space scroll pans the team, pinch magnifies around the visible-frame center, and the low-contrast grid moves/scales in sync. `⌘0` re-centres with a deterministic layout. Offset/zoom persist in `config.json`; self-test coverage is now **163 passed, 0 failed**.
 
 - **Command Center round — bar + Spotlight launcher + typed pipeline + projects (historical baseline, superseded visually by the refinement above):**
   - Command bar replaces the icon dock (DockController + ListenIndicator deleted): glass capsule (620×44, tint 0.38) with mic status (idle symbol → red dot + 1.4s pulse ring while listening), transcript/input field (placeholder = last transcript, cursor-colored caret, ↑/↓ recall ring of 20), project trigger + "+" provider menu (popping upward), and agent chips above (click = focus, right-click = confirm-gated close, focused chip accented, +N overflow). Panel keys only when the field needs it (becomesKeyOnlyIfNeeded); container hitTest passes through outside capsule/chips.

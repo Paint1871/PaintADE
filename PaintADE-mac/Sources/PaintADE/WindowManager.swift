@@ -61,6 +61,7 @@ final class WindowManager {
     private let store = SessionStore()
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
+    private var canvasViewport: CanvasViewport
 
     private let layoutMargin: CGFloat = 24
     private let layoutGap: CGFloat = 16
@@ -69,6 +70,10 @@ final class WindowManager {
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
+        canvasViewport = CanvasViewport(
+            offset: NSPoint(x: config.canvasOffsetX, y: config.canvasOffsetY),
+            zoom: CGFloat(config.canvasZoom)
+        )
         loadProjectsState()
     }
 
@@ -76,6 +81,9 @@ final class WindowManager {
     var onProjectsChanged: (() -> Void)?
     /// The app shell owns the confirmation UI for a user clicking a window's X.
     var onCloseRequest: ((String) -> Void)?
+    /// Drives the matching background grid as the native terminal windows
+    /// move through the shared canvas coordinate space.
+    var onCanvasViewportChanged: ((CanvasViewport) -> Void)?
     /// All floating UI follows the desktop/full-screen display rather than
     /// accidentally jumping to `NSScreen.main` on a multi-display setup.
     var screenProvider: (() -> NSScreen?)?
@@ -183,6 +191,58 @@ final class WindowManager {
         for controller in windows {
             controller.window.orderFront(nil)
         }
+    }
+
+    var currentCanvasViewport: CanvasViewport { canvasViewport }
+
+    /// Scroll on empty desktop space translates all agent cards together.
+    func panCanvas(by delta: NSPoint) {
+        guard delta != .zero else { return }
+        for controller in windows {
+            controller.window.setFrameOrigin(NSPoint(
+                x: controller.window.frame.minX + delta.x,
+                y: controller.window.frame.minY + delta.y
+            ))
+        }
+        canvasViewport.pan(by: delta)
+        saveCanvasViewport()
+        saveNow()
+        onCanvasViewportChanged?(canvasViewport)
+    }
+
+    /// Pinch on empty desktop space scales the native terminal cards around
+    /// the visible workspace center. This is the compatible bridge until the
+    /// later embedded-card canvas replaces separate NSWindows entirely.
+    func magnifyCanvas(by magnification: CGFloat) {
+        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
+        let factor = canvasViewport.magnify(by: magnification)
+        guard factor != 1 else { return }
+        let center = NSPoint(x: visible.midX, y: visible.midY)
+        for controller in windows {
+            let frame = controller.window.frame
+            let size = NSSize(
+                width: max(minWindowSize.width, frame.width * factor),
+                height: max(minWindowSize.height, frame.height * factor)
+            )
+            let origin = NSPoint(
+                x: center.x + (frame.minX - center.x) * factor,
+                y: center.y + (frame.minY - center.y) * factor
+            )
+            controller.window.setFrame(NSRect(origin: origin, size: size), display: true)
+        }
+        saveCanvasViewport()
+        saveNow()
+        onCanvasViewportChanged?(canvasViewport)
+    }
+
+    /// The escape hatch for a workspace panned away from the screen: restore
+    /// default navigation and apply the deterministic team layout.
+    func resetCanvas() {
+        canvasViewport.reset()
+        arrangeWindows()
+        saveCanvasViewport()
+        saveNow()
+        onCanvasViewportChanged?(canvasViewport)
     }
 
     /// Explicit user-facing reflow, used after manual rearrangement.
@@ -332,6 +392,14 @@ final class WindowManager {
             )
         }
         store.saveWindows(stored)
+    }
+
+    private func saveCanvasViewport() {
+        AppConfig.write { json in
+            json["canvasOffsetX"] = Double(canvasViewport.offset.x)
+            json["canvasOffsetY"] = Double(canvasViewport.offset.y)
+            json["canvasZoom"] = Double(canvasViewport.zoom)
+        }
     }
 
 

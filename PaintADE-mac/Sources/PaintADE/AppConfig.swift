@@ -47,6 +47,10 @@ struct AppConfig {
     var backgroundImage: String?
     /// Flat black scrim alpha baked under the wallpaper, clamped 0.30…0.60.
     var backgroundScrim: Double
+    /// Persisted navigation state for the shared agent canvas.
+    var canvasOffsetX: Double
+    var canvasOffsetY: Double
+    var canvasZoom: Double
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -80,7 +84,10 @@ struct AppConfig {
             rewriteModel: "qwen/qwen3.6-27b",
             rewriteModelFallback: "openai/gpt-oss-20b",
             backgroundImage: nil,
-            backgroundScrim: 0.42
+            backgroundScrim: 0.42,
+            canvasOffsetX: 0,
+            canvasOffsetY: 0,
+            canvasZoom: Double(CanvasViewport.defaultZoom)
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -114,6 +121,14 @@ struct AppConfig {
             config.backgroundImage = json["backgroundImage"] as? String
             if let scrim = json["backgroundScrim"] as? Double {
                 config.backgroundScrim = min(max(scrim, 0.30), 0.60)
+            }
+            config.canvasOffsetX = (json["canvasOffsetX"] as? Double) ?? 0
+            config.canvasOffsetY = (json["canvasOffsetY"] as? Double) ?? 0
+            if let zoom = json["canvasZoom"] as? Double {
+                config.canvasZoom = min(
+                    Double(CanvasViewport.maximumZoom),
+                    max(Double(CanvasViewport.minimumZoom), zoom)
+                )
             }
         }
 

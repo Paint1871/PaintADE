@@ -48,8 +48,9 @@ The native desktop is working:
 - Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
 - Automatic arrangement: one centered window; two side-by-side; a large left pane plus two stacked right panes for three windows; a 2×2 grid for four; and a balanced grid for larger groups. `Fenster ▸ Fenster automatisch anordnen` reapplies the layout; windows, command bar, and Spotlight stay on the active PaintADE display.
+- **Canvas navigation (foundation):** Scroll on empty desktop space to pan all agent windows together; pinch to zoom them around the workspace center. The subtle grid follows the same transform and `Fenster ▸ Canvas zentrieren` (⌘0) restores the default view. Navigation persists across relaunches.
 - Session persistence: the desktop layout (open windows, positions, sizes) is saved to SQLite and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 158 checks)
+- Headless self-test (`swift run PaintADE --selftest`, 163 checks)
 
 The Swift app lives in `PaintADE-mac/`.
 
