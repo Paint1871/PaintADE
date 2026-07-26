@@ -40,7 +40,12 @@ Desktop:
   paintade focus <agent-id|name>              Bring a card to the front
 
 Flags:
-  --json                                      Print the raw JSON payload
+  --json                                      Print the full response envelope
+                                              {ok, error, message, data} to stdout
+
+Output: without --json, data (JSON) or the message goes to stdout and
+errors to stderr; the exit code is 0 on success, 1 on app-side errors,
+2 on usage errors. Ids may be shortened to a unique prefix (8+ chars).
 
 Providers: codex, claude, gemini, grok, qwen, opencode, terminal.
 Calls from inside an agent card are attributed to that card; dangerous
@@ -130,10 +135,11 @@ bridge_call() {
     exit 1
   }
   status=0
-  PAINTADE_BRIDGE_RES="$res" jxa 'ObjC.import("Foundation");
+  PAINTADE_BRIDGE_RES="$res" PAINTADE_BRIDGE_JSON="$JSON_MODE" jxa 'ObjC.import("Foundation");
     ObjC.import("stdlib");
     const env = $.NSProcessInfo.processInfo.environment;
     const path = ObjC.unwrap(env.objectForKey("PAINTADE_BRIDGE_RES"));
+    const jsonMode = ObjC.unwrap(env.objectForKey("PAINTADE_BRIDGE_JSON")) === "1";
     const write = (handle, msg) => {
       const data = $.NSString.alloc.initWithUTF8String(msg + "\n");
       handle.writeData(data.dataUsingEncoding($.NSUTF8StringEncoding));
@@ -147,7 +153,14 @@ bridge_call() {
       stderr("Antwort war nicht lesbar.");
       $.exit(1);
     }
-    const reply = JSON.parse(ObjC.unwrap(raw));
+    const text = ObjC.unwrap(raw);
+    const reply = JSON.parse(text);
+    if (jsonMode) {
+      // Machine mode: the verbatim envelope (ok/error/message/data) on
+      // stdout — stable for scripts, exit code still signals success.
+      stdout(text);
+      $.exit(reply.ok ? 0 : 1);
+    }
     if (reply.ok) {
       if (reply.data !== undefined && reply.data !== null) {
         stdout(JSON.stringify(reply.data));
