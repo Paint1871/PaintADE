@@ -12,12 +12,12 @@ enum Theme {
     static let border  = NSColor(white: 1, alpha: 0.08)
 
     // MARK: Liquid glass treatment (Tahoe-style)
-    static let rimBody = NSColor(white: 1, alpha: 0.10)   // inner 1px rim, sides/bottom
-    static let rimTop  = NSColor(white: 1, alpha: 0.30)   // inner top specular band
-    static let glassAlphaCard = 0.26                      // agent window scrim
-    static let glassAlphaDock = 0.30                      // dock shelf scrim
-    static let glassAlphaBar = 0.38                       // command bar (text field over wallpaper)
-    static let glassAlphaPopup = 0.45                     // launcher popup (floats over terminal text)
+    static let rimBody = NSColor(white: 1, alpha: 0.09)   // inner 1px rim, sides/bottom
+    static let rimTop  = NSColor(white: 1, alpha: 0.28)   // inner top specular band
+    static let glassAlphaCard = 0.08                      // agent window scrim
+    static let glassAlphaDock = 0.10                      // quiet status/details over wallpaper
+    static let glassAlphaBar = 0.10                       // command bar (text field over wallpaper)
+    static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
     static let glassAlphaPill = 0.50                      // listen pill scrim (densest)
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)

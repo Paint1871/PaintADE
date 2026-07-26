@@ -8,6 +8,11 @@ final class WindowManager {
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
 
+    private let layoutMargin: CGFloat = 24
+    private let layoutGap: CGFloat = 16
+    /// Leaves visual breathing room above the command bar and agent shelf.
+    private let layoutBottomInset: CGFloat = 88
+
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
         loadProjectsState()
@@ -86,6 +91,7 @@ final class WindowManager {
         controller.show(at: nextCascadeOrigin(windowSize: size))
         cascadeIndex += 1
 
+        arrangeWindows()
         notifyChanged()
         saveNow()
         lastFocused = name
@@ -117,6 +123,7 @@ final class WindowManager {
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
         windows.removeAll { $0 === controller }
+        arrangeWindows()
         notifyChanged()
         saveNow()
         speech.speak("\(name) beendet")
@@ -125,6 +132,81 @@ final class WindowManager {
     func bringAllToFront() {
         for controller in windows {
             controller.window.orderFront(nil)
+        }
+    }
+
+    /// Explicit user-facing reflow, used after manual rearrangement.
+    func arrangeWindowsNow() {
+        arrangeWindows()
+        saveNow()
+    }
+
+    /// Reflow windows after an open or close. A manual move stays intact until
+    /// that next lifecycle event, so the desktop feels organized without
+    /// fighting the user's placement while they work.
+    private func arrangeWindows() {
+        guard !windows.isEmpty,
+              let visible = NSScreen.main?.visibleFrame else { return }
+
+        let canvas = NSRect(
+            x: visible.minX + layoutMargin,
+            y: visible.minY + layoutBottomInset,
+            width: max(minWindowSize.width, visible.width - layoutMargin * 2),
+            height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
+        )
+        let frames = layoutFrames(count: windows.count, canvas: canvas)
+        for (controller, frame) in zip(windows, frames) {
+            controller.window.setFrame(frame, display: true, animate: true)
+        }
+    }
+
+    private func layoutFrames(count: Int, canvas: NSRect) -> [NSRect] {
+        let halfWidth = (canvas.width - layoutGap) / 2
+        let halfHeight = (canvas.height - layoutGap) / 2
+        func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
+            NSRect(x: x, y: y, width: width, height: height).integral
+        }
+
+        switch count {
+        case 1:
+            let width = min(canvas.width, max(minWindowSize.width, canvas.width * 0.72))
+            let height = min(canvas.height, max(minWindowSize.height, canvas.height * 0.78))
+            return [rect(canvas.midX - width / 2, canvas.midY - height / 2, width, height)]
+        case 2:
+            return [
+                rect(canvas.minX, canvas.minY, halfWidth, canvas.height),
+                rect(canvas.minX + halfWidth + layoutGap, canvas.minY, halfWidth, canvas.height),
+            ]
+        case 3:
+            let primaryWidth = (canvas.width - layoutGap) * 0.59
+            let sideWidth = canvas.width - primaryWidth - layoutGap
+            return [
+                rect(canvas.minX, canvas.minY, primaryWidth, canvas.height),
+                rect(canvas.minX + primaryWidth + layoutGap, canvas.minY + halfHeight + layoutGap, sideWidth, halfHeight),
+                rect(canvas.minX + primaryWidth + layoutGap, canvas.minY, sideWidth, halfHeight),
+            ]
+        case 4:
+            return [
+                rect(canvas.minX, canvas.minY + halfHeight + layoutGap, halfWidth, halfHeight),
+                rect(canvas.minX + halfWidth + layoutGap, canvas.minY + halfHeight + layoutGap, halfWidth, halfHeight),
+                rect(canvas.minX, canvas.minY, halfWidth, halfHeight),
+                rect(canvas.minX + halfWidth + layoutGap, canvas.minY, halfWidth, halfHeight),
+            ]
+        default:
+            let columns = Int(ceil(sqrt(Double(count))))
+            let rows = Int(ceil(Double(count) / Double(columns)))
+            let width = (canvas.width - layoutGap * CGFloat(columns - 1)) / CGFloat(columns)
+            let height = (canvas.height - layoutGap * CGFloat(rows - 1)) / CGFloat(rows)
+            return (0..<count).map { index in
+                let row = index / columns
+                let column = index % columns
+                return rect(
+                    canvas.minX + CGFloat(column) * (width + layoutGap),
+                    canvas.maxY - CGFloat(row + 1) * height - CGFloat(row) * layoutGap,
+                    width,
+                    height
+                )
+            }
         }
     }
 

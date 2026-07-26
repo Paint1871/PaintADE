@@ -10,10 +10,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
-    private var trafficLights: TrafficLights!
+    private var closeButton: WindowCloseButton!
     private var isClosed = false
-    /// Frame before the last zoom — the green traffic light swaps back to it.
-    private var preZoomFrame: NSRect?
     var onClose: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
@@ -57,34 +55,31 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleBar.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(titleBar)
 
-        // Traffic-light control cluster (hand-drawn; borderless windows have none)
-        trafficLights = TrafficLights()
-        trafficLights.translatesAutoresizingMaskIntoConstraints = false
-        trafficLights.onClose = { [weak self] in self?.close() }
-        trafficLights.onZoom = { [weak self] in self?.toggleZoom() }
-        titleBar.addSubview(trafficLights)
+        closeButton = WindowCloseButton()
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.onClose = { [weak self] in self?.close() }
+        titleBar.addSubview(closeButton)
 
-        // Provider identity lives in the title text color now (crisper than a
-        // small dot over photo glass).
+        // Provider identity remains quietly anchored at the top-left; actions
+        // intentionally live alone at the far right.
         titleLabel = NSTextField(labelWithString: "\(name.lowercased()) · \(provider.label.lowercased())")
         titleLabel.font = Theme.mono(12)
         titleLabel.textColor = provider.accent.color.withAlphaComponent(0.85)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
 
-        // Terminal scrim: plain dark fill BETWEEN the glass and the terminal —
-        // combined with well@0.85 it keeps text contrast stable over any photo
-        // region (no per-pixel shimmer while scrolling).
+        // Terminal ink layer: enough contrast for code, but no longer a black
+        // slab that hides the wallpaper and defeats the glass treatment.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.6).cgColor
+        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.16).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.85)
+        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.30)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
@@ -115,16 +110,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 34),
+            titleBar.heightAnchor.constraint(equalToConstant: 28),
 
-            trafficLights.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 10),
-            trafficLights.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            trafficLights.widthAnchor.constraint(equalToConstant: 56),
-            trafficLights.heightAnchor.constraint(equalToConstant: 34),
-
-            titleLabel.leadingAnchor.constraint(equalTo: trafficLights.trailingAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 12),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: titleBar.trailingAnchor, constant: -12),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+
+            closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -7),
+            closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 20),
+            closeButton.heightAnchor.constraint(equalToConstant: 20),
 
             scrim.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             scrim.leadingAnchor.constraint(equalTo: card.leadingAnchor),
@@ -180,39 +175,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         )
     }
 
-    /// True while toggleZoom moves the window — so the delegate does not
-    /// discard the zoom-restore frame for a programmatic change.
-    private var isProgrammaticFrameChange = false
-
-    private func setFrameProgrammatically(_ frame: NSRect) {
-        isProgrammaticFrameChange = true
-        window.setFrame(frame, display: true)
-        isProgrammaticFrameChange = false
-    }
-
-    /// Green traffic light: swap between the current frame and a large
-    /// centered frame (borderless windows have no native zoom). Manual
-    /// moves/resizes while zoomed discard the restore frame (the user's
-    /// placement wins).
-    private func toggleZoom() {
-        guard let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame else { return }
-        if let restore = preZoomFrame {
-            preZoomFrame = nil
-            setFrameProgrammatically(restore)
-        } else {
-            preZoomFrame = window.frame
-            let w = max(minWindowSize.width, screen.width * 0.72)
-            let h = max(minWindowSize.height, screen.height * 0.78)
-            setFrameProgrammatically(NSRect(
-                x: screen.minX + (screen.width - w) / 2,
-                y: screen.minY + (screen.height - h) / 2,
-                width: w,
-                height: h
-            ))
-        }
-        onFrameChanged?(self)
-    }
-
     func close() {
         guard !isClosed else { return }
         isClosed = true
@@ -249,22 +211,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     // MARK: NSWindowDelegate
 
     func windowDidMove(_ notification: Notification) {
-        if !isProgrammaticFrameChange { preZoomFrame = nil }
         onFrameChanged?(self)
     }
 
     func windowDidResize(_ notification: Notification) {
-        if !isProgrammaticFrameChange { preZoomFrame = nil }
         onFrameChanged?(self)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        trafficLights?.setActive(true)
         onDidBecomeKey?(self)
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        trafficLights?.setActive(false)
     }
 
     // MARK: LocalProcessTerminalViewDelegate
