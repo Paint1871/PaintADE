@@ -1414,6 +1414,138 @@ enum SelfTest {
               pruned == 0 && v6Store.runEventCount(runID: "run-abc") == 3)
         try? FileManager.default.removeItem(at: v5URL)
 
+        print("\nOrchestrator runs: RunCenter:")
+        let rcURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-rc-\(UUID().uuidString).db")
+        let rcStore = SessionStore(databaseURL: rcURL)
+        var rcTime = Date(timeIntervalSince1970: 2_000_000_000)
+        var rcTasks: [TaskActivity] = []
+        var rcAudit: [AuditEvent] = []
+        var staleFailures: [(String, String)] = []
+        let rc = RunCenter(
+            store: rcStore,
+            audit: { rcAudit.append($0) },
+            now: { rcTime },
+            tasksProvider: { rcTasks },
+            failStaleTask: { staleFailures.append(($0, $1)) }
+        )
+        func rcTask(_ id: String, _ state: TaskActivityState, runID: String, result: String? = nil, required: Bool = true, retryCount: Int = 0, updatedAgo: TimeInterval = 0) -> TaskActivity {
+            var task = TaskActivity(id: id, targetName: "Worker", sourceName: "Lead", text: "Aufgabe \(id)", state: state, createdAt: rcTime, updatedAt: rcTime.addingTimeInterval(-updatedAgo))
+            task.runID = runID
+            task.targetAgentID = "worker-1"
+            task.result = result
+            task.required = required
+            task.retryCount = retryCount
+            return task
+        }
+        let run1 = rc.startRun(goal: "GEHEIMZIEL-MARKER: Weltherrschaft planen", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+        check("startRun creates a planning run with display index and event",
+              run1.status == .planning && run1.displayIndex == 1 &&
+              rcStore.loadRunEvents(runID: run1.id).contains { $0.kind == .runStarted })
+        check("planning promotes to running on first task (derived, not claimed)",
+              {
+                  rcTasks = [rcTask("t-1", .assigned, runID: run1.id)]
+                  rc.recomputeDerivedStatus(runID: run1.id)
+                  return rc.run(id: run1.id)?.status == .running
+              }())
+        check("an open decision derives waiting; answering derives running",
+              {
+                  rc.saveDecision(RunDecision(id: "d-1", runID: run1.id, question: "Wirklich löschen?", options: nil, state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: rcTime, answeredAt: nil))
+                  let waiting = rc.run(id: run1.id)?.status == .waiting
+                  var answered = rcStore.loadDecisions(runID: run1.id).first!
+                  answered.state = .answered
+                  answered.answer = "Ja"
+                  answered.answeredAt = rcTime
+                  rc.saveDecision(answered)
+                  return waiting && rc.run(id: run1.id)?.status == .running
+              }())
+        check("B1: exhausted blocked work with nothing in flight derives blocked",
+              {
+                  rcTasks = [rcTask("t-1", .blocked, runID: run1.id, result: "brauche Zugang", retryCount: 2)]
+                  rc.recomputeDerivedStatus(runID: run1.id)
+                  return rc.run(id: run1.id)?.status == .blocked
+              }())
+        check("pause stops the clock; resume recomputes from facts",
+              {
+                  rcTime = rcTime.addingTimeInterval(600)
+                  _ = rc.pauseRun(run1.id)
+                  let pausedRuntime = rc.run(id: run1.id)?.accumulatedRuntime ?? 0
+                  rcTime = rcTime.addingTimeInterval(3600) // paused time must not count
+                  // Work arrives while paused; resume must recompute to running.
+                  rcTasks = [rcTask("t-2", .assigned, runID: run1.id)]
+                  _ = rc.resumeRun(run1.id)
+                  let after = rc.run(id: run1.id)
+                  return after?.status == .running && (after?.accumulatedRuntime ?? 0) < pausedRuntime + 60
+              }())
+        check("completion refused while tasks are unresolved (no fake success)",
+              {
+                  rcTasks = [rcTask("t-1", .acknowledged, runID: run1.id)]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: []), forced: false, submittedByAgentID: "orch-1")
+                  if case .refused(let failures) = result {
+                      return failures.contains { if case .unresolvedTasks = $0 { return true }; return false } &&
+                          rc.run(id: run1.id)?.status != .completed
+                  }
+                  return false
+              }())
+        check("completion refused for invented source ids",
+              {
+                  rcTasks = [rcTask("t-1", .done, runID: run1.id, result: "fertig")]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: ["erfunden-1"]), forced: false, submittedByAgentID: "orch-1")
+                  if case .refused(let failures) = result {
+                      return failures.contains(.badSources(["erfunden-1"]))
+                  }
+                  return false
+              }())
+        check("clean completion stores synthesis verbatim + events; goal never leaks to audit",
+              {
+                  rcTasks = [rcTask("t-1", .done, runID: run1.id, result: "fertig")]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "Fakt A", assumptions: "keine", openPoints: "keine", sourceIDs: ["t-1"]), forced: false, submittedByAgentID: "orch-1")
+                  let completed = rc.run(id: run1.id)
+                  let events = rcStore.loadRunEvents(runID: run1.id)
+                  let goalLeak = rcAudit.contains { $0.detail.contains("GEHEIMZIEL-MARKER") || $0.target.contains("GEHEIMZIEL-MARKER") }
+                  if case .completed = result {
+                      return completed?.status == .completed &&
+                          completed?.synthesis?.facts == "Fakt A" &&
+                          completed?.synthesis?.sourceIDs == ["t-1"] &&
+                          events.contains { $0.kind == .synthesisReady } &&
+                          events.contains { $0.kind == .runCompleted } &&
+                          !goalLeak
+                  }
+                  return false
+              }())
+        // Fresh run for limit/tick tests.
+        rcTime = rcTime.addingTimeInterval(100)
+        let run2 = rc.startRun(goal: "Ziel 2", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+        check("runtime cap fails the run honestly (Laufzeitlimit)",
+              {
+                  rcTasks = [rcTask("t-9", .assigned, runID: run2.id)]
+                  rc.recomputeDerivedStatus(runID: run2.id)
+                  rcTime = rcTime.addingTimeInterval(91 * 60)
+                  rc.tick()
+                  return rc.run(id: run2.id)?.status == .failed &&
+                      rc.run(id: run2.id)?.failureReason == "Laufzeitlimit"
+              }())
+        check("stale tasks fail through the choke point with the window reason",
+              {
+                  let run3 = rc.startRun(goal: "Ziel 3", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rcTasks = [rcTask("t-stale", .acknowledged, runID: run3.id, updatedAgo: 21 * 60)]
+                  rc.recomputeDerivedStatus(runID: run3.id)
+                  rcTime = rcTime.addingTimeInterval(5)
+                  rc.tick()
+                  return staleFailures.contains { $0.0 == "t-stale" && $0.1.contains("Zeitfensters") }
+              }())
+        check("relaunch suspends active runs but paused stays paused",
+              {
+                  let runA = rc.startRun(goal: "A", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  // run4 (runA) is active; pause a copy scenario:
+                  _ = rc.pauseRun(runA.id)
+                  let runB = rc.startRun(goal: "B", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rc.applyRelaunch()
+                  return rc.run(id: runA.id)?.status == .paused &&
+                      rc.run(id: runB.id)?.status == .suspended
+              }())
+        try? FileManager.default.removeItem(at: rcURL)
+
         print("\nCLI bridge integration:")
         // End-to-end against the REAL shell client: the test plays the app
         // side (reads inbox requests, writes outbox responses). Pins token

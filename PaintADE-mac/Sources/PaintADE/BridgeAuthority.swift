@@ -103,6 +103,15 @@ extension CallerAuthority {
         case .none: return "extern"
         }
     }
+
+    /// The 3-value run-event actor code.
+    var runActor: RunActor {
+        switch self {
+        case .user: return .user
+        case .agent: return .agent
+        case .none: return .app
+        }
+    }
 }
 
 /// Task ACL built on resolved authority. THE INVERSION that closes the

@@ -35,6 +35,9 @@ struct AgentRecord: Equatable {
     var workspace: String?
     let createdAt: Date
     var readyAt: Date?
+    /// Delegation depth, computed SERVER-SIDE at spawn (spawner depth + 1;
+    /// user/plain = 0). No request field may set it — anti-depth-laundering.
+    var depth: Int = 0
 
     var isPlainShell: Bool { providerID == Provider.plainTerminal.id }
 }

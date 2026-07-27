@@ -1,0 +1,457 @@
+import Foundation
+
+/// The run model owner: holds runs, the append-only event trail and
+/// decisions, persists through SessionStore, mirrors content-free audit
+/// events and recomputes derived status from stored facts. Lives on the
+/// main queue (same single-writer invariant as WindowManager's tasks —
+/// BridgeServer hops handlers to main; no locks, no io-queue writes).
+///
+/// Status is APP-DERIVED: an orchestrator reports reasons, never asserts a
+/// status; its terminal output alone changes nothing. `completed` is
+/// written exclusively by completeRun after the completion gate passes.
+final class RunCenter {
+    static let maxActiveRuns = 1          // hard constant in v1
+    static let eventCap = 1000            // runaway detector — fails, never deletes
+    static let eventRetentionDays = 30    // finished-run pruning age
+    static let maxGoalLength = 4000
+
+    private let store: SessionStore
+    private let audit: (AuditEvent) -> Void
+    private let now: () -> Date
+    /// The live task list (owned by WindowManager — single source of truth).
+    private let tasksProvider: () -> [TaskActivity]
+    /// Stale-task failures must flow through the transitionTask choke point.
+    let failStaleTask: (String, String) -> Void
+
+    private(set) var runs: [Run] = []
+    var onChanged: (() -> Void)?
+
+    init(
+        store: SessionStore,
+        audit: @escaping (AuditEvent) -> Void,
+        now: @escaping () -> Date = { Date() },
+        tasksProvider: @escaping () -> [TaskActivity],
+        failStaleTask: @escaping (String, String) -> Void
+    ) {
+        self.store = store
+        self.audit = audit
+        self.now = now
+        self.tasksProvider = tasksProvider
+        self.failStaleTask = failStaleTask
+        self.runs = store.loadRuns()
+    }
+
+    // MARK: Queries
+
+    func run(id: String) -> Run? {
+        runs.first { $0.id == id }
+    }
+
+    /// Prefix addressing mirroring the task rule (unique ≥8 chars).
+    func resolveRun(idOrPrefix: String) -> Run? {
+        if let exact = run(id: idOrPrefix) { return exact }
+        guard idOrPrefix.count >= 8 else { return nil }
+        let matches = runs.filter { $0.id.lowercased().hasPrefix(idOrPrefix.lowercased()) }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    func activeRun() -> Run? {
+        runs.first { $0.status.isActive }
+    }
+
+    func runTasks(_ runID: String) -> [TaskActivity] {
+        tasksProvider().filter { $0.runID == runID }
+    }
+
+    func openDecisions(_ runID: String) -> [RunDecision] {
+        store.loadDecisions(runID: runID).filter { $0.state == .open }
+    }
+
+    // MARK: Event choke point
+
+    /// The ONLY append path. Persists the event, mirrors a CONTENT-FREE
+    /// audit line (ids/counts/codes only — never goal/text/results),
+    /// checkpoints runtime, and notifies observers.
+    @discardableResult
+    func recordEvent(
+        _ kind: RunEventKind,
+        runID: String,
+        actor: RunActor,
+        taskID: String? = nil,
+        agentID: String? = nil,
+        researchID: String? = nil,
+        decisionID: String? = nil,
+        outcome: String,
+        detail: String = "",
+        sourceTitle: String? = nil,
+        sourceURL: String? = nil
+    ) -> Int64? {
+        // Enforce the payload rule at the door: detail is bounded,
+        // newline/control-free, and source metadata exists only for
+        // research-released events.
+        let stripped = String(detail.unicodeScalars.filter {
+            !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0)
+        })
+        let safeDetail = String(stripped.prefix(64))
+        let seq = store.appendRunEvent(
+            runID: runID, kind: kind, actor: actor,
+            taskID: taskID, agentID: agentID, researchID: researchID, decisionID: decisionID,
+            outcome: outcome, detail: safeDetail,
+            sourceTitle: kind == .researchReleased ? sourceTitle : nil,
+            sourceURL: kind == .researchReleased ? sourceURL : nil,
+            createdAt: now()
+        )
+        audit(AuditEvent(
+            action: "run." + kind.rawValue,
+            source: actor.rawValue,
+            target: runID,
+            outcome: outcome,
+            detail: safeDetail
+        ))
+        checkpointRuntime(runID: runID)
+        onChanged?()
+        return seq
+    }
+
+    private func checkpointRuntime(runID: String) {
+        guard var run = run(id: runID), run.status.isActive, run.status != .paused else { return }
+        if let checkpoint = run.runtimeCheckpoint {
+            run.accumulatedRuntime += now().timeIntervalSince(checkpoint)
+        }
+        run.runtimeCheckpoint = now()
+        run.updatedAt = now()
+        replace(run)
+    }
+
+    // MARK: Relaunch
+
+    /// Runs survive relaunch, PTYs do not. Active runs (except paused)
+    /// become `suspended` — resume is USER-DRIVEN only, and the recovery
+    /// briefing (phase 7) lists interrupted tasks so nothing is claimed as
+    /// done. Paused stays paused: explicit user intent survives a crash.
+    func applyRelaunch() {
+        for run in runs where run.status.isActive && run.status != .paused {
+            var suspended = run
+            suspended.status = .suspended
+            suspended.runtimeCheckpoint = nil
+            suspended.updatedAt = now()
+            replace(suspended)
+            recordEvent(.runSuspended, runID: run.id, actor: .app, outcome: "suspended", detail: "relaunch")
+        }
+    }
+
+    // MARK: Lifecycle
+
+    func startRun(
+        goal: String,
+        orchestratorAgentID: String,
+        orchestratorName: String,
+        limits: RunLimits,
+        security: RunSecuritySnapshot
+    ) -> Run {
+        let run = Run(
+            id: UUID().uuidString,
+            displayIndex: store.nextRunDisplayIndex(),
+            goal: goal,
+            plan: [],
+            status: .planning,
+            pausedFrom: nil,
+            orchestratorAgentID: orchestratorAgentID,
+            orchestratorName: orchestratorName,
+            createdAt: now(),
+            startedAt: nil,
+            endedAt: nil,
+            updatedAt: now(),
+            accumulatedRuntime: 0,
+            runtimeCheckpoint: now(),
+            lastNotifiedSeq: 0,
+            synthesis: nil,
+            failureReason: nil,
+            limits: limits,
+            security: security
+        )
+        runs.append(run)
+        store.saveRun(run)
+        recordEvent(.runStarted, runID: run.id, actor: .user, outcome: "planning",
+                    detail: "limits:w\(limits.maxWorkers)/p\(limits.maxParallel)")
+        return run
+    }
+
+    /// Derives the true status from stored facts: an open decision means
+    /// waiting; no in-flight work with exhausted blocked/failed means
+    /// blocked; first task or plan promotes planning → running.
+    func recomputeDerivedStatus(runID: String) {
+        guard var run = run(id: runID), run.status.isActive else { return }
+        let tasks = runTasks(runID)
+        let decisions = openDecisions(runID)
+        let derived: RunStatus
+        if !decisions.isEmpty {
+            derived = .waiting
+        } else if run.status == .planning, !tasks.isEmpty || !run.plan.isEmpty {
+            derived = .running
+        } else if isExhaustedBlocked(tasks: tasks, run: run) {
+            derived = .blocked
+        } else if run.status == .blocked {
+            // A retry/new task/answered decision unblocks.
+            derived = tasks.contains { $0.state == .assigned || $0.state == .acknowledged } ? .running : .blocked
+        } else {
+            derived = run.status == .planning ? .planning : .running
+        }
+        guard derived != run.status else { return }
+        let kind: RunEventKind
+        switch derived {
+        case .running: kind = .runRunning
+        case .waiting: kind = .runWaiting
+        case .blocked: kind = .runBlocked
+        default: return
+        }
+        run.status = derived
+        run.startedAt = run.startedAt ?? now()
+        run.updatedAt = now()
+        replace(run)
+        recordEvent(kind, runID: runID, actor: .app, outcome: derived.rawValue)
+    }
+
+    /// B1: zero in-flight tasks AND ≥1 blocked/failed AND every one of them
+    /// has exhausted its retry budget.
+    private func isExhaustedBlocked(tasks: [TaskActivity], run: Run) -> Bool {
+        let inFlight = tasks.contains { $0.state == .assigned || $0.state == .acknowledged }
+        guard !inFlight else { return false }
+        let troubled = tasks.filter { $0.state == .blocked || $0.state == .failed }
+        guard !troubled.isEmpty else { return false }
+        let totalRetries = store.loadRunEvents(runID: run.id, since: 0, limit: 200, kinds: [.taskRetry]).count
+        return troubled.allSatisfy { $0.retryCount >= run.limits.maxRetriesPerTask } ||
+            totalRetries >= run.limits.maxTotalRetries
+    }
+
+    func pauseRun(_ runID: String) -> Run? {
+        guard var run = run(id: runID),
+              RunTransitions.allows(from: run.status, to: .paused) else { return nil }
+        // Stop the clock: pause is user-only precisely so an LLM cannot
+        // stall its own runtime budget.
+        if let checkpoint = run.runtimeCheckpoint {
+            run.accumulatedRuntime += now().timeIntervalSince(checkpoint)
+        }
+        run.runtimeCheckpoint = nil
+        run.pausedFrom = run.status
+        run.status = .paused
+        run.updatedAt = now()
+        replace(run)
+        recordEvent(.runPaused, runID: runID, actor: .user, outcome: "paused")
+        return run
+    }
+
+    /// Resume recomputes the TRUE status from facts via pausedFrom.
+    func resumeRun(_ runID: String) -> Run? {
+        guard var current = run(id: runID),
+              current.status == .paused || current.status == .suspended else { return nil }
+        current.runtimeCheckpoint = now()
+        current.status = .running // provisional; recompute corrects to waiting/blocked
+        current.pausedFrom = nil
+        current.updatedAt = now()
+        replace(current)
+        recordEvent(.runResumed, runID: runID, actor: .user, outcome: "resumed")
+        recomputeDerivedStatus(runID: runID)
+        return run(id: runID)
+    }
+
+    func cancelRun(_ runID: String, reason: String?, actor: RunActor) -> Run? {
+        guard var run = run(id: runID), run.status.isActive else { return nil }
+        run.status = .cancelled
+        run.failureReason = reason
+        run.endedAt = now()
+        run.updatedAt = now()
+        if let checkpoint = run.runtimeCheckpoint {
+            run.accumulatedRuntime += now().timeIntervalSince(checkpoint)
+            run.runtimeCheckpoint = nil
+        }
+        replace(run)
+        recordEvent(.runCancelled, runID: runID, actor: actor, outcome: "cancelled")
+        return run
+    }
+
+    func failRun(_ runID: String, reason: String, actor: RunActor) -> Run? {
+        guard var run = run(id: runID), run.status.isActive else { return nil }
+        run.status = .failed
+        run.failureReason = reason
+        run.endedAt = now()
+        run.updatedAt = now()
+        if let checkpoint = run.runtimeCheckpoint {
+            run.accumulatedRuntime += now().timeIntervalSince(checkpoint)
+            run.runtimeCheckpoint = nil
+        }
+        replace(run)
+        recordEvent(.runFailed, runID: runID, actor: actor, outcome: "failed", detail: String(reason.prefix(64)))
+        return run
+    }
+
+    /// The ONLY writer of status completed. Evaluates the gate against
+    /// stored facts; on pass stores the synthesis VERBATIM and completes.
+    enum CompletionResult: Equatable {
+        case completed(Run)
+        case refused([RunCompletionFailure])
+    }
+
+    func completeRun(
+        _ runID: String,
+        submission: RunSynthesisSubmission,
+        forced: Bool,
+        submittedByAgentID: String?
+    ) -> CompletionResult {
+        guard let run = run(id: runID), run.status.isActive else {
+            return .refused([.outsideLimits("Status")])
+        }
+        let tasks = runTasks(runID)
+        var verdict = RunCompletionGate.evaluate(
+            run: run,
+            tasks: tasks,
+            openDecisionIDs: openDecisions(runID).map { $0.id },
+            releaseIDs: store.loadResearchReleases(runID: runID).map { $0.id },
+            eventCount: store.runEventCount(runID: runID),
+            eventCap: Self.eventCap
+        )
+        verdict.failures += RunCompletionGate.evaluateSubmission(
+            submission,
+            releaseIDs: store.loadResearchReleases(runID: runID).map { $0.id },
+            doneTaskIDs: tasks.filter { $0.state == .done }.map { $0.id }
+        )
+        guard verdict.isReady || forced else {
+            return .refused(verdict.failures)
+        }
+        var completed = run
+        completed.synthesis = RunSynthesis(
+            facts: submission.facts,
+            assumptions: submission.assumptions,
+            openPoints: submission.openPoints,
+            sourceIDs: submission.sourceIDs,
+            submittedByAgentID: submittedByAgentID,
+            submittedAt: now(),
+            forced: forced
+        )
+        completed.status = .completed
+        completed.endedAt = now()
+        completed.updatedAt = now()
+        if let checkpoint = completed.runtimeCheckpoint {
+            completed.accumulatedRuntime += now().timeIntervalSince(checkpoint)
+            completed.runtimeCheckpoint = nil
+        }
+        replace(completed)
+        recordEvent(.synthesisReady, runID: runID, actor: submittedByAgentID == nil ? .user : .agent,
+                    agentID: submittedByAgentID, outcome: "ok",
+                    detail: "sources:\(submission.sourceIDs.count)")
+        recordEvent(.runCompleted, runID: runID, actor: .app, outcome: "completed",
+                    detail: forced ? "forced" : "verified")
+        return .completed(completed)
+    }
+
+    // MARK: Plan + decisions (persistence; wire verbs land in phase 5)
+
+    func setPlan(_ runID: String, entries: [RunPlanEntry]) -> Run? {
+        guard var current = run(id: runID), current.status.isActive else { return nil }
+        current.plan = entries
+        current.updatedAt = now()
+        replace(current)
+        recordEvent(.planPublished, runID: runID, actor: .agent, outcome: "ok", detail: "entries:\(entries.count)")
+        recomputeDerivedStatus(runID: runID)
+        return run(id: runID)
+    }
+
+    func saveDecision(_ decision: RunDecision) {
+        store.saveDecision(decision)
+        let kind: RunEventKind
+        switch decision.state {
+        case .open: kind = .decisionAsked
+        case .answered: kind = .decisionAnswered
+        case .withdrawn: kind = .decisionWithdrawn
+        }
+        recordEvent(kind, runID: decision.runID, actor: decision.state == .answered ? .user : .agent,
+                    agentID: decision.askedByAgentID, decisionID: decision.id,
+                    outcome: decision.state.rawValue)
+        recomputeDerivedStatus(runID: decision.runID)
+    }
+
+    // MARK: Research releases
+
+    func recordRelease(
+        researchID: String,
+        runID: String?,
+        taskID: String?,
+        targetAgentID: String?,
+        pageTitle: String,
+        pageURL: String
+    ) -> ResearchReleaseRecord {
+        let release = ResearchReleaseRecord(
+            id: UUID().uuidString,
+            researchID: researchID,
+            runID: runID,
+            taskID: taskID,
+            targetAgentID: targetAgentID,
+            pageTitle: pageTitle,
+            pageURL: pageURL,
+            releasedAt: now()
+        )
+        store.recordResearchRelease(release)
+        if let runID {
+            // The ONE content-bearing event, by design: user-consented
+            // title/URL metadata only.
+            recordEvent(.researchReleased, runID: runID, actor: .user,
+                        taskID: taskID, researchID: researchID,
+                        outcome: "released",
+                        sourceTitle: pageTitle, sourceURL: pageURL)
+        }
+        return release
+    }
+
+    // MARK: Tick (runtime + stall + caps; no typing in this phase)
+
+    func tick() {
+        let moment = now()
+        for run in runs where run.status.isActive && run.status != .paused {
+            var current = run
+            if let checkpoint = current.runtimeCheckpoint {
+                current.accumulatedRuntime += moment.timeIntervalSince(checkpoint)
+                current.runtimeCheckpoint = moment
+                replace(current)
+            }
+            // Runtime budget exhausted → honest terminal failure.
+            if current.accumulatedRuntime > TimeInterval(current.limits.maxRuntimeMinutes) * 60 {
+                _ = failRun(current.id, reason: "Laufzeitlimit", actor: .app)
+                continue
+            }
+            // Event overflow → runaway detector.
+            if store.runEventCount(runID: current.id) >= Self.eventCap {
+                _ = failRun(current.id, reason: "Ereignis-Overflow", actor: .app)
+                continue
+            }
+            // Stale tasks: no report within the window. ack touches updatedAt
+            // and counts as a life sign.
+            let stall = TimeInterval(current.limits.stallMinutes) * 60
+            for task in runTasks(current.id) where task.state == .assigned || task.state == .acknowledged {
+                if moment.timeIntervalSince(task.updatedAt) > stall {
+                    failStaleTask(task.id, "Kein Bericht innerhalb des Zeitfensters")
+                    recordEvent(.taskStale, runID: current.id, actor: .app, taskID: task.id, outcome: "failed")
+                }
+            }
+        }
+    }
+
+    /// Retention: prune events of runs ended >30d ago (the ONLY deletion
+    /// path — returns the count for the audited event).
+    @discardableResult
+    func pruneFinishedRunEvents() -> Int {
+        let cutoff = now().addingTimeInterval(-TimeInterval(Self.eventRetentionDays) * 86_400)
+        return store.pruneRunEvents(finishedBefore: cutoff)
+    }
+
+    // MARK: Internals
+
+    private func replace(_ run: Run) {
+        guard let index = runs.firstIndex(where: { $0.id == run.id }) else {
+            runs.append(run)
+            store.saveRun(run)
+            return
+        }
+        runs[index] = run
+        store.saveRun(run)
+    }
+}

@@ -73,6 +73,8 @@ final class WindowManager {
     /// Capability registry: per-card agent tokens (SHA256-keyed, in-memory,
     /// per-launch). Provider cards only — plain terminals stay user-equal.
     let agentCapabilities = BridgeAgentRegistry()
+    /// The run model owner (runs, event trail, decisions, derived status).
+    private(set) var runCenter: RunCenter!
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
@@ -97,7 +99,8 @@ final class WindowManager {
         taskActivities = store.loadTaskActivities()
         // A restart kills every PTY: tasks still awaiting a report will never
         // receive one. Mark them interrupted (retry stays possible) instead
-        // of carrying zombie "assigned" rows into the new session.
+        // of carrying zombie "assigned" rows into the new session. This runs
+        // BEFORE the run center loads, so suspended runs see honest facts.
         let now = Date()
         var revived = false
         for index in taskActivities.indices where taskActivities[index].state == .assigned
@@ -107,6 +110,20 @@ final class WindowManager {
             revived = true
         }
         if revived { store.saveTaskActivities(taskActivities) }
+
+        runCenter = RunCenter(
+            store: store,
+            audit: { [weak self] event in self?.auditEvent?(event) },
+            tasksProvider: { [weak self] in self?.taskActivities ?? [] },
+            failStaleTask: { [weak self] taskID, reason in
+                self?.transitionTask(id: taskID, to: .failed, actor: .app) { task in
+                    task.result = reason
+                }
+            }
+        )
+        runCenter.onChanged = { [weak self] in self?.onActivityChanged?() }
+        runCenter.applyRelaunch()
+        _ = runCenter.pruneFinishedRunEvents()
     }
 
     /// Project list / current project changed — refresh menus + bar label.
@@ -212,7 +229,12 @@ final class WindowManager {
         requestedName: String?,
         task: String? = nil,
         sourceAgentID: String? = nil,
-        expectedOutput: String? = nil
+        expectedOutput: String? = nil,
+        spawnDepth: Int = 0,
+        runID: String? = nil,
+        required: Bool = true,
+        planEntryID: String? = nil,
+        actor: RunActor = .user
     ) -> AgentLaunchResult {
         let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -228,7 +250,7 @@ final class WindowManager {
         let name = uniqueName(base)
 
         let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: effectiveWorkspace)
-        registerAgent(controller, state: .created)
+        registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
 
         let initialFrame: NSRect
@@ -255,7 +277,12 @@ final class WindowManager {
                 text: task,
                 sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
                 sourceAgentID: sourceAgentID,
-                expectedOutput: expectedOutput
+                expectedOutput: expectedOutput,
+                runID: runID,
+                depth: spawnDepth,
+                required: required,
+                planEntryID: planEntryID,
+                actor: actor
             )?.id
         }
         let result = AgentLaunchResult(
@@ -275,7 +302,7 @@ final class WindowManager {
         return result
     }
 
-    private func registerAgent(_ controller: AgentWindowController, state: AgentLaunchState) {
+    private func registerAgent(_ controller: AgentWindowController, state: AgentLaunchState, depth: Int = 0) {
         agentRegistry[controller.agentID] = AgentRecord(
             id: controller.agentID,
             name: controller.name,
@@ -285,7 +312,8 @@ final class WindowManager {
             isOrchestrator: controller.isOrchestrator,
             workspace: controller.workspace,
             createdAt: Date(),
-            readyAt: nil
+            readyAt: nil,
+            depth: depth
         )
     }
 
@@ -557,10 +585,22 @@ final class WindowManager {
             summary: summary,
             taskID: referencedTask?.id
         )
-        guard deliverTask(to: target, text: payload, sourceName: "Research") != nil else {
+        guard let delivered = deliverTask(to: target, text: payload, sourceName: "Research") else {
             speech.respond("Freigabe fehlgeschlagen.")
             return
         }
+        // Run association DERIVES from the referenced task (no new bridge
+        // verb, nothing fabricated) and lands as a run event carrying the
+        // user-consented title/URL metadata — the completion gate verifies
+        // cited source ids against exactly these rows.
+        runCenter.recordRelease(
+            researchID: browser.id,
+            runID: referencedTask?.runID,
+            taskID: referencedTask?.id ?? delivered.id,
+            targetAgentID: target.agentID,
+            pageTitle: browser.pageTitle,
+            pageURL: browser.currentURL.absoluteString
+        )
         browser.markReleased()
         onActivityChanged?()
         auditEvent?(AuditEvent(action: "research.released", source: "user", target: browser.id, outcome: "ok", detail: target.name))
@@ -805,9 +845,9 @@ final class WindowManager {
 
     /// Bridge delivery by exact id or (fallback) name.
     @discardableResult
-    func deliverTask(toIDOrName target: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil) -> TaskActivity? {
+    func deliverTask(toIDOrName target: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, depth: Int = 0, required: Bool = true, planEntryID: String? = nil, actor: RunActor = .user) -> TaskActivity? {
         guard let controller = controller(named: target) else { return nil }
-        return deliverTask(to: controller, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput)
+        return deliverTask(to: controller, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, depth: depth, required: required, planEntryID: planEntryID, actor: actor)
     }
 
     /// The shared delivery path for voice, URL and bridge hand-offs. Creates
@@ -821,8 +861,16 @@ final class WindowManager {
         text: String,
         sourceName: String?,
         sourceAgentID: String? = nil,
-        expectedOutput: String? = nil
+        expectedOutput: String? = nil,
+        runID: String? = nil,
+        depth: Int = 0,
+        required: Bool = true,
+        planEntryID: String? = nil,
+        actor: RunActor = .user
     ) -> TaskActivity? {
+        // A card whose provider CLI is missing will never execute work —
+        // refuse the delivery instead of pretending it landed.
+        guard !controller.isProviderMissing else { return nil }
         let now = Date()
         var activity = TaskActivity(
             id: UUID().uuidString,
@@ -836,9 +884,10 @@ final class WindowManager {
         activity.targetAgentID = controller.agentID
         activity.sourceAgentID = sourceAgentID
         activity.expectedOutput = expectedOutput
-        // A card whose provider CLI is missing will never execute work —
-        // refuse the delivery instead of pretending it landed.
-        guard !controller.isProviderMissing else { return nil }
+        activity.runID = runID
+        activity.depth = depth
+        activity.required = required
+        activity.planEntryID = planEntryID
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
         controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity)), taskID: activity.id)
@@ -860,6 +909,17 @@ final class WindowManager {
         }
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
+        // Run trail: creation is recorded here (creation never passes through
+        // transitionTask); status recompute may promote planning → running.
+        if let runID {
+            runCenter.recordEvent(
+                .taskCreated, runID: runID, actor: actor,
+                taskID: activity.id, agentID: controller.agentID,
+                outcome: "assigned",
+                detail: depth > 0 ? "depth:\(depth)" : (required ? "" : "optional")
+            )
+            runCenter.recomputeDerivedStatus(runID: runID)
+        }
         return activity
     }
 
@@ -939,10 +999,12 @@ final class WindowManager {
     /// The id is canonicalized through the SAME resolver the read paths use,
     /// so mutations accept exactly what `status` accepts: full ids (any
     /// case) and unique ≥8-char prefixes.
+    @discardableResult
     private func transitionTask(
         id: String,
         to newState: TaskActivityState,
         actorName: String? = nil,
+        actor: RunActor = .user,
         mutate: ((inout TaskActivity) -> Void)? = nil
     ) -> TaskActivity? {
         guard let canonicalID = task(id: id)?.id else { return nil }
@@ -962,6 +1024,27 @@ final class WindowManager {
             target: canonicalID,
             outcome: newState.rawValue
         ))
+        // Run event trail: lifecycle events for run tasks are a byproduct of
+        // the choke point, so voice/URL/bridge/sweep paths record identically.
+        if let runID = taskActivities[index].runID {
+            let kind: RunEventKind
+            switch newState {
+            case .acknowledged: kind = .taskAck
+            case .done: kind = .taskDone
+            case .blocked: kind = .taskBlocked
+            case .failed: kind = .taskFailed
+            case .assigned: kind = .taskRetry // creation never passes through here
+            case .cancelled: kind = .taskCancelled
+            case .interrupted: kind = .taskInterrupted
+            }
+            runCenter.recordEvent(
+                kind, runID: runID, actor: actor,
+                taskID: canonicalID, agentID: taskActivities[index].targetAgentID,
+                outcome: newState.rawValue,
+                detail: taskActivities[index].retryCount > 0 ? "retry:\(taskActivities[index].retryCount)" : ""
+            )
+            runCenter.recomputeDerivedStatus(runID: runID)
+        }
         return taskActivities[index]
     }
 
@@ -989,15 +1072,23 @@ final class WindowManager {
     /// The name fallback covers legacy v4 rows (targetAgentID nil).
     private func interruptOpenTasks(of agent: AgentWindowController) {
         var changed = false
+        var runTaskIDs: [(String, String)] = [] // (runID, taskID)
         for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
             && !taskActivities[index].state.isTerminal {
             taskActivities[index].state = .interrupted
             taskActivities[index].updatedAt = Date()
+            if let runID = taskActivities[index].runID {
+                runTaskIDs.append((runID, taskActivities[index].id))
+            }
             changed = true
         }
         if changed {
             store.saveTaskActivities(taskActivities)
             onActivityChanged?()
+            for (runID, taskID) in runTaskIDs {
+                runCenter.recordEvent(.taskInterrupted, runID: runID, actor: .app, taskID: taskID, agentID: agent.agentID, outcome: "interrupted")
+                runCenter.recomputeDerivedStatus(runID: runID)
+            }
         }
     }
 
@@ -1005,16 +1096,24 @@ final class WindowManager {
     /// delivered — fail them with a reason instead of leaving them pending.
     private func failOpenTasks(of agent: AgentWindowController, reason: String) {
         var changed = false
+        var runTaskIDs: [(String, String)] = []
         for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
             && (taskActivities[index].state == .assigned || taskActivities[index].state == .acknowledged) {
             taskActivities[index].state = .failed
             taskActivities[index].result = reason
             taskActivities[index].updatedAt = Date()
+            if let runID = taskActivities[index].runID {
+                runTaskIDs.append((runID, taskActivities[index].id))
+            }
             changed = true
         }
         if changed {
             store.saveTaskActivities(taskActivities)
             onActivityChanged?()
+            for (runID, taskID) in runTaskIDs {
+                runCenter.recordEvent(.taskFailed, runID: runID, actor: .app, taskID: taskID, agentID: agent.agentID, outcome: "failed", detail: "cli-missing")
+                runCenter.recomputeDerivedStatus(runID: runID)
+            }
         }
     }
 
