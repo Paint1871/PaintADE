@@ -154,6 +154,13 @@ enum RunACL {
         return false
     }
 
+    /// Cancelling sweeps every open task in the run. It is therefore a user
+    /// decision, never an autonomous recovery action for the orchestrator.
+    static func mayCancelRun(_ authority: CallerAuthority) -> Bool {
+        if case .user = authority { return true }
+        return false
+    }
+
     /// Decisions: user answers, orchestrator asks. Answering is USER ONLY.
     static func mayAnswerDecision(_ authority: CallerAuthority) -> Bool {
         if case .user = authority { return true }
@@ -168,7 +175,7 @@ enum RunACL {
         }
     }
 
-    /// plan/complete/failed/blocked/cancel: user or THAT run's orchestrator
+    /// plan/complete/failed/blocked: user or THAT run's orchestrator
     /// identity (registry-minted, never wire-claimed).
     static func mayControlRun(_ authority: CallerAuthority, run: Run) -> Bool {
         switch authority {

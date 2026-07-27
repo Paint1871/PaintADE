@@ -44,6 +44,20 @@ enum TaskActivityState: String, CaseIterable, Equatable {
         }
     }
 
+    /// Plain-language wording for the workspace UI. `title` remains the
+    /// compact protocol vocabulary used in diagnostics and persisted views.
+    var productTitle: String {
+        switch self {
+        case .assigned: return "Wird zugestellt"
+        case .acknowledged: return "In Arbeit"
+        case .done: return "Ergebnis bereit"
+        case .blocked: return "Braucht Hilfe"
+        case .failed: return "Nicht zugestellt"
+        case .cancelled: return "Abgebrochen"
+        case .interrupted: return "Unterbrochen"
+        }
+    }
+
     var isTerminal: Bool {
         switch self {
         case .done, .cancelled, .interrupted: return true
@@ -150,6 +164,7 @@ struct WorkspaceActivityOverview {
         let lastLine: String?
         let isOrchestrator: Bool
         let launchState: AgentLaunchState
+        let presentation: AgentPresentationState
     }
 
     struct Browser {

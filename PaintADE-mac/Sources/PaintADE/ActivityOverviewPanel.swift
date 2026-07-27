@@ -92,7 +92,7 @@ final class ActivityOverviewPanel {
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
 
-        let header = makeHeader(agentCount: overview.agents.count, taskCount: overview.tasks.filter { !$0.state.isTerminal }.count)
+        let header = makeHeader(overview)
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
@@ -150,14 +150,27 @@ final class ActivityOverviewPanel {
         panel.setFrame(NSRect(x: x, y: y, width: Self.width, height: targetHeight), display: false)
     }
 
-    private func makeHeader(agentCount: Int, taskCount: Int) -> NSView {
+    private func makeHeader(_ overview: WorkspaceActivityOverview) -> NSView {
         let row = NSView(frame: .zero)
-        let title = NSTextField(labelWithString: "Arbeitsübersicht")
+        let title = NSTextField(labelWithString: "Jetzt in Arbeit")
         title.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         title.textColor = Theme.text
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
-        let summary = NSTextField(labelWithString: "\(agentCount) Agenten · \(taskCount) offen")
+        let active = overview.agents.filter {
+            switch $0.presentation {
+            case .starting, .delivering, .working, .waiting: return true
+            case .ready, .resultReady, .needsAttention, .unavailable: return false
+            }
+        }.count
+        let attention = overview.agents.filter { $0.presentation == .needsAttention || $0.presentation == .unavailable }.count
+        let resultReady = overview.agents.filter { $0.presentation == .resultReady }.count
+        var facts: [String] = []
+        if active > 0 { facts.append("\(active) aktiv") }
+        if resultReady > 0 { facts.append("\(resultReady) Ergebnis") }
+        if attention > 0 { facts.append("\(attention) Hilfe") }
+        if facts.isEmpty { facts.append(overview.agents.isEmpty ? "Bereit zum Start" : "Team bereit") }
+        let summary = NSTextField(labelWithString: facts.joined(separator: " · "))
         summary.font = Theme.mono(10)
         summary.textColor = Theme.textDim
         summary.alignment = .right
@@ -189,30 +202,19 @@ final class ActivityOverviewPanel {
     }
 
     private func makeAgentRow(_ agent: WorkspaceActivityOverview.Agent) -> NSButton {
-        // Launch state outranks terminal activity: a failed CLI is the
-        // relevant fact, a booting card should not read as "bereit".
-        let status: (String, NSColor) = switch agent.launchState {
-        case .failed: ("CLI fehlt", Accent.red.color)
-        case .created: ("startet", Theme.textDim)
-        case .ready: switch agent.activity {
-            case .busy: ("arbeitet", Accent.cyan.color)
-            case .waiting: ("wartet", Accent.mint.color)
-            case .idle: ("bereit", Theme.textDim)
-            }
-        }
         let title = agent.isOrchestrator ? "\(agent.name)  ·  ORCHESTRATOR" : agent.name
         let row = compactRow(
             title: title,
             subtitle: agent.provider.label.uppercased(),
-            trailing: status.0,
-            color: status.1,
+            trailing: agent.presentation.title.lowercased(),
+            color: agent.presentation.color,
             symbol: agent.provider.symbol
         )
         row.target = self
         row.action = #selector(focusAgent(_:))
         row.agentName = agent.name
         row.toolTip = agent.lastLine?.isEmpty == false ? agent.lastLine : "Agent fokussieren"
-        row.setAccessibilityLabel("\(agent.name), \(status.0), fokussieren")
+        row.setAccessibilityLabel("\(agent.name), \(agent.presentation.accessibilityTitle), fokussieren")
         return row
     }
 
@@ -234,7 +236,7 @@ final class ActivityOverviewPanel {
         return compactRow(
             title: truncated(detail, at: 56),
             subtitle: source + retryNote,
-            trailing: task.state.title,
+            trailing: task.state.productTitle,
             color: stateColor,
             symbol: "arrow.turn.down.right"
         )

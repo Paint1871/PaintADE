@@ -16,6 +16,13 @@ let package = Package(
                 .product(name: "SwiftTerm", package: "SwiftTerm")
             ],
             path: "Sources/PaintADE"
+        ),
+        /// Stdio MCP façade for provider CLIs. It deliberately delegates
+        /// every state change to the already hardened `paintade` bridge
+        /// client; it never becomes a second source of authority.
+        .executableTarget(
+            name: "PaintADEMCP",
+            path: "Sources/PaintADEMCP"
         )
     ]
 )

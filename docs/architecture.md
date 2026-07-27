@@ -116,6 +116,26 @@ The `paintade` CLI talks to the running app over a token-protected request/respo
 - **Trust boundary:** the user login session. 0700 dirs / 0600 files stop other accounts and casual browsing; a determined same-user process can still read `session.json` and thereby act as the user — documented limitation, not a solvable gap without a privileged helper.
 - **Authority:** the app validates providers, resolves ids, applies the confirmation gate to dangerous tasks, and returns real ids/names/states. The legacy `paintade://` URL scheme stays registered for compatibility, but **every stateful URL command is refused and audited** (`url.rejected`) — a URL is unauthenticated input any process can send, so agent spawns, task delivery, browser opens and focus changes exist exclusively behind the capability bridge (`URLBridgePolicy`).
 
+### Gemini MCP Facade
+
+Gemini cards additionally receive a local stdio MCP server, `paintade-mcp`. It
+is a structured facade over the same `paintade` bridge client — not a second
+control plane and not a direct terminal-writing back door. Its tools cover
+agent/task lifecycle, run events, browser opening and focus. The server is
+registered under `~/.gemini/config/mcp_config.json` by the signed app bundle.
+
+- The registration sets `PAINTADE_MCP_REQUIRE_AGENT_TOKEN=1`. Calls without
+  the per-card token fail closed, so a standalone Gemini process cannot use
+  `session.json` as ambient desktop authority.
+- Tool calls inherit the card token, enter the existing BridgeServer, ACL,
+  SafetyGate and audit trail, and return the bridge JSON envelope as MCP tool
+  content. MCP therefore changes the *interface for the model*, not the trust
+  boundary.
+- New Gemini workers use `agy --prompt-interactive <briefing>` at launch.
+  This avoids dropping the first assignment into a terminal while its TUI is
+  still rendering. Assignments to already-running provider processes remain
+  interactive until a provider exposes a native task-inbox API.
+
 ### Browser Research Boundary
 
 Research cards are private and user-controlled. Agents may open cards and read their status, but page content flows to agents only through an explicit release dialog (target agent, optional task reference, user-edited summary). `ResearchRelease.payload` is the entire content path — no DOM access, no JS evaluation, no persisted page contents.
@@ -129,4 +149,3 @@ Every external action is logged compactly to `audit.jsonl`: bridge calls (includ
 Keep orchestration explicit.
 
 The app owns identity, lifecycle, transport and trust boundaries; the agents own the work. Multi-agent coordination is real but protocol-bound: stable ids, a strict task state machine, visible contracts, explicit user releases, and an audit trail. Anything the app cannot verify stays "open", never "done".
-

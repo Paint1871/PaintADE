@@ -128,6 +128,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.auditEvent = { [weak self] event in
             self?.audit.record(event)
         }
+        // Gemini discovers the local MCP façade at process launch. The
+        // helper itself rejects calls without a per-card agent token, so this
+        // persistent registration never exposes the user bridge capability
+        // to an unrelated Gemini session.
+        switch GeminiMCPIntegration.installIfPossible() {
+        case .installed:
+            audit.record(AuditEvent(action: "mcp.gemini-config", source: "app", target: "gemini", outcome: "installed"))
+        case .alreadyInstalled:
+            audit.record(AuditEvent(action: "mcp.gemini-config", source: "app", target: "gemini", outcome: "ready"))
+        case .preservedConflict:
+            audit.record(AuditEvent(action: "mcp.gemini-config", source: "app", target: "gemini", outcome: "preserved-conflict"))
+        case .unavailable(let reason):
+            audit.record(AuditEvent(action: "mcp.gemini-config", source: "app", target: "gemini", outcome: "unavailable", detail: reason))
+        }
         // Confirmed run start through the singular pending slot.
         voice.onConfirmedRunStart = { [weak self] goal in
             _ = self?.executeRunStart(goal: goal)
@@ -140,6 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // also checks lazily (defense in depth per design).
         runTickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.windowManager.runCenter.tick()
+            self?.windowManager.refreshWorkspacePresentation()
         }
 
         // Command bar wiring (replaces the icon dock + listening pill).
@@ -815,12 +830,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return .refused(bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs delegiert darin.", data: nil))
             }
             run = resolved
-        } else if case .agent(let identity) = authority,
-                  let active = runCenter.activeRun(),
-                  active.orchestratorAgentID == identity.agentID {
-            // Auto-attach closes the out-of-run bypass: the orchestrator's
-            // bare `paintade agent` joins the run whether or not --run given.
-            run = active
+        } else if case .agent(let identity) = authority {
+            if let active = runCenter.activeRun(), active.orchestratorAgentID == identity.agentID {
+                // Auto-attach closes the out-of-run bypass: the orchestrator's
+                // bare `paintade agent` joins the run whether or not --run given.
+                run = active
+            } else if let terminalRun = runCenter.runs
+                .filter({ $0.orchestratorAgentID == identity.agentID && $0.status.isTerminal })
+                .max(by: { $0.updatedAt < $1.updatedAt }) {
+                // A coordinator must not silently continue outside the run it
+                // just completed/cancelled. That detaches workers from the
+                // completion gate and was exactly the failure mode observed
+                // in the live Gemini session. The user can start a new run or
+                // issue a normal, user-owned task instead.
+                return .refused(bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .conflict,
+                    message: "Dein Run \(terminalRun.displayLabel) ist \(terminalRun.status.title). Keine ungebundenen Worker-Aufgaben; bitte auf einen neuen Run warten.",
+                    data: nil
+                ))
+            }
         }
         guard let run else { return .noRunContext }
         guard run.status.isActive else {
@@ -1210,13 +1240,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let run = resolveRunArg(request, authority: authority) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
             }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf abbrechen.", data: nil)
+            guard RunACL.mayCancelRun(authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf einen Run abbrechen.", data: nil)
             }
             let reason = cleanArg(request.args["reason"], max: 2000)
-            if case .agent = authority, reason == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Der Orchestrator braucht einen Abbruchgrund.", data: nil)
-            }
             guard windowManager.cancelRun(run.id, reason: reason, actor: authority.runActor, actorName: authority.auditName) != nil else {
                 return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
             }

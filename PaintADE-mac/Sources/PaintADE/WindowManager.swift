@@ -292,6 +292,32 @@ final class WindowManager {
         }
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
+
+        // Gemini supports a provider-native first prompt. Construct the
+        // protocol row before launch, then pass the complete briefing as an
+        // argument to Gemini instead of pasting it into a still-booting TUI.
+        // This is intentionally limited to the verified Gemini flag; other
+        // providers retain the established queued-terminal path.
+        var initialTask: TaskActivity?
+        if provider.id == "gemini",
+           let task,
+           !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            initialTask = makeAssignedTask(
+                for: controller,
+                text: task,
+                sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
+                sourceAgentID: sourceAgentID,
+                expectedOutput: expectedOutput,
+                runID: runID,
+                depth: spawnDepth,
+                required: required,
+                planEntryID: planEntryID
+            )
+            if let initialTask {
+                let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+                controller.setInitialProviderPrompt(WorkerBriefing.terminalPayload(for: initialTask, runLabel: runLabel))
+            }
+        }
         controller.show(frame: displayFrame(for: world))
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
@@ -299,8 +325,11 @@ final class WindowManager {
         onActivityChanged?()
         speech.speak("\(name) gestartet")
 
-        var taskID: String?
-        if let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        var taskID = initialTask.map { taskActivity in
+            recordAssignedTask(taskActivity, to: controller, actor: actor)
+            return taskActivity.id
+        }
+        if taskID == nil, let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             taskID = deliverTask(
                 to: controller,
                 text: task,
@@ -383,6 +412,9 @@ final class WindowManager {
         controller.onLaunchStateChanged = { [weak self] state in
             self?.agentBecame(controller, state: state)
         }
+        controller.onTerminalActivityChanged = { [weak self] changed in
+            self?.refreshPresentation(of: changed)
+        }
         controller.orchestratorBriefingProvider = { [weak self, weak controller] in
             guard let self, let controller else {
                 return OrchestratorBriefing.prompt(agents: [], orchestratorName: "Orchestrator")
@@ -395,6 +427,15 @@ final class WindowManager {
         controller.onProviderUnavailable = { [weak self] c in
             self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
+        }
+        controller.onPendingInputTimedOut = { [weak self] c, taskIDs in
+            guard let self else { return }
+            for taskID in taskIDs {
+                _ = self.transitionTask(id: taskID, to: .failed, actor: .app) { task in
+                    task.result = "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt."
+                }
+            }
+            self.speech.respond("\(c.name): Die CLI wurde nicht rechtzeitig bereit. Wartende Aufgaben sind als nicht zugestellt markiert.")
         }
         // Provider cards authenticate with their own per-card capability —
         // never with the user token, never self-asserted. Plain shells get
@@ -419,6 +460,7 @@ final class WindowManager {
         if state == .ready { record.readyAt = Date() }
         if state == .failed { record.failureReason = "\(controller.provider.label)-CLI fehlt" }
         agentRegistry[controller.agentID] = record
+        refreshPresentation(of: controller)
         if state == .failed {
             auditEvent?(AuditEvent(action: "agent.failed", source: controller.name, target: controller.name, outcome: "failed", detail: controller.provider.id))
         }
@@ -962,6 +1004,14 @@ final class WindowManager {
         updateRunBadges()
     }
 
+    /// Terminal activity naturally decays from "busy" to a waiting/idle
+    /// state even when no new bytes arrive. Refresh it on the app heartbeat
+    /// so the canvas never gets stuck showing an old moment of activity.
+    func refreshWorkspacePresentation() {
+        for controller in windows { refreshPresentation(of: controller) }
+        onActivityChanged?()
+    }
+
     private func updateRunBadges() {
         guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else {
             for controller in windows { controller.setRunBadge(nil) }
@@ -1110,6 +1160,39 @@ final class WindowManager {
     ) -> TaskActivity? {
         // A card whose provider CLI is missing will never execute work —
         // refuse the delivery instead of pretending it landed.
+        guard let activity = makeAssignedTask(
+            for: controller,
+            text: text,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            depth: depth,
+            required: required,
+            planEntryID: planEntryID
+        ) else { return nil }
+        // Interactive terminal UIs (Gemini et al.) submit on the physical
+        // Return byte, not a line-feed merely pasted into their editor.
+        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)), taskID: activity.id)
+        recordAssignedTask(activity, to: controller, actor: actor)
+        return activity
+    }
+
+    /// Creates an assigned row without delivering it. Gemini needs this for
+    /// the launch-time prompt path, where the ID must already exist inside
+    /// the briefing before the provider process starts.
+    private func makeAssignedTask(
+        for controller: AgentWindowController,
+        text: String,
+        sourceName: String?,
+        sourceAgentID: String?,
+        expectedOutput: String?,
+        runID: String?,
+        depth: Int,
+        required: Bool,
+        planEntryID: String?
+    ) -> TaskActivity? {
         guard !controller.isProviderMissing else { return nil }
         let now = Date()
         var activity = TaskActivity(
@@ -1137,11 +1220,15 @@ final class WindowManager {
                 return nil
             }
         }
-        // Interactive terminal UIs (Gemini et al.) submit on the physical
-        // Return byte, not a line-feed merely pasted into their editor.
-        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)), taskID: activity.id)
-        controller.lastTask = text
+        return activity
+    }
+
+    /// Persists a task only after there is a concrete delivery mechanism:
+    /// queued terminal input or Gemini's launch argument. Keeping this one
+    /// side effect separate prevents a task from looking dispatched when its
+    /// provider could not even be started.
+    private func recordAssignedTask(_ activity: TaskActivity, to controller: AgentWindowController, actor: RunActor) {
+        controller.lastTask = activity.text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
         // restart-safe history. RUN-AWARE: rows of non-terminal runs are
@@ -1156,19 +1243,19 @@ final class WindowManager {
             )
         }
         store.saveTaskActivities(taskActivities)
+        refreshPresentation(of: controller)
         onActivityChanged?()
         // Run trail: creation is recorded here (creation never passes through
         // transitionTask); status recompute may promote planning → running.
-        if let runID {
+        if let runID = activity.runID {
             runCenter.recordEvent(
                 .taskCreated, runID: runID, actor: actor,
                 taskID: activity.id, agentID: controller.agentID,
                 outcome: "assigned",
-                detail: depth > 0 ? "depth:\(depth)" : (required ? "" : "optional")
+                detail: activity.depth > 0 ? "depth:\(activity.depth)" : (activity.required ? "" : "optional")
             )
             runCenter.recomputeDerivedStatus(runID: runID)
         }
-        return activity
     }
 
     // MARK: Task protocol operations (exact ids, real state transitions)
@@ -1334,6 +1421,7 @@ final class WindowManager {
         taskActivities[index].updatedAt = Date()
         mutate?(&taskActivities[index])
         store.saveTaskActivities(taskActivities)
+        controllerForTask(taskActivities[index]).map { refreshPresentation(of: $0) }
         onActivityChanged?()
         // Audit the ACTOR who performed the transition (the resolved bridge
         // principal), not the task's creator — app-internal sweeps pass no
@@ -1373,6 +1461,7 @@ final class WindowManager {
         taskActivities[index] = activity
         taskActivities[index].updatedAt = Date()
         store.saveTaskActivities(taskActivities)
+        controllerForTask(taskActivities[index]).map { refreshPresentation(of: $0) }
         onActivityChanged?()
     }
 
@@ -1479,13 +1568,15 @@ final class WindowManager {
     func activityOverview() -> WorkspaceActivityOverview {
         WorkspaceActivityOverview(
             agents: windows.map { controller in
-                WorkspaceActivityOverview.Agent(
+                let presentation = presentation(for: controller)
+                return WorkspaceActivityOverview.Agent(
                     name: controller.name,
                     provider: controller.provider,
                     activity: controller.recorder.activity(now: Date()),
                     lastLine: controller.recorder.lastLine,
                     isOrchestrator: controller.isOrchestrator,
-                    launchState: agentRegistry[controller.agentID]?.state ?? .created
+                    launchState: agentRegistry[controller.agentID]?.state ?? .created,
+                    presentation: presentation
                 )
             },
             tasks: taskActivities,
@@ -1508,7 +1599,33 @@ final class WindowManager {
         taskActivities[index].state = state
         taskActivities[index].updatedAt = Date()
         store.saveTaskActivities(taskActivities)
+        if let controller = controllerForTask(taskActivities[index]) {
+            refreshPresentation(of: controller)
+        }
         onActivityChanged?()
+    }
+
+    /// Turns the protocol/terminal facts into one calm status used by cards,
+    /// overview and future mission controls. This deliberately lives beside
+    /// the task state machine so no view starts inventing its own meaning.
+    private func presentation(for controller: AgentWindowController) -> AgentPresentationState {
+        let launch = agentRegistry[controller.agentID]?.state ?? .created
+        let latestTask = taskActivities
+            .filter { task in
+                if let targetID = task.targetAgentID { return targetID == controller.agentID }
+                return task.targetName.caseInsensitiveCompare(controller.name) == .orderedSame
+            }
+            .max(by: { $0.updatedAt < $1.updatedAt })
+        return AgentPresentationState.resolve(
+            launch: launch,
+            latestTask: latestTask?.state,
+            terminal: controller.recorder.activity(now: Date()),
+            requiresUserDecision: controller.recorder.requiresUserDecision
+        )
+    }
+
+    private func refreshPresentation(of controller: AgentWindowController) {
+        controller.setPresentationState(presentation(for: controller))
     }
 
     @discardableResult

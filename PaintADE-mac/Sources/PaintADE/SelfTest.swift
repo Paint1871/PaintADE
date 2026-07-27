@@ -118,20 +118,19 @@ enum SelfTest {
         check("briefing names the local paintade command",
               contract.contains("`paintade agent") &&
               contract.contains("`paintade task"))
-        check("briefing exposes the full report protocol",
-              contract.contains("`paintade report") &&
-              contract.contains("`paintade block") &&
-              contract.contains("`paintade ack") &&
-              contract.contains("`paintade retry") &&
-              contract.contains("`paintade cancel") &&
-              contract.contains("`paintade status"))
-        check("briefing exposes browser and focus controls",
-              contract.contains("`paintade browser") &&
-              contract.contains("`paintade focus"))
+        check("briefing exposes the full structured report protocol",
+              contract.contains("paintade_report_task") &&
+              contract.contains("paintade_block_task") &&
+              contract.contains("paintade_acknowledge_task") &&
+              contract.contains("paintade_retry_task") &&
+              contract.contains("paintade_get_status"))
+        check("briefing exposes structured browser and focus controls",
+              contract.contains("paintade_open_browser") &&
+              contract.contains("paintade_focus_agent"))
         check("contract forbids invented results",
               contract.contains("erfinde niemals Ergebnisse"))
-        check("contract documents the --expect and --next flags exactly",
-              contract.contains("--expect") && contract.contains("--next"))
+        check("contract documents expected output and next-step fields",
+              contract.contains("expected_output") && contract.contains("next_step"))
         check("contract demands exact-ID addressing",
               contract.contains("exakten IDs"))
         check("contract lists the live team with stable ids",
@@ -155,10 +154,11 @@ enum SelfTest {
               workerPayload.contains("Von: Marshall") &&
               workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
               workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
-        check("worker briefing teaches the exact report path",
-              workerPayload.contains("`paintade ack task-xyz-123`") &&
-              workerPayload.contains("`paintade report task-xyz-123 done") &&
-              workerPayload.contains("`paintade block task-xyz-123"))
+        check("worker briefing teaches MCP plus CLI report paths",
+              workerPayload.contains("`paintade_acknowledge_task`") &&
+              workerPayload.contains("`paintade_report_task`") &&
+              workerPayload.contains("`paintade_block_task`") &&
+              workerPayload.contains("`paintade ack task-xyz-123`"))
         check("worker briefing offers the --next flag for recommendations",
               workerPayload.contains("--next"))
         let humanTask = TaskActivity(
@@ -354,10 +354,52 @@ enum SelfTest {
         check("provider waits for shell output before launch", providerReadiness.receivedOutput() == .sendProviderCommand)
         check("provider does not become ready before command is sent", providerReadiness.receivedOutput() == .none)
         providerReadiness.providerCommandDidSend()
-        check("provider becomes ready only after provider output", providerReadiness.receivedOutput() == .ready)
+        check("provider command echo alone does not release queued work", providerReadiness.receivedOutput("codex\r\n") == .none)
+        check("provider becomes ready only after output following its echo", providerReadiness.receivedOutput("Codex CLI bereit\r\n> ") == .ready)
+        var combinedReadiness = ProviderLaunchReadiness()
+        combinedReadiness.configure(command: "agy --dangerously-skip-permissions")
+        _ = combinedReadiness.receivedOutput("zsh% ")
+        combinedReadiness.providerCommandDidSend()
+        check("echo plus provider banner in one PTY chunk is ready", combinedReadiness.receivedOutput("agy --dangerously-skip-permissions\r\nAntigravity CLI\r\n> ") == .ready)
         var shellReadiness = ProviderLaunchReadiness()
         shellReadiness.configure(command: nil)
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
+
+        print("\nProduct presentation states:")
+        check("failed provider is never hidden behind terminal activity",
+              AgentPresentationState.resolve(launch: .failed, latestTask: .acknowledged, terminal: .busy) == .unavailable)
+        check("booting card reads as starting",
+              AgentPresentationState.resolve(launch: .created, latestTask: nil, terminal: .idle) == .starting)
+        check("unacknowledged assignment reads as delivery in progress",
+              AgentPresentationState.resolve(launch: .ready, latestTask: .assigned, terminal: .busy) == .delivering)
+        check("blocked and failed work requires attention",
+              AgentPresentationState.resolve(launch: .ready, latestTask: .blocked, terminal: .idle) == .needsAttention &&
+              AgentPresentationState.resolve(launch: .ready, latestTask: .failed, terminal: .busy) == .needsAttention)
+        check("a real report stays visible as result ready",
+              AgentPresentationState.resolve(launch: .ready, latestTask: .done, terminal: .busy) == .resultReady)
+        check("acknowledged quiet prompt reads as waiting",
+              AgentPresentationState.resolve(launch: .ready, latestTask: .acknowledged, terminal: .waiting) == .waiting)
+        check("provider trust decision is surfaced as needing attention",
+              {
+                  let recorder = TerminalRecorder()
+                  recorder.append(ArraySlice("1. Yes, I trust this folder\nEnter to con".utf8))
+                  recorder.append(ArraySlice("firm · Esc to cancel\n> \n".utf8))
+                  return recorder.requiresUserDecision
+              }() &&
+              AgentPresentationState.resolve(launch: .ready, latestTask: nil, terminal: .busy, requiresUserDecision: true) == .needsAttention)
+        check("provider decision clears only after meaningful follow-up output", {
+            let recorder = TerminalRecorder()
+            recorder.append(ArraySlice("Enter to confirm\n".utf8))
+            let held = recorder.requiresUserDecision
+            recorder.append(ArraySlice("\u{1B}[2K> ".utf8))
+            let afterRedraw = recorder.requiresUserDecision
+            recorder.append(ArraySlice("Accessing workspace and preparing the task now.\n".utf8))
+            return held && afterRedraw && !recorder.requiresUserDecision
+        }())
+        check("task UI wording distinguishes delivery from real completion",
+              TaskActivityState.assigned.productTitle == "Wird zugestellt" &&
+              TaskActivityState.done.productTitle == "Ergebnis bereit" &&
+              TaskActivityState.failed.productTitle == "Nicht zugestellt")
 
         print("\nProvider permission launch modes:")
         check("Codex YOLO explicitly marks the sandbox bypass", {
@@ -381,6 +423,22 @@ enum SelfTest {
               Provider.plainTerminal.launchConfiguration(for: .yolo).command == nil)
         check("permission modes safely resolve malformed persisted values",
               AgentPermissionMode.resolve("definitely-not-a-mode") == .normal)
+        check("Gemini first task uses provider-native interactive prompt", {
+            let base = providers.first { $0.id == "gemini" }?.launchConfiguration(for: .yolo).command
+            let command = ProviderCommandBuilder.launchCommand(
+                base: base, providerID: "gemini", initialPrompt: "Aufgabe mit Leerzeichen"
+            )
+            return command == "agy --dangerously-skip-permissions --prompt-interactive 'Aufgabe mit Leerzeichen'"
+        }())
+        check("first prompt shell quoting cannot break into a second command", {
+            let quoted = ProviderCommandBuilder.shellQuote("Finde 'Quellen'; echo UNSAFE")
+            return quoted == "'Finde '\"'\"'Quellen'\"'\"'; echo UNSAFE'"
+        }())
+        check("non-Gemini launch command stays unchanged for first task", {
+            ProviderCommandBuilder.launchCommand(
+                base: "claude --permission-mode auto", providerID: "claude", initialPrompt: "Aufgabe"
+            ) == "claude --permission-mode auto"
+        }())
 
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
@@ -460,6 +518,15 @@ enum SelfTest {
               IntentParser.parse("Gebe Marshall die Aufgabe zu recherchieren") == .sendTask(name: "Marshall", text: "recherchieren"))
         check("sendTask scaffolding + dass-clause",
               IntentParser.parse("Gib Marshall die Aufgabe, dass er über Italien recherchiert") == .sendTask(name: "Marshall", text: "über Italien recherchiert"))
+        check("multi-sentence voice task preserves the initial research brief",
+              {
+                  let transcript = "Gib Zuma die Aufgabe über Deutschland und Deutschlands Geschichte zu recherchieren, wo Deutschland her entsprungen ist. Er soll dafür sich so viele Agents aufmachen wie er will und dann die Webseite im Browser öffnen, wenn sie fertig ist."
+                  guard case .sendTask(let name, let task) = IntentParser.parse(transcript, knownNames: ["Zuma"]) else {
+                      return false
+                  }
+                  return name == "Zuma"
+                      && task == "über Deutschland und Deutschlands Geschichte zu recherchieren, wo Deutschland her entsprungen ist. Er soll dafür sich so viele Agents aufmachen wie er will und dann die Webseite im Browser öffnen, wenn sie fertig ist"
+              }())
         check("scaffold strip respects word boundaries ('Aufgabenliste' survives)",
               IntentParser.parse("Sag Chase, er soll die Aufgabenliste kürzen") == .sendTask(name: "Chase", text: "die Aufgabenliste kürzen"))
         check("showAll (DE, 'zeig mir alle')",
@@ -520,6 +587,22 @@ enum SelfTest {
               IntentParser.parse("Sagt Marshall, er soll Hallo sagen.") == .sendTask(name: "Marshall", text: "Hallo sagen"))
         check("greeting becomes small talk",
               IntentParser.parseResult("Hallo!") == .smallTalk(.greeting))
+
+        print("\nTask rewrite fidelity:")
+        check("multi-sentence task bypasses optional rewrite",
+              TaskRewriteFidelity.requiresVerbatimPreservation("Recherchiere Deutschland. Öffne danach den Browser."))
+        check("long task bypasses optional rewrite",
+              TaskRewriteFidelity.requiresVerbatimPreservation(String(repeating: "Recherche ", count: 20)))
+        check("fidelity guard rejects rewrite that keeps only the final clause",
+              !TaskRewriteFidelity.accepts(
+                  original: "Recherchiere Deutschlands Geschichte und Entstehung. Starte dafür Agenten und öffne danach die Webseite im Browser.",
+                  rewritten: "Erstelle so viele Agenten wie gewünscht und öffne die Webseite im Browser."
+              ))
+        check("fidelity guard accepts an inflected short rewrite",
+              TaskRewriteFidelity.accepts(
+                  original: "über Italien recherchieren",
+                  rewritten: "Recherchiere über Italien."
+              ))
 
         print("\nSmall talk & social:")
         check("'Danke Chase' thanks without pulling focus",
@@ -1656,6 +1739,11 @@ enum SelfTest {
               RunACL.mayStartPauseResume(.user) &&
               !RunACL.mayStartPauseResume(orchAuthority) &&
               !RunACL.mayStartPauseResume(.none))
+        check("run cancellation is user-only (orchestrator cannot detach workers)",
+              RunACL.mayCancelRun(.user) &&
+              !RunACL.mayCancelRun(orchAuthority) &&
+              !RunACL.mayCancelRun(workerAuthority) &&
+              !RunACL.mayCancelRun(.none))
         check("decision answers are user-only — the orchestrator cannot answer itself",
               RunACL.mayAnswerDecision(.user) &&
               !RunACL.mayAnswerDecision(orchAuthority) &&

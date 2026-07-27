@@ -15,7 +15,7 @@ final class AgentTerminalView: LocalProcessTerminalView {
     override var isOpaque: Bool { false }
 
     /// Fired once the plain shell is ready, or once the launched provider CLI
-    /// has emitted its first output.
+    /// has emitted output *after* the shell's echo of its launch command.
     var onLaunchSent: (() -> Void)?
     /// Raw PTY output, mirrored for the TerminalRecorder (status answers).
     var onOutput: ((ArraySlice<UInt8>) -> Void)?
@@ -27,9 +27,11 @@ final class AgentTerminalView: LocalProcessTerminalView {
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
+        let output = String(decoding: slice, as: UTF8.self)
+        let readinessEvent = readiness.receivedOutput(output)
         onOutput?(slice)
         super.dataReceived(slice: slice)
-        switch readiness.receivedOutput() {
+        switch readinessEvent {
         case .none:
             break
         case .ready:

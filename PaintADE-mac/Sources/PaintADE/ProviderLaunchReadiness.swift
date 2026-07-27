@@ -21,13 +21,21 @@ struct ProviderLaunchReadiness: Equatable {
 
     private var state: State = .unconfigured
     private var needsProvider = false
+    /// A shell normally echoes `agy`, `codex`, … back through the PTY before
+    /// the provider has accepted input. That echo is NOT provider readiness.
+    private var providerCommand = ""
+    private var postCommandBuffer = ""
+    private var observedCommandEcho = false
 
     mutating func configure(command: String?) {
         needsProvider = command?.isEmpty == false
+        providerCommand = Self.visibleText(command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        postCommandBuffer = ""
+        observedCommandEcho = false
         state = .waitingForShell
     }
 
-    mutating func receivedOutput() -> Event {
+    mutating func receivedOutput(_ rawOutput: String = "") -> Event {
         switch state {
         case .waitingForShell:
             if needsProvider {
@@ -37,6 +45,34 @@ struct ProviderLaunchReadiness: Equatable {
             state = .ready
             return .ready
         case .waitingForProviderOutput:
+            let output = Self.visibleText(rawOutput)
+            guard !output.isEmpty else { return .none }
+
+            // The first post-launch bytes are often only zsh's local echo of
+            // the command we just typed. Buffer until that echo is complete,
+            // then require subsequent provider output before releasing a
+            // queued task. If echo and provider banner arrive in one slice,
+            // the non-empty tail immediately proves readiness.
+            if !observedCommandEcho, !providerCommand.isEmpty {
+                postCommandBuffer = String((postCommandBuffer + output).suffix(4_096))
+                guard let commandRange = postCommandBuffer.range(of: providerCommand, options: .caseInsensitive) else {
+                    // A normal interactive shell echoes our command. If it
+                    // did not after a generous amount of provider output,
+                    // fall back to accepting that output rather than deadlock
+                    // shells configured with echo disabled.
+                    if postCommandBuffer.count < max(512, providerCommand.count * 3) {
+                        return .none
+                    }
+                    state = .ready
+                    return .ready
+                }
+                observedCommandEcho = true
+                let tail = String(postCommandBuffer[commandRange.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tail.isEmpty else { return .none }
+                state = .ready
+                return .ready
+            }
             state = .ready
             return .ready
         case .unconfigured, .waitingToSendProvider, .ready:
@@ -47,6 +83,16 @@ struct ProviderLaunchReadiness: Equatable {
     mutating func providerCommandDidSend() {
         guard state == .waitingToSendProvider else { return }
         state = .waitingForProviderOutput
+        postCommandBuffer = ""
+        observedCommandEcho = false
+    }
+
+    private static func visibleText(_ raw: String) -> String {
+        raw.replacingOccurrences(
+            of: "\u{001B}\\[[0-?]*[ -/]*[@-~]",
+            with: "",
+            options: .regularExpression
+        )
     }
 }
 

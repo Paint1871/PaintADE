@@ -19,8 +19,13 @@ echo "==> Building ($CONFIG)..."
 swift build -c "$CONFIG"
 
 BIN_PATH=".build/$CONFIG/$APP_NAME"
+MCP_BIN_PATH=".build/$CONFIG/PaintADEMCP"
 if [ ! -f "$BIN_PATH" ]; then
     echo "Binary not found at $BIN_PATH" >&2
+    exit 1
+fi
+if [ ! -f "$MCP_BIN_PATH" ]; then
+    echo "MCP helper binary not found at $MCP_BIN_PATH" >&2
     exit 1
 fi
 
@@ -30,6 +35,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 cp "Tools/paintade" "$RESOURCES_DIR/paintade"
 chmod 755 "$RESOURCES_DIR/paintade"
+cp "$MCP_BIN_PATH" "$RESOURCES_DIR/paintade-mcp"
+chmod 755 "$RESOURCES_DIR/paintade-mcp"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

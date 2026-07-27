@@ -9,6 +9,28 @@ enum TerminalInput {
     }
 }
 
+/// Keeps a first Gemini task out of the terminal emulator entirely. Gemini's
+/// `--prompt-interactive` hands the prompt to the provider at process start,
+/// so a launch banner, focus change or terminal escape sequence cannot eat
+/// the assignment before the provider is ready.
+enum ProviderCommandBuilder {
+    static func launchCommand(base: String?, providerID: String, initialPrompt: String?) -> String? {
+        guard let base, !base.isEmpty else { return nil }
+        guard providerID == "gemini",
+              let initialPrompt,
+              !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return base
+        }
+        return "\(base) --prompt-interactive \(shellQuote(initialPrompt))"
+    }
+
+    /// A POSIX single-quoted literal. The prompt remains one argument even
+    /// when it contains quotes, newlines or shell metacharacters.
+    static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     /// Stable identity for agent-to-agent addressing, independent of the
@@ -24,9 +46,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// opened cards, never a running provider process.
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
+    private var initialProviderPrompt: String?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
+    private var workStatusLabel: NSTextField!
     private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
     private var orchestratorButton: NSButton!
@@ -36,6 +60,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var recentLaunchOutput = ""
     private var didSendOrchestratorBriefing = false
     private var displayedCanvasScale: CGFloat = 1
+    private var presentationState: AgentPresentationState = .starting
     private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
@@ -46,9 +71,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
+    /// A queued task must never remain silently "assigned" forever when a
+    /// provider gets stuck during launch. The manager marks these tasks as a
+    /// visible failure and keeps their original payload for a later retry.
+    var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
+    /// Emits when visible terminal activity changes so the product-level
+    /// status can stay truthful without exposing raw terminal heuristics.
+    var onTerminalActivityChanged: ((AgentWindowController) -> Void)?
     /// Builds the orchestrator contract at SEND time with the live team —
     /// wired by the WindowManager, which owns the registry.
     var orchestratorBriefingProvider: (() -> String)?
@@ -68,6 +100,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard badge != runBadge else { return }
         runBadge = badge
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
+    func setPresentationState(_ state: AgentPresentationState) {
+        guard state != presentationState else { return }
+        presentationState = state
+        workStatusLabel.stringValue = state.title
+        workStatusLabel.textColor = state.color.withAlphaComponent(0.86)
+        workStatusLabel.setAccessibilityLabel(state.accessibilityTitle)
     }
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
@@ -160,6 +200,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleBar.addSubview(titleLabel)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
 
+        workStatusLabel = NSTextField(labelWithString: presentationState.title)
+        workStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
+        workStatusLabel.textColor = presentationState.color.withAlphaComponent(0.86)
+        workStatusLabel.alignment = .right
+        workStatusLabel.lineBreakMode = .byTruncatingTail
+        workStatusLabel.setAccessibilityLabel(presentationState.accessibilityTitle)
+        workStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(workStatusLabel)
+
         let titleDivider = NSView()
         titleDivider.wantsLayer = true
         titleDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.075).cgColor
@@ -182,8 +231,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
-            self?.recorder.append(slice)
-            self?.inspectProviderLaunchOutput(slice)
+            guard let self else { return }
+            self.recorder.append(slice)
+            self.inspectProviderLaunchOutput(slice)
+            self.onTerminalActivityChanged?(self)
         }
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
@@ -222,7 +273,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
             titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: workStatusLabel.leadingAnchor, constant: -8),
+
+            workStatusLabel.trailingAnchor.constraint(equalTo: orchestratorButton.leadingAnchor, constant: -7),
+            workStatusLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
+            workStatusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 122),
 
             orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3),
             orchestratorButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
@@ -266,6 +321,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch()
     }
 
+    /// Must be set before `show`; only Gemini uses it today. Other providers
+    /// keep their existing interactive launch behaviour.
+    func setInitialProviderPrompt(_ prompt: String) {
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        initialProviderPrompt = prompt
+    }
+
     /// Native terminal windows cannot be layer-scaled like regular Canvas
     /// views. At overview zoom levels, compact their chrome and glyph size so
     /// a tiny card no longer reads like a full-size terminal.
@@ -294,13 +356,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        expectsProviderLaunch = launchConfiguration.command?.isEmpty == false
-        terminal.setLaunchCommand(launchConfiguration.command)
+        let command = ProviderCommandBuilder.launchCommand(
+            base: launchConfiguration.command,
+            providerID: provider.id,
+            initialPrompt: initialProviderPrompt
+        )
+        expectsProviderLaunch = command?.isEmpty == false
+        terminal.setLaunchCommand(command)
         terminal.startProcess(
             executable: shell,
             environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
             currentDirectory: directory
         )
+        // A provider that never becomes interactive used to leave queued
+        // assignments looking delivered forever. Give slow CLIs ample room,
+        // then fail the queued hand-offs explicitly instead of losing them.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
+            self?.failStalledPendingInputs()
+        }
         if expectsProviderLaunch {
             // Only interpret the shell response directly after our own launch
             // command. A later user command must not relabel the whole window.
@@ -396,6 +469,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
     }
 
+    private func failStalledPendingInputs() {
+        guard !isClosed, !isReadyForInput, !didReportMissingProviderCLI else { return }
+        let taskIDs = pendingInputs.compactMap(\.taskID)
+        guard !taskIDs.isEmpty else { return }
+        pendingInputs.removeAll()
+        onPendingInputTimedOut?(self, taskIDs)
+    }
+
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
@@ -431,12 +512,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: Accent.cyan.color.withAlphaComponent(0.85),
-            ]))
-        }
-        if missingCLI {
-            result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
-                .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
             ]))
         }
         titleLabel.attributedStringValue = result

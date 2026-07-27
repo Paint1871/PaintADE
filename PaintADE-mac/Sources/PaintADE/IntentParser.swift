@@ -243,12 +243,16 @@ enum IntentParser {
         }
 
         // Task text, in priority order:
-        // 1. leftmost connector ("er soll", "dass", "to", …),
-        // 2. recipient BEFORE verb → everything after the trigger,
-        // 3. recipient right after the trigger → everything after the name,
-        // 4. recipient later → the span between trigger and name.
+        // 1. recipient BEFORE verb → everything after the trigger,
+        // 2. recipient right after the trigger → everything after the name,
+        // 3. recipient later → the span between trigger and name.
+        //
+        // Crucially, connectors such as "er soll" are only grammar at the
+        // *start* of the extracted slice. Searching for them across the whole
+        // utterance used to discard an earlier task sentence whenever a later
+        // follow-up contained "Er soll …".
         let triggerRange = wordRange(of: words[triggerIndex], in: original)
-        var task = leftmostConnectorSlice(original) ?? ""
+        var task = ""
 
         if task.isEmpty, let nameIndex {
             if nameIndex < triggerIndex {
@@ -304,24 +308,6 @@ enum IntentParser {
         return .sendTask(name: name, text: task)
     }
 
-    /// The task slice starting after the LEFTMOST connector in the sentence
-    /// ("dass" beats "soll" when both occur: "… dass sie recherchieren soll …").
-    private static func leftmostConnectorSlice(_ original: String) -> String? {
-        let connectors = ["er solltest ", "er sollte ", "er sollten ", "er soll",
-                          " solltest ", " sollte ", " sollen ", " soll ", " to ", "dass ", "daß "]
-        var best: (lowerBound: String.Index, upperBound: String.Index, length: Int)?
-        for connector in connectors {
-            guard let range = original.range(of: connector, options: .caseInsensitive) else { continue }
-            if best == nil
-                || range.lowerBound < best!.lowerBound
-                || (range.lowerBound == best!.lowerBound && connector.count > best!.length) {
-                best = (range.lowerBound, range.upperBound, connector.count)
-            }
-        }
-        guard let best else { return nil }
-        return String(original[best.upperBound...])
-    }
-
     /// For pronoun commands without a connector: everything after the trigger,
     /// minus leading pronouns/stop words ("Sag ihm die Tests" → "die Tests").
     private static func textAfterTrigger(_ original: String, triggerWord: String) -> String {
@@ -345,14 +331,39 @@ enum IntentParser {
     /// then reject slices that contain nothing but function words.
     private static func cleanTask(_ raw: String) -> String {
         var task = raw.trimmingCharacters(in: taskTrimSet)
-        task = stripLeadingPronounsAndFillers(task)
-        task = stripScaffolding(task)
-        task = stripLeadingPronounsAndFillers(task) // again: "die Aufgabe, dass er … soll"
+        // A spoken wrapper can be nested ("die Aufgabe, dass er soll …").
+        // Normalize only at the beginning of the extracted slice; text in a
+        // later sentence is task content and must be preserved verbatim.
+        for _ in 0..<3 {
+            let before = task
+            task = stripLeadingPronounsAndFillers(task)
+            task = stripScaffolding(task)
+            task = stripLeadingPronounsAndFillers(task)
+            task = stripLeadingTaskConnector(task)
+            if task == before { break }
+        }
         let rest = wordsOf(task).map { $0.lowercased() }
         if rest.isEmpty || !rest.contains(where: { !stopWords.contains($0) && !pronouns.contains($0) }) {
             return ""
         }
         return task
+    }
+
+    /// Removes a command connector only when it starts the already-selected
+    /// task slice. For example, "Sag Chase, er soll planen" becomes
+    /// "planen", while "Plane X. Er soll danach testen" keeps both clauses.
+    private static func stripLeadingTaskConnector(_ raw: String) -> String {
+        let patterns = [
+            "^(?:(?:er|sie|es)\\s+)?(?:soll|sollte|sollten|solltest)\\b\\s*",
+            "^to\\s+",
+        ]
+        for pattern in patterns {
+            guard let range = raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else {
+                continue
+            }
+            return String(raw[range.upperBound...]).trimmingCharacters(in: taskTrimSet)
+        }
+        return raw
     }
 
     private static func stripLeadingPronounsAndFillers(_ raw: String) -> String {

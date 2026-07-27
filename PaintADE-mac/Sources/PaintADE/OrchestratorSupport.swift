@@ -16,13 +16,13 @@ enum OrchestratorBriefing {
             "",
             "Arbeitsvertrag — verbindlich:",
             "1. Definiere pro Teilaufgabe ein klares erwartetes Ergebnis, bevor du delegierst.",
-            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"` — die Antwort liefert dir Agent-ID und Task-ID (löst eine Aufgabe eine Sicherheitsabfrage aus, entsteht sie erst bei Bestätigung; eine Antwort ohne Task-ID bedeutet: nicht gesendet). Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"`.",
+            "2. Wenn PaintADE-MCP-Tools verfügbar sind, nutze sie verbindlich: `paintade_spawn_worker` für neue Worker und `paintade_assign_task` für bestehende. Übergib immer provider/name bzw. target, task und expected_output. Lies die zurückgelieferte Agent-/Task-ID; ohne erfolgreichen Tool-Call wurde nichts delegiert. Nur ohne angezeigte PaintADE-Tools darfst du den CLI-Fallback `paintade agent … --expect …` bzw. `paintade task … --expect …` verwenden.",
             "3. Adressiere Agenten und Aufgaben über ihre exakten IDs (eindeutige Präfixe ab 8 Zeichen genügen), nie über ungefähr geratene Namen.",
-            "4. Prüfe den Fortschritt mit `paintade tasks` und `paintade status <id>`. Ein Worker kann `ack` (empfangen), `done`/`failed` (Bericht) oder `blocked` (blockiert) melden; mit `paintade retry <id>` sendest du eine blockierte/fehlgeschlagene Aufgabe erneut, `paintade cancel <id>` bricht ab.",
+            "4. Prüfe den Fortschritt mit `paintade_list_tasks` und `paintade_get_status`. Ein Worker meldet mit `paintade_acknowledge_task`, `paintade_report_task` (done|failed) oder `paintade_block_task`; `paintade_retry_task` sendet eine blockierte/fehlgeschlagene Aufgabe erneut. Nutze für den CLI-Fallback `paintade tasks`, `paintade status`, `ack`, `report`, `block`, `retry` und `cancel`.",
             "5. Berichte von Workern haben das Format done | blocked | failed mit Ergebnis und nächstem Schritt. Ohne echten Report gilt eine Aufgabe als offen oder blockiert — erfinde niemals Ergebnisse oder behaupte Erfolg, den kein Report belegt.",
             "6. Führe die geprüften Ergebnisse zusammen und antworte dem Nutzer. Research im Browser bekommst du nur, wenn der Nutzer Inhalte ausdrücklich freigibt — lese niemals selbst Webseiten oder Terminals anderer Karten aus.",
             "",
-            "Verfügbare Befehle: `paintade agent`, `paintade task`, `paintade agents`, `paintade tasks`, `paintade status <id>`, `paintade ack <id>`, `paintade report <id> done|failed \"<ergebnis>\" [--next \"<nächster Schritt>\"]`, `paintade block <id> \"<grund>\" [--next \"<nächster Schritt>\"]`, `paintade retry <id>`, `paintade cancel <id>`, `paintade browser \"https://…\"`, `paintade focus <id|name>`. Bei agent/task übergibt `--expect \"<text>\"` das erwartete Ergebnis.",
+            "PaintADE-MCP-Tools: list_agents, list_tasks, get_status, spawn_worker, assign_task, acknowledge_task, report_task, block_task, retry_task, open_browser, focus_agent, run_events (jeweils mit Präfix `paintade_`). Für Berichte kann `paintade_report_task` optional next_step setzen. Browser nur über `paintade_open_browser` öffnen; `paintade_focus_agent` fokussiert eine Karte. Seiteninhalt bleibt bis zur Nutzerfreigabe privat.",
             "Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode, terminal). PaintADE validiert alle Anfragen; gefährliche Aufgaben lösen weiterhin eine Sicherheitsabfrage aus.",
         ]
         if agents.isEmpty {
@@ -65,7 +65,7 @@ enum WorkerBriefing {
         lines.append("Aufgabe:")
         lines.append(task.text)
         lines.append("")
-        lines.append("Protokoll: Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde das Ergebnis mit `paintade report \(task.id) done \"<ergebnis>\"` (bei Erfolg, mit echtem Ergebnis) oder `paintade report \(task.id) failed \"<grund>\"`. Wenn du nicht weiterkommst: `paintade block \(task.id) \"<was fehlt>\"`. Optional übergibt `--next \"<nächster Schritt>\"` dem Orchestrator eine Empfehlung. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
+        lines.append("Protokoll: Wenn PaintADE-MCP-Tools angezeigt werden, bestätige mit `paintade_acknowledge_task`, berichte Erfolg/Fehler mit `paintade_report_task` oder eine Blockade mit `paintade_block_task` (jeweils Task-ID und echtes Ergebnis/Grund). Optional setzt `next_step` eine Empfehlung für den Orchestrator. Sonst CLI-Fallback: `paintade ack \(task.id)`, `paintade report \(task.id) done \"<ergebnis>\"`, `paintade report \(task.id) failed \"<grund>\"` bzw. `paintade block \(task.id) \"<was fehlt>\"` mit optionalem `--next \"<nächster Schritt>\"`. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
         if task.retryCount > 0 {
             lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
         }

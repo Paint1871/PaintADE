@@ -25,6 +25,34 @@ Reason for the pivot: the product's identity ("a native desktop with real floati
 - Default branch: `main`
 - Repo visibility: private
 
+## Latest Local Implementation (uncommitted)
+
+The current working tree contains the first real **Gemini MCP vertical
+slice**. It was built and launched as the release bundle on 2026-07-27; do
+not discard these local changes when continuing work.
+
+- `PaintADEMCP` is a bundled local stdio MCP executable. It exposes 12
+  structured PaintADE tools (agents, tasks, lifecycle reports, browser,
+  focus and run events), but every call delegates to the existing
+  capability-protected `paintade` client — there is no second privileged
+  channel.
+- On bundle launch `GeminiMCPIntegration` registers that helper in
+  `~/.gemini/config/mcp_config.json`. The registration is guarded with
+  `PAINTADE_MCP_REQUIRE_AGENT_TOKEN=1`; a Gemini process not started in an
+  app-owned provider card receives a hard refusal rather than access through
+  `session.json`. User-owned malformed/conflicting `paintade` config is
+  preserved, never overwritten.
+- Gemini workers created with an initial task now start through verified
+  `agy --prompt-interactive '<briefing>'`. The full worker briefing is
+  shell-quoted and contains the stable task id before the provider starts,
+  fixing the observed blank-worker race. Existing already-running provider
+  cards still receive interactive input; native cross-process inbox support
+  would require a provider API beyond MCP.
+- The orchestrator and worker contracts now prefer the visible
+  `paintade_*` MCP tools (CLI remains an explicit fallback). The release
+  bundle and bundled self-test passed **406/406**; the MCP bundle handshake,
+  12-tool listing and missing-token fail-closed behavior were tested.
+
 ## What Exists Now
 
 The native desktop shell is working (`PaintADE-mac/`, SwiftPM):

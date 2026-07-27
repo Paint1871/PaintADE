@@ -216,8 +216,10 @@ struct Provider {
 
     var isPlainShell: Bool { command == nil }
 
-    /// Exact, session-only CLI invocation. PaintADE never writes provider
-    /// configuration files, so closing the card ends this permission policy.
+    /// Exact, session-only CLI invocation. Permission flags are never written
+    /// to a provider configuration file, so closing the card ends this
+    /// policy. The separate local PaintADE MCP registration is capability-
+    /// guarded and does not change a provider's approval policy.
     func launchConfiguration(for mode: AgentPermissionMode) -> ProviderLaunchConfiguration {
         guard let command else {
             return ProviderLaunchConfiguration(command: nil, badge: nil, usesFallback: false)
