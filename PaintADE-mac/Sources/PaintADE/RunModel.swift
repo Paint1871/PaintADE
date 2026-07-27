@@ -150,7 +150,9 @@ struct Run: Equatable {
     var plan: [RunPlanEntry]              // advisory UI structure; the gate ignores it
     var status: RunStatus
     var pausedFrom: RunStatus?            // status before pause/suspend (resume recompute)
-    let orchestratorAgentID: String
+    /// Mutable ONLY through RunCenter.rebindOrchestrator (user re-election
+    /// after the coordinator card was lost) — never from the wire.
+    var orchestratorAgentID: String
     var orchestratorName: String
     var createdAt: Date
     var startedAt: Date?

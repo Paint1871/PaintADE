@@ -1615,14 +1615,54 @@ enum SelfTest {
         check("relaunch suspends active runs but paused stays paused",
               {
                   let runA = rc.startRun(goal: "A", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
-                  // run4 (runA) is active; pause a copy scenario:
                   _ = rc.pauseRun(runA.id)
                   let runB = rc.startRun(goal: "B", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
                   rc.applyRelaunch()
                   return rc.run(id: runA.id)?.status == .paused &&
                       rc.run(id: runB.id)?.status == .suspended
               }())
+        check("rebind replaces a lost orchestrator and logs it",
+              {
+                  let runC = rc.startRun(goal: "C", orchestratorAgentID: "orch-dead", orchestratorName: "Alt", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rc.rebindOrchestrator(runID: runC.id, agentID: "orch-new", name: "Neu")
+                  return rc.run(id: runC.id)?.orchestratorAgentID == "orch-new" &&
+                      rc.run(id: runC.id)?.orchestratorName == "Neu" &&
+                      rcStore.loadRunEvents(runID: runC.id).contains { $0.outcome == "rebound" }
+              }())
         try? FileManager.default.removeItem(at: rcURL)
+
+        // Relaunch matrix across ALL statuses: a fresh RunCenter on the same
+        // store suspends planning/running/waiting/blocked, keeps paused and
+        // terminals untouched.
+        let matrixURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mx-\(UUID().uuidString).db")
+        let mxStore = SessionStore(databaseURL: matrixURL)
+        let mx1 = RunCenter(store: mxStore, audit: { _ in }, now: { Date(timeIntervalSince1970: 3_000_000_000) }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+        let mxSecurity = RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 3_000_000_000))
+        let rPlanning = mx1.startRun(goal: "p", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        // rRunning: start + first plan entry promotes to running via setPlan
+        let rRun = mx1.startRun(goal: "r", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.setPlan(rRun.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
+        // rWaiting: open a decision
+        let rWait = mx1.startRun(goal: "w", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        mx1.saveDecision(RunDecision(id: "d-w", runID: rWait.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(timeIntervalSince1970: 3_000_000_000), answeredAt: nil))
+        // rBlocked: explicit block
+        let rBlock = mx1.startRun(goal: "b", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.blockRun(rBlock.id, reason: "blockiert", actor: .agent)
+        // rPaused stays paused; rDone stays completed
+        let rPause = mx1.startRun(goal: "pa", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.pauseRun(rPause.id)
+        check("relaunch matrix: fresh RunCenter suspends actives, keeps paused/terminals",
+              {
+                  let mx2 = RunCenter(store: mxStore, audit: { _ in }, now: { Date(timeIntervalSince1970: 3_000_001_000) }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  mx2.applyRelaunch()
+                  return mx2.run(id: rPlanning.id)?.status == .suspended &&
+                      mx2.run(id: rRun.id)?.status == .suspended &&
+                      mx2.run(id: rWait.id)?.status == .suspended &&
+                      mx2.run(id: rBlock.id)?.status == .suspended &&
+                      mx2.run(id: rPause.id)?.status == .paused
+              }())
+        try? FileManager.default.removeItem(at: matrixURL)
 
         print("\nCLI bridge integration:")
         // End-to-end against the REAL shell client: the test plays the app

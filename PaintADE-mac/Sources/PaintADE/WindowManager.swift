@@ -434,6 +434,12 @@ final class WindowManager {
             orchestratorName = nil
             persistOrchestratorName()
         }
+        // B3: losing the orchestrator mid-run blocks the run — nothing may
+        // silently continue on a revoked identity; nudges/timers stop.
+        if let active = runCenter.activeRun(), active.orchestratorAgentID == controller.agentID {
+            _ = runCenter.blockRun(active.id, reason: "Orchestrator-Karte geschlossen", actor: .app)
+            auditEvent?(AuditEvent(action: "run.coordinator-lost", source: "app", target: active.id, outcome: "blocked"))
+        }
         if autoArrangeMode == .automatic { arrangeWindows() }
         interruptOpenTasks(of: controller)
         saveNow()
@@ -807,6 +813,13 @@ final class WindowManager {
         }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
+        // Re-election with a stale run orchestrator (card closed mid-run,
+        // run blocked via B3): rebind so the run can resume under the new
+        // coordinator. The run role is never auto-created — only rebound.
+        if enabling, let active = runCenter.activeRun(),
+           !windows.contains(where: { $0.agentID == active.orchestratorAgentID }) {
+            runCenter.rebindOrchestrator(runID: active.id, agentID: target.agentID, name: target.name)
+        }
         onActivityChanged?()
         speech.respond(enabling ? "\(target.name) ist jetzt Orchestrator." : "Orchestrator deaktiviert.")
         return enabling

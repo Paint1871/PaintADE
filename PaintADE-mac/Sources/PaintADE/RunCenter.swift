@@ -437,6 +437,18 @@ final class RunCenter {
         unresponsiveAnnounced = false
     }
 
+    /// Rebinds a run whose orchestrator card was lost to a user re-elected
+    /// coordinator (role rebinding, never creation). Status is left to the
+    /// next resume/recompute.
+    func rebindOrchestrator(runID: String, agentID: String, name: String) {
+        guard var run = run(id: runID) else { return }
+        run.orchestratorAgentID = agentID
+        run.orchestratorName = name
+        run.updatedAt = now()
+        replace(run)
+        recordEvent(.runRunning, runID: runID, actor: .app, outcome: "rebound", detail: "coordinator:\(name)")
+    }
+
     // MARK: Research releases
 
     @discardableResult
