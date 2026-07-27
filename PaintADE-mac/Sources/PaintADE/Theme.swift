@@ -289,6 +289,34 @@ struct ProviderLaunchConfiguration: Equatable {
     let usesFallback: Bool
 }
 
+/// Documented, verified capabilities per provider — the single reference
+/// for what a permission flag actually does. Pinned by self-test against
+/// launchConfiguration so the table and the launched command never drift.
+struct ProviderCapabilities: Equatable {
+    let autoFlag: String?     // verified auto-approve flag (nil: none verified)
+    let yoloFlag: String?     // flag used in provider-YOLO mode
+    let notes: String         // documented limitation, shown to the user
+
+    static func capabilities(for providerID: String) -> ProviderCapabilities {
+        switch providerID {
+        case "codex":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-bypass-approvals-and-sandbox", notes: "Kein verifizierter Auto-Modus. YOLO deaktiviert zusätzlich die Sandbox (UNSANDBOXED).")
+        case "claude":
+            return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--dangerously-skip-permissions", notes: "")
+        case "gemini":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-skip-permissions", notes: "Kein verifizierter Auto-Modus.")
+        case "grok":
+            return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--always-approve", notes: "")
+        case "qwen":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--approval-mode=yolo", notes: "Kein verifizierter Auto-Modus.")
+        case "opencode":
+            return ProviderCapabilities(autoFlag: "--auto", yoloFlag: "--auto", notes: "YOLO nutzt --auto als nächstliegende Entsprechung; explizite Deny-Regeln bleiben aktiv.")
+        default:
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: nil, notes: "Plain shell ohne Provider-CLI — keine Berechtigungsflags.")
+        }
+    }
+}
+
 extension Provider {
     /// Plain shell windows are first-class but deliberately NOT in `providers`
     /// — that array feeds the parser's word matching, the Whisper conditioning

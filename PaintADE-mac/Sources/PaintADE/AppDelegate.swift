@@ -1230,6 +1230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "open": tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count,
                 "blocked": tasks.filter { $0.state == .blocked || $0.state == .failed }.count,
             ],
+            "readiness": windowManager.agentReadinessLabels(),
             "plan": run.plan.map { entry -> [String: Any] in
                 var row: [String: Any] = ["id": entry.id, "title": entry.title, "dependsOn": entry.dependsOn]
                 if let taskID = entry.taskID { row["taskID"] = taskID }

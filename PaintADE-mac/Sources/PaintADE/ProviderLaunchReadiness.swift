@@ -49,3 +49,61 @@ struct ProviderLaunchReadiness: Equatable {
         state = .waitingForProviderOutput
     }
 }
+
+/// PRECISE provider state for the UI — a PARALLEL field beside
+/// AgentLaunchState (whose allCases stays EXACTLY [.created, .ready,
+/// .failed] and still gates the one-time pendingInputs flush).
+enum ProviderReadinessDetail: String, Equatable, CaseIterable {
+    case starting        // PTY booting, provider not confirmed yet
+    case cliMissing      // "command not found"
+    case loginNeeded     // output asks for auth/login
+    case awaitingInput   // the CLI sits at its prompt — ready for tasks
+    case ready           // running/idle without a prompt in sight
+
+    var label: String {
+        switch self {
+        case .starting: return "startet"
+        case .cliMissing: return "CLI fehlt"
+        case .loginNeeded: return "Login nötig"
+        case .awaitingInput: return "wartet auf Eingabe"
+        case .ready: return "bereit"
+        }
+    }
+}
+
+/// Pure classifier — no I/O, testable headlessly. Conservative login
+/// markers: substrings only, lowercased; a false "login nötig" is cheaper
+/// than a missed one, and the label is advisory display, never a gate.
+enum ProviderReadiness {
+    static let loginMarkers = [
+        "not logged in", "please log in", "please login", "login required",
+        "log in to", "authenticate", "authentication required",
+        "run `codex login", "run `claude", "codex login", "claude login",
+        "gemini auth", "nicht angemeldet", "bitte anmelden", "anmelden, um",
+    ]
+
+    static func classify(
+        launchState: AgentLaunchState,
+        activity: AgentActivity,
+        lastLine: String?
+    ) -> ProviderReadinessDetail {
+        switch launchState {
+        case .failed:
+            return .cliMissing
+        case .created:
+            return .starting
+        case .ready:
+            break
+        }
+        let line = (lastLine ?? "").lowercased()
+        if loginMarkers.contains(where: { line.contains($0) }) {
+            return .loginNeeded
+        }
+        if activity == .waiting {
+            // The CLI sits at its prompt — exactly the state where a task
+            // can be typed in safely.
+            return .awaitingInput
+        }
+        return .ready
+    }
+}

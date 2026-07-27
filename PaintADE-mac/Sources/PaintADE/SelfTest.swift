@@ -1158,6 +1158,45 @@ enum SelfTest {
                   return tooSoon && priority && armedSpent && cooldownBack
               }())
 
+        print("\nProvider capabilities table:")
+        check("capability flags match the launched commands (no drift)",
+              {
+                  for provider in providers {
+                      let caps = ProviderCapabilities.capabilities(for: provider.id)
+                      let autoCmd = provider.launchConfiguration(for: .automatic)
+                      let yoloCmd = provider.launchConfiguration(for: .yolo)
+                      if let flag = caps.autoFlag {
+                          guard autoCmd.command?.contains(flag) == true else { return false }
+                      } else {
+                          guard autoCmd.usesFallback else { return false }
+                      }
+                      if let flag = caps.yoloFlag {
+                          guard yoloCmd.command?.contains(flag) == true else { return false }
+                      }
+                  }
+                  return true
+              }())
+        check("codex YOLO is honestly documented as sandbox-bypassing",
+              ProviderCapabilities.capabilities(for: "codex").notes.contains("Sandbox"))
+
+        print("\nProvider readiness detail:")
+        check("AgentLaunchState.allCases stays EXACTLY created/ready/failed (pinned)",
+              AgentLaunchState.allCases == [.created, .ready, .failed])
+        check("readiness detail classifies launch states",
+              ProviderReadiness.classify(launchState: .failed, activity: .idle, lastLine: nil) == .cliMissing &&
+              ProviderReadiness.classify(launchState: .created, activity: .idle, lastLine: nil) == .starting)
+        check("ready + prompt means awaiting input (safe to type), ready otherwise",
+              ProviderReadiness.classify(launchState: .ready, activity: .waiting, lastLine: "❯") == .awaitingInput &&
+              ProviderReadiness.classify(launchState: .ready, activity: .idle, lastLine: "fertig") == .ready &&
+              ProviderReadiness.classify(launchState: .ready, activity: .busy, lastLine: "arbeitet…") == .ready)
+        check("login markers win over prompt detection (conservative, advisory)",
+              ProviderReadiness.classify(launchState: .ready, activity: .waiting, lastLine: "Error: not logged in. Run `codex login`.") == .loginNeeded &&
+              ProviderReadiness.classify(launchState: .ready, activity: .idle, lastLine: "Bitte anmelden, um fortzufahren") == .loginNeeded)
+        check("readiness labels are German display strings",
+              ProviderReadinessDetail.loginNeeded.label == "Login nötig" &&
+              ProviderReadinessDetail.awaitingInput.label == "wartet auf Eingabe" &&
+              ProviderReadinessDetail.cliMissing.label == "CLI fehlt")
+
         print("\nOrchestrator runs: briefings:")
         let briefingRun = Run(id: "run-brief", displayIndex: 7, goal: "BRIEFING-ZIELMARKER", plan: [], status: .planning, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
         let briefing = RunBriefing.prompt(run: briefingRun, agents: [

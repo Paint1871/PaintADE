@@ -772,6 +772,21 @@ final class WindowManager {
         }
     }
 
+    /// Precise readiness per agent NAME (panel/briefing display; advisory,
+    /// never a gate).
+    func agentReadinessLabels() -> [String: String] {
+        let moment = Date()
+        var labels: [String: String] = [:]
+        for agent in windows {
+            labels[agent.name] = ProviderReadiness.classify(
+                launchState: agentRegistry[agent.agentID]?.state ?? .created,
+                activity: agent.recorder.activity(now: moment),
+                lastLine: agent.recorder.lastLine
+            ).label
+        }
+        return labels
+    }
+
     /// Session registry snapshot for the bridge (`paintade agents`, status).
     func agentRecords() -> [AgentRecord] {
         windows.compactMap { agentRegistry[$0.agentID] }
@@ -1052,7 +1067,16 @@ final class WindowManager {
             security: security
         )
         if let controller = windows.first(where: { $0.agentID == orchestrator.id }) {
-            controller.sendInput(TerminalInput.submitting(RunBriefing.prompt(run: run, agents: agentRecords())))
+            let moment = Date()
+            var readiness: [String: ProviderReadinessDetail] = [:]
+            for agent in windows {
+                readiness[agent.agentID] = ProviderReadiness.classify(
+                    launchState: agentRegistry[agent.agentID]?.state ?? .created,
+                    activity: agent.recorder.activity(now: moment),
+                    lastLine: agent.recorder.lastLine
+                )
+            }
+            controller.sendInput(TerminalInput.submitting(RunBriefing.prompt(run: run, agents: agentRecords(), readiness: readiness)))
         }
         return run
     }

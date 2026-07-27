@@ -6,7 +6,7 @@ import Foundation
 /// typing, not an edit of OrchestratorBriefing (whose pinned strings stay
 /// byte-identical).
 enum RunBriefing {
-    static func prompt(run: Run, agents: [AgentRecord]) -> String {
+    static func prompt(run: Run, agents: [AgentRecord], readiness: [String: ProviderReadinessDetail] = [:]) -> String {
         var lines: [String] = []
         // 1 — identity + goal
         lines.append("ORCHESTRATOR-RUN \(run.displayLabel) (ID \(run.id))")
@@ -22,7 +22,8 @@ enum RunBriefing {
         } else {
             lines.append("Team:")
             for agent in team where agent.id != run.orchestratorAgentID {
-                lines.append("- \(agent.name) · \(agent.providerID) · \(agent.state.title) · ID \(agent.id)")
+                let stateLabel = readiness[agent.id]?.label ?? agent.state.title
+                lines.append("- \(agent.name) · \(agent.providerID) · \(stateLabel) · ID \(agent.id)")
             }
         }
         lines.append("")
