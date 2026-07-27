@@ -107,6 +107,13 @@ struct TaskActivity: Equatable {
     var result: String? = nil
     var nextStep: String? = nil
     var retryCount: Int = 0
+
+    // Run membership (additive, defaulted — non-run tasks stay runID nil,
+    // depth 0, required true; every existing call site compiles unchanged).
+    var runID: String? = nil
+    var depth: Int = 0
+    var required: Bool = true
+    var planEntryID: String? = nil
 }
 
 /// Compact cross-card representation rendered by the workspace overview.

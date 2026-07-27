@@ -1056,6 +1056,206 @@ enum SelfTest {
             check("layout \(count) keeps windows separate", !hasOverlap)
         }
 
+        print("\nOrchestrator runs: model:")
+        check("terminal run statuses never transition again",
+              {
+                  let terminals: [RunStatus] = [.completed, .failed, .cancelled]
+                  return RunStatus.allCases.filter { $0.isTerminal } == terminals &&
+                      terminals.allSatisfy { t in !RunStatus.allCases.contains { RunTransitions.allows(from: t, to: $0) } }
+              }())
+        check("active run statuses interconvert per the table",
+              RunTransitions.allows(from: .planning, to: .running) &&
+              RunTransitions.allows(from: .running, to: .waiting) &&
+              RunTransitions.allows(from: .running, to: .blocked) &&
+              RunTransitions.allows(from: .running, to: .completed) &&
+              RunTransitions.allows(from: .waiting, to: .running) &&
+              RunTransitions.allows(from: .blocked, to: .running) &&
+              RunTransitions.allows(from: .blocked, to: .waiting))
+        check("planning cannot skip to waiting/blocked/completed",
+              !RunTransitions.allows(from: .planning, to: .waiting) &&
+              !RunTransitions.allows(from: .planning, to: .blocked) &&
+              !RunTransitions.allows(from: .planning, to: .completed))
+        check("paused resumes into recomputed states only (never suspended/completed)",
+              RunTransitions.allows(from: .paused, to: .running) &&
+              RunTransitions.allows(from: .paused, to: .waiting) &&
+              RunTransitions.allows(from: .paused, to: .blocked) &&
+              RunTransitions.allows(from: .paused, to: .cancelled) &&
+              !RunTransitions.allows(from: .paused, to: .suspended) &&
+              !RunTransitions.allows(from: .paused, to: .completed))
+        check("self-transitions are rejected",
+              RunStatus.allCases.allSatisfy { !RunTransitions.allows(from: $0, to: $0) })
+
+        // NudgeGate — the pure idle gate guarding the ONLY uninvited typing.
+        var gate = NudgeGate()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        check("nudge gate refuses busy terminals outright",
+              !gate.mayNudge(newsSeq: 1, activity: .busy, silence: 2, lastLine: "arbeiten…", pendingConfirmation: false, now: t0))
+        check("waiting prompt needs 6s silence (5.9 no / 6.0 yes)",
+              !gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 5.9, lastLine: "was soll ich tun?", pendingConfirmation: false, now: t0) &&
+              gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 6.0, lastLine: "was soll ich tun?", pendingConfirmation: false, now: t0))
+        check("no news since last nudge means no nudge",
+              !gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 30, lastLine: "?", pendingConfirmation: false, now: t0.addingTimeInterval(200)))
+        check("90s per-run interval (89 no / 91 yes with news)",
+              !gate.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(89)) &&
+              gate.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(91)))
+        check("idle needs 20s silence (19.9 no / 20.0 yes)",
+              {
+                  var g = NudgeGate()
+                  let a = !g.mayNudge(newsSeq: 1, activity: .idle, silence: 19.9, lastLine: nil, pendingConfirmation: false, now: t0)
+                  let b = g.mayNudge(newsSeq: 1, activity: .idle, silence: 20.0, lastLine: nil, pendingConfirmation: false, now: t0)
+                  return a && b
+              }())
+        check("epoch exhausts after 3 nudges; a reaction resets it",
+              {
+                  var g = NudgeGate()
+                  var time = t0
+                  var nudges = 0
+                  for seq in 1...4 {
+                      time = time.addingTimeInterval(100)
+                      if g.mayNudge(newsSeq: Int64(seq), activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time) {
+                          nudges += 1
+                      }
+                  }
+                  let exhaustedCount = nudges // 3, fourth refused + exhausted
+                  g.reactionSeen(now: time)
+                  time = time.addingTimeInterval(100)
+                  let afterReaction = g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  return exhaustedCount == 3 && afterReaction
+              }())
+        check("pending confirmation suppresses nudges",
+              {
+                  var g = NudgeGate()
+                  return !g.mayNudge(newsSeq: 1, activity: .idle, silence: 60, lastLine: nil, pendingConfirmation: true, now: t0)
+              }())
+        check("ABSOLUTE VETO: Y/n prompt lines are never nudged even when perfectly silent",
+              {
+                  var g = NudgeGate()
+                  return !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "Allow this action? (Y/n)", pendingConfirmation: false, now: t0) &&
+                      !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "fortfahren (y/n)", pendingConfirmation: false, now: t0)
+              }())
+
+        check("run limits clamp into [1, hardMax] and never exceed it",
+              {
+                  let wild = RunLimits(maxWorkers: 999, maxParallel: 0, maxTasks: -5, maxRetriesPerTask: 99, maxTotalRetries: 1, maxRuntimeMinutes: 99999, maxDepth: 10, stallMinutes: 0)
+                  let clamped = RunLimits.clamped(wild)
+                  return clamped.maxWorkers == RunLimits.hardMax.maxWorkers &&
+                      clamped.maxParallel == 1 &&
+                      clamped.maxTasks == 1 &&
+                      clamped.maxRetriesPerTask == RunLimits.hardMax.maxRetriesPerTask &&
+                      clamped.maxTotalRetries == 1 &&
+                      clamped.maxRuntimeMinutes == RunLimits.hardMax.maxRuntimeMinutes &&
+                      clamped.maxDepth == RunLimits.hardMax.maxDepth &&
+                      clamped.stallMinutes == 1 &&
+                      RunLimits.clamped(.defaults) == .defaults
+              }())
+
+        // Completion gate — anti-fake-success, verified from stored facts.
+        func fixtureRun(status: RunStatus = .running, runtime: TimeInterval = 60) -> Run {
+            Run(
+                id: "run-1", displayIndex: 1, goal: "Ziel",
+                plan: [], status: status, pausedFrom: nil,
+                orchestratorAgentID: "orch-1", orchestratorName: "Lead",
+                createdAt: t0, startedAt: t0, endedAt: nil, updatedAt: t0,
+                accumulatedRuntime: runtime, runtimeCheckpoint: nil, lastNotifiedSeq: 0,
+                synthesis: nil, failureReason: nil, limits: .defaults,
+                security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: t0)
+            )
+        }
+        func fixtureTask(_ id: String, _ state: TaskActivityState, result: String? = nil, required: Bool = true) -> TaskActivity {
+            var task = TaskActivity(id: id, targetName: "W", sourceName: "Lead", text: "t", state: state, createdAt: t0, updatedAt: t0)
+            task.runID = "run-1"
+            task.result = result
+            task.required = required
+            return task
+        }
+        check("G1: a run without tasks cannot complete",
+              RunCompletionGate.evaluate(run: fixtureRun(), tasks: [], openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000).failures.contains(.noTasks))
+        check("G2: acknowledged/blocked tasks stay unresolved",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .acknowledged)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.unresolvedTasks(["t-2(acknowledged)"]))
+              }())
+        check("G2: interrupted REQUIRED tasks block completion (relaunch cannot launder)",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .interrupted)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.unresolvedTasks(["t-2(interrupted)"]))
+              }())
+        check("G3: cancelling everything is not success (no done task)",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .cancelled, result: "abgebrochen, weil…")],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.noDoneTask)
+              }())
+        check("G4: cancelled tasks without a reason are refused",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .cancelled)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.reasonlessDrops(["t-2"]))
+              }())
+        check("G7: open decisions block completion",
+              RunCompletionGate.evaluate(run: fixtureRun(), tasks: [fixtureTask("t-1", .done, result: "ok")], openDecisionIDs: ["d-1"], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  .failures.contains(.openDecisions(["d-1"])))
+        check("G8: runtime over the limit blocks completion",
+              RunCompletionGate.evaluate(run: fixtureRun(runtime: 91 * 60), tasks: [fixtureTask("t-1", .done, result: "ok")], openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  .failures.contains(.outsideLimits("Laufzeit")))
+        check("gate passes when all facts line up",
+              RunCompletionGate.evaluate(
+                  run: fixtureRun(),
+                  tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .cancelled, result: "nicht mehr nötig")],
+                  openDecisionIDs: [], releaseIDs: [], eventCount: 10, eventCap: 1000).isReady)
+
+        check("G5: synthesis needs facts and visibly claimed sections",
+              {
+                  let weakFacts = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "  ", assumptions: "a", openPoints: "keine", sourceIDs: ["rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  let weakOpen = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "", sourceIDs: ["rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  let noSources = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: []),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  return weakFacts.contains(.synthesisWeak(field: "facts")) &&
+                      weakOpen.contains(.synthesisWeak(field: "open")) &&
+                      noSources.contains(.synthesisMissing)
+              }())
+        check("G6: invented/foreign source ids are refused; releases and done tasks count",
+              {
+                  let bad = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: ["invented-1", "rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: ["t-1"])
+                  let good = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: ["rel-1", "t-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: ["t-1"])
+                  return bad.contains(.badSources(["invented-1"])) && good.isEmpty
+              }())
+
+        check("plan validation catches duplicates, long titles, unknown deps and cycles",
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: "a", dependsOn: [], taskID: nil), RunPlanEntry(id: "p1", title: "b", dependsOn: [], taskID: nil)]) == .duplicateID("p1") &&
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: String(repeating: "x", count: 121), dependsOn: [], taskID: nil)]) == .titleTooLong("p1") &&
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: "a", dependsOn: ["ghost"], taskID: nil)]) == .unknownDependency("ghost") &&
+              RunPlanValidator.validate([
+                  RunPlanEntry(id: "p1", title: "a", dependsOn: ["p2"], taskID: nil),
+                  RunPlanEntry(id: "p2", title: "b", dependsOn: ["p1"], taskID: nil),
+              ]) == .cycle &&
+              {
+                  if case .ok = RunPlanValidator.validate([
+                      RunPlanEntry(id: "p1", title: "recherchieren", dependsOn: [], taskID: "t-1"),
+                      RunPlanEntry(id: "p2", title: "synthetisieren", dependsOn: ["p1"], taskID: nil),
+                  ]) { return true }
+                  return false
+              }())
+
         print("\nCLI bridge integration:")
         // End-to-end against the REAL shell client: the test plays the app
         // side (reads inbox requests, writes outbox responses). Pins token
