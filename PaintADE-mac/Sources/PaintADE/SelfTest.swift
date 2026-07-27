@@ -1256,6 +1256,151 @@ enum SelfTest {
                   return false
               }())
 
+        print("\nOrchestrator runs: persistence:")
+        // v5 fixture DB (pre-run schema) → migrate to v6, rows intact.
+        let v5URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-v5-\(UUID().uuidString).db")
+        var v5Db: OpaquePointer?
+        sqlite3_open(v5URL.path, &v5Db)
+        sqlite3_exec(v5Db, """
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY, provider TEXT NOT NULL, name TEXT NOT NULL,
+                x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL, height REAL NOT NULL,
+                workspace TEXT, world_x REAL, world_y REAL, world_width REAL, world_height REAL, id TEXT
+            );
+            INSERT INTO windows VALUES (0, 'codex', 'Chase', 1, 2, 700, 440, NULL, NULL, NULL, NULL, NULL, 'win-1');
+            CREATE TABLE task_activity (
+                id TEXT PRIMARY KEY, target_name TEXT NOT NULL, source_name TEXT, text TEXT NOT NULL,
+                state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                target_agent_id TEXT, source_agent_id TEXT, expected_output TEXT, result TEXT,
+                next_step TEXT, retry_count INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010, NULL, NULL, NULL, NULL, NULL, 0);
+            PRAGMA user_version = 5;
+            """, nil, nil, nil)
+        sqlite3_close(v5Db)
+        let v6Store = SessionStore(databaseURL: v5URL)
+        check("v5→v6 migration leaves legacy rows intact (run fields defaulted)",
+              {
+                  let tasks = v6Store.loadTaskActivities()
+                  return tasks.count == 1 && tasks.first?.state == .done &&
+                      tasks.first?.runID == nil && tasks.first?.depth == 0 && tasks.first?.required == true &&
+                      v6Store.loadWindows().first?.id == "win-1"
+              }())
+        let reopenedV6 = SessionStore(databaseURL: v5URL)
+        check("double-open is idempotent and bumps to version 6",
+              {
+                  var versionDB: OpaquePointer?
+                  sqlite3_open(v5URL.path, &versionDB)
+                  var stmt: OpaquePointer?
+                  var version: Int32 = 0
+                  if sqlite3_prepare_v2(versionDB, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK {
+                      if sqlite3_step(stmt) == SQLITE_ROW { version = sqlite3_column_int(stmt, 0) }
+                  }
+                  sqlite3_finalize(stmt)
+                  sqlite3_close(versionDB)
+                  return version == 6 && reopenedV6.loadTaskActivities().count == 1
+              }())
+
+        // Run round-trip incl. plan/limits/security/synthesis JSON columns.
+        let runFixture = Run(
+            id: "run-abc", displayIndex: 3, goal: "Recherchiere X und fasse zusammen",
+            plan: [RunPlanEntry(id: "p1", title: "Quellen suchen", dependsOn: [], taskID: "t-1"),
+                   RunPlanEntry(id: "p2", title: "Synthese", dependsOn: ["p1"], taskID: nil)],
+            status: .running, pausedFrom: nil,
+            orchestratorAgentID: "orch-1", orchestratorName: "Lead",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            startedAt: Date(timeIntervalSince1970: 1_700_000_010),
+            endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_020),
+            accumulatedRuntime: 123.5, runtimeCheckpoint: Date(timeIntervalSince1970: 1_700_000_020),
+            lastNotifiedSeq: 7,
+            synthesis: nil, failureReason: nil,
+            limits: RunLimits(maxWorkers: 4, maxParallel: 2, maxTasks: 10, maxRetriesPerTask: 1, maxTotalRetries: 4, maxRuntimeMinutes: 45, maxDepth: 2, stallMinutes: 15),
+            security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        )
+        v6Store.saveRun(runFixture)
+        let loadedRun = SessionStore(databaseURL: v5URL).loadRuns().first
+        check("run round-trips with plan, limits and security snapshot",
+              loadedRun?.id == "run-abc" && loadedRun?.displayIndex == 3 &&
+              loadedRun?.status == .running && loadedRun?.plan.count == 2 &&
+              loadedRun?.plan.first?.dependsOn == [] && loadedRun?.plan.last?.dependsOn == ["p1"] &&
+              loadedRun?.limits.maxWorkers == 4 && loadedRun?.limits.maxParallel == 2 &&
+              loadedRun?.security.confirmMode == "dangerous" &&
+              loadedRun?.accumulatedRuntime == 123.5 && loadedRun?.lastNotifiedSeq == 7)
+        check("next display index increments", SessionStore(databaseURL: v5URL).nextRunDisplayIndex() == 4)
+
+        var withSynthesis = runFixture
+        withSynthesis.status = .completed
+        withSynthesis.synthesis = RunSynthesis(facts: "Fakt A", assumptions: "keine", openPoints: "Punkt B", sourceIDs: ["rel-1", "t-1"], submittedByAgentID: "orch-1", submittedAt: Date(timeIntervalSince1970: 1_700_009_000), forced: false)
+        v6Store.saveRun(withSynthesis)
+        check("synthesis is stored verbatim and reloaded",
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.facts == "Fakt A" &&
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.sourceIDs == ["rel-1", "t-1"] &&
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.forced == false)
+
+        // Event trail: monotone seq, since-cursor, kinds filter.
+        let seq1 = v6Store.appendRunEvent(runID: "run-abc", kind: .runStarted, actor: .user, outcome: "planning", createdAt: Date(timeIntervalSince1970: 1))
+        let seq2 = v6Store.appendRunEvent(runID: "run-abc", kind: .taskCreated, actor: .agent, taskID: "t-1", agentID: "w-1", outcome: "assigned", detail: "depth=1", createdAt: Date(timeIntervalSince1970: 2))
+        let seq3 = v6Store.appendRunEvent(runID: "run-abc", kind: .taskDone, actor: .agent, taskID: "t-1", outcome: "done", createdAt: Date(timeIntervalSince1970: 3))
+        let seq4 = v6Store.appendRunEvent(runID: "run-other", kind: .runStarted, actor: .user, outcome: "planning", createdAt: Date(timeIntervalSince1970: 4))
+        check("event seqs are monotone and run-scoped",
+              seq1 == 1 && seq2 == 2 && seq3 == 3 && seq4 == 4 &&
+              v6Store.loadRunEvents(runID: "run-abc").count == 3 &&
+              v6Store.runEventCount(runID: "run-abc") == 3 &&
+              v6Store.maxRunEventSeq(runID: "run-abc") == 3)
+        check("since-cursor and kinds filter work",
+              v6Store.loadRunEvents(runID: "run-abc", since: 1).count == 2 &&
+              v6Store.loadRunEvents(runID: "run-abc", since: 0, limit: 200, kinds: [.taskDone]).count == 1 &&
+              v6Store.loadRunEvents(runID: "run-abc", since: 0, limit: 2).count == 2)
+        check("event payloads round-trip (ids, detail, no content fields)",
+              {
+                  let events = v6Store.loadRunEvents(runID: "run-abc")
+                  let created = events.first { $0.kind == .taskCreated }
+                  return created?.taskID == "t-1" && created?.agentID == "w-1" && created?.detail == "depth=1" && created?.actor == .agent
+              }())
+
+        // Decisions + releases round-trips; releases carry metadata only.
+        v6Store.saveDecision(RunDecision(id: "d-1", runID: "run-abc", question: "Soll ich X löschen?", options: "ja | nein", state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: Date(timeIntervalSince1970: 5), answeredAt: nil))
+        check("decision round-trips",
+              {
+                  let decision = SessionStore(databaseURL: v5URL).loadDecisions(runID: "run-abc").first
+                  return decision?.id == "d-1" && decision?.state == .open && decision?.options == "ja | nein"
+              }())
+        v6Store.recordResearchRelease(ResearchReleaseRecord(id: "rel-1", researchID: "browser-1", runID: "run-abc", taskID: "t-1", targetAgentID: "w-1", pageTitle: "Example", pageURL: "https://example.com", releasedAt: Date(timeIntervalSince1970: 6)))
+        check("research release metadata round-trips (run + all views)",
+              v6Store.loadResearchReleases(runID: "run-abc").first?.pageTitle == "Example" &&
+              v6Store.loadResearchReleases().count == 1)
+        check("research_releases has NO content/summary column (metadata only)",
+              {
+                  var colsDB: OpaquePointer?
+                  sqlite3_open(v5URL.path, &colsDB)
+                  var stmt2: OpaquePointer?
+                  var columns: [String] = []
+                  if sqlite3_prepare_v2(colsDB, "PRAGMA table_info(research_releases);", -1, &stmt2, nil) == SQLITE_OK {
+                      while sqlite3_step(stmt2) == SQLITE_ROW {
+                          if let name = sqlite3_column_text(stmt2, 1) { columns.append(String(cString: name)) }
+                      }
+                  }
+                  sqlite3_finalize(stmt2)
+                  sqlite3_close(colsDB)
+                  return !columns.contains { $0.contains("summary") || $0.contains("content") || $0.contains("body") } &&
+                      columns.contains("page_title") && columns.contains("page_url")
+              }())
+
+        // Corrupt plan JSON degrades to empty plan + logged error, no crash.
+        var corruptDB: OpaquePointer?
+        sqlite3_open(v5URL.path, &corruptDB)
+        sqlite3_exec(corruptDB, "UPDATE runs SET plan_json = '{not-json' WHERE id = 'run-abc';", nil, nil, nil)
+        sqlite3_close(corruptDB)
+        check("corrupt plan JSON degrades gracefully",
+              SessionStore(databaseURL: v5URL).loadRuns().first?.plan.isEmpty == true)
+
+        // Retention: only finished-run events prune; active runs untouched.
+        let pruned = v6Store.pruneRunEvents(finishedBefore: Date(timeIntervalSince1970: 1_800_000_000))
+        check("retention prunes finished-run events only (run is active → 0)",
+              pruned == 0 && v6Store.runEventCount(runID: "run-abc") == 3)
+        try? FileManager.default.removeItem(at: v5URL)
+
         print("\nCLI bridge integration:")
         // End-to-end against the REAL shell client: the test plays the app
         // side (reads inbox requests, writes outbox responses). Pins token

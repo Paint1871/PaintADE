@@ -457,6 +457,24 @@ enum RunCompletionGate {
     }
 }
 
+// MARK: - Research release metadata
+
+/// A user-consented research release, recorded by the app when the release
+/// dialog confirms. METADATA ONLY — title/URL/time/target; the summary
+/// itself travels through the existing task delivery and is never persisted
+/// here (goal E: no cookies, no DOM, no page-content store). The completion
+/// gate verifies cited source ids against these rows.
+struct ResearchReleaseRecord: Equatable {
+    let id: String
+    let researchID: String
+    var runID: String?
+    var taskID: String?
+    var targetAgentID: String?
+    let pageTitle: String
+    let pageURL: String
+    let releasedAt: Date
+}
+
 // MARK: - Plan validation (pure)
 
 enum RunPlanValidation: Equatable {
