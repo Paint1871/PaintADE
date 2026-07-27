@@ -141,3 +141,52 @@ enum BridgeACL {
         mayReport(on: task, as: authority)
     }
 }
+
+/// Run-level authority, pinned per verb. `.none` denies everything (same
+/// inversion as BridgeACL). Decisions can NEVER be answered by an agent —
+/// a worker (or compromised orchestrator PTY) must not approve its own
+/// escalation; only the user answers.
+enum RunACL {
+    /// start/pause/resume: user only (an LLM never starts a run and never
+    /// stalls its own runtime budget).
+    static func mayStartPauseResume(_ authority: CallerAuthority) -> Bool {
+        if case .user = authority { return true }
+        return false
+    }
+
+    /// Decisions: user answers, orchestrator asks. Answering is USER ONLY.
+    static func mayAnswerDecision(_ authority: CallerAuthority) -> Bool {
+        if case .user = authority { return true }
+        return false
+    }
+
+    static func mayAskDecision(_ authority: CallerAuthority, run: Run) -> Bool {
+        switch authority {
+        case .user: return true
+        case .agent(let identity): return identity.agentID == run.orchestratorAgentID
+        case .none: return false
+        }
+    }
+
+    /// plan/complete/failed/blocked/cancel: user or THAT run's orchestrator
+    /// identity (registry-minted, never wire-claimed).
+    static func mayControlRun(_ authority: CallerAuthority, run: Run) -> Bool {
+        switch authority {
+        case .user: return true
+        case .agent(let identity): return identity.agentID == run.orchestratorAgentID
+        case .none: return false
+        }
+    }
+
+    /// Event/read access to a run: user all, orchestrator own run whole,
+    /// worker only if it holds a task in the run (event rows are filtered
+    /// to its tasks on top).
+    static func mayReadRun(_ authority: CallerAuthority, run: Run, workerTaskAgentIDs: Set<String>) -> Bool {
+        switch authority {
+        case .user: return true
+        case .agent(let identity):
+            return identity.agentID == run.orchestratorAgentID || workerTaskAgentIDs.contains(identity.agentID)
+        case .none: return false
+        }
+    }
+}

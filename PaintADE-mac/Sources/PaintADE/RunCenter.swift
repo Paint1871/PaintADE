@@ -67,6 +67,27 @@ final class RunCenter {
         store.loadDecisions(runID: runID).filter { $0.state == .open }
     }
 
+    func decision(id: String) -> RunDecision? {
+        for run in runs {
+            if let match = store.loadDecisions(runID: run.id).first(where: { $0.id == id }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    func events(runID: String, since: Int64, limit: Int, kinds: [RunEventKind]?) -> [RunEvent] {
+        store.loadRunEvents(runID: runID, since: since, limit: limit, kinds: kinds)
+    }
+
+    func maxSeq(runID: String) -> Int64 {
+        store.maxRunEventSeq(runID: runID)
+    }
+
+    func releases(runID: String) -> [ResearchReleaseRecord] {
+        store.loadResearchReleases(runID: runID)
+    }
+
     // MARK: Event choke point
 
     /// The ONLY append path. Persists the event, mirrors a CONTENT-FREE
@@ -179,9 +200,12 @@ final class RunCenter {
 
     /// Derives the true status from stored facts: an open decision means
     /// waiting; no in-flight work with exhausted blocked/failed means
-    /// blocked; first task or plan promotes planning → running.
+    /// blocked; first task or plan promotes planning → running. NEVER
+    /// touches paused/suspended — those are explicit user-intent states
+    /// that only resume may leave (a recompute would silently unpause).
     func recomputeDerivedStatus(runID: String) {
-        guard var run = run(id: runID), run.status.isActive else { return }
+        guard var run = run(id: runID), run.status.isActive,
+              run.status != .paused, run.status != .suspended else { return }
         let tasks = runTasks(runID)
         let decisions = openDecisions(runID)
         let derived: RunStatus
@@ -267,6 +291,19 @@ final class RunCenter {
         }
         replace(run)
         recordEvent(.runCancelled, runID: runID, actor: actor, outcome: "cancelled")
+        return run
+    }
+
+    /// B2: the orchestrator (or user) declares the run blocked with a
+    /// mandatory stored reason. Resolves via retry/new task/decision.
+    func blockRun(_ runID: String, reason: String, actor: RunActor) -> Run? {
+        guard var run = run(id: runID), run.status.isActive,
+              RunTransitions.allows(from: run.status, to: .blocked) else { return nil }
+        run.status = .blocked
+        run.failureReason = reason
+        run.updatedAt = now()
+        replace(run)
+        recordEvent(.runBlocked, runID: runID, actor: actor, outcome: "blocked", detail: String(reason.prefix(64)))
         return run
     }
 
@@ -372,6 +409,7 @@ final class RunCenter {
 
     // MARK: Research releases
 
+    @discardableResult
     func recordRelease(
         researchID: String,
         runID: String?,

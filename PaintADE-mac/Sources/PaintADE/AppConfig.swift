@@ -59,6 +59,10 @@ struct AppConfig {
     /// Applied only to newly launched CLI processes; never written into a
     /// provider's own configuration file.
     var agentPermissionMode: AgentPermissionMode
+    /// Run limits — hand-editable, clamped DOWN to RunLimits.hardMax at
+    /// load (config lowers limits, never raises them). No bridge verb
+    /// writes AppConfig. A running run snapshots its limits at start.
+    var runLimits: RunLimits
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -98,7 +102,8 @@ struct AppConfig {
             canvasZoom: Double(CanvasViewport.defaultZoom),
             orchestratorName: nil,
             autoArrangeMode: .defaultMode,
-            agentPermissionMode: .defaultMode
+            agentPermissionMode: .defaultMode,
+            runLimits: .defaults
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -144,6 +149,16 @@ struct AppConfig {
             config.orchestratorName = json["orchestratorName"] as? String
             config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
             config.agentPermissionMode = AgentPermissionMode.resolve(json["agentPermissionMode"] as? String)
+            var limits = RunLimits.defaults
+            if let v = json["runMaxWorkers"] as? Int { limits.maxWorkers = v }
+            if let v = json["runMaxParallel"] as? Int { limits.maxParallel = v }
+            if let v = json["runMaxTasks"] as? Int { limits.maxTasks = v }
+            if let v = json["runMaxRetriesPerTask"] as? Int { limits.maxRetriesPerTask = v }
+            if let v = json["runMaxTotalRetries"] as? Int { limits.maxTotalRetries = v }
+            if let v = json["runMaxRuntimeMinutes"] as? Int { limits.maxRuntimeMinutes = v }
+            if let v = json["runMaxDepth"] as? Int { limits.maxDepth = v }
+            if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
+            config.runLimits = RunLimits.clamped(limits)
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

@@ -74,7 +74,12 @@ final class WindowManager {
     /// per-launch). Provider cards only — plain terminals stay user-equal.
     let agentCapabilities = BridgeAgentRegistry()
     /// The run model owner (runs, event trail, decisions, derived status).
+    /// IUO: constructed at the end of init; always present by the time any
+    /// handler touches it (bind with `!` at the use site, never `let x =`).
     private(set) var runCenter: RunCenter!
+    /// Run limits snapshot source (clamped at config load; a started run
+    /// snapshots these into its own row — mid-run edits never move it).
+    private let runLimits: RunLimits
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
@@ -95,6 +100,7 @@ final class WindowManager {
         orchestratorName = config.orchestratorName
         autoArrangeMode = config.autoArrangeMode
         agentPermissionMode = config.agentPermissionMode
+        runLimits = config.runLimits
         loadProjectsState()
         taskActivities = store.loadTaskActivities()
         // A restart kills every PTY: tasks still awaiting a report will never
@@ -836,11 +842,11 @@ final class WindowManager {
     }
 
     @discardableResult
-    func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil) -> Bool {
+    func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true) -> Bool {
         guard let controller = controller(named: name) else { return false }
         // A source that does not resolve to a real open card is dropped —
         // activity attribution is trust-bound, never free text.
-        return deliverTask(to: controller, text: text, sourceName: sourceName.flatMap { resolveAgentName($0) }, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput) != nil
+        return deliverTask(to: controller, text: text, sourceName: sourceName.flatMap { resolveAgentName($0) }, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) != nil
     }
 
     /// Bridge delivery by exact id or (fallback) name.
@@ -969,10 +975,10 @@ final class WindowManager {
     /// Re-delivers the assignment to the same agent and re-opens the task
     /// (blocked/failed → assigned), incrementing retryCount.
     @discardableResult
-    func retryTask(id: String, actorName: String? = nil) -> TaskActivity? {
+    func retryTask(id: String, actorName: String? = nil, actor: RunActor = .user) -> TaskActivity? {
         guard let existing = task(id: id) else { return nil }
         guard let controller = controllerForTask(existing) else { return nil }
-        guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName) else { return nil }
+        guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName, actor: actor) else { return nil }
         var retry = updated
         retry.retryCount += 1
         retry.result = nil
@@ -988,9 +994,41 @@ final class WindowManager {
     /// Cancelled tasks are NOT re-sent. If the payload is still queued
     /// (provider booting), it is withdrawn from the terminal backlog too.
     @discardableResult
-    func cancelTask(id: String, actorName: String? = nil) -> TaskActivity? {
-        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName) else { return nil }
+    func cancelTask(id: String, actorName: String? = nil, actor: RunActor = .user, reason: String? = nil) -> TaskActivity? {
+        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName, actor: actor, mutate: reason.map { reasonText in { task in task.result = reasonText } }) else { return nil }
         controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
+        return cancelled
+    }
+
+    // MARK: Runs (façades over RunCenter — UI, bar, voice and bridge share one path)
+
+    /// User-driven run start. Requires a live elected orchestrator; limits
+    /// and security levels are snapshotted into the run row.
+    @discardableResult
+    func startRun(goal: String, security: RunSecuritySnapshot) -> Run? {
+        guard runCenter.activeRun() == nil else { return nil }
+        guard let orchestrator = agentRegistry.values.first(where: { $0.isOrchestrator }) else { return nil }
+        return runCenter.startRun(
+            goal: goal,
+            orchestratorAgentID: orchestrator.id,
+            orchestratorName: orchestrator.name,
+            limits: runLimits,
+            security: security
+        )
+    }
+
+    /// Cancel a run and sweep every non-terminal run task through the
+    /// cancelTask choke point (reason carried so G4 sees honest drops).
+    @discardableResult
+    func cancelRun(_ runID: String, reason: String?, actor: RunActor, actorName: String?) -> Run? {
+        let taskIDs = runCenter.runTasks(runID)
+            .filter { !$0.state.isTerminal }
+            .map { $0.id }
+        let cancelled = runCenter.cancelRun(runID, reason: reason, actor: actor)
+        guard cancelled != nil else { return nil }
+        for taskID in taskIDs {
+            _ = cancelTask(id: taskID, actorName: actorName, actor: actor, reason: reason ?? "run-cancelled")
+        }
         return cancelled
     }
 

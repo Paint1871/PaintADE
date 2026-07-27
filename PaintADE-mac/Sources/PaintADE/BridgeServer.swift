@@ -36,6 +36,8 @@ enum BridgeProtocol {
         case agent, task, agents, tasks, status
         case report, block, ack, retry, cancel
         case browser, focus
+        /// Orchestrator-run control; the subverb travels in args["verb"].
+        case run
     }
 
     enum ErrorCode: String, Equatable {

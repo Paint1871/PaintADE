@@ -1534,6 +1534,39 @@ enum SelfTest {
                   rc.tick()
                   return staleFailures.contains { $0.0 == "t-stale" && $0.1.contains("Zeitfensters") }
               }())
+        print("\nOrchestrator runs: RunACL:")
+        let aclRun = Run(id: "run-acl", displayIndex: 1, goal: "Ziel", plan: [], status: .running, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
+        let orchAuthority = CallerAuthority.agent(AgentIdentity(agentID: "orch-1", name: "Lead", isOrchestrator: true))
+        let workerAuthority = CallerAuthority.agent(AgentIdentity(agentID: "w-1", name: "Werk", isOrchestrator: false))
+        let foreignOrchAuthority = CallerAuthority.agent(AgentIdentity(agentID: "orch-9", name: "Fremd", isOrchestrator: true))
+        check("start/pause/resume is user-only (LLM never starts a run)",
+              RunACL.mayStartPauseResume(.user) &&
+              !RunACL.mayStartPauseResume(orchAuthority) &&
+              !RunACL.mayStartPauseResume(.none))
+        check("decision answers are user-only — the orchestrator cannot answer itself",
+              RunACL.mayAnswerDecision(.user) &&
+              !RunACL.mayAnswerDecision(orchAuthority) &&
+              !RunACL.mayAnswerDecision(workerAuthority) &&
+              !RunACL.mayAnswerDecision(.none))
+        check("asking needs user or THAT run's orchestrator",
+              RunACL.mayAskDecision(.user, run: aclRun) &&
+              RunACL.mayAskDecision(orchAuthority, run: aclRun) &&
+              !RunACL.mayAskDecision(workerAuthority, run: aclRun) &&
+              !RunACL.mayAskDecision(foreignOrchAuthority, run: aclRun))
+        check("run control needs user or that run's orchestrator",
+              RunACL.mayControlRun(.user, run: aclRun) &&
+              RunACL.mayControlRun(orchAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(workerAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(foreignOrchAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(.none, run: aclRun))
+        check("run reads: user all, own orchestrator whole run, worker only with own task",
+              RunACL.mayReadRun(.user, run: aclRun, workerTaskAgentIDs: []) &&
+              RunACL.mayReadRun(orchAuthority, run: aclRun, workerTaskAgentIDs: []) &&
+              RunACL.mayReadRun(workerAuthority, run: aclRun, workerTaskAgentIDs: ["w-1"]) &&
+              !RunACL.mayReadRun(workerAuthority, run: aclRun, workerTaskAgentIDs: []) &&
+              !RunACL.mayReadRun(.none, run: aclRun, workerTaskAgentIDs: ["w-1"]))
+
+        print("\nOrchestrator runs: RunCenter (continued):")
         check("relaunch suspends active runs but paused stays paused",
               {
                   let runA = rc.startRun(goal: "A", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
