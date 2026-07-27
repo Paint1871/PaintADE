@@ -1689,6 +1689,15 @@ enum SelfTest {
                   return rc.run(id: runA.id)?.status == .paused &&
                       rc.run(id: runB.id)?.status == .suspended
               }())
+        check("research releases join a run and are citable by id",
+              {
+                  let runR = rc.startRun(goal: "Research", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  let release = rc.recordRelease(researchID: "browser-9", runID: runR.id, taskID: "t-r", targetAgentID: "w-1", pageTitle: "Quellentitel", pageURL: "https://example.com/q")
+                  let listed = rc.releases(runID: runR.id)
+                  let events = rcStore.loadRunEvents(runID: runR.id)
+                  return listed.contains(where: { $0.id == release.id && $0.pageTitle == "Quellentitel" }) &&
+                      events.contains { $0.kind == .researchReleased && $0.sourceTitle == "Quellentitel" && $0.sourceURL == "https://example.com/q" }
+              }())
         check("rebind replaces a lost orchestrator and logs it",
               {
                   let runC = rc.startRun(goal: "C", orchestratorAgentID: "orch-dead", orchestratorName: "Alt", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))

@@ -625,12 +625,14 @@ final class WindowManager {
             return
         }
         // Run association DERIVES from the referenced task (no new bridge
-        // verb, nothing fabricated) and lands as a run event carrying the
-        // user-consented title/URL metadata — the completion gate verifies
-        // cited source ids against exactly these rows.
+        // verb, nothing fabricated); without a task reference the release
+        // joins the active run so its synthesis can cite it. It lands as a
+        // run event carrying the user-consented title/URL metadata — the
+        // completion gate verifies cited source ids against exactly these
+        // rows. Content itself travels only in the user's summary text.
         runCenter.recordRelease(
             researchID: browser.id,
-            runID: referencedTask?.runID,
+            runID: referencedTask?.runID ?? runCenter.activeRun()?.id,
             taskID: referencedTask?.id ?? delivered.id,
             targetAgentID: target.agentID,
             pageTitle: browser.pageTitle,
