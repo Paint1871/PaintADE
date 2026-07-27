@@ -835,6 +835,19 @@ enum SelfTest {
         check("decoder rejects ids with path separators (response filenames)",
               BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"../../etc/x","token":"t","cmd":"task"}"#.utf8)) == nil &&
               BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"a/b","token":"t","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects over-long args values (no silent volume channel)",
+              BridgeProtocol.decodeRequest(Data((#"{"v":1,"id":"x1","token":"t","cmd":"task","args":{"text":""# + String(repeating: "a", count: 12_001) + "\"}}").utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"x1","token":"t","cmd":"task","args":{"text":"ok"}}"#.utf8)) != nil)
+        check("auditShape bounds and strips fields before they reach the trail",
+              BridgeProtocol.auditShape(String(repeating: "z", count: 200)).count == 80 &&
+              BridgeProtocol.auditShape("line1\nline2\u{0007}bell") == "line1line2bell" &&
+              BridgeProtocol.auditShape(nil) == "")
+        check("audit-shaped targets never carry long content into audit lines",
+              !AuditLog.line(for: AuditEvent(
+                  action: "bridge.task", source: "user",
+                  target: BridgeProtocol.auditShape("GEHEIMZIEL-MARKER" + String(repeating: "x", count: 500)),
+                  outcome: "ok"
+              )).contains(String(repeating: "x", count: 100)))
         check("validation fails the token before anything else",
               BridgeProtocol.validate(sampleRequest, expectedToken: tokenB) == .unauthorized)
         let badCommand = BridgeProtocol.Request(id: "req-2", token: tokenA, agentID: nil, cmd: "explode", args: [:], wantsJSON: false)

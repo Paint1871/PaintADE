@@ -78,11 +78,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let response = self.handleBridgeRequest(request, authority: authority)
             // Every action is audited with the RESOLVED principal — never
-            // the client-claimed agentID. Content-free as always.
+            // the client-claimed agentID. The target is audit-shaped
+            // (bounded, control-stripped) so no caller can inject content or
+            // volume into the trail.
             self.audit.record(AuditEvent(
                 action: "bridge." + request.cmd,
                 source: authority.auditName,
-                target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
+                target: BridgeProtocol.auditShape(request.args["to"] ?? request.args["name"] ?? request.args["id"]),
                 outcome: response.ok ? "ok" : "error:" + (response.errorCode?.rawValue ?? "unknown")
             ))
             return response
@@ -91,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.audit.record(AuditEvent(
                 action: "bridge.rejected",
                 source: "extern",
-                target: request.args["to"] ?? request.args["name"] ?? request.args["id"] ?? "",
+                target: BridgeProtocol.auditShape(request.args["to"] ?? request.args["name"] ?? request.args["id"]),
                 outcome: "error:" + errorCode.rawValue,
                 detail: request.cmd
             ))

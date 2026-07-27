@@ -74,9 +74,20 @@ enum BridgeProtocol {
         guard id.rangeOfCharacter(from: allowedIDCharacters.inverted) == nil else { return nil }
         var args: [String: String] = [:]
         if let rawArgs = json["args"] as? [String: Any] {
+            // Hard wire caps: an over-long value is malformed, never a
+            // silent drop — and bounds what any caller (even an
+            // UNAUTHENTICATED one via onRejected) can push toward audit/
+            // rendering paths.
+            guard rawArgs.count <= 32 else { return nil }
             for (key, value) in rawArgs {
-                if let string = value as? String { args[key] = string }
-                else if let number = value as? NSNumber { args[key] = number.stringValue }
+                let stringValue: String?
+                if let string = value as? String { stringValue = string }
+                else if let number = value as? NSNumber { stringValue = number.stringValue }
+                else { stringValue = nil }
+                if let stringValue {
+                    guard stringValue.count <= 12_000 else { return nil }
+                    args[key] = stringValue
+                }
             }
         }
         return Request(
@@ -142,6 +153,17 @@ enum BridgeProtocol {
             return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
         }
         return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Shapes a request field for AUDIT use: ≤80 chars, control characters
+    /// stripped, trimmed. The audit trail must stay content-free and bounded
+    /// no matter what a caller puts into id-shaped fields.
+    static func auditShape(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let stripped = String(raw.unicodeScalars.filter {
+            !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0)
+        })
+        return String(stripped.trimmingCharacters(in: .whitespaces).prefix(80))
     }
 
     /// Constant-time comparison so the token cannot be brute-forced one byte
