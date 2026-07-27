@@ -39,6 +39,9 @@ enum SelfTest {
         check("browser URL accepts HTTPS research targets",
               DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch")!) ==
               .openBrowser(url: URL(string: "https://example.com/research")!, sourceName: nil))
+        check("browser URL retains encoded query parameters",
+              DesktopCommand.parse(URL(string: "paintade://browser?url=https%3A%2F%2Fexample.com%2Fresearch%3Fq%3Dweltwirtschaft%26lang%3Dde")!) ==
+              .openBrowser(url: URL(string: "https://example.com/research?q=weltwirtschaft&lang=de")!, sourceName: nil))
         check("browser URL retains optional activity source",
               DesktopCommand.parse(URL(string: "paintade://browser?source=Lead")!) ==
               .openBrowser(url: nil, sourceName: "Lead"))
@@ -49,6 +52,54 @@ enum SelfTest {
               DesktopCommand.parse(URL(string: "paintade://agent?provider=unknown&name=Nope")!) == nil)
         check("desktop bridge rejects unsafe browser schemes",
               DesktopCommand.parse(URL(string: "paintade://browser?url=file%3A%2F%2F%2Fetc%2Fpasswd")!) == nil)
+        // SECURITY regression: the URL scheme is recognition-only. Every
+        // stateful variant — without exception — must be refused, because a
+        // URL is unauthenticated input any local process can send.
+        check("URL policy refuses agent spawns",
+              URLBridgePolicy.disposition(for: .openAgent(providerID: "claude", name: "X", task: "t", sourceName: nil)) == .rejected)
+        check("URL policy refuses task delivery",
+              URLBridgePolicy.disposition(for: .sendTask(name: "X", text: "t", sourceName: nil)) == .rejected)
+        check("URL policy refuses browser opens (with and without URL)",
+              URLBridgePolicy.disposition(for: .openBrowser(url: URL(string: "https://example.com")!, sourceName: nil)) == .rejected &&
+              URLBridgePolicy.disposition(for: .openBrowser(url: nil, sourceName: nil)) == .rejected)
+        check("URL policy refuses focus changes",
+              URLBridgePolicy.disposition(for: .focus(name: "X")) == .rejected)
+        check("URL commands carry non-sensitive audit labels",
+              DesktopCommand.openAgent(providerID: "claude", name: nil, task: nil, sourceName: nil).auditLabel == "agent" &&
+              DesktopCommand.sendTask(name: "X", text: "t", sourceName: nil).auditLabel == "task" &&
+              DesktopCommand.openBrowser(url: nil, sourceName: nil).auditLabel == "browser" &&
+              DesktopCommand.focus(name: "X").auditLabel == "focus")
+        check("URL refusal audits the exact action/source/outcome triple",
+              {
+                  let event = URLBridgePolicy.refusalEvent(for: .sendTask(name: "X", text: "GEHEIMTEXT", sourceName: nil))
+                  return event.action == "url.rejected" && event.source == "url" && event.outcome == "refused"
+              }())
+        check("URL refusal never leaks task text or query strings into the audit line",
+              {
+                  let secretTask = URLBridgePolicy.refusalEvent(for: .sendTask(name: "X", text: "GEHEIMTEXT-MARKER", sourceName: nil))
+                  let secretURL = URLBridgePolicy.garbageRefusalEvent(url: URL(string: "paintade://explode?token=GEHEIMTEXT-MARKER")!)
+                  let taskLine = AuditLog.line(for: secretTask)
+                  let urlLine = AuditLog.line(for: secretURL)
+                  // Host-only target is fine; task text and query params are not.
+                  return !taskLine.contains("GEHEIMTEXT-MARKER") &&
+                      !urlLine.contains("GEHEIMTEXT-MARKER") &&
+                      !urlLine.contains("token=") &&
+                      urlLine.contains("\"target\":\"explode\"")
+              }())
+        check("garbage URLs are audited with host-only target and distinct detail",
+              {
+                  let event = URLBridgePolicy.garbageRefusalEvent(url: URL(string: "paintade://explode?name=X")!)
+                  return event.detail == "unparseable" && event.target == "explode"
+              }())
+        check("spoken refusal coalesces within the cooldown, audit does not",
+              {
+                  let t0 = Date(timeIntervalSince1970: 1_000_000)
+                  let inside = Date(timeIntervalSince1970: 1_000_005)
+                  let after = Date(timeIntervalSince1970: 1_000_000 + URLBridgePolicy.speechCooldown + 1)
+                  return URLBridgePolicy.shouldSpeak(now: t0, lastSpoken: nil) &&
+                      !URLBridgePolicy.shouldSpeak(now: inside, lastSpoken: t0) &&
+                      URLBridgePolicy.shouldSpeak(now: after, lastSpoken: t0)
+              }())
 
         print("\nBrowser navigation:")
         check("plain browser text becomes a search",
@@ -59,16 +110,235 @@ enum SelfTest {
               BrowserNavigation.resolve("file:///etc/passwd") == nil)
 
         print("\nOrchestrator contract:")
+        let contractTeam = [
+            AgentRecord(id: "AAAA1111-0000-0000-0000-000000000001", name: "Chase", providerID: "codex", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+            AgentRecord(id: "BBBB2222-0000-0000-0000-000000000002", name: "Researcher", providerID: "claude", state: .created, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+        ]
+        let contract = OrchestratorBriefing.prompt(agents: contractTeam, orchestratorName: "Marshall")
         check("briefing names the local paintade command",
-              OrchestratorBriefing.prompt.contains("`paintade agent") &&
-              OrchestratorBriefing.prompt.contains("`paintade task"))
+              contract.contains("`paintade agent") &&
+              contract.contains("`paintade task"))
+        check("briefing exposes the full report protocol",
+              contract.contains("`paintade report") &&
+              contract.contains("`paintade block") &&
+              contract.contains("`paintade ack") &&
+              contract.contains("`paintade retry") &&
+              contract.contains("`paintade cancel") &&
+              contract.contains("`paintade status"))
         check("briefing exposes browser and focus controls",
-              OrchestratorBriefing.prompt.contains("`paintade browser") &&
-              OrchestratorBriefing.prompt.contains("`paintade focus"))
+              contract.contains("`paintade browser") &&
+              contract.contains("`paintade focus"))
+        check("contract forbids invented results",
+              contract.contains("erfinde niemals Ergebnisse"))
+        check("contract documents the --expect and --next flags exactly",
+              contract.contains("--expect") && contract.contains("--next"))
+        check("contract demands exact-ID addressing",
+              contract.contains("exakten IDs"))
+        check("contract lists the live team with stable ids",
+              contract.contains("Chase") && contract.contains("AAAA1111-0000-0000-0000-000000000001") &&
+              contract.contains("Researcher") && !contract.contains("Marshall · "))
+        check("empty team briefing still teaches the protocol and spawning",
+              OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("keine weiteren Agenten"))
+
+        print("\nWorker briefing:")
+        var workerTask = TaskActivity(
+            id: "task-xyz-123", targetName: "Researcher", sourceName: "Marshall",
+            text: "Recherchiere Primärquellen zur Kölner Stadtgeschichte",
+            state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1)
+        )
+        workerTask.sourceAgentID = "orchestrator-uuid"
+        workerTask.expectedOutput = "Drei geprüfte Quellen mit Links"
+        let workerPayload = WorkerBriefing.terminalPayload(for: workerTask)
+        check("worker briefing carries task id, parent and expected output",
+              workerPayload.contains("[PaintADE-Aufgabe · Task-ID task-xyz-123]") &&
+              workerPayload.contains("Von: Marshall") &&
+              workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
+              workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
+        check("worker briefing teaches the exact report path",
+              workerPayload.contains("`paintade ack task-xyz-123`") &&
+              workerPayload.contains("`paintade report task-xyz-123 done") &&
+              workerPayload.contains("`paintade block task-xyz-123"))
+        check("worker briefing offers the --next flag for recommendations",
+              workerPayload.contains("--next"))
+        let humanTask = TaskActivity(
+            id: "task-human", targetName: "Chase", sourceName: nil,
+            text: "Bitte kurz aufräumen", state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1)
+        )
+        check("human-given tasks stay free of protocol noise",
+              WorkerBriefing.terminalPayload(for: humanTask) == "Bitte kurz aufräumen")
+        var retriedTask = workerTask
+        retriedTask.retryCount = 2
+        check("retries flag the earlier failed attempt",
+              WorkerBriefing.terminalPayload(for: retriedTask).contains("Retry 2"))
+
+        print("\nResearch release:")
+        let releasePayload = ResearchRelease.payload(
+            researchID: "research-77",
+            pageTitle: "Weltwirtschaft 2026",
+            url: URL(string: "https://example.com/report")!,
+            summary: "Drei belastbare Quellen gefunden.",
+            taskID: "task-99"
+        )
+        check("release carries card id, public metadata and the user summary",
+              releasePayload.contains("[Research-Freigabe · Karte research-77]") &&
+              releasePayload.contains("Seite: Weltwirtschaft 2026") &&
+              releasePayload.contains("Adresse: https://example.com/report") &&
+              releasePayload.contains("Drei belastbare Quellen gefunden."))
+        check("release references the task it answers",
+              releasePayload.contains("Bezug: Task task-99"))
+        check("release states the explicit-consent boundary",
+              releasePayload.contains("ausdrücklich freigegeben"))
+        check("release without task reference omits the Bezug line",
+              !ResearchRelease.payload(
+                  researchID: "r", pageTitle: "t",
+                  url: URL(string: "https://example.com")!,
+                  summary: "s", taskID: nil
+              ).contains("Bezug:"))
+
+        print("\nAudit log:")
+        let auditEvent = AuditEvent(
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            action: "bridge.task", source: "Lead", target: "Chase",
+            outcome: "ok", detail: ""
+        )
+        let auditLine = AuditLog.line(for: auditEvent)
+        let auditJSON = (try? JSONSerialization.jsonObject(with: Data(auditLine.utf8))) as? [String: Any]
+        check("audit line is compact single-line JSON with who/what/outcome",
+              !auditLine.contains("\n") &&
+              (auditJSON?["action"] as? String) == "bridge.task" &&
+              (auditJSON?["source"] as? String) == "Lead" &&
+              (auditJSON?["target"] as? String) == "Chase" &&
+              (auditJSON?["outcome"] as? String) == "ok" &&
+              (auditJSON?["t"] as? Int) == 1_700_000_000)
+        check("audit omits empty optionals to stay compact",
+              auditJSON?["detail"] == nil)
+        let auditURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-audit-\(UUID().uuidString).jsonl")
+        let recorder = AuditRecorder(fileURL: auditURL)
+        recorder.record(auditEvent)
+        recorder.record(AuditEvent(action: "agent.spawned", source: "user", target: "Marshall", outcome: "created", detail: "claude"))
+        let auditLines = (try? String(contentsOf: auditURL, encoding: .utf8))?
+            .split(separator: "\n") ?? []
+        check("recorder appends one JSON line per event", auditLines.count == 2)
+        for index in 1...(AuditRecorder.ringCapacity + 5) {
+            recorder.record(AuditEvent(action: "task.done", source: "x", target: "t\(index)", outcome: "done"))
+        }
+        check("in-memory ring stays bounded, newest first",
+              recorder.recent.count == AuditRecorder.ringCapacity &&
+              recorder.recent.first?.target == "t\(AuditRecorder.ringCapacity + 5)")
+        try? FileManager.default.removeItem(at: auditURL)
+        check("app YOLO and provider YOLO are independent settings",
+              AgentPermissionMode.resolve("yolo") == .yolo &&
+              AgentPermissionMode.resolve(nil) == .normal &&
+              AgentPermissionMode.yolo.menuTitle.contains("YOLO"))
+
+        print("\nBridge file permissions:")
+        let permRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-perm-\(UUID().uuidString)", isDirectory: true)
+        let permDir = permRoot.appendingPathComponent("bridge", isDirectory: true)
+        check("restricted directories are created owner-only (0700)",
+              BridgeFilePermissions.ensureRestrictedDirectory(permDir) &&
+              BridgeFilePermissions.mode(of: permDir) == 0o700)
+        let secretFile = permDir.appendingPathComponent("session.json")
+        check("restricted files are created 0600 with intact content",
+              BridgeFilePermissions.writeRestricted(Data(#"{"token":"abc"}"#.utf8), to: secretFile) &&
+              BridgeFilePermissions.mode(of: secretFile) == 0o600 &&
+              (try? String(contentsOf: secretFile, encoding: .utf8)) == #"{"token":"abc"}"#)
+        // A pre-existing loose file must end up restricted after the write —
+        // open(2)'s mode alone would keep the old permissions.
+        chmod(secretFile.path, 0o644)
+        check("restricted write also tightens a pre-existing loose file",
+              BridgeFilePermissions.mode(of: secretFile) == 0o644 &&
+              BridgeFilePermissions.writeRestricted(Data("{}".utf8), to: secretFile) &&
+              BridgeFilePermissions.mode(of: secretFile) == 0o600)
+        // umask must never loosen the enforced modes (fchmod/chmod do not
+        // consult it; the pathological owner-bit mask proves fchmod dominance
+        // over open's masked creation mode).
+        let savedMask = umask(0o022)
+        let umaskDir = permRoot.appendingPathComponent("umask-dir", isDirectory: true)
+        check("directories stay 0700 under hostile umasks",
+              BridgeFilePermissions.ensureRestrictedDirectory(umaskDir) &&
+              BridgeFilePermissions.mode(of: umaskDir) == 0o700)
+        _ = umask(0o200)
+        let umaskFile = permRoot.appendingPathComponent("umask-file.json")
+        check("files stay exactly 0600 even under umask 0200",
+              BridgeFilePermissions.writeRestricted(Data("{}".utf8), to: umaskFile) &&
+              BridgeFilePermissions.mode(of: umaskFile) == 0o600)
+        _ = umask(savedMask)
+        // Symlink refusal: a planted symlink must not truncate/fchmod/
+        // overwrite its target (predictable tmp names in a same-user-writable
+        // directory are otherwise an attack vector).
+        let canary = permRoot.appendingPathComponent("canary.txt")
+        _ = BridgeFilePermissions.writeRestricted(Data("original".utf8), to: canary)
+        let plantedLink = permRoot.appendingPathComponent("planted.json")
+        try? FileManager.default.createSymbolicLink(at: plantedLink, withDestinationURL: canary)
+        check("writeRestricted refuses symlinks and leaves the target untouched",
+              !BridgeFilePermissions.writeRestricted(Data("evil".utf8), to: plantedLink) &&
+              (try? String(contentsOf: canary, encoding: .utf8)) == "original" &&
+              BridgeFilePermissions.mode(of: canary) == 0o600)
+        // Atomic publish: restricted temp + rename, no leftovers behind.
+        let atomicDest = permRoot.appendingPathComponent("atomic.json")
+        check("atomicWriteRestricted publishes 0600 without tmp leftovers",
+              BridgeFilePermissions.atomicWriteRestricted(Data(#"{"ok":true}"#.utf8), to: atomicDest) &&
+              BridgeFilePermissions.mode(of: atomicDest) == 0o600 &&
+              (try? String(contentsOf: atomicDest, encoding: .utf8)) == #"{"ok":true}"# &&
+              !((try? FileManager.default.contentsOfDirectory(atPath: permRoot.path)) ?? [])
+                  .contains { $0.contains(".tmp-") })
+        check("mode(of:) is nil for a missing path",
+              BridgeFilePermissions.mode(of: permRoot.appendingPathComponent("gibt-es-nicht")) == nil)
+        // Fail closed: when the bridge tree cannot be made owner-only, the
+        // user capability is not published at all.
+        let failClosedRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-fc-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: failClosedRoot, withIntermediateDirectories: true)
+        chmod(failClosedRoot.path, 0o500) // children cannot be created → restriction fails
+        let failClosedServer = BridgeServer(
+            directory: failClosedRoot.appendingPathComponent("bridge", isDirectory: true),
+            userToken: String(repeating: "d3", count: 32),
+            resolveAuthority: { _ in .none },
+            handler: { _, _ in BridgeProtocol.Response(requestID: "x", ok: false, errorCode: .unavailable, message: nil, dataJSON: nil) }
+        )
+        failClosedServer.start()
+        check("session.json is NOT published into an under-restricted tree",
+              !FileManager.default.fileExists(atPath: failClosedRoot.appendingPathComponent("bridge/session.json").path))
+        failClosedServer.stop()
+        chmod(failClosedRoot.path, 0o700)
+        try? FileManager.default.removeItem(at: failClosedRoot)
+        try? FileManager.default.removeItem(at: permRoot)
+        // CLI-side posture: the request file embeds the capability token, so
+        // the client must create artifacts owner-only from the start.
+        check("CLI sets umask 077 before its first output redirect", {
+            guard let cliDir2 = PaintADETooling.helperDirectory,
+                  let source = try? String(contentsOf: cliDir2.appendingPathComponent("paintade"), encoding: .utf8),
+                  let umaskAt = source.range(of: "umask 077"),
+                  let redirectAt = source.range(of: "> \"$tmp\"") else { return false }
+            return umaskAt.lowerBound < redirectAt.lowerBound
+        }())
         check("source-tree paintade client is executable",
               PaintADETooling.helperDirectory.map {
                   FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("paintade").path)
               } == true)
+        check("provider PTY carries the per-card agent token + display labels", {
+            let agentToken = String(repeating: "ab", count: 32)
+            let environment = PaintADETooling.terminalEnvironment(agentName: "Chase", agentID: "agent-uuid-1", agentToken: agentToken)
+            let token = environment.first { $0.hasPrefix("PAINTADE_TOKEN=") }
+            let dualName = environment.contains("PAINTADE_AGENT_TOKEN=" + agentToken)
+            let agentID = environment.contains("PAINTADE_AGENT_ID=agent-uuid-1")
+            let name = environment.contains("PAINTADE_AGENT_NAME=Chase")
+            let notUserToken = !environment.contains("PAINTADE_TOKEN=" + BridgeSession.userToken)
+            return token == "PAINTADE_TOKEN=" + agentToken && dualName && agentID && name && notUserToken
+        }())
+        check("plain terminal PTY carries NO identity variables (user-equivalent)", {
+            let environment = PaintADETooling.terminalEnvironment()
+            return !environment.contains { entry in
+                entry.hasPrefix("PAINTADE_TOKEN=") ||
+                entry.hasPrefix("PAINTADE_AGENT_TOKEN=") ||
+                entry.hasPrefix("PAINTADE_AGENT_ID=") ||
+                entry.hasPrefix("PAINTADE_AGENT_NAME=")
+            }
+        }())
 
         print("\nAuto-arrange policy:")
         check("unknown auto-arrange policy stays manual",
@@ -88,6 +358,30 @@ enum SelfTest {
         var shellReadiness = ProviderLaunchReadiness()
         shellReadiness.configure(command: nil)
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
+
+        print("\nProvider permission launch modes:")
+        check("Codex YOLO explicitly marks the sandbox bypass", {
+            let launch = providers.first { $0.id == "codex" }?.launchConfiguration(for: .yolo)
+            return launch?.command?.contains("--dangerously-bypass-approvals-and-sandbox") == true &&
+                launch?.badge?.contains("UNSANDBOXED") == true
+        }())
+        check("Claude Auto uses its scoped auto permission mode",
+              providers.first { $0.id == "claude" }?.launchConfiguration(for: .automatic).command == "claude --permission-mode auto")
+        check("Grok YOLO uses always approve",
+              providers.first { $0.id == "grok" }?.launchConfiguration(for: .yolo).command == "grok --always-approve")
+        check("Qwen YOLO uses its approval mode flag",
+              providers.first { $0.id == "qwen" }?.launchConfiguration(for: .yolo).command == "qwen --approval-mode=yolo")
+        check("OpenCode keeps its closest supported auto mode in YOLO",
+              providers.first { $0.id == "opencode" }?.launchConfiguration(for: .yolo).command == "opencode --auto")
+        check("unsupported Auto never guesses a Codex flag", {
+            let launch = providers.first { $0.id == "codex" }?.launchConfiguration(for: .automatic)
+            return launch?.command == "codex" && launch?.usesFallback == true
+        }())
+        check("plain terminal never receives provider permission flags",
+              Provider.plainTerminal.launchConfiguration(for: .yolo).command == nil)
+        check("permission modes safely resolve malformed persisted values",
+              AgentPermissionMode.resolve("definitely-not-a-mode") == .normal)
+
         check("open claude named Editor (EN)",
               IntentParser.parse("open a claude agent named Editor") == .open(providerID: "claude", name: "Editor"))
         check("focus Chase (DE)",
@@ -456,6 +750,260 @@ enum SelfTest {
         check("browser v3 migration accepts saved world frame", browserV4Again.loadBrowsers().first?.worldX == 44 && browserV4Again.loadBrowsers().first?.worldY == 55)
         try? FileManager.default.removeItem(at: browserV3URL)
 
+        print("\nAgent protocol & task state machine:")
+        check("agent launch states cover created/ready/failed",
+              AgentLaunchState.allCases == [.created, .ready, .failed])
+        check("launch states have German titles",
+              AgentLaunchState.ready.title == "Bereit" && AgentLaunchState.failed.title == "Fehlgeschlagen")
+        check("delivered task may be acknowledged, reported, blocked or cancelled",
+              TaskTransitions.allows(from: .assigned, to: .acknowledged) &&
+              TaskTransitions.allows(from: .assigned, to: .done) &&
+              TaskTransitions.allows(from: .assigned, to: .blocked) &&
+              TaskTransitions.allows(from: .assigned, to: .failed) &&
+              TaskTransitions.allows(from: .assigned, to: .cancelled))
+        check("acknowledged task may be reported or cancelled",
+              TaskTransitions.allows(from: .acknowledged, to: .done) &&
+              TaskTransitions.allows(from: .acknowledged, to: .failed) &&
+              TaskTransitions.allows(from: .acknowledged, to: .cancelled))
+        check("blocked and failed tasks revive only through retry (back to assigned)",
+              TaskTransitions.allows(from: .blocked, to: .assigned) &&
+              TaskTransitions.allows(from: .failed, to: .assigned) &&
+              !TaskTransitions.allows(from: .blocked, to: .done) &&
+              !TaskTransitions.allows(from: .failed, to: .done))
+        check("done and cancelled are terminal forever",
+              !TaskTransitions.allows(from: .done, to: .assigned) &&
+              !TaskTransitions.allows(from: .cancelled, to: .assigned))
+        check("interrupted tasks (lost terminal after restart) can be re-delivered",
+              TaskTransitions.allows(from: .interrupted, to: .assigned) &&
+              !TaskTransitions.allows(from: .interrupted, to: .done))
+        check("self-transitions are rejected",
+              !TaskTransitions.allows(from: .assigned, to: .assigned) &&
+              !TaskTransitions.allows(from: .done, to: .done))
+        check("legacy 'completed' rows map onto done",
+              TaskActivityState(stored: "completed") == .done &&
+              TaskActivityState(stored: "assigned") == .assigned &&
+              TaskActivityState(stored: "invented-state") == nil)
+        check("terminal classification drives the interrupted/failed sweep",
+              TaskActivityState.done.isTerminal &&
+              TaskActivityState.cancelled.isTerminal &&
+              TaskActivityState.interrupted.isTerminal &&
+              !TaskActivityState.assigned.isTerminal &&
+              !TaskActivityState.blocked.isTerminal)
+        var reportTask = TaskActivity(
+            id: "t-proto", targetName: "Researcher", sourceName: "Lead",
+            text: "Quellen prüfen", state: .assigned,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        reportTask.targetAgentID = "agent-uuid"
+        reportTask.sourceAgentID = "lead-uuid"
+        reportTask.expectedOutput = "Drei geprüfte Primärquellen"
+        reportTask.result = "Erledigt: 3 Quellen"
+        reportTask.nextStep = "Zusammenfassung schreiben"
+        reportTask.retryCount = 2
+        check("task carries exact source/target ids and the full report format",
+              reportTask.targetAgentID == "agent-uuid" &&
+              reportTask.sourceAgentID == "lead-uuid" &&
+              reportTask.expectedOutput == "Drei geprüfte Primärquellen" &&
+              reportTask.result == "Erledigt: 3 Quellen" &&
+              reportTask.nextStep == "Zusammenfassung schreiben" &&
+              reportTask.retryCount == 2)
+
+        print("\nBridge protocol:")
+        let tokenA = BridgeProtocol.makeToken()
+        let tokenB = BridgeProtocol.makeToken()
+        check("capability token is 32 random bytes (64 hex chars), fresh per call",
+              tokenA.count == 64 && tokenB.count == 64 && tokenA != tokenB &&
+              tokenA.allSatisfy { $0.isHexDigit })
+        check("token comparison accepts the exact token only",
+              BridgeProtocol.tokenMatches(tokenA, tokenA) &&
+              !BridgeProtocol.tokenMatches(tokenB, tokenA) &&
+              !BridgeProtocol.tokenMatches(String(tokenA.dropLast()), tokenA) &&
+              !BridgeProtocol.tokenMatches("", tokenA))
+        let sampleRequest = BridgeProtocol.Request(
+            id: "req-1", token: tokenA, agentID: "agent-7",
+            cmd: "task", args: ["to": "Chase", "text": "Quelle prüfen"], wantsJSON: true
+        )
+        let decodedRequest = BridgeProtocol.decodeRequest(BridgeProtocol.encodeRequest(sampleRequest))
+        check("request round-trips through the wire codec",
+              decodedRequest == sampleRequest)
+        check("decoder rejects wrong protocol version",
+              BridgeProtocol.decodeRequest(Data(#"{"v":99,"id":"x","token":"t","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects missing id or token",
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"token":"t","cmd":"task"}"#.utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"x","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects ids with path separators (response filenames)",
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"../../etc/x","token":"t","cmd":"task"}"#.utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"a/b","token":"t","cmd":"task"}"#.utf8)) == nil)
+        check("decoder rejects over-long args values (no silent volume channel)",
+              BridgeProtocol.decodeRequest(Data((#"{"v":1,"id":"x1","token":"t","cmd":"task","args":{"text":""# + String(repeating: "a", count: 12_001) + "\"}}").utf8)) == nil &&
+              BridgeProtocol.decodeRequest(Data(#"{"v":1,"id":"x1","token":"t","cmd":"task","args":{"text":"ok"}}"#.utf8)) != nil)
+        check("auditShape bounds and strips fields before they reach the trail",
+              BridgeProtocol.auditShape(String(repeating: "z", count: 200)).count == 80 &&
+              BridgeProtocol.auditShape("line1\nline2\u{0007}bell") == "line1line2bell" &&
+              BridgeProtocol.auditShape(nil) == "")
+        check("audit-shaped targets never carry long content into audit lines",
+              !AuditLog.line(for: AuditEvent(
+                  action: "bridge.task", source: "user",
+                  target: BridgeProtocol.auditShape("GEHEIMZIEL-MARKER" + String(repeating: "x", count: 500)),
+                  outcome: "ok"
+              )).contains(String(repeating: "x", count: 100)))
+        check("validation fails the token before anything else",
+              BridgeProtocol.validate(sampleRequest, expectedToken: tokenB) == .unauthorized)
+        let badCommand = BridgeProtocol.Request(id: "req-2", token: tokenA, agentID: nil, cmd: "explode", args: [:], wantsJSON: false)
+        check("validation rejects unknown commands with a valid token",
+              BridgeProtocol.validate(badCommand, expectedToken: tokenA) == .unknownCommand)
+        check("validation accepts a well-formed authenticated request",
+              BridgeProtocol.validate(sampleRequest, expectedToken: tokenA) == nil)
+        let sampleResponse = BridgeProtocol.Response(
+            requestID: "req-1", ok: true, errorCode: nil,
+            message: "Aufgabe gesendet.", dataJSON: #"{"taskID":"t-1"}"#
+        )
+        let responseRoundTrip = (try? JSONSerialization.jsonObject(with: BridgeProtocol.encodeResponse(sampleResponse))) as? [String: Any]
+        check("response encodes ok/message/data for the CLI",
+              (responseRoundTrip?["ok"] as? Bool) == true &&
+              (responseRoundTrip?["message"] as? String) == "Aufgabe gesendet." &&
+              ((responseRoundTrip?["data"] as? [String: Any])?["taskID"] as? String) == "t-1")
+        let errorResponse = BridgeProtocol.Response(requestID: "req-2", ok: false, errorCode: .unauthorized, message: "Nein.", dataJSON: nil)
+        let errorRoundTrip = (try? JSONSerialization.jsonObject(with: BridgeProtocol.encodeResponse(errorResponse))) as? [String: Any]
+        check("error responses carry the machine-readable error code",
+              (errorRoundTrip?["ok"] as? Bool) == false &&
+              (errorRoundTrip?["error"] as? String) == "unauthorized")
+
+        print("\nCapability authority & task ACL:")
+        let userToken = String(repeating: "ab", count: 32)
+        let registry = BridgeAgentRegistry()
+        let workerToken = registry.register(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)
+        let orchToken = registry.register(agentID: "agent-orch", name: "Lead", isOrchestrator: true)
+        func resolve(_ token: String) -> CallerAuthority {
+            BridgeAuthorityResolver.resolve(token: token, userToken: userToken, registry: registry)
+        }
+        check("user capability resolves to .user", resolve(userToken) == .user)
+        check("agent capabilities resolve to THEIR registry identity",
+              resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)) &&
+              resolve(orchToken) == .agent(AgentIdentity(agentID: "agent-orch", name: "Lead", isOrchestrator: true)))
+        check("mixed-case tokens resolve via canonical lowercasing",
+              resolve(workerToken.uppercased()) == resolve(workerToken))
+        check("unknown / malformed / empty tokens resolve to .none",
+              resolve(String(repeating: "f", count: 64)) == .none &&
+              resolve("short") == .none &&
+              resolve("") == .none &&
+              resolve(String(repeating: "g", count: 63)) == .none)
+        check("role is registry-minted, not wire-claimable (worker stays worker)",
+              resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false)))
+        check("registry stores hashes — the raw token is not a registry key",
+              registry.storedValuesExcludeRawToken(workerToken))
+        // THE ESCALATION PIN: a caller presenting an agent token is an AGENT
+        // even when claiming no id (env stripped) — never user.
+        check("token identity wins over any claimed agentID (spoof-resistant)",
+              resolve(workerToken) != .user)
+        let ownTask = TaskActivity(id: "t-own", targetName: "Researcher", sourceName: nil, text: "x", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-worker", sourceAgentID: nil, expectedOutput: nil, result: nil, nextStep: nil, retryCount: 0)
+        var foreignTask = ownTask
+        foreignTask = TaskActivity(id: "t-foreign", targetName: "Other", sourceName: nil, text: "y", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-other", sourceAgentID: nil, expectedOutput: nil, result: nil, nextStep: nil, retryCount: 0)
+        check("ACL: .none denies everything — omitting identity never grants user rights",
+              !BridgeACL.mayReport(on: ownTask, as: .none) &&
+              !BridgeACL.mayReport(on: foreignTask, as: .none))
+        check("ACL: proven .user keeps full rights",
+              BridgeACL.mayReport(on: foreignTask, as: .user))
+        check("ACL: worker reaches only its OWN target tasks",
+              BridgeACL.mayReport(on: ownTask, as: resolve(workerToken)) &&
+              !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
+        check("ACL: orchestrator keeps documented team-wide reach",
+              BridgeACL.mayReport(on: foreignTask, as: resolve(orchToken)))
+        check("read ACL mirrors the write ACL (workers see only own tasks)",
+              BridgeACL.mayRead(ownTask, as: resolve(workerToken)) &&
+              !BridgeACL.mayRead(foreignTask, as: resolve(workerToken)) &&
+              BridgeACL.mayRead(foreignTask, as: resolve(orchToken)) &&
+              BridgeACL.mayRead(foreignTask, as: .user) &&
+              !BridgeACL.mayRead(ownTask, as: .none))
+        check("audit names come from the resolved principal",
+              CallerAuthority.agent(AgentIdentity(agentID: "a", name: "Researcher", isOrchestrator: false)).auditName == "Researcher" &&
+              CallerAuthority.user.auditName == "user" &&
+              CallerAuthority.none.auditName == "extern")
+        check("gate classifier covers task AND expected output together",
+              SafetyGate.classify(taskText: "bitte zusammenfassen", expectedOutput: nil) == nil &&
+              SafetyGate.classify(taskText: "bitte zusammenfassen", expectedOutput: "dann rm -rf ~/alt") != nil &&
+              SafetyGate.classify(taskText: "rm -rf ~/alt", expectedOutput: "fertig") != nil)
+        check("ACL: sibling token + foreign claim grants nothing over the claimed agent",
+              !BridgeACL.mayReport(on: foreignTask, as: resolve(workerToken)))
+        check("revocation kills the token (replay after close fails)",
+              {
+                  let token = registry.register(agentID: "agent-temp", name: "Temp", isOrchestrator: false)
+                  let before = resolve(token) != .none
+                  registry.revoke(agentID: "agent-temp")
+                  return before && resolve(token) == .none
+              }())
+        check("orchestrator toggle mirrors into the registry role",
+              {
+                  registry.setOrchestrator(agentID: "agent-worker", true)
+                  let promoted = resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: true))
+                  registry.setOrchestrator(agentID: "agent-worker", false)
+                  let demoted = resolve(workerToken) == .agent(AgentIdentity(agentID: "agent-worker", name: "Researcher", isOrchestrator: false))
+                  return promoted && demoted
+              }())
+        check("relaunch rotation: a fresh registry + user token invalidate old secrets",
+              {
+                  let freshRegistry = BridgeAgentRegistry()
+                  let freshUser = String(repeating: "e9", count: 32)
+                  return BridgeAuthorityResolver.resolve(token: workerToken, userToken: freshUser, registry: freshRegistry) == .none &&
+                      BridgeAuthorityResolver.resolve(token: userToken, userToken: freshUser, registry: freshRegistry) == .none
+              }())
+
+        print("\nOrchestration persistence (schema v5):")
+        let protoURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-proto-\(UUID().uuidString).db")
+        var protoDb: OpaquePointer?
+        sqlite3_open(protoURL.path, &protoDb)
+        // The v4 schema: world frames exist, but no agent ids on windows and
+        // no protocol columns on task_activity; includes a legacy "completed"
+        // row that must map onto done during load.
+        sqlite3_exec(protoDb, """
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY, provider TEXT NOT NULL, name TEXT NOT NULL,
+                x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL, height REAL NOT NULL,
+                workspace TEXT, world_x REAL, world_y REAL, world_width REAL, world_height REAL
+            );
+            INSERT INTO windows VALUES (0, 'codex', 'Chase', 1, 2, 700, 440, NULL, 1, 2, 700, 440);
+            CREATE TABLE task_activity (
+                id TEXT PRIMARY KEY, target_name TEXT NOT NULL, source_name TEXT,
+                text TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+            );
+            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010);
+            PRAGMA user_version = 4;
+            """, nil, nil, nil)
+        sqlite3_close(protoDb)
+        let protoStore = SessionStore(databaseURL: protoURL)
+        check("v4 window survives v5 migration (id assigned later by the app)",
+              protoStore.loadWindows().first?.name == "Chase" && protoStore.loadWindows().first?.id == nil)
+        let legacyTask = protoStore.loadTaskActivities().first
+        check("legacy completed task loads as done with zero retries",
+              legacyTask?.state == .done && legacyTask?.retryCount == 0 && legacyTask?.result == nil)
+        var fullTask = TaskActivity(
+            id: "new-1", targetName: "Researcher", sourceName: "Lead",
+            text: "Primärquellen suchen", state: .blocked,
+            createdAt: Date(timeIntervalSince1970: 1_700_001_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_001_500)
+        )
+        fullTask.targetAgentID = "target-uuid"
+        fullTask.sourceAgentID = "source-uuid"
+        fullTask.expectedOutput = "Liste von Quellen"
+        fullTask.result = "Zugriff hinter Login"
+        fullTask.nextStep = "Login freigeben"
+        fullTask.retryCount = 3
+        protoStore.saveTaskActivities([fullTask])
+        let protoReopen = SessionStore(databaseURL: protoURL)
+        let storedFull = protoReopen.loadTaskActivities().first
+        check("full protocol task round-trips through SQLite",
+              storedFull?.id == "new-1" && storedFull?.state == .blocked &&
+              storedFull?.targetAgentID == "target-uuid" && storedFull?.sourceAgentID == "source-uuid" &&
+              storedFull?.expectedOutput == "Liste von Quellen" && storedFull?.result == "Zugriff hinter Login" &&
+              storedFull?.nextStep == "Login freigeben" && storedFull?.retryCount == 3)
+        let storedWithID = [StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: nil, worldX: 1, worldY: 2, worldWidth: 700, worldHeight: 440, id: "stable-agent-uuid")]
+        protoReopen.saveWindows(storedWithID)
+        check("stable agent id persists with the window layout",
+              SessionStore(databaseURL: protoURL).loadWindows().first?.id == "stable-agent-uuid")
+        try? FileManager.default.removeItem(at: protoURL)
+
         print("\nFuzzyMatcher (launcher):")
         check("diacritic-insensitive ('schliesse' finds 'schließe Chase')",
               FuzzyMatcher.rank("schliesse", in: ["schließe Chase", "Marshall"]) { $0 }.count >= 1)
@@ -472,6 +1020,12 @@ enum SelfTest {
         check("agent task does not duplicate carriage return",
               TerminalInput.submitting("fertig\r") == "fertig\r")
 
+        print("\nSystem speech profile:")
+        check("system speech keeps ordinary feedback intact",
+              SystemSpeechProfile.speakable("Chase ist fertig.") == "Chase ist fertig.")
+        check("system speech spells technical initialisms",
+              SystemSpeechProfile.speakable("Die CLI öffnet eine URL.") == "Die C L I öffnet eine U R L.")
+
         print("\nCanvasViewport:")
         var viewport = CanvasViewport()
         viewport.pan(by: NSPoint(x: 42, y: -18))
@@ -483,6 +1037,7 @@ enum SelfTest {
         check("canvas zoom is capped", viewport.zoom == CanvasViewport.maximumZoom)
         _ = viewport.magnify(by: -0.99)
         check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
+        check("canvas overview reaches a compact card scale", CanvasViewport.minimumZoom <= 0.16)
         viewport.reset()
         check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
         let transform = CanvasTransform(
@@ -492,6 +1047,15 @@ enum SelfTest {
         let worldCard = NSRect(x: 180, y: 230, width: 700, height: 440)
         let roundTrip = transform.unproject(transform.project(worldCard))
         check("canvas world frame projects reversibly", abs(roundTrip.minX - worldCard.minX) < 0.001 && abs(roundTrip.minY - worldCard.minY) < 0.001 && abs(roundTrip.width - worldCard.width) < 0.001 && abs(roundTrip.height - worldCard.height) < 0.001)
+        let requestedVisibleLayout = WindowLayout.frames(
+            count: 3,
+            canvas: NSRect(x: 24, y: 64, width: 1_392, height: 746)
+        )
+        let projectedReflow = requestedVisibleLayout.map { transform.project(transform.unproject($0)) }
+        check("explicit reflow fills the current zoomed canvas", zip(requestedVisibleLayout, projectedReflow).allSatisfy { expected, actual in
+            abs(expected.minX - actual.minX) < 0.001 && abs(expected.minY - actual.minY) < 0.001 &&
+            abs(expected.width - actual.width) < 0.001 && abs(expected.height - actual.height) < 0.001
+        })
 
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
@@ -504,6 +1068,929 @@ enum SelfTest {
             }
             check("layout \(count) keeps windows separate", !hasOverlap)
         }
+
+        print("\nOrchestrator runs: model:")
+        check("terminal run statuses never transition again",
+              {
+                  let terminals: [RunStatus] = [.completed, .failed, .cancelled]
+                  return RunStatus.allCases.filter { $0.isTerminal } == terminals &&
+                      terminals.allSatisfy { t in !RunStatus.allCases.contains { RunTransitions.allows(from: t, to: $0) } }
+              }())
+        check("active run statuses interconvert per the table",
+              RunTransitions.allows(from: .planning, to: .running) &&
+              RunTransitions.allows(from: .running, to: .waiting) &&
+              RunTransitions.allows(from: .running, to: .blocked) &&
+              RunTransitions.allows(from: .running, to: .completed) &&
+              RunTransitions.allows(from: .waiting, to: .running) &&
+              RunTransitions.allows(from: .blocked, to: .running) &&
+              RunTransitions.allows(from: .blocked, to: .waiting))
+        check("planning cannot skip to waiting/blocked/completed",
+              !RunTransitions.allows(from: .planning, to: .waiting) &&
+              !RunTransitions.allows(from: .planning, to: .blocked) &&
+              !RunTransitions.allows(from: .planning, to: .completed))
+        check("paused resumes into recomputed states only (never suspended/completed)",
+              RunTransitions.allows(from: .paused, to: .running) &&
+              RunTransitions.allows(from: .paused, to: .waiting) &&
+              RunTransitions.allows(from: .paused, to: .blocked) &&
+              RunTransitions.allows(from: .paused, to: .cancelled) &&
+              !RunTransitions.allows(from: .paused, to: .suspended) &&
+              !RunTransitions.allows(from: .paused, to: .completed))
+        check("self-transitions are rejected",
+              RunStatus.allCases.allSatisfy { !RunTransitions.allows(from: $0, to: $0) })
+
+        // NudgeGate — the pure idle gate guarding the ONLY uninvited typing.
+        var gate = NudgeGate()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        check("nudge gate refuses busy terminals outright",
+              !gate.mayNudge(newsSeq: 1, activity: .busy, silence: 2, lastLine: "arbeiten…", pendingConfirmation: false, now: t0))
+        check("waiting prompt needs 6s silence (5.9 no / 6.0 yes)",
+              !gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 5.9, lastLine: "was soll ich tun?", pendingConfirmation: false, now: t0) &&
+              gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 6.0, lastLine: "was soll ich tun?", pendingConfirmation: false, now: t0))
+        check("no news since last nudge means no nudge",
+              !gate.mayNudge(newsSeq: 1, activity: .waiting, silence: 30, lastLine: "?", pendingConfirmation: false, now: t0.addingTimeInterval(200)))
+        check("90s per-run interval (89 no / 91 yes with news)",
+              !gate.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(89)) &&
+              gate.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(91)))
+        check("idle needs 20s silence (19.9 no / 20.0 yes)",
+              {
+                  var g = NudgeGate()
+                  let a = !g.mayNudge(newsSeq: 1, activity: .idle, silence: 19.9, lastLine: nil, pendingConfirmation: false, now: t0)
+                  let b = g.mayNudge(newsSeq: 1, activity: .idle, silence: 20.0, lastLine: nil, pendingConfirmation: false, now: t0)
+                  return a && b
+              }())
+        check("epoch exhausts after 3 nudges; a reaction resets it",
+              {
+                  var g = NudgeGate()
+                  var time = t0
+                  var nudges = 0
+                  for seq in 1...4 {
+                      time = time.addingTimeInterval(100)
+                      if g.mayNudge(newsSeq: Int64(seq), activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time) {
+                          nudges += 1
+                      }
+                  }
+                  let exhaustedCount = nudges // 3, fourth refused + exhausted
+                  g.reactionSeen(now: time)
+                  time = time.addingTimeInterval(100)
+                  let afterReaction = g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  return exhaustedCount == 3 && afterReaction
+              }())
+        check("pending confirmation suppresses nudges",
+              {
+                  var g = NudgeGate()
+                  return !g.mayNudge(newsSeq: 1, activity: .idle, silence: 60, lastLine: nil, pendingConfirmation: true, now: t0)
+              }())
+        check("ABSOLUTE VETO: Y/n prompt lines are never nudged even when perfectly silent",
+              {
+                  var g = NudgeGate()
+                  return !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "Allow this action? (Y/n)", pendingConfirmation: false, now: t0) &&
+                      !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "fortfahren (y/n)", pendingConfirmation: false, now: t0)
+              }())
+        check("priority nudge (answered decision) skips the cooldown once",
+              {
+                  var g = NudgeGate()
+                  _ = g.mayNudge(newsSeq: 1, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0)
+                  let tooSoon = !g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(10))
+                  g.priorityArmed = true
+                  let priority = g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(10))
+                  let armedSpent = !g.priorityArmed
+                  let cooldownBack = !g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(20))
+                  return tooSoon && priority && armedSpent && cooldownBack
+              }())
+
+        print("\nCanvas edges & cluster layout:")
+        check("edge segments clip to frame boundaries",
+              {
+                  let a = NSRect(x: 0, y: 0, width: 100, height: 100)
+                  let b = NSRect(x: 300, y: 0, width: 100, height: 100)
+                  guard let segment = CanvasEdgeGeometry.segment(from: a, to: b) else { return false }
+                  // Start on a's right boundary, end on b's left boundary (same midY).
+                  return abs(segment.0.x - 100) < 0.001 && abs(segment.0.y - 50) < 0.001 &&
+                      abs(segment.1.x - 300) < 0.001 && abs(segment.1.y - 50) < 0.001
+              }())
+        check("overlapping or degenerate frames yield no segment",
+              CanvasEdgeGeometry.segment(from: NSRect(x: 0, y: 0, width: 100, height: 100), to: NSRect(x: 50, y: 50, width: 100, height: 100)) == nil &&
+              CanvasEdgeGeometry.segment(from: NSRect.zero, to: NSRect(x: 300, y: 0, width: 100, height: 100)) == nil)
+        check("cluster layout is deterministic and pairwise non-overlapping",
+              {
+                  let frames1 = RunClusterLayout.frames(origin: NSPoint(x: 24, y: 64), area: NSSize(width: 1200, height: 700), orchestratorSize: NSSize(width: 700, height: 440), workerCount: 3, researchCount: 2)
+                  let frames2 = RunClusterLayout.frames(origin: NSPoint(x: 24, y: 64), area: NSSize(width: 1200, height: 700), orchestratorSize: NSSize(width: 700, height: 440), workerCount: 3, researchCount: 2)
+                  guard frames1 == frames2, frames1.workers.count == 3, frames1.research.count == 2 else { return false }
+                  var all = [frames1.orchestrator] + frames1.workers + frames1.research
+                  while let first = all.popLast() {
+                      for other in all where first.intersects(other) { return false }
+                  }
+                  return true
+              }())
+        check("edge styles: research is dashed, states map to colors",
+              CanvasEdgeStyle.research.dashed &&
+              !CanvasEdgeStyle.active.dashed &&
+              CanvasEdgeStyle.allCases.count == 4)
+
+        print("\nProvider capabilities table:")
+        check("capability flags match the launched commands (no drift)",
+              {
+                  for provider in providers {
+                      let caps = ProviderCapabilities.capabilities(for: provider.id)
+                      let autoCmd = provider.launchConfiguration(for: .automatic)
+                      let yoloCmd = provider.launchConfiguration(for: .yolo)
+                      if let flag = caps.autoFlag {
+                          guard autoCmd.command?.contains(flag) == true else { return false }
+                      } else {
+                          guard autoCmd.usesFallback else { return false }
+                      }
+                      if let flag = caps.yoloFlag {
+                          guard yoloCmd.command?.contains(flag) == true else { return false }
+                      }
+                  }
+                  return true
+              }())
+        check("codex YOLO is honestly documented as sandbox-bypassing",
+              ProviderCapabilities.capabilities(for: "codex").notes.contains("Sandbox"))
+
+        print("\nProvider readiness detail:")
+        check("AgentLaunchState.allCases stays EXACTLY created/ready/failed (pinned)",
+              AgentLaunchState.allCases == [.created, .ready, .failed])
+        check("readiness detail classifies launch states",
+              ProviderReadiness.classify(launchState: .failed, activity: .idle, lastLine: nil) == .cliMissing &&
+              ProviderReadiness.classify(launchState: .created, activity: .idle, lastLine: nil) == .starting)
+        check("ready + prompt means awaiting input (safe to type), ready otherwise",
+              ProviderReadiness.classify(launchState: .ready, activity: .waiting, lastLine: "❯") == .awaitingInput &&
+              ProviderReadiness.classify(launchState: .ready, activity: .idle, lastLine: "fertig") == .ready &&
+              ProviderReadiness.classify(launchState: .ready, activity: .busy, lastLine: "arbeitet…") == .ready)
+        check("login markers win over prompt detection (conservative, advisory)",
+              ProviderReadiness.classify(launchState: .ready, activity: .waiting, lastLine: "Error: not logged in. Run `codex login`.") == .loginNeeded &&
+              ProviderReadiness.classify(launchState: .ready, activity: .idle, lastLine: "Bitte anmelden, um fortzufahren") == .loginNeeded)
+        check("readiness labels are German display strings",
+              ProviderReadinessDetail.loginNeeded.label == "Login nötig" &&
+              ProviderReadinessDetail.awaitingInput.label == "wartet auf Eingabe" &&
+              ProviderReadinessDetail.cliMissing.label == "CLI fehlt")
+
+        print("\nOrchestrator runs: briefings:")
+        let briefingRun = Run(id: "run-brief", displayIndex: 7, goal: "BRIEFING-ZIELMARKER", plan: [], status: .planning, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
+        let briefing = RunBriefing.prompt(run: briefingRun, agents: [
+            AgentRecord(id: "orch-1", name: "Lead", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: true, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+            AgentRecord(id: "w-1", name: "Researcher", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+        ])
+        check("run briefing carries goal, run id, team and the pull contract",
+              briefing.contains("BRIEFING-ZIELMARKER") &&
+              briefing.contains("run-brief") &&
+              briefing.contains("Researcher") && !briefing.contains("- Lead ·") &&
+              briefing.contains("paintade run events run-brief --new"))
+        check("run briefing states the limits with exact numbers",
+              briefing.contains("6 Worker") && briefing.contains("3 parallel") &&
+              briefing.contains("2 Retries/Aufgabe") && briefing.contains("90 min"))
+        check("run briefing teaches the completion contract and its app-authority",
+              briefing.contains("paintade run complete run-brief") &&
+              briefing.contains("--facts") && briefing.contains("--sources") &&
+              briefing.contains("dein Text im Terminal bewirkt nichts"))
+        check("run briefing demands --expect and the single-decision rule",
+              briefing.contains("--expect") && briefing.contains("maximal eine offene"))
+        check("recovery notice lists interrupted tasks with the anti-laundering line",
+              {
+                  let notice = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-x", "t-y"])
+                  return notice.contains("t-x, t-y") && notice.contains("nichts davon wurde automatisch abgeschlossen")
+              }())
+        check("worker briefing carries the run line for run tasks only",
+              {
+                  var runTask = TaskActivity(id: "t-run", targetName: "W", sourceName: nil, text: "Aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
+                  runTask.runID = "run-brief"
+                  let humanTask = TaskActivity(id: "t-human", targetName: "W", sourceName: nil, text: "menschliche aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
+                  return WorkerBriefing.terminalPayload(for: runTask, runLabel: "R7").contains("Run: R7") &&
+                      WorkerBriefing.terminalPayload(for: humanTask, runLabel: nil) == "menschliche aufgabe"
+              }())
+
+        check("run limits clamp into [1, hardMax] and never exceed it",
+              {
+                  let wild = RunLimits(maxWorkers: 999, maxParallel: 0, maxTasks: -5, maxRetriesPerTask: 99, maxTotalRetries: 1, maxRuntimeMinutes: 99999, maxDepth: 10, stallMinutes: 0)
+                  let clamped = RunLimits.clamped(wild)
+                  return clamped.maxWorkers == RunLimits.hardMax.maxWorkers &&
+                      clamped.maxParallel == 1 &&
+                      clamped.maxTasks == 1 &&
+                      clamped.maxRetriesPerTask == RunLimits.hardMax.maxRetriesPerTask &&
+                      clamped.maxTotalRetries == 1 &&
+                      clamped.maxRuntimeMinutes == RunLimits.hardMax.maxRuntimeMinutes &&
+                      clamped.maxDepth == RunLimits.hardMax.maxDepth &&
+                      clamped.stallMinutes == 1 &&
+                      RunLimits.clamped(.defaults) == .defaults
+              }())
+
+        // Completion gate — anti-fake-success, verified from stored facts.
+        func fixtureRun(status: RunStatus = .running, runtime: TimeInterval = 60) -> Run {
+            Run(
+                id: "run-1", displayIndex: 1, goal: "Ziel",
+                plan: [], status: status, pausedFrom: nil,
+                orchestratorAgentID: "orch-1", orchestratorName: "Lead",
+                createdAt: t0, startedAt: t0, endedAt: nil, updatedAt: t0,
+                accumulatedRuntime: runtime, runtimeCheckpoint: nil, lastNotifiedSeq: 0,
+                synthesis: nil, failureReason: nil, limits: .defaults,
+                security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: t0)
+            )
+        }
+        func fixtureTask(_ id: String, _ state: TaskActivityState, result: String? = nil, required: Bool = true) -> TaskActivity {
+            var task = TaskActivity(id: id, targetName: "W", sourceName: "Lead", text: "t", state: state, createdAt: t0, updatedAt: t0)
+            task.runID = "run-1"
+            task.result = result
+            task.required = required
+            return task
+        }
+        check("G1: a run without tasks cannot complete",
+              RunCompletionGate.evaluate(run: fixtureRun(), tasks: [], openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000).failures.contains(.noTasks))
+        check("G2: acknowledged/blocked tasks stay unresolved",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .acknowledged)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.unresolvedTasks(["t-2(acknowledged)"]))
+              }())
+        check("G2: interrupted REQUIRED tasks block completion (relaunch cannot launder)",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .interrupted)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.unresolvedTasks(["t-2(interrupted)"]))
+              }())
+        check("G3: cancelling everything is not success (no done task)",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .cancelled, result: "abgebrochen, weil…")],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.noDoneTask)
+              }())
+        check("G4: cancelled tasks without a reason are refused",
+              {
+                  let verdict = RunCompletionGate.evaluate(
+                      run: fixtureRun(),
+                      tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .cancelled)],
+                      openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  return verdict.failures.contains(.reasonlessDrops(["t-2"]))
+              }())
+        check("G7: open decisions block completion",
+              RunCompletionGate.evaluate(run: fixtureRun(), tasks: [fixtureTask("t-1", .done, result: "ok")], openDecisionIDs: ["d-1"], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  .failures.contains(.openDecisions(["d-1"])))
+        check("G8: runtime over the limit blocks completion",
+              RunCompletionGate.evaluate(run: fixtureRun(runtime: 91 * 60), tasks: [fixtureTask("t-1", .done, result: "ok")], openDecisionIDs: [], releaseIDs: [], eventCount: 0, eventCap: 1000)
+                  .failures.contains(.outsideLimits("Laufzeit")))
+        check("gate passes when all facts line up",
+              RunCompletionGate.evaluate(
+                  run: fixtureRun(),
+                  tasks: [fixtureTask("t-1", .done, result: "ok"), fixtureTask("t-2", .cancelled, result: "nicht mehr nötig")],
+                  openDecisionIDs: [], releaseIDs: [], eventCount: 10, eventCap: 1000).isReady)
+
+        check("G5: synthesis needs facts and visibly claimed sections",
+              {
+                  let weakFacts = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "  ", assumptions: "a", openPoints: "keine", sourceIDs: ["rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  let weakOpen = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "", sourceIDs: ["rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  let noSources = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: []),
+                      releaseIDs: ["rel-1"], doneTaskIDs: [])
+                  return weakFacts.contains(.synthesisWeak(field: "facts")) &&
+                      weakOpen.contains(.synthesisWeak(field: "open")) &&
+                      noSources.contains(.synthesisMissing)
+              }())
+        check("G6: invented/foreign source ids are refused; releases and done tasks count",
+              {
+                  let bad = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: ["invented-1", "rel-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: ["t-1"])
+                  let good = RunCompletionGate.evaluateSubmission(
+                      RunSynthesisSubmission(facts: "f", assumptions: "a", openPoints: "o", sourceIDs: ["rel-1", "t-1"]),
+                      releaseIDs: ["rel-1"], doneTaskIDs: ["t-1"])
+                  return bad.contains(.badSources(["invented-1"])) && good.isEmpty
+              }())
+
+        check("plan validation catches duplicates, long titles, unknown deps and cycles",
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: "a", dependsOn: [], taskID: nil), RunPlanEntry(id: "p1", title: "b", dependsOn: [], taskID: nil)]) == .duplicateID("p1") &&
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: String(repeating: "x", count: 121), dependsOn: [], taskID: nil)]) == .titleTooLong("p1") &&
+              RunPlanValidator.validate([RunPlanEntry(id: "p1", title: "a", dependsOn: ["ghost"], taskID: nil)]) == .unknownDependency("ghost") &&
+              RunPlanValidator.validate([
+                  RunPlanEntry(id: "p1", title: "a", dependsOn: ["p2"], taskID: nil),
+                  RunPlanEntry(id: "p2", title: "b", dependsOn: ["p1"], taskID: nil),
+              ]) == .cycle &&
+              {
+                  if case .ok = RunPlanValidator.validate([
+                      RunPlanEntry(id: "p1", title: "recherchieren", dependsOn: [], taskID: "t-1"),
+                      RunPlanEntry(id: "p2", title: "synthetisieren", dependsOn: ["p1"], taskID: nil),
+                  ]) { return true }
+                  return false
+              }())
+
+        print("\nOrchestrator runs: persistence:")
+        // v5 fixture DB (pre-run schema) → migrate to v6, rows intact.
+        let v5URL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-v5-\(UUID().uuidString).db")
+        var v5Db: OpaquePointer?
+        sqlite3_open(v5URL.path, &v5Db)
+        sqlite3_exec(v5Db, """
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY, provider TEXT NOT NULL, name TEXT NOT NULL,
+                x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL, height REAL NOT NULL,
+                workspace TEXT, world_x REAL, world_y REAL, world_width REAL, world_height REAL, id TEXT
+            );
+            INSERT INTO windows VALUES (0, 'codex', 'Chase', 1, 2, 700, 440, NULL, NULL, NULL, NULL, NULL, 'win-1');
+            CREATE TABLE task_activity (
+                id TEXT PRIMARY KEY, target_name TEXT NOT NULL, source_name TEXT, text TEXT NOT NULL,
+                state TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                target_agent_id TEXT, source_agent_id TEXT, expected_output TEXT, result TEXT,
+                next_step TEXT, retry_count INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010, NULL, NULL, NULL, NULL, NULL, 0);
+            PRAGMA user_version = 5;
+            """, nil, nil, nil)
+        sqlite3_close(v5Db)
+        let v6Store = SessionStore(databaseURL: v5URL)
+        check("v5→v6 migration leaves legacy rows intact (run fields defaulted)",
+              {
+                  let tasks = v6Store.loadTaskActivities()
+                  return tasks.count == 1 && tasks.first?.state == .done &&
+                      tasks.first?.runID == nil && tasks.first?.depth == 0 && tasks.first?.required == true &&
+                      v6Store.loadWindows().first?.id == "win-1"
+              }())
+        let reopenedV6 = SessionStore(databaseURL: v5URL)
+        check("double-open is idempotent and bumps to version 6",
+              {
+                  var versionDB: OpaquePointer?
+                  sqlite3_open(v5URL.path, &versionDB)
+                  var stmt: OpaquePointer?
+                  var version: Int32 = 0
+                  if sqlite3_prepare_v2(versionDB, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK {
+                      if sqlite3_step(stmt) == SQLITE_ROW { version = sqlite3_column_int(stmt, 0) }
+                  }
+                  sqlite3_finalize(stmt)
+                  sqlite3_close(versionDB)
+                  return version == 6 && reopenedV6.loadTaskActivities().count == 1
+              }())
+
+        // Run round-trip incl. plan/limits/security/synthesis JSON columns.
+        let runFixture = Run(
+            id: "run-abc", displayIndex: 3, goal: "Recherchiere X und fasse zusammen",
+            plan: [RunPlanEntry(id: "p1", title: "Quellen suchen", dependsOn: [], taskID: "t-1"),
+                   RunPlanEntry(id: "p2", title: "Synthese", dependsOn: ["p1"], taskID: nil)],
+            status: .running, pausedFrom: nil,
+            orchestratorAgentID: "orch-1", orchestratorName: "Lead",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            startedAt: Date(timeIntervalSince1970: 1_700_000_010),
+            endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_020),
+            accumulatedRuntime: 123.5, runtimeCheckpoint: Date(timeIntervalSince1970: 1_700_000_020),
+            lastNotifiedSeq: 7,
+            synthesis: nil, failureReason: nil,
+            limits: RunLimits(maxWorkers: 4, maxParallel: 2, maxTasks: 10, maxRetriesPerTask: 1, maxTotalRetries: 4, maxRuntimeMinutes: 45, maxDepth: 2, stallMinutes: 15),
+            security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        )
+        v6Store.saveRun(runFixture)
+        let loadedRun = SessionStore(databaseURL: v5URL).loadRuns().first
+        check("run round-trips with plan, limits and security snapshot",
+              loadedRun?.id == "run-abc" && loadedRun?.displayIndex == 3 &&
+              loadedRun?.status == .running && loadedRun?.plan.count == 2 &&
+              loadedRun?.plan.first?.dependsOn == [] && loadedRun?.plan.last?.dependsOn == ["p1"] &&
+              loadedRun?.limits.maxWorkers == 4 && loadedRun?.limits.maxParallel == 2 &&
+              loadedRun?.security.confirmMode == "dangerous" &&
+              loadedRun?.accumulatedRuntime == 123.5 && loadedRun?.lastNotifiedSeq == 7)
+        check("next display index increments", SessionStore(databaseURL: v5URL).nextRunDisplayIndex() == 4)
+
+        var withSynthesis = runFixture
+        withSynthesis.status = .completed
+        withSynthesis.synthesis = RunSynthesis(facts: "Fakt A", assumptions: "keine", openPoints: "Punkt B", sourceIDs: ["rel-1", "t-1"], submittedByAgentID: "orch-1", submittedAt: Date(timeIntervalSince1970: 1_700_009_000), forced: false)
+        v6Store.saveRun(withSynthesis)
+        check("synthesis is stored verbatim and reloaded",
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.facts == "Fakt A" &&
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.sourceIDs == ["rel-1", "t-1"] &&
+              SessionStore(databaseURL: v5URL).loadRuns().first?.synthesis?.forced == false)
+
+        // Event trail: monotone seq, since-cursor, kinds filter.
+        let seq1 = v6Store.appendRunEvent(runID: "run-abc", kind: .runStarted, actor: .user, outcome: "planning", createdAt: Date(timeIntervalSince1970: 1))
+        let seq2 = v6Store.appendRunEvent(runID: "run-abc", kind: .taskCreated, actor: .agent, taskID: "t-1", agentID: "w-1", outcome: "assigned", detail: "depth=1", createdAt: Date(timeIntervalSince1970: 2))
+        let seq3 = v6Store.appendRunEvent(runID: "run-abc", kind: .taskDone, actor: .agent, taskID: "t-1", outcome: "done", createdAt: Date(timeIntervalSince1970: 3))
+        let seq4 = v6Store.appendRunEvent(runID: "run-other", kind: .runStarted, actor: .user, outcome: "planning", createdAt: Date(timeIntervalSince1970: 4))
+        check("event seqs are monotone and run-scoped",
+              seq1 == 1 && seq2 == 2 && seq3 == 3 && seq4 == 4 &&
+              v6Store.loadRunEvents(runID: "run-abc").count == 3 &&
+              v6Store.runEventCount(runID: "run-abc") == 3 &&
+              v6Store.maxRunEventSeq(runID: "run-abc") == 3)
+        check("since-cursor and kinds filter work",
+              v6Store.loadRunEvents(runID: "run-abc", since: 1).count == 2 &&
+              v6Store.loadRunEvents(runID: "run-abc", since: 0, limit: 200, kinds: [.taskDone]).count == 1 &&
+              v6Store.loadRunEvents(runID: "run-abc", since: 0, limit: 2).count == 2)
+        check("event payloads round-trip (ids, detail, no content fields)",
+              {
+                  let events = v6Store.loadRunEvents(runID: "run-abc")
+                  let created = events.first { $0.kind == .taskCreated }
+                  return created?.taskID == "t-1" && created?.agentID == "w-1" && created?.detail == "depth=1" && created?.actor == .agent
+              }())
+
+        // Decisions + releases round-trips; releases carry metadata only.
+        v6Store.saveDecision(RunDecision(id: "d-1", runID: "run-abc", question: "Soll ich X löschen?", options: "ja | nein", state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: Date(timeIntervalSince1970: 5), answeredAt: nil))
+        check("decision round-trips",
+              {
+                  let decision = SessionStore(databaseURL: v5URL).loadDecisions(runID: "run-abc").first
+                  return decision?.id == "d-1" && decision?.state == .open && decision?.options == "ja | nein"
+              }())
+        v6Store.recordResearchRelease(ResearchReleaseRecord(id: "rel-1", researchID: "browser-1", runID: "run-abc", taskID: "t-1", targetAgentID: "w-1", pageTitle: "Example", pageURL: "https://example.com", releasedAt: Date(timeIntervalSince1970: 6)))
+        check("research release metadata round-trips (run + all views)",
+              v6Store.loadResearchReleases(runID: "run-abc").first?.pageTitle == "Example" &&
+              v6Store.loadResearchReleases().count == 1)
+        check("research_releases has NO content/summary column (metadata only)",
+              {
+                  var colsDB: OpaquePointer?
+                  sqlite3_open(v5URL.path, &colsDB)
+                  var stmt2: OpaquePointer?
+                  var columns: [String] = []
+                  if sqlite3_prepare_v2(colsDB, "PRAGMA table_info(research_releases);", -1, &stmt2, nil) == SQLITE_OK {
+                      while sqlite3_step(stmt2) == SQLITE_ROW {
+                          if let name = sqlite3_column_text(stmt2, 1) { columns.append(String(cString: name)) }
+                      }
+                  }
+                  sqlite3_finalize(stmt2)
+                  sqlite3_close(colsDB)
+                  return !columns.contains { $0.contains("summary") || $0.contains("content") || $0.contains("body") } &&
+                      columns.contains("page_title") && columns.contains("page_url")
+              }())
+
+        // Corrupt plan JSON degrades to empty plan + logged error, no crash.
+        var corruptDB: OpaquePointer?
+        sqlite3_open(v5URL.path, &corruptDB)
+        sqlite3_exec(corruptDB, "UPDATE runs SET plan_json = '{not-json' WHERE id = 'run-abc';", nil, nil, nil)
+        sqlite3_close(corruptDB)
+        check("corrupt plan JSON degrades gracefully",
+              SessionStore(databaseURL: v5URL).loadRuns().first?.plan.isEmpty == true)
+
+        // Retention: only finished-run events prune; active runs untouched.
+        let pruned = v6Store.pruneRunEvents(finishedBefore: Date(timeIntervalSince1970: 1_800_000_000))
+        check("retention prunes finished-run events only (run is active → 0)",
+              pruned == 0 && v6Store.runEventCount(runID: "run-abc") == 3)
+        try? FileManager.default.removeItem(at: v5URL)
+
+        print("\nOrchestrator runs: RunCenter:")
+        let rcURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-rc-\(UUID().uuidString).db")
+        let rcStore = SessionStore(databaseURL: rcURL)
+        var rcTime = Date(timeIntervalSince1970: 2_000_000_000)
+        var rcTasks: [TaskActivity] = []
+        var rcAudit: [AuditEvent] = []
+        var staleFailures: [(String, String)] = []
+        let rc = RunCenter(
+            store: rcStore,
+            audit: { rcAudit.append($0) },
+            now: { rcTime },
+            tasksProvider: { rcTasks },
+            failStaleTask: { staleFailures.append(($0, $1)) }
+        )
+        func rcTask(_ id: String, _ state: TaskActivityState, runID: String, result: String? = nil, required: Bool = true, retryCount: Int = 0, updatedAgo: TimeInterval = 0) -> TaskActivity {
+            var task = TaskActivity(id: id, targetName: "Worker", sourceName: "Lead", text: "Aufgabe \(id)", state: state, createdAt: rcTime, updatedAt: rcTime.addingTimeInterval(-updatedAgo))
+            task.runID = runID
+            task.targetAgentID = "worker-1"
+            task.result = result
+            task.required = required
+            task.retryCount = retryCount
+            return task
+        }
+        let run1 = rc.startRun(goal: "GEHEIMZIEL-MARKER: Weltherrschaft planen", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+        check("startRun creates a planning run with display index and event",
+              run1.status == .planning && run1.displayIndex == 1 &&
+              rcStore.loadRunEvents(runID: run1.id).contains { $0.kind == .runStarted })
+        check("planning promotes to running on first task (derived, not claimed)",
+              {
+                  rcTasks = [rcTask("t-1", .assigned, runID: run1.id)]
+                  rc.recomputeDerivedStatus(runID: run1.id)
+                  return rc.run(id: run1.id)?.status == .running
+              }())
+        check("an open decision derives waiting; answering derives running",
+              {
+                  rc.saveDecision(RunDecision(id: "d-1", runID: run1.id, question: "Wirklich löschen?", options: nil, state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: rcTime, answeredAt: nil), actor: .agent)
+                  let waiting = rc.run(id: run1.id)?.status == .waiting
+                  var answered = rcStore.loadDecisions(runID: run1.id).first!
+                  answered.state = .answered
+                  answered.answer = "Ja"
+                  answered.answeredAt = rcTime
+                  rc.saveDecision(answered, actor: .user)
+                  return waiting && rc.run(id: run1.id)?.status == .running
+              }())
+        check("B1: exhausted blocked work with nothing in flight derives blocked",
+              {
+                  rcTasks = [rcTask("t-1", .blocked, runID: run1.id, result: "brauche Zugang", retryCount: 2)]
+                  rc.recomputeDerivedStatus(runID: run1.id)
+                  return rc.run(id: run1.id)?.status == .blocked
+              }())
+        check("pause stops the clock; resume recomputes from facts",
+              {
+                  rcTime = rcTime.addingTimeInterval(600)
+                  _ = rc.pauseRun(run1.id)
+                  let pausedRuntime = rc.run(id: run1.id)?.accumulatedRuntime ?? 0
+                  rcTime = rcTime.addingTimeInterval(3600) // paused time must not count
+                  // Work arrives while paused; resume must recompute to running.
+                  rcTasks = [rcTask("t-2", .assigned, runID: run1.id)]
+                  _ = rc.resumeRun(run1.id)
+                  let after = rc.run(id: run1.id)
+                  return after?.status == .running && (after?.accumulatedRuntime ?? 0) < pausedRuntime + 60
+              }())
+        check("completion refused while tasks are unresolved (no fake success)",
+              {
+                  rcTasks = [rcTask("t-1", .acknowledged, runID: run1.id)]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: []), forced: false, submittedByAgentID: "orch-1")
+                  if case .refused(let failures) = result {
+                      return failures.contains { if case .unresolvedTasks = $0 { return true }; return false } &&
+                          rc.run(id: run1.id)?.status != .completed
+                  }
+                  return false
+              }())
+        check("completion refused for invented source ids",
+              {
+                  rcTasks = [rcTask("t-1", .done, runID: run1.id, result: "fertig")]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: ["erfunden-1"]), forced: false, submittedByAgentID: "orch-1")
+                  if case .refused(let failures) = result {
+                      return failures.contains(.badSources(["erfunden-1"]))
+                  }
+                  return false
+              }())
+        check("clean completion stores synthesis verbatim + events; goal never leaks to audit",
+              {
+                  rcTasks = [rcTask("t-1", .done, runID: run1.id, result: "fertig")]
+                  let result = rc.completeRun(run1.id, submission: RunSynthesisSubmission(facts: "Fakt A", assumptions: "keine", openPoints: "keine", sourceIDs: ["t-1"]), forced: false, submittedByAgentID: "orch-1")
+                  let completed = rc.run(id: run1.id)
+                  let events = rcStore.loadRunEvents(runID: run1.id)
+                  let goalLeak = rcAudit.contains { $0.detail.contains("GEHEIMZIEL-MARKER") || $0.target.contains("GEHEIMZIEL-MARKER") }
+                  if case .completed = result {
+                      return completed?.status == .completed &&
+                          completed?.synthesis?.facts == "Fakt A" &&
+                          completed?.synthesis?.sourceIDs == ["t-1"] &&
+                          events.contains { $0.kind == .synthesisReady } &&
+                          events.contains { $0.kind == .runCompleted } &&
+                          !goalLeak
+                  }
+                  return false
+              }())
+        // Fresh run for limit/tick tests.
+        rcTime = rcTime.addingTimeInterval(100)
+        let run2 = rc.startRun(goal: "Ziel 2", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+        check("runtime cap fails the run honestly (Laufzeitlimit)",
+              {
+                  rcTasks = [rcTask("t-9", .assigned, runID: run2.id)]
+                  rc.recomputeDerivedStatus(runID: run2.id)
+                  rcTime = rcTime.addingTimeInterval(91 * 60)
+                  rc.tick()
+                  return rc.run(id: run2.id)?.status == .failed &&
+                      rc.run(id: run2.id)?.failureReason == "Laufzeitlimit"
+              }())
+        check("stale tasks fail through the choke point with the window reason",
+              {
+                  let run3 = rc.startRun(goal: "Ziel 3", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rcTasks = [rcTask("t-stale", .acknowledged, runID: run3.id, updatedAgo: 21 * 60)]
+                  rc.recomputeDerivedStatus(runID: run3.id)
+                  rcTime = rcTime.addingTimeInterval(5)
+                  rc.tick()
+                  return staleFailures.contains { $0.0 == "t-stale" && $0.1.contains("Zeitfensters") }
+              }())
+        print("\nOrchestrator runs: RunACL:")
+        let aclRun = Run(id: "run-acl", displayIndex: 1, goal: "Ziel", plan: [], status: .running, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
+        let orchAuthority = CallerAuthority.agent(AgentIdentity(agentID: "orch-1", name: "Lead", isOrchestrator: true))
+        let workerAuthority = CallerAuthority.agent(AgentIdentity(agentID: "w-1", name: "Werk", isOrchestrator: false))
+        let foreignOrchAuthority = CallerAuthority.agent(AgentIdentity(agentID: "orch-9", name: "Fremd", isOrchestrator: true))
+        check("start/pause/resume is user-only (LLM never starts a run)",
+              RunACL.mayStartPauseResume(.user) &&
+              !RunACL.mayStartPauseResume(orchAuthority) &&
+              !RunACL.mayStartPauseResume(.none))
+        check("decision answers are user-only — the orchestrator cannot answer itself",
+              RunACL.mayAnswerDecision(.user) &&
+              !RunACL.mayAnswerDecision(orchAuthority) &&
+              !RunACL.mayAnswerDecision(workerAuthority) &&
+              !RunACL.mayAnswerDecision(.none))
+        check("asking needs user or THAT run's orchestrator",
+              RunACL.mayAskDecision(.user, run: aclRun) &&
+              RunACL.mayAskDecision(orchAuthority, run: aclRun) &&
+              !RunACL.mayAskDecision(workerAuthority, run: aclRun) &&
+              !RunACL.mayAskDecision(foreignOrchAuthority, run: aclRun))
+        check("run control needs user or that run's orchestrator",
+              RunACL.mayControlRun(.user, run: aclRun) &&
+              RunACL.mayControlRun(orchAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(workerAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(foreignOrchAuthority, run: aclRun) &&
+              !RunACL.mayControlRun(.none, run: aclRun))
+        check("run reads: user all, own orchestrator whole run, worker only with own task",
+              RunACL.mayReadRun(.user, run: aclRun, workerTaskAgentIDs: []) &&
+              RunACL.mayReadRun(orchAuthority, run: aclRun, workerTaskAgentIDs: []) &&
+              RunACL.mayReadRun(workerAuthority, run: aclRun, workerTaskAgentIDs: ["w-1"]) &&
+              !RunACL.mayReadRun(workerAuthority, run: aclRun, workerTaskAgentIDs: []) &&
+              !RunACL.mayReadRun(.none, run: aclRun, workerTaskAgentIDs: ["w-1"]))
+
+        print("\nOrchestrator runs: RunCenter (continued):")
+        check("relaunch suspends active runs but paused stays paused",
+              {
+                  let runA = rc.startRun(goal: "A", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  _ = rc.pauseRun(runA.id)
+                  let runB = rc.startRun(goal: "B", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rc.applyRelaunch()
+                  return rc.run(id: runA.id)?.status == .paused &&
+                      rc.run(id: runB.id)?.status == .suspended
+              }())
+        check("research releases join a run and are citable by id",
+              {
+                  let runR = rc.startRun(goal: "Research", orchestratorAgentID: "orch-1", orchestratorName: "Lead", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  let release = rc.recordRelease(researchID: "browser-9", runID: runR.id, taskID: "t-r", targetAgentID: "w-1", pageTitle: "Quellentitel", pageURL: "https://example.com/q")
+                  let listed = rc.releases(runID: runR.id)
+                  let events = rcStore.loadRunEvents(runID: runR.id)
+                  return listed.contains(where: { $0.id == release.id && $0.pageTitle == "Quellentitel" }) &&
+                      events.contains { $0.kind == .researchReleased && $0.sourceTitle == "Quellentitel" && $0.sourceURL == "https://example.com/q" }
+              }())
+        check("rebind replaces a lost orchestrator and logs it",
+              {
+                  let runC = rc.startRun(goal: "C", orchestratorAgentID: "orch-dead", orchestratorName: "Alt", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: rcTime))
+                  rc.rebindOrchestrator(runID: runC.id, agentID: "orch-new", name: "Neu")
+                  return rc.run(id: runC.id)?.orchestratorAgentID == "orch-new" &&
+                      rc.run(id: runC.id)?.orchestratorName == "Neu" &&
+                      rcStore.loadRunEvents(runID: runC.id).contains { $0.outcome == "rebound" }
+              }())
+        try? FileManager.default.removeItem(at: rcURL)
+
+        // Relaunch matrix across ALL statuses: a fresh RunCenter on the same
+        // store suspends planning/running/waiting/blocked, keeps paused and
+        // terminals untouched.
+        let matrixURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mx-\(UUID().uuidString).db")
+        let mxStore = SessionStore(databaseURL: matrixURL)
+        let mx1 = RunCenter(store: mxStore, audit: { _ in }, now: { Date(timeIntervalSince1970: 3_000_000_000) }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+        let mxSecurity = RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 3_000_000_000))
+        let rPlanning = mx1.startRun(goal: "p", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        // rRunning: start + first plan entry promotes to running via setPlan
+        let rRun = mx1.startRun(goal: "r", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.setPlan(rRun.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
+        // rWaiting: open a decision
+        let rWait = mx1.startRun(goal: "w", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        mx1.saveDecision(RunDecision(id: "d-w", runID: rWait.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(timeIntervalSince1970: 3_000_000_000), answeredAt: nil), actor: .agent)
+        // rBlocked: explicit block
+        let rBlock = mx1.startRun(goal: "b", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.blockRun(rBlock.id, reason: "blockiert", actor: .agent)
+        // rPaused stays paused; rDone stays completed
+        let rPause = mx1.startRun(goal: "pa", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
+        _ = mx1.pauseRun(rPause.id)
+        check("relaunch matrix: fresh RunCenter suspends actives, keeps paused/terminals",
+              {
+                  let mx2 = RunCenter(store: mxStore, audit: { _ in }, now: { Date(timeIntervalSince1970: 3_000_001_000) }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  mx2.applyRelaunch()
+                  return mx2.run(id: rPlanning.id)?.status == .suspended &&
+                      mx2.run(id: rRun.id)?.status == .suspended &&
+                      mx2.run(id: rWait.id)?.status == .suspended &&
+                      mx2.run(id: rBlock.id)?.status == .suspended &&
+                      mx2.run(id: rPause.id)?.status == .paused
+              }())
+        try? FileManager.default.removeItem(at: matrixURL)
+
+        print("\nCLI bridge integration:")
+        // End-to-end against the REAL shell client: the test plays the app
+        // side (reads inbox requests, writes outbox responses). Pins token
+        // selection, the agent-context hard error, and --expect/--next.
+        if let cliDir = PaintADETooling.helperDirectory {
+            let cliPath = cliDir.appendingPathComponent("paintade").path
+            let bridgeRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("paintade-selftest-cli-\(UUID().uuidString)", isDirectory: true)
+            let inbox = bridgeRoot.appendingPathComponent("inbox", isDirectory: true)
+            let outbox = bridgeRoot.appendingPathComponent("outbox", isDirectory: true)
+            try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true)
+            let sessionToken = String(repeating: "c7", count: 32)
+            let sessionJSON = "{\"token\":\"\(sessionToken)\",\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"v\":1}"
+            try? sessionJSON.write(to: bridgeRoot.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
+
+            struct CLIResult {
+                let exit: Int32
+                let stdout: String
+                let stderr: String
+                let request: [String: Any]?
+            }
+            func runCLI(_ arguments: [String], extras: [String: String] = [:]) -> CLIResult {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = [cliPath] + arguments
+                var env = ProcessInfo.processInfo.environment
+                for key in ["PAINTADE_TOKEN", "PAINTADE_AGENT_TOKEN", "PAINTADE_AGENT_ID", "PAINTADE_AGENT_NAME"] {
+                    env.removeValue(forKey: key)
+                }
+                env["PAINTADE_BRIDGE_DIR"] = bridgeRoot.path
+                for (key, value) in extras { env[key] = value }
+                process.environment = env
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                process.standardOutput = outPipe
+                process.standardError = errPipe
+                do { try process.run() } catch { return CLIResult(exit: -1, stdout: "", stderr: "\(error)", request: nil) }
+                var requestData: Data?
+                var requestURL: URL?
+                for _ in 0..<160 {
+                    if let first = (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil))?
+                        .first(where: { $0.path.hasSuffix(".req.json") }) {
+                        requestURL = first
+                        requestData = try? Data(contentsOf: first)
+                        break
+                    }
+                    if !process.isRunning { break }
+                    usleep(50_000)
+                }
+                if let requestURL {
+                    try? FileManager.default.removeItem(at: requestURL)
+                    let requestID = requestURL.lastPathComponent.replacingOccurrences(of: ".req.json", with: "")
+                    let response = "{\"v\":1,\"id\":\"\(requestID)\",\"ok\":true,\"message\":\"Test-OK\",\"data\":{\"echo\":\"pong\"}}"
+                    try? response.write(to: outbox.appendingPathComponent(requestID + ".res.json"), atomically: true, encoding: .utf8)
+                }
+                process.waitUntilExit()
+                let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let request = requestData.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+                return CLIResult(exit: process.terminationStatus, stdout: stdout, stderr: stderr, request: request)
+            }
+
+            let agentToken = String(repeating: "a5", count: 32)
+            let user = runCLI(["agents"])
+            check("user context authenticates with the session.json capability",
+                  user.exit == 0 && (user.request?["token"] as? String) == sessionToken && user.request != nil)
+            let agent = runCLI(["agents"], extras: ["PAINTADE_AGENT_TOKEN": agentToken, "PAINTADE_AGENT_ID": "agent-y", "PAINTADE_AGENT_NAME": "Researcher"])
+            check("agent context presents the per-card token, never the user token",
+                  agent.exit == 0 && (agent.request?["token"] as? String) == agentToken && (agent.request?["agentID"] as? String) == "agent-y")
+            let stripped = runCLI(["agents"], extras: ["PAINTADE_AGENT_ID": "agent-y"])
+            check("agent context WITHOUT token fails hard — no fall-through to user",
+                  stripped.exit == 1 && stripped.request == nil && stripped.stderr.contains("Agent-Kontext ohne Token"))
+            let expect = runCLI(["agent", "claude", "Ed", "schreibe einen Test", "--expect", "Zwei Absätze"])
+            let expectArgs = expect.request?["args"] as? [String: Any]
+            check("--expect is transmitted separately and kept out of the task text",
+                  expect.exit == 0 && (expectArgs?["expect"] as? String) == "Zwei Absätze" && (expectArgs?["task"] as? String) == "schreibe einen Test")
+            let expectFirst = runCLI(["--expect", "Zwei Absätze", "task", "Chase", "prüfe die Quellen"])
+            let expectFirstArgs = expectFirst.request?["args"] as? [String: Any]
+            check("--expect works in any flag position",
+                  expectFirst.exit == 0 && (expectFirstArgs?["expect"] as? String) == "Zwei Absätze" && (expectFirstArgs?["text"] as? String) == "prüfe die Quellen")
+            let next = runCLI(["report", "task-1", "done", "Ergebnis steht", "--next", "danach zusammenfassen"])
+            let nextArgs = next.request?["args"] as? [String: Any]
+            check("--next is transmitted for reports without polluting the result",
+                  next.exit == 0 && (nextArgs?["next"] as? String) == "danach zusammenfassen" && (nextArgs?["result"] as? String) == "Ergebnis steht")
+            let literal = runCLI(["task", "Chase", "sag --expect wörtlich"])
+            let literalArgs = literal.request?["args"] as? [String: Any]
+            check("a task containing the literal flag text round-trips intact",
+                  literal.exit == 0 && (literalArgs?["text"] as? String) == "sag --expect wörtlich" && literalArgs?["expect"] == nil)
+            let envelope = runCLI(["--json", "agents"])
+            let envelopeJSON = (try? JSONSerialization.jsonObject(with: Data(envelope.stdout.utf8))) as? [String: Any]
+            check("--json prints the full response envelope",
+                  envelope.exit == 0 && (envelopeJSON?["ok"] as? Bool) == true && ((envelopeJSON?["data"] as? [String: Any])?["echo"] as? String) == "pong")
+            let dangling = runCLI(["agent", "claude", "Ed", "task", "--expect"])
+            check("--expect without a value is a usage error",
+                  dangling.exit == 2 && dangling.request == nil)
+            let controlText = "zeile1\nzeile2\tmit tab und C:\\docs\\neu"
+            let control = runCLI(["task", "Chase", controlText])
+            let controlArgs = control.request?["args"] as? [String: Any]
+            check("newline/tab/backslash values survive the wire intact (printf, not echo)",
+                  control.exit == 0 && (controlArgs?["text"] as? String) == controlText)
+            let terminator = runCLI(["task", "Chase", "--", "--expect", "literal"])
+            let terminatorArgs = terminator.request?["args"] as? [String: Any]
+            check("-- terminator keeps standalone flag-looking text positional",
+                  terminator.exit == 0 && (terminatorArgs?["text"] as? String) == "--expect literal" && terminatorArgs?["expect"] == nil)
+            try? FileManager.default.removeItem(at: bridgeRoot)
+        } else {
+            check("paintade CLI is available for integration tests", false)
+        }
+
+        print("\nOrchestrator runs: review fixes:")
+        // Suspended runs must not accrue runtime or be watchdog-failed.
+        check("suspended runs neither accrue runtime nor auto-fail",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-susp-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var clock = Date(timeIntervalSince1970: 4_000_000_000)
+                  var staleFails: [String] = []
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { clock }, tasksProvider: { [] }, failStaleTask: { id, _ in staleFails.append(id) })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: clock))
+                  clock = clock.addingTimeInterval(600)
+                  rc.tick()
+                  let runtimeBefore = rc.run(id: run.id)?.accumulatedRuntime ?? -1
+                  rc.applyRelaunch()
+                  guard rc.run(id: run.id)?.status == .suspended else { return false }
+                  clock = clock.addingTimeInterval(10_000) // far past the 90-min cap
+                  rc.tick()
+                  let stillSuspended = rc.run(id: run.id)?.status == .suspended
+                  let runtimeUnchanged = (rc.run(id: run.id)?.accumulatedRuntime ?? -1) == runtimeBefore
+                  _ = rc.resumeRun(run.id)
+                  clock = clock.addingTimeInterval(100)
+                  rc.tick()
+                  let accruesAfterResume = (rc.run(id: run.id)?.accumulatedRuntime ?? 0) > runtimeBefore
+                  try? FileManager.default.removeItem(at: url)
+                  return stillSuspended && runtimeUnchanged && staleFails.isEmpty && accruesAfterResume
+              }())
+        check("recompute never jumps planning to waiting (transition table binds derived writes)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-plan-\(UUID().uuidString).db")
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  rc.saveDecision(RunDecision(id: "d", runID: run.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(), answeredAt: nil), actor: .agent)
+                  let stillPlanning = rc.run(id: run.id)?.status == .planning
+                  try? FileManager.default.removeItem(at: url)
+                  return stillPlanning
+              }())
+        check("explicit block survives recompute until TRAIL EVIDENCE resolves it",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-blk-\(UUID().uuidString).db")
+                  var liveTasks = [TaskActivity(id: "t-1", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(), updatedAt: Date())]
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { liveTasks }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  liveTasks[0].runID = run.id
+                  rc.recomputeDerivedStatus(runID: run.id) // task present → planning → running
+                  guard rc.run(id: run.id)?.status == .running else { return false }
+                  _ = rc.blockRun(run.id, reason: "blockiert", actor: .agent)
+                  rc.recomputeDerivedStatus(runID: run.id) // in-flight at assertion → stays blocked
+                  let blockedHolds = rc.run(id: run.id)?.status == .blocked
+                  rc.recordEvent(.taskRetry, runID: run.id, actor: .agent, taskID: "t-1", outcome: "assigned")
+                  rc.recomputeDerivedStatus(runID: run.id) // retry AFTER the block → running
+                  let resolves = rc.run(id: run.id)?.status == .running
+                  try? FileManager.default.removeItem(at: url)
+                  return blockedHolds && resolves
+              }())
+        check("completion from blocked is refused by the transition table (G8)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-g8-\(UUID().uuidString).db")
+                  var liveTasks = [TaskActivity(id: "t-1", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(), updatedAt: Date())]
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { liveTasks }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  liveTasks[0].runID = run.id
+                  rc.recomputeDerivedStatus(runID: run.id) // → running
+                  _ = rc.blockRun(run.id, reason: "blockiert", actor: .agent)
+                  let result = rc.completeRun(run.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: ["t-1"]), forced: false, submittedByAgentID: "o")
+                  try? FileManager.default.removeItem(at: url)
+                  if case .refused(let failures) = result {
+                      return failures.contains(.outsideLimits("Status:blocked"))
+                  }
+                  return false
+              }())
+        check("one armed priority nudge pierces exhaustion, then silence until reaction",
+              {
+                  var g = NudgeGate()
+                  let t = Date(timeIntervalSince1970: 5_000_000_000)
+                  _ = g.mayNudge(newsSeq: 1, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t)
+                  _ = g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(100))
+                  _ = g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(200))
+                  let refused = !g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(300))
+                  g.priorityArmed = true
+                  let pierced = g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(310))
+                  let silentAgain = !g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(400))
+                  g.reactionSeen(now: t.addingTimeInterval(500))
+                  let afterReaction = g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(600))
+                  return refused && pierced && silentAgain && afterReaction
+              }())
+        check("confirmation veto covers common yes/no spellings, not normal prompts",
+              NudgeGate.looksLikeConfirmationPrompt("Continue? [y/N]") &&
+              NudgeGate.looksLikeConfirmationPrompt("Wirklich? ja/nein") &&
+              NudgeGate.looksLikeConfirmationPrompt("(J/n)?") &&
+              !NudgeGate.looksLikeConfirmationPrompt("❯") &&
+              !NudgeGate.looksLikeConfirmationPrompt("Was soll ich tun?"))
+        check("--new cursor advances only forward (advanceNotified)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-cursor-\(UUID().uuidString).db")
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  rc.advanceNotified(runID: run.id, toSeq: 5)
+                  let advanced = rc.run(id: run.id)?.lastNotifiedSeq == 5
+                  rc.advanceNotified(runID: run.id, toSeq: 3)
+                  let noRewind = rc.run(id: run.id)?.lastNotifiedSeq == 5
+                  try? FileManager.default.removeItem(at: url)
+                  return advanced && noRewind
+              }())
+        check("kinds filter applies BEFORE the limit (SQL-side)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-kinds-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  for i in 1...5 {
+                      _ = store.appendRunEvent(runID: "r", kind: .taskCreated, actor: .agent, taskID: "t\(i)", outcome: "assigned", createdAt: Date())
+                      _ = store.appendRunEvent(runID: "r", kind: .taskDone, actor: .agent, taskID: "t\(i)", outcome: "done", createdAt: Date())
+                  }
+                  // limit 3 over taskDone only — must return 3 taskDone events,
+                  // not the first 3 raw rows (which would be created/done mixes).
+                  let filtered = store.loadRunEvents(runID: "r", since: 0, limit: 3, kinds: [.taskDone])
+                  try? FileManager.default.removeItem(at: url)
+                  return filtered.count == 3 && filtered.allSatisfy { $0.kind == .taskDone }
+              }())
+        check("retention prunes run-aware: active-run rows are never dropped",
+              {
+                  var tasks: [TaskActivity] = []
+                  let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+                  // one assigned task of an ACTIVE run + 84 runless terminal tasks
+                  var protected = TaskActivity(id: "protected", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: t0, updatedAt: t0)
+                  protected.runID = "active-run"
+                  tasks.append(protected)
+                  for i in 0..<84 {
+                      var task = TaskActivity(id: "t\(i)", targetName: "W", sourceName: nil, text: "x", state: .done, createdAt: t0.addingTimeInterval(Double(i)), updatedAt: t0.addingTimeInterval(Double(i)))
+                      task.result = "r"
+                      tasks.append(task)
+                  }
+                  let pruned = TaskActivity.pruned(tasks, cap: 80, activeRunIDs: ["active-run"])
+                  return pruned.contains { $0.id == "protected" } && pruned.count == 80
+              }())
+        check("recovery notice distinguishes relaunch from pause-resume",
+              {
+                  let relaunch = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-1"])
+                  let pauseResume = RunBriefing.recoveryNotice(run: briefingRun, relaunched: false, interruptedTaskIDs: ["t-1"])
+                  return relaunch.contains("App-Neustart") && relaunch.contains("t-1") &&
+                      !pauseResume.contains("App-Neustart") && !pauseResume.contains("t-1")
+              }())
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

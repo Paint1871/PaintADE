@@ -11,13 +11,23 @@ enum TerminalInput {
 
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
+    /// Stable identity for agent-to-agent addressing, independent of the
+    /// visible name. Persisted with the window layout and injected into the
+    /// PTY environment (PAINTADE_AGENT_ID) so bridge calls can attribute
+    /// themselves exactly.
+    let agentID: String
     let name: String
     /// The folder this window's shell runs in (nil = home). Persisted per
     /// window — the restore source of truth, independent of project switches.
     let workspace: String?
+    /// Captured on creation: changing Settings affects only subsequently
+    /// opened cards, never a running provider process.
+    let permissionMode: AgentPermissionMode
+    private let launchConfiguration: ProviderLaunchConfiguration
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
+    private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
     private var orchestratorButton: NSButton!
     private var isClosed = false
@@ -25,6 +35,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var didReportMissingProviderCLI = false
     private var recentLaunchOutput = ""
     private var didSendOrchestratorBriefing = false
+    private var displayedCanvasScale: CGFloat = 1
     private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
@@ -35,16 +46,47 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
+    /// Lifecycle observations for the session registry (created happens
+    /// implicitly at init; ready/failed are terminal-observed best effort).
+    var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
+    /// Builds the orchestrator contract at SEND time with the live team —
+    /// wired by the WindowManager, which owns the registry.
+    var orchestratorBriefingProvider: (() -> String)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
     /// The last task handed to this agent by voice — reported with status.
     var lastTask: String?
+    /// The provider CLI reported missing — this card will never accept
+    /// provider work in this session; new deliveries are refused.
+    var isProviderMissing: Bool { didReportMissingProviderCLI }
+    /// Run badge in the title bar ("R3·2" = run label + open task count);
+    /// nil removes the segment (byte-identical title, pinned).
+    private var runBadge: String?
 
-    init(provider: Provider, name: String, workspace: String? = nil) {
+    func setRunBadge(_ badge: String?) {
+        guard badge != runBadge else { return }
+        runBadge = badge
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+    /// Per-card capability token minted by the app's agent registry; set by
+    /// the WindowManager before launch. Provider cards only — plain shells
+    /// stay user-equivalent (no identity vars in their PTY).
+    var agentToken: String?
+
+    init(
+        provider: Provider,
+        name: String,
+        agentID: String = UUID().uuidString,
+        workspace: String? = nil,
+        permissionMode: AgentPermissionMode = .defaultMode
+    ) {
         self.provider = provider
+        self.agentID = agentID
         self.name = name
         self.workspace = workspace
+        self.permissionMode = permissionMode
+        self.launchConfiguration = provider.launchConfiguration(for: permissionMode)
         super.init()
         build()
     }
@@ -128,14 +170,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // slab that hides the wallpaper and defeats the glass treatment.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.16).cgColor
+        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.08).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.30)
+        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.18)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         terminal.processDelegate = self
@@ -150,6 +192,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 return
             }
             self.isReadyForInput = true
+            self.onLaunchStateChanged?(.ready)
             self.flushPendingInputs()
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
@@ -160,6 +203,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(resizeHandle)
 
+        titleBarHeightConstraint = titleBar.heightAnchor.constraint(equalToConstant: 30)
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: contentView.topAnchor),
             card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -169,7 +213,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 30),
+            titleBarHeightConstraint,
 
             providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
             providerDot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
@@ -222,6 +266,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch()
     }
 
+    /// Native terminal windows cannot be layer-scaled like regular Canvas
+    /// views. At overview zoom levels, compact their chrome and glyph size so
+    /// a tiny card no longer reads like a full-size terminal.
+    func setCanvasZoom(_ zoom: CGFloat) {
+        let scale = min(1, max(0.35, zoom))
+        guard abs(scale - displayedCanvasScale) > 0.001 else { return }
+        displayedCanvasScale = scale
+        titleBarHeightConstraint.constant = max(20, 30 * scale)
+        terminal.font = Theme.mono(max(8, 13 * scale))
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
     private func launch() {
         window.alphaValue = 0
         window.makeKeyAndOrderFront(nil)
@@ -238,11 +294,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        expectsProviderLaunch = provider.command?.isEmpty == false
-        terminal.setLaunchCommand(provider.command)
+        expectsProviderLaunch = launchConfiguration.command?.isEmpty == false
+        terminal.setLaunchCommand(launchConfiguration.command)
         terminal.startProcess(
             executable: shell,
-            environment: PaintADETooling.terminalEnvironment(agentName: name),
+            environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
             currentDirectory: directory
         )
         if expectsProviderLaunch {
@@ -273,75 +329,113 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Write text into this agent's terminal exactly as given (no newline added).
     /// If the provider CLI has not been launched yet, the input is queued and
     /// flushed once the launch command has been sent — this keeps an early
-    /// voice task from being interpreted by the raw login shell.
+    /// voice task from being interpreted by the raw login shell. Queued
+    /// entries carry their task id so a cancel arriving during boot can
+    /// withdraw the payload before it is ever typed.
+    private struct PendingInput {
+        let taskID: String?
+        let text: String
+    }
     private var isReadyForInput = false
-    private var pendingInputs: [String] = []
+    private var pendingInputs: [PendingInput] = []
 
-    func sendInput(_ text: String) {
+    func sendInput(_ text: String, taskID: String? = nil) {
         // FIFO: while a pre-launch backlog is awaiting its deferred flush,
         // new input queues behind it instead of cutting ahead.
         guard isReadyForInput, pendingInputs.isEmpty else {
-            pendingInputs.append(text)
+            pendingInputs.append(PendingInput(taskID: taskID, text: text))
             return
         }
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
     }
 
-    func setOrchestrator(_ enabled: Bool) {
+    /// Withdraws a still-queued payload (task cancelled during provider boot).
+    /// Already-flushed input cannot be untyped — the cancel record is the
+    /// source of truth there.
+    func dropPendingInput(taskID: String) {
+        pendingInputs.removeAll { $0.taskID == taskID }
+    }
+
+    func setOrchestrator(_ enabled: Bool, sendBriefing: Bool = true) {
         guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
+        if !enabled {
+            // Re-election must re-brief: the contract may have changed and
+            // the team certainly has.
+            didSendOrchestratorBriefing = false
+        }
         orchestratorButton.contentTintColor = enabled
             ? provider.accent.color.withAlphaComponent(0.95)
             : Theme.textDim.withAlphaComponent(0.72)
         orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
         orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
-        if enabled { enqueueOrchestratorBriefingIfNeeded() }
+        if enabled, sendBriefing { sendOrchestratorBriefingIfNeeded() }
     }
 
     @objc private func toggleOrchestrator() {
         onToggleOrchestrator?(self)
     }
 
-    private func enqueueOrchestratorBriefingIfNeeded() {
+    /// Sends the contract exactly once per election. Called eagerly on
+    /// election, and once more by the WindowManager after a layout restore
+    /// so the team list in the briefing is complete.
+    func sendOrchestratorBriefingIfNeeded() {
         guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
         didSendOrchestratorBriefing = true
-        sendInput(TerminalInput.submitting(OrchestratorBriefing.prompt))
+        let prompt = orchestratorBriefingProvider?()
+            ?? OrchestratorBriefing.prompt(agents: [], orchestratorName: name)
+        sendInput(TerminalInput.submitting(prompt))
     }
 
     private func flushPendingInputs() {
         let queued = pendingInputs
         pendingInputs = []
-        for text in queued {
-            terminal.process.send(data: ArraySlice(Array(text.utf8)))
+        for pending in queued {
+            terminal.process.send(data: ArraySlice(Array(pending.text.utf8)))
         }
     }
 
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: Theme.text.withAlphaComponent(0.92),
+            .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: Theme.text.withAlphaComponent(0.84),
         ]
         let separatorAttributes: [NSAttributedString.Key: Any] = [
-            .font: Theme.mono(11),
-            .foregroundColor: Theme.textDim.withAlphaComponent(0.55),
+            .font: Theme.mono(max(8, 10 * displayedCanvasScale)),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.45),
         ]
         let providerAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
-            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.62 : 0.92),
+            .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.58 : 0.72),
         ]
-        let result = NSMutableAttributedString(string: name.lowercased(), attributes: baseAttributes)
-        result.append(NSAttributedString(string: "  /  ", attributes: separatorAttributes))
-        result.append(NSAttributedString(string: provider.label.uppercased(), attributes: providerAttributes))
+        let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
+        result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
+        result.append(NSAttributedString(string: provider.label.lowercased(), attributes: providerAttributes))
+        if let badge = launchConfiguration.badge {
+            let badgeColor: NSColor = badge.contains("UNSANDBOXED")
+                ? NSColor.systemRed.withAlphaComponent(0.90)
+                : provider.accent.color.withAlphaComponent(0.82)
+            result.append(NSAttributedString(string: "  ·  \(badge)", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .bold),
+                .foregroundColor: badgeColor,
+            ]))
+        }
         if isOrchestrator {
             result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
+            ]))
+        }
+        if let runBadge {
+            result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
+                .foregroundColor: Accent.cyan.color.withAlphaComponent(0.85),
             ]))
         }
         if missingCLI {
             result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
             ]))
         }
@@ -362,6 +456,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // raw shell after a missing provider command.
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
+        onLaunchStateChanged?(.failed)
         onProviderUnavailable?(self)
     }
 

@@ -16,6 +16,8 @@ final class ActivityOverviewPanel {
     var overviewProvider: (() -> WorkspaceActivityOverview)?
     var onFocusAgent: ((String) -> Void)?
     var screenProvider: (() -> NSScreen?)?
+    /// Newest-first audit trail — rendered compactly as "Ereignisse".
+    var auditProvider: (() -> [AuditEvent])?
 
     private static let width: CGFloat = 470
     private static let maxHeight: CGFloat = 520
@@ -90,7 +92,7 @@ final class ActivityOverviewPanel {
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
 
-        let header = makeHeader(agentCount: overview.agents.count, taskCount: overview.tasks.filter { $0.state == .assigned }.count)
+        let header = makeHeader(agentCount: overview.agents.count, taskCount: overview.tasks.filter { !$0.state.isTerminal }.count)
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
@@ -119,6 +121,14 @@ final class ActivityOverviewPanel {
             root.addArrangedSubview(sectionLabel("RECHERCHE"))
             for browser in overview.browsers.prefix(3) {
                 root.addArrangedSubview(makeBrowserRow(browser))
+            }
+        }
+
+        let events = (auditProvider?() ?? []).prefix(6)
+        if !events.isEmpty {
+            root.addArrangedSubview(sectionLabel("EREIGNISSE"))
+            for event in events {
+                root.addArrangedSubview(makeAuditRow(event))
             }
         }
 
@@ -179,10 +189,16 @@ final class ActivityOverviewPanel {
     }
 
     private func makeAgentRow(_ agent: WorkspaceActivityOverview.Agent) -> NSButton {
-        let status: (String, NSColor) = switch agent.activity {
-        case .busy: ("arbeitet", Accent.cyan.color)
-        case .waiting: ("wartet", Accent.mint.color)
-        case .idle: ("bereit", Theme.textDim)
+        // Launch state outranks terminal activity: a failed CLI is the
+        // relevant fact, a booting card should not read as "bereit".
+        let status: (String, NSColor) = switch agent.launchState {
+        case .failed: ("CLI fehlt", Accent.red.color)
+        case .created: ("startet", Theme.textDim)
+        case .ready: switch agent.activity {
+            case .busy: ("arbeitet", Accent.cyan.color)
+            case .waiting: ("wartet", Accent.mint.color)
+            case .idle: ("bereit", Theme.textDim)
+            }
         }
         let title = agent.isOrchestrator ? "\(agent.name)  ·  ORCHESTRATOR" : agent.name
         let row = compactRow(
@@ -204,13 +220,20 @@ final class ActivityOverviewPanel {
         let source = task.sourceName.map { "\($0) → \(task.targetName)" } ?? "→ \(task.targetName)"
         let stateColor: NSColor = switch task.state {
         case .assigned: Accent.cyan.color
-        case .completed: Accent.mint.color
+        case .acknowledged: Accent.purple.color
+        case .done: Accent.mint.color
+        case .blocked: Accent.amber.color
         case .interrupted: Theme.textDim
+        case .cancelled: Theme.textDim
         case .failed: Accent.red.color
         }
+        // Reported results/blocking reasons are the point of the protocol —
+        // show them in place of the bare assignment once present.
+        let detail = task.result ?? task.text
+        let retryNote = task.retryCount > 0 ? " · Retry \(task.retryCount)" : ""
         return compactRow(
-            title: truncated(task.text, at: 56),
-            subtitle: source,
+            title: truncated(detail, at: 56),
+            subtitle: source + retryNote,
             trailing: task.state.title,
             color: stateColor,
             symbol: "arrow.turn.down.right"
@@ -220,12 +243,32 @@ final class ActivityOverviewPanel {
     private func makeBrowserRow(_ browser: WorkspaceActivityOverview.Browser) -> NSView {
         let host = browser.url.host ?? browser.url.absoluteString
         let source = browser.sourceName.map { "von \($0)" } ?? "Research-Karte"
+        let released = browser.releasedCount > 0
         return compactRow(
             title: truncated(browser.title, at: 48),
             subtitle: "\(source) · \(host)",
-            trailing: "Browser",
-            color: Accent.cyan.color,
+            trailing: released ? "Freigegeben" : "Browser",
+            color: released ? Accent.mint.color : Accent.cyan.color,
             symbol: "safari"
+        )
+    }
+
+    private static let auditTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    private func makeAuditRow(_ event: AuditEvent) -> NSView {
+        let isError = event.outcome.hasPrefix("error:")
+        let time = Self.auditTimeFormatter.string(from: event.timestamp)
+        let arrow = event.target.isEmpty ? "" : " → \(truncated(event.target, at: 18))"
+        return compactRow(
+            title: truncated(event.action, at: 30),
+            subtitle: "\(time) · \(event.source)\(arrow)",
+            trailing: isError ? "abgelehnt" : "ok",
+            color: isError ? Accent.red.color : Theme.textDim,
+            symbol: isError ? "xmark.octagon" : "checkmark.circle"
         )
     }
 

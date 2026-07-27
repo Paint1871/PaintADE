@@ -14,8 +14,8 @@ enum Theme {
     // MARK: Liquid glass treatment (Tahoe-style)
     static let rimBody = NSColor(white: 1, alpha: 0.09)   // inner 1px rim, sides/bottom
     static let rimTop  = NSColor(white: 1, alpha: 0.28)   // inner top specular band
-    static let glassAlphaCard = 0.08                      // agent window scrim
-    static let glassAlphaBar = 0.10                       // command bar (text field over wallpaper)
+    static let glassAlphaCard = 0.055                     // agent window scrim
+    static let glassAlphaBar = 0.075                      // command bar (text field over wallpaper)
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
@@ -215,6 +215,106 @@ struct Provider {
     let symbol: String
 
     var isPlainShell: Bool { command == nil }
+
+    /// Exact, session-only CLI invocation. PaintADE never writes provider
+    /// configuration files, so closing the card ends this permission policy.
+    func launchConfiguration(for mode: AgentPermissionMode) -> ProviderLaunchConfiguration {
+        guard let command else {
+            return ProviderLaunchConfiguration(command: nil, badge: nil, usesFallback: false)
+        }
+        switch mode {
+        case .normal:
+            return ProviderLaunchConfiguration(command: command, badge: nil, usesFallback: false)
+        case .automatic:
+            switch id {
+            case "claude":
+                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "AUTO", usesFallback: false)
+            case "grok":
+                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "AUTO", usesFallback: false)
+            case "opencode":
+                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "AUTO", usesFallback: false)
+            default:
+                // Keep providers with no verified interactive auto mode safe;
+                // never guess an undocumented permission flag.
+                return ProviderLaunchConfiguration(command: command, badge: "AUTO N/V", usesFallback: true)
+            }
+        case .yolo:
+            switch id {
+            case "codex":
+                // This bypasses both approvals and Codex's sandbox.
+                return ProviderLaunchConfiguration(command: "\(command) --dangerously-bypass-approvals-and-sandbox", badge: "YOLO · UNSANDBOXED", usesFallback: false)
+            case "claude", "gemini":
+                return ProviderLaunchConfiguration(command: "\(command) --dangerously-skip-permissions", badge: "YOLO", usesFallback: false)
+            case "grok":
+                return ProviderLaunchConfiguration(command: "\(command) --always-approve", badge: "YOLO", usesFallback: false)
+            case "qwen":
+                return ProviderLaunchConfiguration(command: "\(command) --approval-mode=yolo", badge: "YOLO", usesFallback: false)
+            case "opencode":
+                // OpenCode keeps explicit deny rules even in this closest
+                // session-scoped equivalent.
+                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "AUTO", usesFallback: false)
+            default:
+                return ProviderLaunchConfiguration(command: command, badge: "AUTO N/V", usesFallback: true)
+            }
+        }
+    }
+}
+
+/// Provider-process permissions for new cards. Separate from PaintADE's own
+/// confirmation mode, which governs desktop actions such as task dispatch.
+enum AgentPermissionMode: String, CaseIterable {
+    case normal
+    case automatic
+    case yolo
+
+    static let defaultMode: AgentPermissionMode = .normal
+
+    static func resolve(_ rawValue: String?) -> AgentPermissionMode {
+        guard let rawValue, let mode = AgentPermissionMode(rawValue: rawValue) else { return defaultMode }
+        return mode
+    }
+
+    var menuTitle: String {
+        switch self {
+        case .normal: return "Normal — CLI fragt selbst nach"
+        case .automatic: return "Auto — soweit der Anbieter es unterstützt"
+        case .yolo: return "YOLO — Anbieter-Bestätigungen überspringen"
+        }
+    }
+}
+
+struct ProviderLaunchConfiguration: Equatable {
+    let command: String?
+    let badge: String?
+    let usesFallback: Bool
+}
+
+/// Documented, verified capabilities per provider — the single reference
+/// for what a permission flag actually does. Pinned by self-test against
+/// launchConfiguration so the table and the launched command never drift.
+struct ProviderCapabilities: Equatable {
+    let autoFlag: String?     // verified auto-approve flag (nil: none verified)
+    let yoloFlag: String?     // flag used in provider-YOLO mode
+    let notes: String         // documented limitation, shown to the user
+
+    static func capabilities(for providerID: String) -> ProviderCapabilities {
+        switch providerID {
+        case "codex":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-bypass-approvals-and-sandbox", notes: "Kein verifizierter Auto-Modus. YOLO deaktiviert zusätzlich die Sandbox (UNSANDBOXED).")
+        case "claude":
+            return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--dangerously-skip-permissions", notes: "")
+        case "gemini":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-skip-permissions", notes: "Kein verifizierter Auto-Modus.")
+        case "grok":
+            return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--always-approve", notes: "")
+        case "qwen":
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--approval-mode=yolo", notes: "Kein verifizierter Auto-Modus.")
+        case "opencode":
+            return ProviderCapabilities(autoFlag: "--auto", yoloFlag: "--auto", notes: "YOLO nutzt --auto als nächstliegende Entsprechung; explizite Deny-Regeln bleiben aktiv.")
+        default:
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: nil, notes: "Plain shell ohne Provider-CLI — keine Berechtigungsflags.")
+        }
+    }
 }
 
 extension Provider {

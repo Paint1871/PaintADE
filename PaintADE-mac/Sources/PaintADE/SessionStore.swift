@@ -18,6 +18,9 @@ struct StoredWindow {
     var worldY: Double? = nil
     var worldWidth: Double? = nil
     var worldHeight: Double? = nil
+    /// Stable agent id (UUID). Nil only for legacy rows, which are assigned
+    /// a fresh id on first restore and rewritten by the next save.
+    var id: String? = nil
 }
 
 /// Persisted research card. Browser state intentionally stores only the page
@@ -67,7 +70,8 @@ final class SessionStore {
     private static func defaultURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Owner-only: layout, tasks and the bridge token live under here.
+        BridgeFilePermissions.ensureRestrictedDirectory(dir)
         return dir.appendingPathComponent("sessions.db")
     }
 
@@ -101,7 +105,8 @@ final class SessionStore {
                 world_x    REAL,
                 world_y    REAL,
                 world_width REAL,
-                world_height REAL
+                world_height REAL,
+                id         TEXT
             );
             """, nil, nil, nil)
         sqlite3_exec(db, """
@@ -143,7 +148,13 @@ final class SessionStore {
                 text        TEXT NOT NULL,
                 state       TEXT NOT NULL,
                 created_at  REAL NOT NULL,
-                updated_at  REAL NOT NULL
+                updated_at  REAL NOT NULL,
+                target_agent_id TEXT,
+                source_agent_id TEXT,
+                expected_output TEXT,
+                result      TEXT,
+                next_step   TEXT,
+                retry_count INTEGER NOT NULL DEFAULT 0
             );
             """, nil, nil, nil)
 
@@ -214,6 +225,124 @@ final class SessionStore {
             }
             if ok { sqlite3_exec(db, "PRAGMA user_version = 4;", nil, nil, nil) }
         }
+
+        if version < 5 {
+            // Orchestration protocol: stable window ids + full task records.
+            // Column-existence checks keep a half-finished attempt resumable.
+            var ok = true
+            let additions: [(String, String, String)] = [
+                ("windows", "id", "TEXT"),
+                ("task_activity", "target_agent_id", "TEXT"),
+                ("task_activity", "source_agent_id", "TEXT"),
+                ("task_activity", "expected_output", "TEXT"),
+                ("task_activity", "result", "TEXT"),
+                ("task_activity", "next_step", "TEXT"),
+                ("task_activity", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for (table, column, type) in additions where !columnExists(table, column) {
+                if sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) \(type);", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add \(table).\(column) — will retry on next launch")
+                    break
+                }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 5;", nil, nil, nil) }
+        }
+
+        if version < 6 {
+            // Orchestrator runs: runs + the APPEND-ONLY event trail +
+            // decisions + research release metadata, and run membership on
+            // tasks. Same gated pattern: every step must land before the
+            // version bump, else the next launch retries.
+            sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    display_index INTEGER NOT NULL,
+                    goal TEXT NOT NULL,
+                    plan_json TEXT,
+                    status TEXT NOT NULL,
+                    paused_from TEXT,
+                    orchestrator_agent_id TEXT NOT NULL,
+                    orchestrator_name TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    ended_at REAL,
+                    updated_at REAL NOT NULL,
+                    accumulated_runtime REAL NOT NULL DEFAULT 0,
+                    runtime_checkpoint REAL,
+                    last_notified_seq INTEGER NOT NULL DEFAULT 0,
+                    synthesis_json TEXT,
+                    failure_reason TEXT,
+                    limits_json TEXT NOT NULL,
+                    security_json TEXT NOT NULL
+                );
+                """, nil, nil, nil)
+            // seq AUTOINCREMENT is the monotone --since cursor, forever.
+            sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS run_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    task_id TEXT,
+                    agent_id TEXT,
+                    research_id TEXT,
+                    decision_id TEXT,
+                    outcome TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    source_title TEXT,
+                    source_url TEXT,
+                    created_at REAL NOT NULL
+                );
+                """, nil, nil, nil)
+            sqlite3_exec(db, """
+                CREATE INDEX IF NOT EXISTS idx_run_events_run_seq
+                ON run_events(run_id, seq);
+                """, nil, nil, nil)
+            sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS run_decisions (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    options TEXT,
+                    state TEXT NOT NULL,
+                    answer TEXT,
+                    asked_by_agent_id TEXT NOT NULL,
+                    task_id TEXT,
+                    asked_at REAL NOT NULL,
+                    answered_at REAL
+                );
+                """, nil, nil, nil)
+            // Metadata ONLY — pinned by self-test that no summary/content
+            // column exists on this table.
+            sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS research_releases (
+                    id TEXT PRIMARY KEY,
+                    research_id TEXT NOT NULL,
+                    run_id TEXT,
+                    task_id TEXT,
+                    target_agent_id TEXT,
+                    page_title TEXT NOT NULL,
+                    page_url TEXT NOT NULL,
+                    released_at REAL NOT NULL
+                );
+                """, nil, nil, nil)
+            var ok = true
+            let additions: [(String, String, String)] = [
+                ("task_activity", "run_id", "TEXT"),
+                ("task_activity", "plan_entry_id", "TEXT"),
+                ("task_activity", "depth", "INTEGER NOT NULL DEFAULT 0"),
+                ("task_activity", "required", "INTEGER NOT NULL DEFAULT 1"),
+            ]
+            for (table, column, type) in additions where !columnExists(table, column) {
+                if sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) \(type);", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add \(table).\(column) — will retry on next launch")
+                    break
+                }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 6;", nil, nil, nil) }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -244,11 +373,25 @@ final class SessionStore {
         }
     }
 
+    private func bindOptionalText(_ statement: OpaquePointer?, index: Int32, value: String?) {
+        if let value {
+            sqlite3_bind_text(statement, index, (value as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(statement, index)
+        }
+    }
+
+    private func optionalText(_ statement: OpaquePointer?, index: Int32) -> String? {
+        sqlite3_column_type(statement, index) == SQLITE_NULL
+            ? nil
+            : sqlite3_column_text(statement, index).map { String(cString: $0) }
+    }
+
     func loadWindows() -> [StoredWindow] {
         guard let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height FROM windows ORDER BY sort_order;"
+        let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let providerText = sqlite3_column_text(stmt, 0),
@@ -259,6 +402,9 @@ final class SessionStore {
                 let workspace: String? = sqlite3_column_type(stmt, 6) == SQLITE_NULL
                     ? nil
                     : sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+                let id: String? = sqlite3_column_type(stmt, 11) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 11).map { String(cString: $0) }
                 result.append(
                     StoredWindow(
                         providerID: String(cString: providerText),
@@ -271,7 +417,8 @@ final class SessionStore {
                         worldX: optionalDouble(stmt, index: 7),
                         worldY: optionalDouble(stmt, index: 8),
                         worldWidth: optionalDouble(stmt, index: 9),
-                        worldHeight: optionalDouble(stmt, index: 10)
+                        worldHeight: optionalDouble(stmt, index: 10),
+                        id: id
                     )
                 )
             }
@@ -292,7 +439,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (i, w) in windows.enumerated() {
                 sqlite3_reset(stmt)
@@ -312,6 +459,7 @@ final class SessionStore {
                 bindOptionalDouble(stmt, index: 10, value: w.worldY)
                 bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
                 bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
+                bindOptionalText(stmt, index: 13, value: w.id)
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break
@@ -413,26 +561,42 @@ final class SessionStore {
         guard let db else { return [] }
         var result: [TaskActivity] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT id, target_name, source_name, text, state, created_at, updated_at FROM task_activity ORDER BY created_at DESC;"
+        let sql = """
+            SELECT id, target_name, source_name, text, state, created_at, updated_at,
+                   target_agent_id, source_agent_id, expected_output, result, next_step, retry_count,
+                   run_id, plan_entry_id, depth, required
+            FROM task_activity ORDER BY created_at DESC;
+            """
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let id = sqlite3_column_text(stmt, 0),
                       let target = sqlite3_column_text(stmt, 1),
                       let text = sqlite3_column_text(stmt, 3),
                       let stateRaw = sqlite3_column_text(stmt, 4),
-                      let state = TaskActivityState(rawValue: String(cString: stateRaw)) else { continue }
-                let source = sqlite3_column_type(stmt, 2) == SQLITE_NULL
-                    ? nil
-                    : sqlite3_column_text(stmt, 2).map { String(cString: $0) }
-                result.append(TaskActivity(
+                      // Legacy "completed" rows map onto .done on load.
+                      let state = TaskActivityState(stored: String(cString: stateRaw)) else { continue }
+                var activity = TaskActivity(
                     id: String(cString: id),
                     targetName: String(cString: target),
-                    sourceName: source,
+                    sourceName: optionalText(stmt, index: 2),
                     text: String(cString: text),
                     state: state,
                     createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
                     updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
-                ))
+                )
+                activity.targetAgentID = optionalText(stmt, index: 7)
+                activity.sourceAgentID = optionalText(stmt, index: 8)
+                activity.expectedOutput = optionalText(stmt, index: 9)
+                activity.result = optionalText(stmt, index: 10)
+                activity.nextStep = optionalText(stmt, index: 11)
+                activity.retryCount = Int(sqlite3_column_int(stmt, 12))
+                activity.runID = optionalText(stmt, index: 13)
+                activity.planEntryID = optionalText(stmt, index: 14)
+                activity.depth = Int(sqlite3_column_int(stmt, 15))
+                // Legacy rows read 1 (the DEFAULT) = required; 0 would only
+                // ever come from an explicit --optional flag.
+                activity.required = sqlite3_column_int(stmt, 16) != 0
+                result.append(activity)
             }
         } else {
             log("could not prepare task-activity load")
@@ -449,21 +613,33 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM task_activity;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO task_activity (id, target_name, source_name, text, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?);"
+        let sql = """
+            INSERT INTO task_activity
+                (id, target_name, source_name, text, state, created_at, updated_at,
+                 target_agent_id, source_agent_id, expected_output, result, next_step, retry_count,
+                 run_id, plan_entry_id, depth, required)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for activity in activities {
                 sqlite3_reset(stmt)
                 sqlite3_bind_text(stmt, 1, (activity.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 2, (activity.targetName as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                if let source = activity.sourceName {
-                    sqlite3_bind_text(stmt, 3, (source as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                } else {
-                    sqlite3_bind_null(stmt, 3)
-                }
+                bindOptionalText(stmt, index: 3, value: activity.sourceName)
                 sqlite3_bind_text(stmt, 4, (activity.text as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 5, (activity.state.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_double(stmt, 6, activity.createdAt.timeIntervalSince1970)
                 sqlite3_bind_double(stmt, 7, activity.updatedAt.timeIntervalSince1970)
+                bindOptionalText(stmt, index: 8, value: activity.targetAgentID)
+                bindOptionalText(stmt, index: 9, value: activity.sourceAgentID)
+                bindOptionalText(stmt, index: 10, value: activity.expectedOutput)
+                bindOptionalText(stmt, index: 11, value: activity.result)
+                bindOptionalText(stmt, index: 12, value: activity.nextStep)
+                sqlite3_bind_int(stmt, 13, Int32(activity.retryCount))
+                bindOptionalText(stmt, index: 14, value: activity.runID)
+                bindOptionalText(stmt, index: 15, value: activity.planEntryID)
+                sqlite3_bind_int(stmt, 16, Int32(activity.depth))
+                sqlite3_bind_int(stmt, 17, activity.required ? 1 : 0)
                 if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
             }
         } else {
@@ -478,6 +654,435 @@ final class SessionStore {
     private func log(_ message: String) {
         let detail = db.map { String(cString: sqlite3_errmsg($0)) } ?? "database not open"
         print("[Store] \(message) (\(detail))")
+    }
+
+    // MARK: Orchestrator runs
+
+    private func encodeJSON<T: Encodable>(_ value: T, context: String) -> String? {
+        guard let data = try? JSONEncoder().encode(value) else {
+            log("could not encode \(context)")
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Corrupt JSON degrades to the fallback + a logged error — a damaged
+    /// column must never crash a load.
+    private func decodeJSON<T: Decodable>(_ text: String?, fallback: T, context: String) -> T {
+        guard let text, let data = text.data(using: .utf8) else { return fallback }
+        guard let value = try? JSONDecoder().decode(T.self, from: data) else {
+            log("corrupt \(context) JSON degraded to default")
+            return fallback
+        }
+        return value
+    }
+
+    func saveRun(_ run: Run) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT OR REPLACE INTO runs
+                (id, display_index, goal, plan_json, status, paused_from,
+                 orchestrator_agent_id, orchestrator_name, created_at, started_at, ended_at,
+                 updated_at, accumulated_runtime, runtime_checkpoint, last_notified_seq,
+                 synthesis_json, failure_reason, limits_json, security_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare run save")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (run.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(run.displayIndex))
+        sqlite3_bind_text(stmt, 3, (run.goal as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 4, value: encodeJSON(run.plan, context: "run.plan"))
+        sqlite3_bind_text(stmt, 5, (run.status.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 6, value: run.pausedFrom?.rawValue)
+        sqlite3_bind_text(stmt, 7, (run.orchestratorAgentID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 8, (run.orchestratorName as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 9, run.createdAt.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 10, value: run.startedAt?.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 11, value: run.endedAt?.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 12, run.updatedAt.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 13, run.accumulatedRuntime)
+        bindOptionalDouble(stmt, index: 14, value: run.runtimeCheckpoint?.timeIntervalSince1970)
+        sqlite3_bind_int64(stmt, 15, run.lastNotifiedSeq)
+        if let synthesis = run.synthesis {
+            bindOptionalText(stmt, index: 16, value: encodeJSON(synthesis, context: "run.synthesis"))
+        } else {
+            sqlite3_bind_null(stmt, 16)
+        }
+        bindOptionalText(stmt, index: 17, value: run.failureReason)
+        let limitsJSON = encodeJSON(run.limits, context: "run.limits") ?? "{}"
+        let securityJSON = encodeJSON(run.security, context: "run.security") ?? "{}"
+        sqlite3_bind_text(stmt, 18, (limitsJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 19, (securityJSON as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        if sqlite3_step(stmt) != SQLITE_DONE {
+            log("could not save run \(run.id)")
+        }
+    }
+
+    func loadRuns() -> [Run] {
+        guard let db else { return [] }
+        var result: [Run] = []
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, display_index, goal, plan_json, status, paused_from,
+                   orchestrator_agent_id, orchestrator_name, created_at, started_at, ended_at,
+                   updated_at, accumulated_runtime, runtime_checkpoint, last_notified_seq,
+                   synthesis_json, failure_reason, limits_json, security_json
+            FROM runs ORDER BY display_index;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare run load")
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let id = sqlite3_column_text(stmt, 0),
+                  let goal = sqlite3_column_text(stmt, 2),
+                  let statusRaw = sqlite3_column_text(stmt, 4),
+                  let status = RunStatus(rawValue: String(cString: statusRaw)),
+                  let orchestratorAgentID = sqlite3_column_text(stmt, 6),
+                  let orchestratorName = sqlite3_column_text(stmt, 7) else { continue }
+            let plan = decodeJSON(optionalText(stmt, index: 3), fallback: [RunPlanEntry](), context: "run.plan")
+            let synthesis: RunSynthesis? = optionalText(stmt, index: 15).flatMap { text in
+                guard let data = text.data(using: .utf8),
+                      let value = try? JSONDecoder().decode(RunSynthesis.self, from: data) else { return nil }
+                return value
+            }
+            result.append(Run(
+                id: String(cString: id),
+                displayIndex: Int(sqlite3_column_int(stmt, 1)),
+                goal: String(cString: goal),
+                plan: plan,
+                status: status,
+                pausedFrom: optionalText(stmt, index: 5).flatMap { RunStatus(rawValue: $0) },
+                orchestratorAgentID: String(cString: orchestratorAgentID),
+                orchestratorName: String(cString: orchestratorName),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8)),
+                startedAt: optionalDouble(stmt, index: 9).map { Date(timeIntervalSince1970: $0) },
+                endedAt: optionalDouble(stmt, index: 10).map { Date(timeIntervalSince1970: $0) },
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11)),
+                accumulatedRuntime: sqlite3_column_double(stmt, 12),
+                runtimeCheckpoint: optionalDouble(stmt, index: 13).map { Date(timeIntervalSince1970: $0) },
+                lastNotifiedSeq: sqlite3_column_int64(stmt, 14),
+                synthesis: synthesis,
+                failureReason: optionalText(stmt, index: 16),
+                limits: decodeJSON(optionalText(stmt, index: 17), fallback: .defaults, context: "run.limits"),
+                security: decodeJSON(
+                    optionalText(stmt, index: 18),
+                    fallback: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 0)),
+                    context: "run.security")
+            ))
+        }
+        return result
+    }
+
+    func nextRunDisplayIndex() -> Int {
+        guard let db else { return 1 }
+        var stmt: OpaquePointer?
+        var next = 1
+        if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(display_index), 0) + 1 FROM runs;", -1, &stmt, nil) == SQLITE_OK {
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                next = Int(sqlite3_column_int(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return next
+    }
+
+    /// APPEND-ONLY: the event trail has no update/delete path reachable from
+    /// any snapshot routine (retention pruning is a separate explicit call).
+    /// Returns the new monotone seq (the --since cursor).
+    @discardableResult
+    func appendRunEvent(
+        runID: String,
+        kind: RunEventKind,
+        actor: RunActor,
+        taskID: String? = nil,
+        agentID: String? = nil,
+        researchID: String? = nil,
+        decisionID: String? = nil,
+        outcome: String,
+        detail: String = "",
+        sourceTitle: String? = nil,
+        sourceURL: String? = nil,
+        createdAt: Date
+    ) -> Int64? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT INTO run_events
+                (run_id, kind, actor, task_id, agent_id, research_id, decision_id,
+                 outcome, detail, source_title, source_url, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare run-event append")
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (kind.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (actor.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 4, value: taskID)
+        bindOptionalText(stmt, index: 5, value: agentID)
+        bindOptionalText(stmt, index: 6, value: researchID)
+        bindOptionalText(stmt, index: 7, value: decisionID)
+        sqlite3_bind_text(stmt, 8, (outcome as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 9, (detail as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 10, value: sourceTitle)
+        bindOptionalText(stmt, index: 11, value: sourceURL)
+        sqlite3_bind_double(stmt, 12, createdAt.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            log("could not append run event")
+            return nil
+        }
+        return sqlite3_last_insert_rowid(db)
+    }
+
+    func loadRunEvents(runID: String, since seq: Int64 = 0, limit: Int = 200, kinds: [RunEventKind]? = nil) -> [RunEvent] {
+        guard let db else { return [] }
+        var result: [RunEvent] = []
+        var stmt: OpaquePointer?
+        // The kinds filter lives IN SQL so LIMIT bounds the filtered result
+        // set, not the raw scan window (a Swift-side post-filter would make
+        // --limit return fewer-than-limit matches and break hasMore/cursors).
+        // Kind names come from the RunEventKind enum (injection-safe).
+        var sql = """
+            SELECT seq, run_id, kind, actor, task_id, agent_id, research_id, decision_id,
+                   outcome, detail, source_title, source_url, created_at
+            FROM run_events WHERE run_id = ? AND seq > ?
+            """
+        if let kinds, !kinds.isEmpty {
+            let placeholders = kinds.map { _ in "?" }.joined(separator: ", ")
+            sql += " AND kind IN (\(placeholders))"
+        }
+        sql += " ORDER BY seq ASC LIMIT ?;"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare run-event load")
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 2, seq)
+        var bindIndex: Int32 = 3
+        if let kinds, !kinds.isEmpty {
+            for kind in kinds {
+                sqlite3_bind_text(stmt, bindIndex, (kind.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                bindIndex += 1
+            }
+        }
+        sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, 200))))
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let kindRaw = sqlite3_column_text(stmt, 2),
+                  let kind = RunEventKind(rawValue: String(cString: kindRaw)),
+                  let actorRaw = sqlite3_column_text(stmt, 3),
+                  let actor = RunActor(rawValue: String(cString: actorRaw)),
+                  let runIDText = sqlite3_column_text(stmt, 1),
+                  let outcome = sqlite3_column_text(stmt, 8) else { continue }
+            result.append(RunEvent(
+                seq: sqlite3_column_int64(stmt, 0),
+                runID: String(cString: runIDText),
+                kind: kind,
+                actor: actor,
+                taskID: optionalText(stmt, index: 4),
+                agentID: optionalText(stmt, index: 5),
+                researchID: optionalText(stmt, index: 6),
+                decisionID: optionalText(stmt, index: 7),
+                outcome: String(cString: outcome),
+                detail: optionalText(stmt, index: 9) ?? "",
+                sourceTitle: optionalText(stmt, index: 10),
+                sourceURL: optionalText(stmt, index: 11),
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
+            ))
+        }
+        return result
+    }
+
+    func runEventCount(runID: String) -> Int {
+        guard let db else { return 0 }
+        var stmt: OpaquePointer?
+        var count = 0
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM run_events WHERE run_id = ?;", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                count = Int(sqlite3_column_int(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return count
+    }
+
+    func maxRunEventSeq(runID: String) -> Int64 {
+        guard let db else { return 0 }
+        var stmt: OpaquePointer?
+        var maxSeq: Int64 = 0
+        if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(seq), 0) FROM run_events WHERE run_id = ?;", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                maxSeq = sqlite3_column_int64(stmt, 0)
+            }
+        }
+        sqlite3_finalize(stmt)
+        return maxSeq
+    }
+
+    /// Retention: events of runs ended before the cutoff (the ONLY deletion
+    /// path — caller emits the audited count). Returns rows removed.
+    @discardableResult
+    func pruneRunEvents(finishedBefore cutoff: Date) -> Int {
+        guard let db else { return 0 }
+        var stmt: OpaquePointer?
+        let sql = """
+            DELETE FROM run_events WHERE run_id IN (
+                SELECT id FROM runs
+                WHERE ended_at IS NOT NULL AND ended_at < ?
+                  AND status IN ('completed', 'failed', 'cancelled')
+            );
+            """
+        var deleted = 0
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+            if sqlite3_step(stmt) == SQLITE_DONE {
+                deleted = Int(sqlite3_changes(db))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return deleted
+    }
+
+    // MARK: Run decisions
+
+    func saveDecision(_ decision: RunDecision) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT OR REPLACE INTO run_decisions
+                (id, run_id, question, options, state, answer, asked_by_agent_id, task_id, asked_at, answered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare decision save")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (decision.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (decision.runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, (decision.question as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 4, value: decision.options)
+        sqlite3_bind_text(stmt, 5, (decision.state.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 6, value: decision.answer)
+        sqlite3_bind_text(stmt, 7, (decision.askedByAgentID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_null(stmt, 8) // task_id reserved
+        sqlite3_bind_double(stmt, 9, decision.askedAt.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 10, value: decision.answeredAt?.timeIntervalSince1970)
+        if sqlite3_step(stmt) != SQLITE_DONE {
+            log("could not save decision \(decision.id)")
+        }
+    }
+
+    func loadDecisions(runID: String) -> [RunDecision] {
+        guard let db else { return [] }
+        var result: [RunDecision] = []
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, run_id, question, options, state, answer, asked_by_agent_id, asked_at, answered_at
+            FROM run_decisions WHERE run_id = ? ORDER BY asked_at;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare decision load")
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let id = sqlite3_column_text(stmt, 0),
+                  let runIDText = sqlite3_column_text(stmt, 1),
+                  let question = sqlite3_column_text(stmt, 2),
+                  let stateRaw = sqlite3_column_text(stmt, 4),
+                  let state = DecisionState(rawValue: String(cString: stateRaw)),
+                  let askedBy = sqlite3_column_text(stmt, 6) else { continue }
+            result.append(RunDecision(
+                id: String(cString: id),
+                runID: String(cString: runIDText),
+                question: String(cString: question),
+                options: optionalText(stmt, index: 3),
+                state: state,
+                answer: optionalText(stmt, index: 5),
+                askedByAgentID: String(cString: askedBy),
+                askedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)),
+                answeredAt: optionalDouble(stmt, index: 8).map { Date(timeIntervalSince1970: $0) }
+            ))
+        }
+        return result
+    }
+
+    // MARK: Research releases (metadata only)
+
+    func recordResearchRelease(_ release: ResearchReleaseRecord) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT OR REPLACE INTO research_releases
+                (id, research_id, run_id, task_id, target_agent_id, page_title, page_url, released_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare release record")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, (release.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, (release.researchID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 3, value: release.runID)
+        bindOptionalText(stmt, index: 4, value: release.taskID)
+        bindOptionalText(stmt, index: 5, value: release.targetAgentID)
+        sqlite3_bind_text(stmt, 6, (release.pageTitle as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 7, (release.pageURL as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 8, release.releasedAt.timeIntervalSince1970)
+        if sqlite3_step(stmt) != SQLITE_DONE {
+            log("could not record research release \(release.id)")
+        }
+    }
+
+    func loadResearchReleases(runID: String? = nil) -> [ResearchReleaseRecord] {
+        guard let db else { return [] }
+        var result: [ResearchReleaseRecord] = []
+        var stmt: OpaquePointer?
+        let sql: String
+        if runID != nil {
+            sql = "SELECT id, research_id, run_id, task_id, target_agent_id, page_title, page_url, released_at FROM research_releases WHERE run_id = ? ORDER BY released_at;"
+        } else {
+            sql = "SELECT id, research_id, run_id, task_id, target_agent_id, page_title, page_url, released_at FROM research_releases ORDER BY released_at;"
+        }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare release load")
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        if let runID {
+            sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let id = sqlite3_column_text(stmt, 0),
+                  let researchID = sqlite3_column_text(stmt, 1),
+                  let title = sqlite3_column_text(stmt, 5),
+                  let url = sqlite3_column_text(stmt, 6) else { continue }
+            result.append(ResearchReleaseRecord(
+                id: String(cString: id),
+                researchID: String(cString: researchID),
+                runID: optionalText(stmt, index: 2),
+                taskID: optionalText(stmt, index: 3),
+                targetAgentID: optionalText(stmt, index: 4),
+                pageTitle: String(cString: title),
+                pageURL: String(cString: url),
+                releasedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
+            ))
+        }
+        return result
     }
 
     // MARK: Projects

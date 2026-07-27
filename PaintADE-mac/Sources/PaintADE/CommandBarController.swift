@@ -154,9 +154,22 @@ final class MicStatusView: NSView {
 /// and the live field editor share the same baseline.
 private final class CenteredCommandFieldCell: NSTextFieldCell {
     override func titleRect(forBounds rect: NSRect) -> NSRect {
-        var titleRect = super.titleRect(forBounds: rect)
-        titleRect.origin.y = rect.minY + floor((rect.height - titleRect.height) / 2)
-        return titleRect.integral
+        centeredTextRect(forBounds: rect)
+    }
+
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        centeredTextRect(forBounds: rect)
+    }
+
+    private func centeredTextRect(forBounds rect: NSRect) -> NSRect {
+        let activeFont = font ?? Theme.mono(13)
+        let fontHeight = ceil(activeFont.ascender - activeFont.descender)
+        return NSRect(
+            x: rect.minX,
+            y: floor(rect.midY - fontHeight / 2),
+            width: rect.width,
+            height: fontHeight
+        ).integral
     }
 }
 
@@ -383,7 +396,7 @@ final class CommandBarController {
     private let projectTrigger: BarButton
     private let projectTriggerContent = ProjectTriggerView()
     private let searchButton: BarButton
-    private let activityButton: BarButton
+    private let arrangeButton: BarButton
     private let plusButton: BarButton
     private let settingsButton: BarButton
 
@@ -398,11 +411,15 @@ final class CommandBarController {
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var onOpenActivityOverview: (() -> Void)?
+    var onOpenRunOverview: (() -> Void)?
+    var onArrangeWindows: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
+    var onSelectAgentPermissionMode: ((AgentPermissionMode) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
     var confirmationModeProvider: (() -> String)?
     var autoArrangeModeProvider: (() -> AutoArrangeMode)?
+    var agentPermissionModeProvider: (() -> AgentPermissionMode)?
     var screenProvider: (() -> NSScreen?)?
 
     private var isYoloMode = false
@@ -468,15 +485,15 @@ final class CommandBarController {
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
-        let activity = NSImageView()
-        activity.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Arbeitsübersicht")?
+        let arrange = NSImageView()
+        arrange.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Fenster anordnen")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        activity.contentTintColor = Theme.textDim
-        activity.imageScaling = .scaleNone
-        activity.imageAlignment = .alignCenter
-        activityButton = BarButton(content: activity, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Arbeitsübersicht")
-        activityButton.toolTip = "Arbeitsübersicht"
-        capsule.addSubview(activityButton)
+        arrange.contentTintColor = Theme.textDim
+        arrange.imageScaling = .scaleNone
+        arrange.imageAlignment = .alignCenter
+        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Fenster anordnen")
+        arrangeButton.toolTip = "Fenster anordnen"
+        capsule.addSubview(arrangeButton)
 
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
@@ -511,7 +528,7 @@ final class CommandBarController {
         field.onEscape = { [weak self] in self?.onRequestKeyReturn?() }
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
-        activityButton.onClick = { [weak self] in self?.onOpenActivityOverview?() }
+        arrangeButton.onClick = { [weak self] in self?.onArrangeWindows?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
         settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
     }
@@ -676,6 +693,38 @@ final class CommandBarController {
         menu.addItem(note)
         menu.addItem(NSMenuItem.separator())
 
+        let agentHeading = NSMenuItem(title: "Agenten-Rechte · nur neue Fenster", action: nil, keyEquivalent: "")
+        agentHeading.isEnabled = false
+        menu.addItem(agentHeading)
+        let agentMode = agentPermissionModeProvider?() ?? .defaultMode
+        for mode in AgentPermissionMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(agentPermissionModePick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = agentMode == mode ? .on : .off
+            if mode == .yolo {
+                item.attributedTitle = NSAttributedString(
+                    string: mode.menuTitle,
+                    attributes: [.foregroundColor: NSColor.systemRed]
+                )
+            }
+            menu.addItem(item)
+        }
+        let agentNote = NSMenuItem(title: "Sitzungsbezogen: Anbieter-Konfigurationen bleiben unverändert.", action: nil, keyEquivalent: "")
+        agentNote.isEnabled = false
+        menu.addItem(agentNote)
+        menu.addItem(NSMenuItem.separator())
+
+        let overview = NSMenuItem(title: "Arbeitsübersicht anzeigen", action: #selector(openActivityOverviewFromSettings), keyEquivalent: "")
+        overview.target = self
+        overview.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
+        menu.addItem(overview)
+        let runOverview = NSMenuItem(title: "Run-Übersicht anzeigen", action: #selector(openRunOverviewFromSettings), keyEquivalent: "")
+        runOverview.target = self
+        runOverview.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil)
+        menu.addItem(runOverview)
+        menu.addItem(NSMenuItem.separator())
+
         let layoutHeading = NSMenuItem(title: "Karten-Anordnung", action: nil, keyEquivalent: "")
         layoutHeading.isEnabled = false
         menu.addItem(layoutHeading)
@@ -705,6 +754,20 @@ final class CommandBarController {
         guard let raw = sender.representedObject as? String,
               let mode = AutoArrangeMode(rawValue: raw) else { return }
         onSelectAutoArrangeMode?(mode)
+    }
+
+    @objc private func agentPermissionModePick(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AgentPermissionMode(rawValue: raw) else { return }
+        onSelectAgentPermissionMode?(mode)
+    }
+
+    @objc private func openActivityOverviewFromSettings() {
+        onOpenActivityOverview?()
+    }
+
+    @objc private func openRunOverviewFromSettings() {
+        onOpenRunOverview?()
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {

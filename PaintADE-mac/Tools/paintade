@@ -1,75 +1,554 @@
 #!/bin/sh
-# PaintADE's local agent-control client. It deliberately has no network
-# transport: `open` dispatches a URL only to the running local macOS app.
+# PaintADE's local agent-control client.
+#
+# Transport: a capability-protected request/response protocol over atomic
+# files under ~/Library/Application Support/PaintADE/bridge/ (inbox/ +
+# outbox/). The app answers with real agent/task ids, names and states.
+#
+# Capability model (identity is decided by the app from the presented
+# secret, never claimed by this client):
+#   - Provider agent PTYs carry a per-card AGENT token (PAINTADE_AGENT_TOKEN
+#     and PAINTADE_TOKEN). Such a PTY authenticates as THAT agent only —
+#     own tasks, or everything if the app made the card the orchestrator.
+#     In agent context this client NEVER reads session.json: removing the
+#     env vars makes calls fail instead of silently upgrading to user.
+#   - Plain terminals (inside or outside PaintADE) carry no identity vars
+#     and authenticate as the real USER via the per-launch capability in
+#     session.json (0600, same-user readable by design — that shell IS the
+#     user).
 set -eu
+
+# Owner-only artifacts: request files embed the capability token and must
+# never be group/world-readable; mirrors the app's 0700/0600 posture.
+umask 077
+
+BRIDGE_DIR="${PAINTADE_BRIDGE_DIR:-$HOME/Library/Application Support/PaintADE/bridge}"
+JSON_MODE=0
+EXPECT_VALUE=""
+NEXT_VALUE=""
+RUN_VALUE=""
+AFTER_VALUE=""
+OPTIONAL_MODE=0
 
 usage() {
   cat <<'EOF'
 PaintADE control client
 
-Usage:
-  paintade agent <provider> <name> [task]
-  paintade task <agent-name> <task>
-  paintade browser [https-url]
-  paintade focus <agent-name>
+Agents & tasks:
+  paintade agent <provider> <name> [task] [--expect "<expected result>"]
+                                      Start a specialist, hand it a first task
+  paintade task <agent-id|name> <task> [--expect "<expected result>"]
+                                      Delegate to an open agent
+  paintade agents                     List open agents (ids, states)
+  paintade tasks [agent <id|name>] [state s]
+                                      List tasks
+  paintade status <task-id|agent-id|name>
+                                      One task or agent in detail
 
-Examples:
-  paintade agent claude Researcher "Recherchiere Primärquellen zu ..."
-  paintade task Researcher "Fasse die Quellen prägnant zusammen."
-  paintade browser "https://example.com"
+Report protocol (worker → app):
+  paintade ack <task-id>              Confirm a task was received
+  paintade report <task-id> done "<result>" [--next "<next step>"]
+                                      Report success WITH a result
+  paintade report <task-id> failed "<reason>" [--next "<next step>"]
+                                      Report failure
+  paintade block <task-id> "<reason>" [--next "<next step>"]
+                                      Report a blocker
+  paintade retry <task-id>            Re-send a blocked/failed task
+  paintade cancel <task-id>           Cancel an open task
 
-The PaintADE desktop validates each request. Calls issued inside an agent card
-carry that card as activity context; task delivery still follows the
-confirmation mode, and only the explicit YOLO mode confirms automatically.
+Orchestrator runs (user starts; orchestrator orchestrates):
+  paintade run start "<goal>"         USER only; dangerous goals ask first
+  paintade run list                   All runs visible to the caller
+  paintade run status [run-id]        Full run state (defaults: own run)
+  paintade run events [run-id] [--since N | --new] [--kinds a,b] [--limit N]
+                                      The pull channel: content-free event
+                                      pointers; report content via status
+  paintade run plan <run-id> '<json>' Entries [{id,title,dependsOn,taskID}]
+  paintade run ask "<question>" [--options "A | B"] [run-id]
+                                      Orchestrator asks; MAX 1 open decision
+  paintade run ask-cancel <decision-id>
+  paintade run decide <decision-id> "<answer>"   USER only (anti-self-approval)
+  paintade run complete <run-id> --facts "…" --assumptions "…" --open "…" --sources "id1,id2" [--force]
+                                      App-verified completion (G1–G8);
+                                      --force is USER only and is audited
+  paintade run failed|blocked <run-id> "<reason>"
+  paintade run pause|resume [run-id]  USER only; pause stops the runtime clock
+  paintade run cancel <run-id> ["<reason>"]
+                                      Reason required for the orchestrator
+  paintade run decisions [run-id] [--state open|answered|withdrawn]
+                                      Decision texts incl. the user's ANSWER
+                                      (user + own orchestrator only)
+  paintade run release-list [run-id]  Citable research-release ids
+
+Desktop:
+  paintade browser [https-url]        Open a research card
+  paintade focus <agent-id|name>      Bring a card to the front
+
+Flags:
+  --expect "<text>"                   Expected result for agent/task
+                                      (MANDATORY for delegations inside a run)
+  --next "<text>"                     Next-step recommendation for report/block
+  --run <run-id>                      Attach agent/task to a run explicitly
+                                      (run subverbs take the id positionally)
+  --after "id1,id2"                   Only if those run tasks are done
+  --optional                          Task is not required for completion
+  --json                              Print the full response envelope
+                                      {ok, error, message, data} to stdout
+  Flags may appear anywhere on the command line and never leak into the
+  task/result text. A standalone flag word inside literal text: quote it
+  as one argument ("sag --expect dies") or terminate flag parsing with --
+  before the text.
+
+Output: without --json, data (JSON) or the message goes to stdout and
+errors to stderr. Exit codes: 0 success, 1 app-side/auth error, 2 usage.
+Ids may be shortened to a unique prefix (8+ chars).
+
+Providers: codex, claude, gemini, grok, qwen, opencode, terminal.
 EOF
 }
 
-encode() {
+jxa() {
   # JXA ships with macOS and avoids depending on Python, Node, or Homebrew.
-  PAINTADE_VALUE=$1 /usr/bin/osascript -l JavaScript -e 'encodeURIComponent($.getenv("PAINTADE_VALUE"))'
+  # Foundation's process environment is the portable bridge: `$.getenv` does
+  # not exist on current macOS.
+  /usr/bin/osascript -l JavaScript -e "$1"
 }
 
-send_url() {
-  /usr/bin/open "$1"
+read_token() {
+  # (a) AGENT context: the app injects the per-card token into provider
+  # PTYs. session.json is deliberately NOT consulted here — a worker that
+  # strips its env must fail, never escalate to user rights.
+  if [ -n "${PAINTADE_AGENT_TOKEN:-}" ]; then
+    printf '%s' "$PAINTADE_AGENT_TOKEN"
+    return 0
+  fi
+  if [ -n "${PAINTADE_TOKEN:-}" ]; then
+    printf '%s' "$PAINTADE_TOKEN"
+    return 0
+  fi
+  # (b) Agent context WITHOUT a token: refuse loudly. Plain cards never set
+  # PAINTADE_AGENT_ID, so this branch can only fire inside a provider PTY.
+  if [ -n "${PAINTADE_AGENT_ID:-}" ]; then
+    echo "Agent-Kontext ohne Token – PAINTADE_TOKEN fehlt im PTY. Kein Rückgriff auf Benutzerrechte." >&2
+    return 3
+  fi
+  # (c) USER context: a plain terminal inside or outside PaintADE. The
+  # session file is 0600 and same-user readable by design — this shell IS
+  # the user. A stale file (app exited) fails fast via the pid check.
+  session="$BRIDGE_DIR/session.json"
+  [ -f "$session" ] || return 1
+  pid=$(PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
+    const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    data.isNil() ? "" : String(JSON.parse(ObjC.unwrap(data)).pid || "")')
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
+    const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    if (data.isNil()) { "" } else { JSON.parse(ObjC.unwrap(data)).token || "" }'
 }
 
-source_query() {
-  if [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
-    printf '&source=%s' "$(encode "$PAINTADE_AGENT_NAME")"
+request_id() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr 'A-Z' 'a-z'
+  else
+    echo "req-$$-$(date +%s)"
   fi
 }
 
+build_payload() {
+  # $1=id  $2=cmd  $3=args-json  $4=token — the id MUST match the response
+  # file the caller polls for, so it is generated once in bridge_call.
+  # agentID is advisory display context only; the app decides identity from
+  # the token and audits mismatches.
+  PAINTADE_BRIDGE_ID="$1" \
+  PAINTADE_BRIDGE_CMD="$2" \
+  PAINTADE_BRIDGE_ARGS="$3" \
+  PAINTADE_BRIDGE_TOKEN="$4" \
+  PAINTADE_BRIDGE_AGENT_ID="${PAINTADE_AGENT_ID:-}" \
+  PAINTADE_BRIDGE_JSON="$JSON_MODE" \
+  jxa 'ObjC.import("Foundation");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const get = k => { const v = env.objectForKey(k); return v.isNil() ? null : ObjC.unwrap(v); };
+    JSON.stringify({
+      v: 1,
+      id: get("PAINTADE_BRIDGE_ID"),
+      token: get("PAINTADE_BRIDGE_TOKEN") || "",
+      agentID: get("PAINTADE_BRIDGE_AGENT_ID"),
+      cmd: get("PAINTADE_BRIDGE_CMD"),
+      args: JSON.parse(get("PAINTADE_BRIDGE_ARGS")),
+      json: get("PAINTADE_BRIDGE_JSON") === "1"
+    })'
+}
+
+bridge_call() {
+  # $1=cmd  $2=args-json — writes the request atomically, polls for the
+  # response, prints it. Exit codes: 0 ok, 1 app/auth error.
+  rc=0
+  token=$(read_token) || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    exit 1 # agent-without-token: specific message already on stderr
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$token" ]; then
+    echo "PaintADE läuft nicht (keine Bridge-Sitzung gefunden)." >&2
+    exit 1
+  fi
+  mkdir -p "$BRIDGE_DIR/inbox" "$BRIDGE_DIR/outbox"
+  id=$(request_id)
+  req="$BRIDGE_DIR/inbox/$id.req.json"
+  res="$BRIDGE_DIR/outbox/$id.res.json"
+  tmp="$req.tmp.$$"
+  # A failure between the redirect and the rename (set -e) must not leave
+  # an orphaned stub in the inbox.
+  trap 'rm -f "$tmp"' EXIT
+  build_payload "$id" "$1" "$2" "$token" > "$tmp"
+  mv "$tmp" "$req"
+  trap - EXIT
+
+  waited=0
+  while [ ! -f "$res" ] && [ "$waited" -lt 100 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  [ -f "$res" ] || {
+    echo "Keine Antwort von PaintADE (Timeout). Läuft die App?" >&2
+    exit 1
+  }
+  status=0
+  PAINTADE_BRIDGE_RES="$res" PAINTADE_BRIDGE_JSON="$JSON_MODE" jxa 'ObjC.import("Foundation");
+    ObjC.import("stdlib");
+    const env = $.NSProcessInfo.processInfo.environment;
+    const path = ObjC.unwrap(env.objectForKey("PAINTADE_BRIDGE_RES"));
+    const jsonMode = ObjC.unwrap(env.objectForKey("PAINTADE_BRIDGE_JSON")) === "1";
+    const write = (handle, msg) => {
+      const data = $.NSString.alloc.initWithUTF8String(msg + "\n");
+      handle.writeData(data.dataUsingEncoding($.NSUTF8StringEncoding));
+    };
+    // osascript sends console.log to STDERR — orchestrator scripts capture
+    // stdout, so data goes through NSFileHandle explicitly.
+    const stdout = msg => write($.NSFileHandle.fileHandleWithStandardOutput, msg);
+    const stderr = msg => write($.NSFileHandle.fileHandleWithStandardError, msg);
+    const raw = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    if (raw.isNil()) {
+      stderr("Antwort war nicht lesbar.");
+      $.exit(1);
+    }
+    const text = ObjC.unwrap(raw);
+    const reply = JSON.parse(text);
+    if (jsonMode) {
+      // Machine mode: the verbatim envelope (ok/error/message/data) on
+      // stdout — stable for scripts, exit code still signals success.
+      stdout(text);
+      $.exit(reply.ok ? 0 : 1);
+    }
+    if (reply.ok) {
+      if (reply.data !== undefined && reply.data !== null) {
+        stdout(JSON.stringify(reply.data));
+      } else if (reply.message) {
+        stdout(reply.message);
+      }
+      $.exit(0);
+    }
+    stderr(reply.message || ("Fehler: " + (reply.error || "unbekannt")));
+    $.exit(1);' || status=$?
+  rm -f "$res"
+  exit "$status"
+}
+
+# --- argument → JSON helpers ------------------------------------------------
+
+json_escape() {
+  PAINTADE_VALUE="$1" jxa 'ObjC.import("Foundation");
+    const v = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey("PAINTADE_VALUE"));
+    JSON.stringify(v)'
+}
+
+args_object() {
+  # key=value pairs; empty values are dropped. Values are JSON-escaped.
+  # printf %s, never echo: macOS /bin/sh (bash 3.2 in POSIX mode) makes
+  # echo interpret backslash escapes, which would corrupt the JSON for
+  # values containing newlines, tabs, or backslash sequences.
+  out="{"
+  sep=""
+  for pair in "$@"; do
+    key=${pair%%=*}
+    value=${pair#*=}
+    [ -n "$value" ] || continue
+    out="$out$sep$(json_escape "$key"):$(json_escape "$value")"
+    sep=","
+  done
+  printf '%s\n' "$out}"
+}
+
+# --- flag parsing -----------------------------------------------------------
+# Pull --json / --expect <value> / --next <value> out wherever they stand.
+# Flag values are consumed WITH their flag so they never land in positional
+# task/result text. POSIX sh has no arrays, so positional arguments are
+# rotated to the back while `remaining` counts only UNPROCESSED originals —
+# that is what makes the "flag needs a value" boundary check correct even
+# after earlier arguments were re-appended.
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+  case "$1" in
+    --)
+      # Explicit terminator: everything after it is positional, even if it
+      # looks like a flag — the escape hatch for literal "--expect" text.
+      shift
+      remaining=$((remaining - 1))
+      while [ "$remaining" -gt 0 ]; do
+        set -- "$@" "$1"
+        shift
+        remaining=$((remaining - 1))
+      done
+      ;;
+    --json)
+      JSON_MODE=1
+      shift
+      remaining=$((remaining - 1))
+      ;;
+    --expect|--next|--run|--after)
+      if [ "$remaining" -lt 2 ]; then
+        echo "$1 braucht einen Wert." >&2
+        exit 2
+      fi
+      flag=$1
+      value=$2
+      shift 2
+      remaining=$((remaining - 2))
+      case "$flag" in
+        --expect) EXPECT_VALUE=$value ;;
+        --next) NEXT_VALUE=$value ;;
+        --run) RUN_VALUE=$value ;;
+        --after) AFTER_VALUE=$value ;;
+      esac
+      ;;
+    --optional)
+      OPTIONAL_MODE=1
+      shift
+      remaining=$((remaining - 1))
+      ;;
+    *)
+      set -- "$@" "$1"
+      shift
+      remaining=$((remaining - 1))
+      ;;
+  esac
+done
+
 command=${1:-help}
+[ "$#" -gt 0 ] && shift || true
+
 case "$command" in
   agent)
-    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
-    provider=$2
-    name=$3
-    shift 3
-    url="paintade://agent?provider=$(encode "$provider")&name=$(encode "$name")$(source_query)"
-    if [ "$#" -gt 0 ]; then
-      url="$url&task=$(encode "$*")"
-    fi
-    send_url "$url"
-    ;;
-  task)
-    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    provider=$1
     name=$2
     shift 2
-    send_url "paintade://task?to=$(encode "$name")&text=$(encode "$*")$(source_query)"
+    task="$*"
+    optional_arg=""
+    [ "$OPTIONAL_MODE" = "1" ] && optional_arg="1"
+    bridge_call agent "$(args_object "provider=$provider" "name=$name" "task=$task" "expect=$EXPECT_VALUE" "run=$RUN_VALUE" "after=$AFTER_VALUE" "optional=$optional_arg")"
+    ;;
+  task)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    to=$1
+    shift
+    optional_arg=""
+    [ "$OPTIONAL_MODE" = "1" ] && optional_arg="1"
+    bridge_call task "$(args_object "to=$to" "text=$*" "expect=$EXPECT_VALUE" "run=$RUN_VALUE" "after=$AFTER_VALUE" "optional=$optional_arg")"
+    ;;
+  agents)
+    bridge_call agents "{}"
+    ;;
+  tasks)
+    agent_filter=""
+    state_filter=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        agent) agent_filter=${2:-}; shift 2 || shift ;;
+        state) state_filter=${2:-}; shift 2 || shift ;;
+        *) shift ;;
+      esac
+    done
+    bridge_call tasks "$(args_object "agent=$agent_filter" "state=$state_filter")"
+    ;;
+  status)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call status "$(args_object "id=$1")"
+    ;;
+  ack)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call ack "$(args_object "id=$1")"
+    ;;
+  report)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    id=$1
+    outcome=$2
+    shift 2
+    bridge_call report "$(args_object "id=$id" "outcome=$outcome" "result=$*" "next=$NEXT_VALUE")"
+    ;;
+  block)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    id=$1
+    shift
+    bridge_call block "$(args_object "id=$id" "reason=$*" "next=$NEXT_VALUE")"
+    ;;
+  retry)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call retry "$(args_object "id=$1")"
+    ;;
+  cancel)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    id=$1
+    shift
+    bridge_call cancel "$(args_object "id=$id" "reason=$*")"
     ;;
   browser)
-    if [ "$#" -gt 1 ]; then
-      send_url "paintade://browser?url=$(encode "$2")$(source_query)"
-    elif [ -n "${PAINTADE_AGENT_NAME:-}" ]; then
-      send_url "paintade://browser?source=$(encode "$PAINTADE_AGENT_NAME")"
-    else
-      send_url "paintade://browser"
-    fi
+    bridge_call browser "$(args_object "url=${1:-}")"
     ;;
   focus)
-    [ "$#" -eq 2 ] || { usage >&2; exit 2; }
-    send_url "paintade://focus?name=$(encode "$2")"
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call focus "$(args_object "name=$1")"
+    ;;
+  run)
+    # --run is swallowed by the global flag loop but only agent/task read
+    # it — run subverbs take the run id POSITIONALLY. Refuse loudly instead
+    # of silently ignoring a swallowed --run value.
+    if [ -n "$RUN_VALUE" ]; then
+      echo "--run gilt nur für agent/task — die Run-ID bei run-Unterbefehlen als Positionsargument übergeben." >&2
+      exit 2
+    fi
+    sub=${1:-}
+    [ -n "$sub" ] || { usage >&2; exit 2; }
+    shift
+    case "$sub" in
+      start)
+        [ "$#" -ge 1 ] || { echo "paintade run start \"<ziel>\"" >&2; exit 2; }
+        bridge_call run "$(args_object "verb=start" "goal=$*")"
+        ;;
+      list)
+        bridge_call run "$(args_object "verb=list")"
+        ;;
+      status)
+        bridge_call run "$(args_object "verb=status" "run=${1:-}")"
+        ;;
+      events)
+        run_id=""
+        since=""
+        new_flag=""
+        kinds=""
+        limit=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --since) since=${2:-}; shift 2 || shift ;;
+            --new) new_flag=1; shift ;;
+            --kinds) kinds=${2:-}; shift 2 || shift ;;
+            --limit) limit=${2:-}; shift 2 || shift ;;
+            *) [ -z "$run_id" ] && run_id=$1; shift ;;
+          esac
+        done
+        bridge_call run "$(args_object "verb=events" "run=$run_id" "since=$since" "new=$new_flag" "kinds=$kinds" "limit=$limit")"
+        ;;
+      plan)
+        [ "$#" -ge 2 ] || { echo "paintade run plan <run-id> '<json-entries>'" >&2; exit 2; }
+        run_id=$1
+        shift
+        bridge_call run "$(args_object "verb=plan" "run=$run_id" "plan=$*")"
+        ;;
+      ask)
+        [ "$#" -ge 1 ] || { echo "paintade run ask \"<frage>\" [--options \"A | B\"] [run-id]" >&2; exit 2; }
+        question=$1
+        shift
+        options=""
+        run_id=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --options) options=${2:-}; shift 2 || shift ;;
+            *) [ -z "$run_id" ] && run_id=$1; shift ;;
+          esac
+        done
+        bridge_call run "$(args_object "verb=ask" "question=$question" "options=$options" "run=$run_id")"
+        ;;
+      ask-cancel)
+        [ "$#" -ge 1 ] || { echo "paintade run ask-cancel <decision-id>" >&2; exit 2; }
+        bridge_call run "$(args_object "verb=ask-cancel" "decision=$1")"
+        ;;
+      decide)
+        [ "$#" -ge 2 ] || { echo "paintade run decide <decision-id> \"<antwort>\"" >&2; exit 2; }
+        decision_id=$1
+        shift
+        bridge_call run "$(args_object "verb=decide" "decision=$decision_id" "answer=$*")"
+        ;;
+      complete)
+        run_id=""
+        facts=""
+        assumptions=""
+        open_points=""
+        sources=""
+        force=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --facts) facts=${2:-}; shift 2 || shift ;;
+            --assumptions) assumptions=${2:-}; shift 2 || shift ;;
+            --open) open_points=${2:-}; shift 2 || shift ;;
+            --sources) sources=${2:-}; shift 2 || shift ;;
+            --force) force=1; shift ;;
+            *) [ -z "$run_id" ] && run_id=$1; shift ;;
+          esac
+        done
+        missing=""
+        [ -n "$facts" ] || missing="$missing --facts"
+        [ -n "$assumptions" ] || missing="$missing --assumptions"
+        [ -n "$open_points" ] || missing="$missing --open"
+        [ -n "$sources" ] || missing="$missing --sources"
+        if [ -n "$missing" ]; then
+          echo "paintade run complete braucht:$missing" >&2
+          exit 2
+        fi
+        bridge_call run "$(args_object "verb=complete" "run=$run_id" "facts=$facts" "assumptions=$assumptions" "open=$open_points" "sources=$sources" "force=$force")"
+        ;;
+      failed|blocked)
+        [ "$#" -ge 2 ] || { echo "paintade run $sub <run-id> \"<grund>\"" >&2; exit 2; }
+        run_id=$1
+        shift
+        bridge_call run "$(args_object "verb=$sub" "run=$run_id" "reason=$*")"
+        ;;
+      pause|resume)
+        bridge_call run "$(args_object "verb=$sub" "run=${1:-}")"
+        ;;
+      cancel)
+        run_id=""
+        reason=""
+        if [ "$#" -ge 1 ]; then
+          run_id=$1
+          shift
+          reason="$*"
+        fi
+        bridge_call run "$(args_object "verb=cancel" "run=$run_id" "reason=$reason")"
+        ;;
+      decisions)
+        run_id=""
+        state=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --state) state=${2:-}; shift 2 || shift ;;
+            *) [ -z "$run_id" ] && run_id=$1; shift ;;
+          esac
+        done
+        bridge_call run "$(args_object "verb=decisions" "run=$run_id" "state=$state")"
+        ;;
+      release-list)
+        bridge_call run "$(args_object "verb=release-list" "run=${1:-}")"
+        ;;
+      *)
+        echo "Unbekannter Run-Befehl: $sub" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
     ;;
   help|-h|--help)
     usage

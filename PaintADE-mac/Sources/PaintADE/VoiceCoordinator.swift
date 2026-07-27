@@ -15,6 +15,8 @@ final class VoiceCoordinator {
 
     /// Drives the menu checkmark / bar mic state.
     var onListeningChanged: ((Bool) -> Void)?
+    /// Confirmed run start (dangerous goal through the SINGLE pending slot).
+    var onConfirmedRunStart: ((String) -> Void)?
     /// Bar placeholder feed — fired AFTER the echo guard, so a dropped TTS
     /// echo never becomes the visible transcript.
     var onVoiceTranscript: ((String) -> Void)?
@@ -23,8 +25,9 @@ final class VoiceCoordinator {
 
     private struct PendingAction {
         enum Kind {
-            case sendTask(name: String, text: String, sourceName: String?)
+            case sendTask(name: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true)
             case close(name: String)
+            case startRun(goal: String)
         }
         let kind: Kind
         /// The rewrite decision belongs to the TEXT's origin, not the
@@ -34,6 +37,10 @@ final class VoiceCoordinator {
     }
 
     private var pendingAction: PendingAction?
+    /// A confirmation is outstanding — the bridge refuses additional gated
+    /// tasks while one dangles, because the confirmation slot is singular
+    /// and a second dispatch would silently replace the first.
+    var hasPendingConfirmation: Bool { pendingAction != nil }
     private var pendingExpiry: DispatchWorkItem?
     private let confirmationTTL: TimeInterval = 20
 
@@ -105,15 +112,30 @@ final class VoiceCoordinator {
         clearPending()
     }
 
-    /// A local agent can use the PaintADE URL bridge to hand work to another
-    /// card. This takes the same narrow path as typed work: fuzzy name
-    /// resolution plus the existing SafetyGate, never an unchecked PTY write.
-    func dispatchExternalTask(to name: String, text: String, sourceName: String? = nil) {
-        guard let target = resolve(name) else {
-            windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
-            return
-        }
-        sendWithGate(target: target, text: text, source: .typed, sourceName: sourceName, feedback: windowManager.speech)
+    /// Raises the run-start confirmation through the SAME single pending
+    /// slot as task/close confirmations — a parallel queue would let two
+    /// dangerous actions race the one "ja" answer.
+    func confirmRunStart(goal: String, feedback: FeedbackChannel) {
+        ask(PendingAction(kind: .startRun(goal: goal), source: .typed),
+            question: "Das würde einen Orchestrator-Run mit dem Ziel «\(goal)» starten. Soll ich das wirklich senden?",
+            feedback: feedback)
+    }
+
+    /// The token-authenticated file bridge delivers by exact agent id and
+    /// carries the protocol fields (source id, expected output). Same gate,
+    /// same send ordering — only the addressing is exact.
+    func dispatchBridgedTask(targetName: String, text: String, sourceName: String?, sourceAgentID: String?, expectedOutput: String?, runID: String? = nil, required: Bool = true) {
+        sendWithGate(
+            target: targetName,
+            text: text,
+            source: .typed,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            required: required,
+            feedback: windowManager.speech
+        )
     }
 
     // MARK: Voice entry (pre-processing only)
@@ -330,22 +352,30 @@ final class VoiceCoordinator {
 
     // MARK: Safety gate
 
-    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
+    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true, feedback: FeedbackChannel) {
         let mode = config.confirmMode
         guard !config.bypassesConfirmations else {
-            send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
+            send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
             return
         }
-        if SafetyGate.classify(taskText: text) != nil || mode == "always" {
-            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName), source: source),
-                question: "Das würde «\(text)» in \(target)s Terminal tippen. Soll ich das wirklich senden?",
+        // The SAME classifier the bridge routing uses: task AND expected
+        // output are classified together, because the briefing types both
+        // into the target terminal. The question quotes everything that will
+        // actually be typed, so consent is never taken on a partial quote.
+        if SafetyGate.classify(taskText: text, expectedOutput: expectedOutput) != nil || mode == "always" {
+            var quoted = "«\(text)»"
+            if let expectedOutput, !expectedOutput.isEmpty {
+                quoted += " (erwartet: «\(expectedOutput)»)"
+            }
+            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required), source: source),
+                question: "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?",
                 feedback: feedback)
             return
         }
-        send(target: target, text: text, source: source, sourceName: sourceName, feedback: feedback)
+        send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
     }
 
-    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, feedback: FeedbackChannel) {
+    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true, feedback: FeedbackChannel) {
         let previous = sendChains[target]
         sendChains[target] = Task { @MainActor in
             _ = await previous?.value
@@ -357,7 +387,7 @@ final class VoiceCoordinator {
             } else {
                 finalText = text
             }
-            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName) {
+            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
                 feedback.respond("Aufgabe an \(target) gesendet")
             } else {
                 feedback.respond("Kein Agent namens \(target) gefunden")
@@ -386,11 +416,13 @@ final class VoiceCoordinator {
 
     private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
-        case .sendTask(let name, let text, let sourceName):
-            send(target: name, text: text, source: action.source, sourceName: sourceName, feedback: feedback)
+        case .sendTask(let name, let text, let sourceName, let sourceAgentID, let expectedOutput, let runID, let required):
+            send(target: name, text: text, source: action.source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)
+        case .startRun(let goal):
+            onConfirmedRunStart?(goal)
         }
     }
 

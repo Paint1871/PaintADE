@@ -7,8 +7,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let commandBar = CommandBarController()
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
+    private lazy var runOverviewPanel = RunOverviewPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
+    private var bridgeServer: BridgeServer?
+    private var runTickTimer: Timer?
+    private let audit = AuditRecorder()
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
@@ -58,6 +62,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         self.voice = voice
 
+        // The token-protected request/response bridge for the `paintade`
+        // CLI. Starts immediately so agent cards can call back even before
+        // the full-screen workspace exists; mutating commands wait for it.
+        // Identity is resolved server-side from the presented secret — the
+        // handler only ever sees the authority the token actually proves.
+        let server = BridgeServer(
+            resolveAuthority: { [weak self] token in
+                self?.windowManager.bridgeAuthority(forToken: token) ?? .none
+            }
+        ) { [weak self] request, authority in
+            guard let self else {
+                return BridgeProtocol.Response(
+                    requestID: request.id, ok: false, errorCode: .unavailable,
+                    message: "Die App beendet sich gerade.", dataJSON: nil
+                )
+            }
+            let response = self.handleBridgeRequest(request, authority: authority)
+            // Every action is audited with the RESOLVED principal — never
+            // the client-claimed agentID. The target is audit-shaped
+            // (bounded, control-stripped) so no caller can inject content or
+            // volume into the trail.
+            self.audit.record(AuditEvent(
+                action: "bridge." + request.cmd,
+                source: authority.auditName,
+                target: BridgeProtocol.auditShape(request.args["to"] ?? request.args["name"] ?? request.args["id"]),
+                outcome: response.ok ? "ok" : "error:" + (response.errorCode?.rawValue ?? "unknown")
+            ))
+            return response
+        }
+        server.onRejected = { [weak self] request, errorCode in
+            self?.audit.record(AuditEvent(
+                action: "bridge.rejected",
+                source: "extern",
+                target: BridgeProtocol.auditShape(request.args["to"] ?? request.args["name"] ?? request.args["id"]),
+                outcome: "error:" + errorCode.rawValue,
+                detail: request.cmd
+            ))
+        }
+        // Filesystem security failures become audit events — "logged loudly"
+        // means visible in the activity overview, not only NSLog.
+        server.onPermissionsFailure = { [weak self] reason in
+            self?.audit.record(AuditEvent(
+                action: "security.permissions",
+                source: "app",
+                target: "",
+                outcome: "error:chmod",
+                detail: reason
+            ))
+        }
+        // The bridge requires the literal ~/Library/Application Support path.
+        // App-sandboxing would containerize it and silently break the CLI —
+        // make that a visible failure, not a mystery.
+        if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil {
+            NSLog("[Bridge] SECURITY: running sandboxed — the paintade CLI bridge will not work")
+            audit.record(AuditEvent(
+                action: "security.permissions",
+                source: "app", target: "",
+                outcome: "error:sandbox",
+                detail: "App-Sandbox inkompatibel mit der CLI-Bridge"
+            ))
+        }
+        server.start()
+        bridgeServer = server
+        windowManager.auditEvent = { [weak self] event in
+            self?.audit.record(event)
+        }
+        // Confirmed run start through the singular pending slot.
+        voice.onConfirmedRunStart = { [weak self] goal in
+            _ = self?.executeRunStart(goal: goal)
+        }
+        windowManager.voicePendingConfirmation = { [weak self] in
+            self?.voice?.hasPendingConfirmation ?? false
+        }
+        // Run bookkeeping tick: runtime checkpointing, stall detection and
+        // the runtime/overflow caps. Timers coalesce, so every run verb
+        // also checks lazily (defense in depth per design).
+        runTickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.windowManager.runCenter.tick()
+        }
+
         // Command bar wiring (replaces the icon dock + listening pill).
         commandBar.onOpenProvider = { [weak self] provider in
             self?.windowManager.openWindow(for: provider)
@@ -77,6 +161,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         commandBar.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
+        }
+        commandBar.onOpenRunOverview = { [weak self] in
+            self?.runOverviewPanel.toggle()
+        }
+        commandBar.onArrangeWindows = { [weak self] in
+            self?.windowManager.arrangeWindowsNow()
         }
         commandBar.onRequestKeyReturn = { [weak self] in
             guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
@@ -106,6 +196,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onSelectAutoArrangeMode = { [weak self] mode in
             self?.selectAutoArrangeMode(mode)
         }
+        commandBar.agentPermissionModeProvider = { [weak self] in
+            self?.windowManager.currentAgentPermissionMode ?? .defaultMode
+        }
+        commandBar.onSelectAgentPermissionMode = { [weak self] mode in
+            self?.selectAgentPermissionMode(mode)
+        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
         windowManager.onCloseRequest = { [weak self] name in
@@ -113,6 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
+            self?.runOverviewPanel.refreshIfVisible()
+            self?.windowManager.refreshRunVisuals()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -148,8 +246,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activityOverview.overviewProvider = { [weak self] in
             self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
         }
+        activityOverview.auditProvider = { [weak self] in
+            self?.audit.recent ?? []
+        }
         activityOverview.onFocusAgent = { [weak self] name in
             _ = self?.windowManager.focus(name: name)
+        }
+
+        // Run/team panel (top-left) + canvas edges + badges.
+        runOverviewPanel.screenProvider = workspaceScreen
+        runOverviewPanel.overviewProvider = { [weak self] in
+            self?.windowManager.runOverview()
+        }
+        runOverviewPanel.onFocusAgent = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
+        }
+        runOverviewPanel.onPause = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            _ = self.windowManager.runCenter.pauseRun(run.id)
+        }
+        runOverviewPanel.onResume = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            _ = self.windowManager.resumeRun(run.id)
+        }
+        runOverviewPanel.onCancel = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            let alert = NSAlert()
+            alert.messageText = "Run \(run.displayLabel) abbrechen?"
+            alert.informativeText = "Offene Aufgaben werden mit Grund storniert. Das kann nicht rückgängig gemacht werden."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Run abbrechen")
+            alert.addButton(withTitle: "Weiterlaufen lassen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            _ = self.windowManager.cancelRun(run.id, reason: "Über die Run-Übersicht abgebrochen", actor: .user, actorName: "user")
+        }
+        runOverviewPanel.onCluster = { [weak self] in
+            self?.windowManager.clusterActiveRun()
+        }
+        windowManager.runEdgesSink = { [weak self] edges in
+            self?.backgroundView?.setRunEdges(edges)
+        }
+        windowManager.liveSecurityLevels = { [weak self] in
+            guard let self else { return ("dangerous", "normal") }
+            return (self.config.confirmMode, self.config.agentPermissionMode.rawValue)
         }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()
@@ -185,6 +324,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         guard didCreateWorkspace else {
             pendingDesktopURLs.append(contentsOf: urls)
+            // Bounded: a long pre-workspace window must not grow the queue
+            // without limit (oldest dropped — each URL is only refused).
+            // The trim itself leaves ONE coalesced, content-free audit event
+            // (a count, never URL data) so "every attempt is audited" holds
+            // in aggregate without rewarding a spray with event volume.
+            if pendingDesktopURLs.count > 20 {
+                let dropped = pendingDesktopURLs.count - 20
+                pendingDesktopURLs.removeFirst(dropped)
+                audit.record(AuditEvent(
+                    action: "url.rejected",
+                    source: "url",
+                    target: "queue",
+                    outcome: "dropped",
+                    detail: "count:\(dropped)"
+                ))
+            }
             return
         }
         urls.forEach(handleDesktopURL)
@@ -215,42 +370,1149 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// Throttle state for the spoken URL refusal (every attempt is audited;
+    /// speech coalesces so a spraying process cannot drown the app's audio).
+    private var lastURLRefusalSpokenAt: Date?
+
     private func handleDesktopURL(_ url: URL) {
         guard let command = DesktopCommand.parse(url) else {
-            windowManager.speech.respond("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
+            // Garbage / unknown hosts are audited distinctly (detail
+            // "unparseable", target = host only — never the query string).
+            audit.record(URLBridgePolicy.garbageRefusalEvent(url: url))
+            speakURLRefusal("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
             return
         }
 
-        switch command {
-        case .openAgent(let providerID, let requestedName, let task, let sourceName):
-            guard let provider = Provider.resolve(id: providerID) else { return }
-            let name = windowManager.openWindow(for: provider, requestedName: requestedName)
-            if let task {
-                voice?.dispatchExternalTask(to: name, text: task, sourceName: trustedActivitySource(sourceName))
-            }
-
-        case .sendTask(let name, let text, let sourceName):
-            voice?.dispatchExternalTask(to: name, text: text, sourceName: trustedActivitySource(sourceName))
-
-        case .openBrowser(let url, let sourceName):
-            if let url {
-                windowManager.openBrowser(url: url, sourceName: trustedActivitySource(sourceName))
-            } else {
-                windowManager.openBrowser(sourceName: trustedActivitySource(sourceName))
-            }
-
-        case .focus(let name):
-            if !windowManager.focus(name: name) {
-                windowManager.speech.respond("Kein Agent namens \(name) gefunden.")
-            }
+        // SECURITY: the URL scheme is registered for compatibility (removing
+        // the registration would let another app squat it and harvest what
+        // users send), but it is unauthenticated — ANY local process can
+        // `open paintade://…`. No stateful command (spawn, task, browser,
+        // focus) is executed here; all control traffic goes through the
+        // capability bridge. Never an NSAlert from URL input (web-triggerable
+        // modals are a UI-abuse surface) — voice + audit is the whole
+        // feedback channel, since `open` has no return path.
+        switch URLBridgePolicy.disposition(for: command) {
+        case .rejected:
+            audit.record(URLBridgePolicy.refusalEvent(for: command))
+            speakURLRefusal("URL-Befehle sind deaktiviert — bitte nutze den paintade-Befehl im Terminal.")
         }
     }
 
-    /// URL events are local but still untrusted input. Attribute activity only
-    /// to a currently open card, so arbitrary `source=` text cannot pretend
-    /// to be an agent in the overview.
-    private func trustedActivitySource(_ candidate: String?) -> String? {
-        candidate.flatMap { windowManager.resolveAgentName($0) }
+    private func speakURLRefusal(_ message: String) {
+        let now = Date()
+        guard URLBridgePolicy.shouldSpeak(now: now, lastSpoken: lastURLRefusalSpokenAt) else { return }
+        lastURLRefusalSpokenAt = now
+        windowManager.speech.respond(message)
+    }
+
+    // MARK: Bridge handler (token-protected CLI protocol)
+
+    private func handleBridgeRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
+        // IDENTITY IS SERVER-DERIVED: the caller is whatever the presented
+        // token proves (resolved by BridgeServer before this runs). The
+        // request's agentID field is an untrusted advisory label — used only
+        // for spoof DETECTION, never for authorization or attribution.
+        let sourceIdentity: AgentIdentity?
+        if case .agent(let identity) = authority {
+            sourceIdentity = identity
+            if let claimed = request.agentID, claimed != identity.agentID {
+                audit.record(AuditEvent(
+                    action: "bridge.identity-mismatch",
+                    source: identity.name,
+                    target: identity.agentID,
+                    outcome: "spoof-attempt",
+                    detail: "claimed:" + claimed
+                ))
+            }
+            // Any request from the active run's orchestrator counts as a
+            // reaction — the nudge epoch resets (escalation stands down).
+            if let active = windowManager.runCenter.activeRun(),
+               active.orchestratorAgentID == identity.agentID {
+                windowManager.runCenter.orchestratorReacted()
+            }
+        } else {
+            sourceIdentity = nil
+        }
+
+        guard let command = BridgeProtocol.Command(rawValue: request.cmd) else {
+            return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Befehl.", data: nil)
+        }
+
+        switch command {
+        case .agent:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let providerID = cleanArg(request.args["provider"], max: 40),
+                  let provider = Provider.resolve(id: providerID) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder ist unbekannt (verfügbar: codex, claude, gemini, grok, qwen, opencode, terminal).", data: nil)
+            }
+            let name = cleanArg(request.args["name"], max: 80)
+            let task = cleanArg(request.args["task"], max: 12_000)
+            let rawExpect = request.args["expect"]
+            let expect = cleanArg(rawExpect, max: 2_000)
+            // Over-long values are an error, never a silent drop (the CLI
+            // would exit 0 claiming success with a discarded expectation).
+            if rawExpect != nil, expect == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
+            }
+
+            // Run context: explicit --run or auto-attach (the active run's
+            // orchestrator identity). Enforces the run limits + the binary
+            // depth rule + --expect obligation BEFORE anything is spawned.
+            var runID: String?
+            var taskRequired = true
+            switch resolveRunSpawnContext(request, authority: authority, targetAgentID: nil) {
+            case .refused(let response):
+                return response
+            case .context(let run, let required):
+                runID = run.id
+                taskRequired = required
+            case .noRunContext:
+                break
+            }
+            // Global spawn ceiling for AGENT callers (independent of runs,
+            // so an uncontrolled loop is bounded even with no run; user
+            // spawns stay omnipotent).
+            if case .agent = authority {
+                let agentSpawned = windowManager.agentRecords().filter { $0.depth > 0 }.count
+                if agentSpawned >= AppDelegate.globalSpawnCeiling {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Globales Spawn-Limit erreicht (\(AppDelegate.globalSpawnCeiling) aktive Agent-Karten).", data: nil)
+                }
+            }
+            let spawnDepth: Int
+            if case .agent(let identity) = authority {
+                spawnDepth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
+                // Numeric depth ceiling (server-computed; client claims are
+                // ignored): the run's snapshot when in a run, else the global
+                // hard max. Caps task-less spawn chains too.
+                let depthCeiling = runID.flatMap { windowManager.runCenter.run(id: $0)?.limits.maxDepth }
+                    ?? RunLimits.hardMax.maxDepth
+                if spawnDepth > depthCeiling {
+                    if let runID {
+                        windowManager.runCenter.recordEvent(.limitHit, runID: runID, actor: authority.runActor, outcome: "refused", detail: "depth=\(spawnDepth)")
+                    }
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Delegations-Tiefe überschritten (\(spawnDepth) > \(depthCeiling)).", data: nil)
+                }
+            } else {
+                spawnDepth = 0
+            }
+
+            // Dangerous first tasks still go through the app's confirmation
+            // gate — token or not, the user stays in charge of risky input.
+            // The expected-output field is gate-checked WITH the task: it is
+            // typed into the terminal too (worker briefing).
+            if let task, taskRequiresGate(task, expect: expect) {
+                guard voice?.hasPendingConfirmation != true else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
+                }
+                let result = windowManager.spawnAgent(provider: provider, requestedName: name, sourceAgentID: sourceIdentity?.agentID, spawnDepth: spawnDepth)
+                voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, runID: runID, required: taskRequired)
+                return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt; sie entsteht erst bei Bestätigung.", data: agentLaunchData(result))
+            }
+            let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, spawnDepth: spawnDepth, runID: runID, required: taskRequired, actor: authority.runActor)
+            let message = result.taskID != nil
+                ? "\(result.name) gestartet, Aufgabe übergeben."
+                : "\(result.name) gestartet."
+            return bridgeResponse(request, message: message, data: agentLaunchData(result))
+
+        case .task:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let to = cleanArg(request.args["to"], max: 80),
+                  let text = cleanArg(request.args["text"], max: 12_000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel (to) und Text fehlen.", data: nil)
+            }
+            guard let target = windowManager.agentRecord(idOrName: to) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(to) gefunden.", data: nil)
+            }
+            let rawExpect = request.args["expect"]
+            let expect = cleanArg(rawExpect, max: 2_000)
+            if rawExpect != nil, expect == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
+            }
+            // Run context + limits (explicit --run or orchestrator auto-attach).
+            var runID: String?
+            var taskRequired = true
+            switch resolveRunSpawnContext(request, authority: authority, targetAgentID: target.id) {
+            case .refused(let response):
+                return response
+            case .context(let run, let required):
+                runID = run.id
+                taskRequired = required
+            case .noRunContext:
+                break
+            }
+            if taskRequiresGate(text, expect: expect) {
+                guard voice?.hasPendingConfirmation != true else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
+                }
+                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, runID: runID, required: taskRequired)
+                return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt — die Aufgabe entsteht erst bei Bestätigung.", data: nil)
+            }
+            guard let task = windowManager.deliverTask(
+                toIDOrName: target.id,
+                text: text,
+                sourceName: sourceIdentity?.name,
+                sourceAgentID: sourceIdentity?.agentID,
+                expectedOutput: expect,
+                runID: runID,
+                required: taskRequired,
+                actor: authority.runActor
+            ) else {
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Aufgabe konnte nicht übergeben werden (Agent geschlossen oder CLI fehlt).", data: nil)
+            }
+            return bridgeResponse(request, message: "Aufgabe an \(target.name) gesendet.", data: taskData(task, fullText: false))
+
+        case .agents:
+            let records = windowManager.agentRecords()
+            let rows: [[String: Any]] = records.map { record in
+                var row: [String: Any] = [
+                    "id": record.id,
+                    "name": record.name,
+                    "provider": record.providerID,
+                    "state": record.state.rawValue,
+                    "orchestrator": record.isOrchestrator,
+                ]
+                if let workspace = record.workspace { row["workspace"] = workspace }
+                if let reason = record.failureReason { row["failureReason"] = reason }
+                return row
+            }
+            return bridgeResponse(request, message: "\(records.count) Agenten offen.", data: rows)
+
+        case .tasks:
+            var tasks = windowManager.tasks()
+            if let agentFilter = cleanArg(request.args["agent"], max: 80) {
+                // An unknown filter must not silently turn into "all tasks" —
+                // the orchestrator would read someone else's workload as its own.
+                guard let record = windowManager.agentRecord(idOrName: agentFilter) else {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(agentFilter) gefunden.", data: nil)
+                }
+                tasks = tasks.filter { $0.targetAgentID == record.id || $0.targetName == record.name }
+            }
+            if let stateFilter = cleanArg(request.args["state"], max: 20) {
+                guard let state = TaskActivityState(rawValue: stateFilter) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Status (assigned|acknowledged|done|blocked|failed|cancelled|interrupted).", data: nil)
+                }
+                tasks = tasks.filter { $0.state == state }
+            }
+            // Read ACL mirrors the write ACL: a worker sees only its own
+            // tasks, the orchestrator sees the team, users see everything.
+            tasks = tasks.filter { BridgeACL.mayRead($0, as: authority) }
+            let rows = tasks.map { taskData($0, fullText: false) }
+            return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
+
+        case .status:
+            guard let reference = cleanArg(request.args["id"], max: 80) ?? cleanArg(request.args["ref"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "ID fehlt.", data: nil)
+            }
+            if let task = windowManager.task(id: reference) {
+                // Foreign tasks answer "not found" — same shape as a truly
+                // unknown id, so existence is not leaked across the ACL.
+                guard BridgeACL.mayRead(task, as: authority) else {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
+                }
+                var data = taskData(task, fullText: true)
+                data["kind"] = "task"
+                return bridgeResponse(request, message: "Aufgabe \(task.state.title).", data: data)
+            }
+            if let record = windowManager.agentRecord(idOrName: reference) {
+                var data = agentRecordData(record)
+                data["kind"] = "agent"
+                return bridgeResponse(request, message: "\(record.name): \(record.state.title).", data: data)
+            }
+            if let browser = windowManager.researchCard(id: reference) {
+                var data: [String: Any] = [
+                    "kind": "research",
+                    "id": browser.id,
+                    "title": browser.pageTitle,
+                    "url": browser.currentURL.absoluteString,
+                    "releasedCount": browser.releasedCount,
+                ]
+                if let source = browser.sourceName { data["source"] = source }
+                let state = browser.releasedCount > 0 ? "freigegeben (\(browser.releasedCount)×)" : "offen"
+                return bridgeResponse(request, message: "Research-Karte: \(state).", data: data)
+            }
+            return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
+
+        case .ack:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            guard let existing = windowManager.task(id: id) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            guard mayReportOn(existing, as: authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
+            }
+            guard let task = windowManager.acknowledgeTask(id: existing.id, actorName: authority.auditName) else {
+                return taskTransitionFailure(request, id: existing.id)
+            }
+            return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
+
+        case .report:
+            guard let id = cleanArg(request.args["id"], max: 80),
+                  let outcomeRaw = cleanArg(request.args["outcome"], max: 10) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Ergebnis (done|failed) fehlen.", data: nil)
+            }
+            guard let outcome = TaskActivityState(rawValue: outcomeRaw), outcome == .done || outcome == .failed else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis muss done oder failed sein.", data: nil)
+            }
+            guard let existing = windowManager.task(id: id) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            guard mayReportOn(existing, as: authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
+            }
+            // Over-long values are an error, never a silent drop: a failed
+            // report that loses its reason would read as success.
+            let rawResult = request.args["result"]
+            let result = cleanArg(rawResult, max: 12_000)
+            if rawResult != nil, result == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis zu lang (max. 12000 Zeichen).", data: nil)
+            }
+            let rawNext = request.args["next"]
+            let next = cleanArg(rawNext, max: 2_000)
+            if rawNext != nil, next == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Next-Step zu lang (max. 2000 Zeichen).", data: nil)
+            }
+            if outcome == .done, result == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
+            }
+            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next, actorName: authority.auditName) else {
+                return taskTransitionFailure(request, id: existing.id)
+            }
+            return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
+
+        case .block:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            guard let existing = windowManager.task(id: id) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+            }
+            guard mayReportOn(existing, as: authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
+            }
+            let rawReason = request.args["reason"]
+            let reason = cleanArg(rawReason, max: 12_000)
+            guard let reason else {
+                let message = rawReason != nil ? "Grund zu lang (max. 12000 Zeichen)." : "Grund fehlt."
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
+            }
+            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000), actorName: authority.auditName) else {
+                return taskTransitionFailure(request, id: existing.id)
+            }
+            return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
+
+        case .retry:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe erneut senden.", data: nil)
+            }
+            // Retry budgets bind AGENT callers (LLM-driven loops); the user
+            // keeps manual control but every retry stays audited.
+            if case .agent = authority,
+               let existing = windowManager.task(id: id),
+               let runID = existing.runID,
+               let run = windowManager.runCenter.run(id: runID) {
+                if existing.retryCount >= run.limits.maxRetriesPerTask {
+                    windowManager.runCenter.recordEvent(.retriesExhausted, runID: runID, actor: authority.runActor, taskID: existing.id, outcome: "refused", detail: "perTask=\(existing.retryCount)")
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Retry-Limit pro Aufgabe erreicht (\(existing.retryCount)/\(run.limits.maxRetriesPerTask)).", data: nil)
+                }
+                let totalRetries = windowManager.runCenter.events(runID: runID, since: 0, limit: 200, kinds: [.taskRetry]).count
+                if totalRetries >= run.limits.maxTotalRetries {
+                    windowManager.runCenter.recordEvent(.retriesExhausted, runID: runID, actor: authority.runActor, taskID: existing.id, outcome: "refused", detail: "total=\(totalRetries)")
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Gesamt-Retry-Limit des Runs erreicht (\(totalRetries)/\(run.limits.maxTotalRetries)).", data: nil)
+                }
+            }
+            guard let task = windowManager.retryTask(id: id, actorName: authority.auditName, actor: authority.runActor) else {
+                if windowManager.task(id: id) == nil {
+                    return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+                }
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status oder Agent geschlossen).", data: nil)
+            }
+            return bridgeResponse(request, message: "Aufgabe erneut an \(task.targetName) gesendet (Retry \(task.retryCount)).", data: taskData(task, fullText: false))
+
+        case .cancel:
+            guard let id = cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
+            }
+            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe abbrechen.", data: nil)
+            }
+            // G4: run-task drops must carry an honest reason — enforced at
+            // the verb, re-verified by the completion gate.
+            let reason = cleanArg(request.args["reason"], max: 2000)
+            if let existing = windowManager.task(id: id), existing.runID != nil, reason == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Run-Aufgaben brauchen einen Abbruchgrund.", data: nil)
+            }
+            guard let task = windowManager.cancelTask(id: id, actorName: authority.auditName, actor: authority.runActor, reason: reason) else {
+                return taskTransitionFailure(request, id: id)
+            }
+            return bridgeResponse(request, message: "Aufgabe abgebrochen.", data: taskData(task, fullText: false))
+
+        case .browser:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            let target: URL
+            if let rawURL = cleanArg(request.args["url"], max: 12_000) {
+                guard let parsed = URL(string: rawURL),
+                      let scheme = parsed.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http" else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Nur http/https-Adressen sind erlaubt.", data: nil)
+                }
+                target = parsed
+            } else {
+                target = URL(string: "https://www.google.com")!
+            }
+            guard let researchID = windowManager.openBrowser(url: target, sourceName: sourceIdentity?.name) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
+            }
+            return bridgeResponse(request, message: "Research-Karte geöffnet.", data: ["researchID": researchID, "url": target.absoluteString])
+
+        case .focus:
+            guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let reference = cleanArg(request.args["name"], max: 80) ?? cleanArg(request.args["id"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name oder ID fehlt.", data: nil)
+            }
+            // ID-first resolution happens inside focus via the registry.
+            let resolved = windowManager.agentRecord(idOrName: reference)?.name ?? reference
+            guard windowManager.focus(name: resolved) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
+            }
+            return bridgeResponse(request, message: "\(resolved) im Fokus.", data: nil)
+
+        case .run:
+            return handleRunRequest(request, authority: authority)
+        }
+    }
+
+    // MARK: Run bridge
+
+    /// Global ceiling on concurrently open agent-spawned cards — bounds
+    /// uncontrolled loops even with no run. User (UI) spawns are exempt.
+    static let globalSpawnCeiling = 12
+
+    private enum RunSpawnContextResult {
+        case noRunContext
+        case context(run: Run, required: Bool)
+        case refused(BridgeProtocol.Response)
+    }
+
+    /// Determines run membership + enforces the run limits for a delegation
+    /// BEFORE any spawn/delivery: explicit --run or orchestrator auto-attach,
+    /// paused refusal, binary depth (only the orchestrator delegates inside
+    /// a run), task/parallel/worker caps, --expect obligation, --after
+    /// dependency check, --optional flag. Every refusal leaves exactly one
+    /// content-free limit-hit event.
+    private func resolveRunSpawnContext(_ request: BridgeProtocol.Request, authority: CallerAuthority, targetAgentID: String?) -> RunSpawnContextResult {
+        let runCenter = windowManager.runCenter!
+        var run: Run?
+        if let explicit = cleanArg(request.args["run"], max: 80) {
+            guard let resolved = runCenter.resolveRun(idOrPrefix: explicit) else {
+                return .refused(bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run mit dieser ID.", data: nil))
+            }
+            guard RunACL.mayControlRun(authority, run: resolved) else {
+                return .refused(bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs delegiert darin.", data: nil))
+            }
+            run = resolved
+        } else if case .agent(let identity) = authority,
+                  let active = runCenter.activeRun(),
+                  active.orchestratorAgentID == identity.agentID {
+            // Auto-attach closes the out-of-run bypass: the orchestrator's
+            // bare `paintade agent` joins the run whether or not --run given.
+            run = active
+        }
+        guard let run else { return .noRunContext }
+        guard run.status.isActive else {
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv (\(run.status.title)) — keine neuen Aufgaben.", data: nil))
+        }
+        // Paused AND suspended refuse new work (resume is user-driven; a
+        // suspended run's PTYs are dead). Worker reports reach existing
+        // tasks through the task verbs, not here.
+        if run.status == .paused || run.status == .suspended {
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run \(run.status.title) — keine neuen Aufgaben (Worker-Reports laufen weiter).", data: nil))
+        }
+        // Binary in-run depth: only the run's orchestrator creates run tasks.
+        if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
+            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "depth")
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Nur der Orchestrator delegiert innerhalb eines Runs.", data: nil))
+        }
+        let tasks = runCenter.runTasks(run.id)
+        if tasks.count >= run.limits.maxTasks {
+            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxTasks=\(tasks.count)")
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run umfasst bereits \(tasks.count) Aufgaben (Limit \(run.limits.maxTasks)).", data: nil))
+        }
+        let inFlight = tasks.filter { $0.state == .assigned || $0.state == .acknowledged || $0.state == .blocked }.count
+        if inFlight >= run.limits.maxParallel {
+            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxParallel=\(inFlight)")
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Parallel-Limit erreicht (\(inFlight)/\(run.limits.maxParallel)).", data: nil))
+        }
+        let workers = Set(tasks.compactMap { task -> String? in
+            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
+            return agentID
+        })
+        let isNewWorker = targetAgentID.map { $0 != run.orchestratorAgentID && !workers.contains($0) } ?? true
+        if isNewWorker, workers.count >= run.limits.maxWorkers {
+            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxWorkers=\(workers.count)")
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Worker-Limit erreicht (\(workers.count)/\(run.limits.maxWorkers)).", data: nil))
+        }
+        // --expect is mandatory for delegations inside a run.
+        if cleanArg(request.args["expect"], max: 2_000) == nil {
+            return .refused(bridgeResponse(request, ok: false, error: .invalidArgs, message: "Innerhalb eines Runs ist --expect Pflicht.", data: nil))
+        }
+        // --after: every referenced task must exist in this run and be done.
+        if let afterRaw = cleanArg(request.args["after"], max: 400) {
+            let ids = afterRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            var offending: [String] = []
+            for dependencyID in ids {
+                guard let dependency = windowManager.task(id: dependencyID), dependency.runID == run.id, dependency.state == .done else {
+                    offending.append(dependencyID)
+                    continue
+                }
+            }
+            if !offending.isEmpty {
+                return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Abhängigkeiten nicht erledigt: \(offending.map { BridgeProtocol.auditShape($0) }.joined(separator: ", "))", data: nil))
+            }
+        }
+        let required = request.args["optional"] != "1"
+        return .context(run: run, required: required)
+    }
+
+    /// Resolves the run a verb addresses: explicit id/prefix, else the
+    /// caller's own run (orchestrator: the active run; worker: the run it
+    /// holds tasks in; user: active run, newest otherwise).
+    private func resolveRunArg(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> Run? {
+        let runCenter = windowManager.runCenter!
+        if let reference = cleanArg(request.args["run"], max: 80) {
+            return runCenter.resolveRun(idOrPrefix: reference)
+        }
+        if case .agent(let identity) = authority {
+            if let active = runCenter.activeRun(), active.orchestratorAgentID == identity.agentID {
+                return active
+            }
+            return runCenter.runs.first { run in
+                run.status.isActive && runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
+            }
+        }
+        return runCenter.activeRun() ?? runCenter.runs.last
+    }
+
+    private func runReadable(_ run: Run, authority: CallerAuthority) -> Bool {
+        var memberAgentIDs = Set<String>()
+        if case .agent(let identity) = authority {
+            let own = windowManager.runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
+            if own { memberAgentIDs.insert(identity.agentID) }
+        }
+        return RunACL.mayReadRun(authority, run: run, workerTaskAgentIDs: memberAgentIDs)
+    }
+
+    private func executeRunStart(goal: String) -> Run? {
+        let security = RunSecuritySnapshot(
+            confirmMode: config.confirmMode,
+            agentPermissionMode: windowManager.currentAgentPermissionMode.rawValue,
+            capturedAt: Date()
+        )
+        guard let run = windowManager.startRun(goal: goal, security: security) else { return nil }
+        windowManager.speech.respond("Run \(run.displayLabel) gestartet.")
+        return run
+    }
+
+    private func handleRunRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
+        guard didCreateWorkspace else { return workspaceStarting(request) }
+        let runCenter = windowManager.runCenter!
+        let verb = cleanArg(request.args["verb"], max: 40) ?? ""
+
+        switch verb {
+        case "start":
+            guard RunACL.mayStartPauseResume(authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs starten.", data: nil)
+            }
+            guard let goal = cleanArg(request.args["goal"], max: RunCenter.maxGoalLength) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel fehlt oder ist zu lang (max. 4000 Zeichen).", data: nil)
+            }
+            guard runCenter.activeRun() == nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Es läuft bereits ein Run.", data: nil)
+            }
+            guard windowManager.agentRecords().contains(where: { $0.isOrchestrator && $0.state != .failed }) else {
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Bitte zuerst einen Orchestrator wählen.", data: nil)
+            }
+            // A dangerous goal goes through the SAME single confirmation slot
+            // as tasks — the run only exists after the user confirms.
+            if taskRequiresGate(goal) {
+                guard voice?.hasPendingConfirmation != true else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gestartet.", data: nil)
+                }
+                voice?.confirmRunStart(goal: goal, feedback: windowManager.speech)
+                return bridgeResponse(request, message: "Sicherheitsabfrage für den Run-Start gestellt — ohne Bestätigung entsteht kein Run.", data: ["status": "pending-confirmation"])
+            }
+            guard let run = executeRunStart(goal: goal) else {
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Run konnte nicht gestartet werden (kein Orchestrator).", data: nil)
+            }
+            return bridgeResponse(request, message: "Run \(run.displayLabel) gestartet (planning).", data: runData(run))
+
+        case "list":
+            let rows = runCenter.runs.filter { run in
+                switch authority {
+                case .user: return true
+                case .agent(let identity):
+                    return identity.agentID == run.orchestratorAgentID ||
+                        runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
+                case .none: return false
+                }
+            }.map { runListRow($0) }
+            return bridgeResponse(request, message: "\(rows.count) Runs.", data: rows)
+
+        case "status":
+            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden — Run-ID angeben.", data: nil)
+            }
+            runCenter.recomputeDerivedStatus(runID: run.id)
+            let fresh = runCenter.run(id: run.id) ?? run
+            return bridgeResponse(request, message: "Run \(fresh.displayLabel): \(fresh.status.title).", data: runData(fresh))
+
+        case "events":
+            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            let since: Int64
+            if request.args["new"] == "1" {
+                since = run.lastNotifiedSeq
+            } else if let sinceArg = request.args["since"] {
+                guard let parsed = Int64(sinceArg), parsed >= 0 else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "since muss eine Zahl ≥ 0 sein.", data: nil)
+                }
+                since = parsed
+            } else {
+                since = 0
+            }
+            var limit = 200
+            if let limitArg = request.args["limit"] {
+                guard let parsed = Int(limitArg), parsed >= 1, parsed <= 200 else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Limit muss zwischen 1 und 200 liegen.", data: nil)
+                }
+                limit = parsed
+            }
+            var kinds: [RunEventKind]?
+            if let kindsArg = cleanArg(request.args["kinds"], max: 400) {
+                kinds = kindsArg.split(separator: ",").compactMap { RunEventKind(rawValue: $0.trimmingCharacters(in: .whitespaces)) }
+            }
+            var events = runCenter.events(runID: run.id, since: since, limit: limit, kinds: kinds)
+            // Worker scope: only events on that agent's own tasks (events
+            // without a task are app/run-level and stay hidden from workers).
+            if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
+                let ownTaskIDs = Set(runCenter.runTasks(run.id).filter { $0.targetAgentID == identity.agentID }.map { $0.id })
+                events = events.filter { event in event.taskID.map { ownTaskIDs.contains($0) } ?? false }
+            }
+            let maxSeq = runCenter.maxSeq(runID: run.id)
+            let hasMore = events.count == limit && (events.last?.seq ?? since) < maxSeq
+            // --new is a CONSUMING cursor for the run's orchestrator — the
+            // pull contract promises incremental polls. User reads never
+            // consume the orchestrator's news.
+            if request.args["new"] == "1",
+               case .agent(let identity) = authority,
+               identity.agentID == run.orchestratorAgentID,
+               let lastSeq = events.last?.seq {
+                runCenter.advanceNotified(runID: run.id, toSeq: lastSeq)
+            }
+            let rows = events.map { eventRow($0) }
+            return bridgeResponse(request, message: "\(rows.count) Ereignisse.", data: ["runID": run.id, "maxSeq": maxSeq, "hasMore": hasMore, "events": rows])
+
+        case "plan":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf den Plan setzen.", data: nil)
+            }
+            guard let planJSON = request.args["plan"], planJSON.count <= 20_000 else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan fehlt oder ist zu lang (max. 20000 Zeichen).", data: nil)
+            }
+            guard let data = planJSON.data(using: .utf8),
+                  let entries = try? JSONDecoder().decode([RunPlanEntry].self, from: data) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan ist kein gültiges JSON-Array aus {id,title,dependsOn,taskID}.", data: nil)
+            }
+            switch RunPlanValidator.validate(entries) {
+            case .ok:
+                break
+            case .tooManyEntries:
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Zu viele Plan-Einträge (max. \(RunPlanValidator.maxEntries)).", data: nil)
+            case .duplicateID(let id):
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Doppelte oder leere Plan-ID: \(BridgeProtocol.auditShape(id))", data: nil)
+            case .titleTooLong(let id):
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan-Titel zu lang bei \(BridgeProtocol.auditShape(id)) (max. \(RunPlanValidator.maxTitleLength)).", data: nil)
+            case .unknownDependency(let dependency):
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannte Abhängigkeit: \(BridgeProtocol.auditShape(dependency))", data: nil)
+            case .cycle:
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Der Plan enthält einen Zyklus.", data: nil)
+            }
+            _ = runCenter.setPlan(run.id, entries: entries)
+            return bridgeResponse(request, message: "Plan mit \(entries.count) Einträgen veröffentlicht.", data: nil)
+
+        case "ask":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayAskDecision(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf Entscheidungen anfordern.", data: nil)
+            }
+            guard let question = cleanArg(request.args["question"], max: 2000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Frage fehlt oder ist zu lang (max. 2000 Zeichen).", data: nil)
+            }
+            guard runCenter.openDecisions(run.id).isEmpty else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Eine Entscheidung wartet bereits — erst beantworten oder zurückziehen.", data: nil)
+            }
+            let askedBy: String
+            if case .agent(let identity) = authority { askedBy = identity.agentID } else { askedBy = "user" }
+            let decision = RunDecision(
+                id: UUID().uuidString,
+                runID: run.id,
+                question: question,
+                options: cleanArg(request.args["options"], max: 400),
+                state: .open,
+                answer: nil,
+                askedByAgentID: askedBy,
+                askedAt: Date(),
+                answeredAt: nil
+            )
+            runCenter.saveDecision(decision, actor: authority.runActor)
+            return bridgeResponse(request, message: "Entscheidung angefordert — der Run wartet auf den Benutzer.", data: ["decisionID": decision.id, "runID": run.id])
+
+        case "ask-cancel":
+            guard let decisionID = cleanArg(request.args["decision"], max: 80) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Entscheidungs-ID fehlt.", data: nil)
+            }
+            guard let decision = runCenter.decision(id: decisionID), decision.state == .open else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Keine offene Entscheidung mit dieser ID.", data: nil)
+            }
+            guard let run = runCenter.run(id: decision.runID), RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf zurückziehen.", data: nil)
+            }
+            var withdrawn = decision
+            withdrawn.state = .withdrawn
+            runCenter.saveDecision(withdrawn, actor: authority.runActor)
+            return bridgeResponse(request, message: "Entscheidung zurückgezogen.", data: nil)
+
+        case "decide":
+            // Anti-self-approval: NO agent authority may answer — a worker
+            // (or compromised orchestrator PTY) cannot approve its own ask.
+            guard RunACL.mayAnswerDecision(authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Der Orchestrator darf sich nicht selbst antworten — Entscheidungen beantwortet der Benutzer.", data: nil)
+            }
+            guard let decisionID = cleanArg(request.args["decision"], max: 80),
+                  let answer = cleanArg(request.args["answer"], max: 4000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Entscheidungs-ID und Antwort fehlen.", data: nil)
+            }
+            guard let decision = runCenter.decision(id: decisionID) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Entscheidung mit dieser ID.", data: nil)
+            }
+            guard decision.state == .open else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Entscheidung ist bereits beantwortet oder zurückgezogen.", data: nil)
+            }
+            var answered = decision
+            answered.state = .answered
+            answered.answer = answer
+            answered.answeredAt = Date()
+            // The answerer is always the user (ACL enforced above).
+            runCenter.saveDecision(answered, actor: .user)
+            return bridgeResponse(request, message: "Entscheidung übermittelt — der Run läuft weiter.", data: ["decisionID": decision.id])
+
+        case "complete":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf abschließen.", data: nil)
+            }
+            guard let facts = cleanArg(request.args["facts"], max: 12_000),
+                  let assumptions = cleanArg(request.args["assumptions"], max: 12_000),
+                  let openPoints = cleanArg(request.args["open"], max: 12_000),
+                  let sourcesRaw = cleanArg(request.args["sources"], max: 2_000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Synthese braucht facts, assumptions, open und sources (kommagetrennte IDs) — alle vier, sichtbar behauptet.", data: nil)
+            }
+            let force = request.args["force"] == "1"
+            if force, !RunACL.mayStartPauseResume(authority) {
+                audit.record(AuditEvent(action: "run.override-force-refused", source: authority.auditName, target: run.id, outcome: "refused"))
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "--force ist dem Benutzer vorbehalten.", data: nil)
+            }
+            let sourceIDs = sourcesRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let submission = RunSynthesisSubmission(facts: facts, assumptions: assumptions, openPoints: openPoints, sourceIDs: sourceIDs)
+            let submitterAgentID: String? = {
+                if case .agent(let identity) = authority { return identity.agentID }
+                return nil
+            }()
+            switch runCenter.completeRun(run.id, submission: submission, forced: force, submittedByAgentID: submitterAgentID) {
+            case .completed(let completed):
+                return bridgeResponse(request, message: "Run \(completed.displayLabel) abgeschlossen (Synthese geprüft).", data: ["status": "completed", "synthesisAccepted": true, "forced": force, "maxSeq": runCenter.maxSeq(runID: run.id)])
+            case .refused(let failures):
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run nicht abgeschlossen — \(runFailureSummary(failures))", data: ["failures": failures.map { runFailureCode($0) }])
+            }
+
+        case "failed":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf ihn beenden.", data: nil)
+            }
+            guard let reason = cleanArg(request.args["reason"], max: 2000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Grund fehlt (max. 2000 Zeichen).", data: nil)
+            }
+            guard runCenter.failRun(run.id, reason: reason, actor: authority.runActor) != nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
+            }
+            return bridgeResponse(request, message: "Run als fehlgeschlagen markiert.", data: nil)
+
+        case "blocked":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf ihn blockieren.", data: nil)
+            }
+            guard let reason = cleanArg(request.args["reason"], max: 2000) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Grund fehlt (max. 2000 Zeichen).", data: nil)
+            }
+            guard runCenter.blockRun(run.id, reason: reason, actor: authority.runActor) != nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
+            }
+            return bridgeResponse(request, message: "Run als blockiert markiert.", data: nil)
+
+        case "pause":
+            guard RunACL.mayStartPauseResume(authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs pausieren.", data: nil)
+            }
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard runCenter.pauseRun(run.id) != nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht pausiert werden (nicht aktiv).", data: nil)
+            }
+            return bridgeResponse(request, message: "Run pausiert — laufende Worker arbeiten bis zu ihrem Report weiter.", data: nil)
+
+        case "resume":
+            guard RunACL.mayStartPauseResume(authority) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs fortsetzen.", data: nil)
+            }
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            if run.status == .suspended,
+               !windowManager.agentRecords().contains(where: { $0.isOrchestrator && $0.state != .failed }) {
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Kein Orchestrator offen — Run kann nicht fortgesetzt werden.", data: nil)
+            }
+            // Façade types the recovery notice (interrupted tasks listed).
+            guard windowManager.resumeRun(run.id) != nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht fortgesetzt werden (nicht pausiert/unterbrochen).", data: nil)
+            }
+            return bridgeResponse(request, message: "Run fortgesetzt.", data: nil)
+
+        case "cancel":
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            guard RunACL.mayControlRun(authority, run: run) else {
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf abbrechen.", data: nil)
+            }
+            let reason = cleanArg(request.args["reason"], max: 2000)
+            if case .agent = authority, reason == nil {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Der Orchestrator braucht einen Abbruchgrund.", data: nil)
+            }
+            guard windowManager.cancelRun(run.id, reason: reason, actor: authority.runActor, actorName: authority.auditName) != nil else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
+            }
+            return bridgeResponse(request, message: "Run abgebrochen — offene Aufgaben wurden mit Grund storniert.", data: nil)
+
+        case "release-list":
+            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            var releases = runCenter.releases(runID: run.id)
+            // Worker scope mirrors the events verb: only releases that target
+            // this worker or one of its tasks (page titles/URLs are content-
+            // adjacent and stay scoped like events).
+            if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
+                let ownTaskIDs = Set(runCenter.runTasks(run.id).filter { $0.targetAgentID == identity.agentID }.map { $0.id })
+                releases = releases.filter { release in
+                    release.targetAgentID == identity.agentID ||
+                        (release.taskID.map { ownTaskIDs.contains($0) } ?? false)
+                }
+            }
+            let rows: [[String: Any]] = releases.map { release in
+                var row: [String: Any] = [
+                    "releaseID": release.id,
+                    "researchID": release.researchID,
+                    "pageTitle": release.pageTitle,
+                    "url": release.pageURL,
+                    "releasedAt": release.releasedAt.timeIntervalSince1970,
+                ]
+                if let target = release.targetAgentID { row["targetAgent"] = target }
+                if let taskID = release.taskID { row["taskID"] = taskID }
+                return row
+            }
+            return bridgeResponse(request, message: "\(rows.count) Freigaben.", data: rows)
+
+        case "decisions":
+            // The ONLY read path that returns decision ANSWER text — the
+            // orchestrator needs the user's answer to react. Scoped to user
+            // + that run's orchestrator; workers get nothing (decisions are
+            // not per-task).
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            let mayReadDecisions: Bool
+            switch authority {
+            case .user:
+                mayReadDecisions = true
+            case .agent(let identity):
+                mayReadDecisions = identity.agentID == run.orchestratorAgentID
+            case .none:
+                mayReadDecisions = false
+            }
+            guard mayReadDecisions else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            var decisions = runCenter.store_decisions(runID: run.id)
+            if let stateFilter = request.args["state"], let filter = DecisionState(rawValue: stateFilter) {
+                decisions = decisions.filter { $0.state == filter }
+            }
+            let rows: [[String: Any]] = decisions.map { decision in
+                var row: [String: Any] = [
+                    "id": decision.id,
+                    "question": decision.question,
+                    "state": decision.state.rawValue,
+                    "askedAt": decision.askedAt.timeIntervalSince1970,
+                ]
+                if let options = decision.options { row["options"] = options }
+                if let answer = decision.answer { row["answer"] = answer }
+                if let answeredAt = decision.answeredAt { row["answeredAt"] = answeredAt.timeIntervalSince1970 }
+                return row
+            }
+            return bridgeResponse(request, message: "\(rows.count) Entscheidungen.", data: rows)
+
+        default:
+            return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Run-Befehl: \(BridgeProtocol.auditShape(verb))", data: nil)
+        }
+    }
+
+    // Run data assembly — content lives in task/synthesis tables; rows carry
+    // pointers and counts (goal preview bounded).
+    private func runListRow(_ run: Run) -> [String: Any] {
+        let tasks = windowManager.runCenter.runTasks(run.id)
+        return [
+            "id": run.id,
+            "displayIndex": run.displayIndex,
+            "goalPreview": String(run.goal.prefix(120)),
+            "status": run.status.rawValue,
+            "orchestrator": run.orchestratorName,
+            "startedAt": run.startedAt?.timeIntervalSince1970 ?? 0,
+            "taskCounts": [
+                "total": tasks.count,
+                "done": tasks.filter { $0.state == .done }.count,
+                "open": tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count,
+                "blocked": tasks.filter { $0.state == .blocked || $0.state == .failed }.count,
+            ],
+            "maxSeq": windowManager.runCenter.maxSeq(runID: run.id),
+        ]
+    }
+
+    private func runData(_ run: Run) -> [String: Any] {
+        let tasks = windowManager.runCenter.runTasks(run.id)
+        let openDecision = windowManager.runCenter.openDecisions(run.id).first
+        var data: [String: Any] = [
+            "id": run.id,
+            "displayIndex": run.displayIndex,
+            "goal": run.goal,
+            "status": run.status.rawValue,
+            "orchestrator": run.orchestratorName,
+            "createdAt": run.createdAt.timeIntervalSince1970,
+            "accumulatedRuntime": run.accumulatedRuntime,
+            "limits": [
+                "maxWorkers": run.limits.maxWorkers,
+                "maxParallel": run.limits.maxParallel,
+                "maxTasks": run.limits.maxTasks,
+                "maxRetriesPerTask": run.limits.maxRetriesPerTask,
+                "maxTotalRetries": run.limits.maxTotalRetries,
+                "maxRuntimeMinutes": run.limits.maxRuntimeMinutes,
+                "stallMinutes": run.limits.stallMinutes,
+            ],
+            "security": [
+                "confirmMode": run.security.confirmMode,
+                "agentPermissionMode": run.security.agentPermissionMode,
+                "drifted": run.security.confirmMode != config.confirmMode ||
+                    run.security.agentPermissionMode != windowManager.currentAgentPermissionMode.rawValue,
+            ],
+            "taskCounts": [
+                "total": tasks.count,
+                "done": tasks.filter { $0.state == .done }.count,
+                "open": tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count,
+                "blocked": tasks.filter { $0.state == .blocked || $0.state == .failed }.count,
+            ],
+            "readiness": windowManager.agentReadinessLabels(),
+            "plan": run.plan.map { entry -> [String: Any] in
+                var row: [String: Any] = ["id": entry.id, "title": entry.title, "dependsOn": entry.dependsOn]
+                if let taskID = entry.taskID { row["taskID"] = taskID }
+                return row
+            },
+            "maxSeq": windowManager.runCenter.maxSeq(runID: run.id),
+        ]
+        if let startedAt = run.startedAt { data["startedAt"] = startedAt.timeIntervalSince1970 }
+        if let endedAt = run.endedAt { data["endedAt"] = endedAt.timeIntervalSince1970 }
+        if let failureReason = run.failureReason { data["failureReason"] = failureReason }
+        if let openDecision {
+            var decision: [String: Any] = ["id": openDecision.id, "question": openDecision.question, "state": openDecision.state.rawValue]
+            if let options = openDecision.options { decision["options"] = options }
+            data["openDecision"] = decision
+        }
+        if let synthesis = run.synthesis {
+            data["synthesis"] = [
+                "facts": synthesis.facts,
+                "assumptions": synthesis.assumptions,
+                "openPoints": synthesis.openPoints,
+                "sourceIDs": synthesis.sourceIDs,
+                "forced": synthesis.forced,
+                "submittedAt": synthesis.submittedAt.timeIntervalSince1970,
+            ]
+        }
+        return data
+    }
+
+    private func eventRow(_ event: RunEvent) -> [String: Any] {
+        var row: [String: Any] = [
+            "seq": event.seq,
+            "kind": event.kind.rawValue,
+            "actor": event.actor.rawValue,
+            "outcome": event.outcome,
+            "at": event.createdAt.timeIntervalSince1970,
+        ]
+        if let taskID = event.taskID { row["taskID"] = taskID }
+        if let agentID = event.agentID { row["agentID"] = agentID }
+        if let researchID = event.researchID { row["researchID"] = researchID }
+        if let decisionID = event.decisionID { row["decisionID"] = decisionID }
+        if !event.detail.isEmpty { row["detail"] = event.detail }
+        if let sourceTitle = event.sourceTitle { row["sourceTitle"] = sourceTitle }
+        if let sourceURL = event.sourceURL { row["sourceURL"] = sourceURL }
+        return row
+    }
+
+    /// Content-free failure codes for the completion gate refusal — ids and
+    /// field names only, never the synthesis prose.
+    private func runFailureCode(_ failure: RunCompletionFailure) -> [String: Any] {
+        switch failure {
+        case .noTasks: return ["code": "G1-noTasks"]
+        case .unresolvedTasks(let ids): return ["code": "G2-unresolved", "ids": ids]
+        case .noDoneTask: return ["code": "G3-noDoneTask"]
+        case .reasonlessDrops(let ids): return ["code": "G4-reasonlessDrops", "ids": ids]
+        case .synthesisMissing: return ["code": "G5-sourcesMissing"]
+        case .synthesisWeak(let field): return ["code": "G5-weak", "field": field]
+        case .badSources(let ids): return ["code": "G6-badSources", "ids": ids]
+        case .openDecisions(let ids): return ["code": "G7-openDecisions", "ids": ids]
+        case .outsideLimits(let key): return ["code": "G8-outsideLimits", "limit": key]
+        }
+    }
+
+    private func runFailureSummary(_ failures: [RunCompletionFailure]) -> String {
+        failures.map { failure -> String in
+            switch failure {
+            case .noTasks: return "keine Aufgaben"
+            case .unresolvedTasks(let ids): return "offene Aufgaben (\(ids.count))"
+            case .noDoneTask: return "keine erledigte Aufgabe"
+            case .reasonlessDrops(let ids): return "Stornierungen ohne Grund (\(ids.count))"
+            case .synthesisMissing: return "Quellen fehlen"
+            case .synthesisWeak(let field): return "Synthese-Feld «\(field)» leer"
+            case .badSources(let ids): return "unbekannte Quellen (\(ids.count))"
+            case .openDecisions(let ids): return "offene Entscheidungen (\(ids.count))"
+            case .outsideLimits(let key): return "außerhalb der Limits (\(key))"
+            }
+        }.joined(separator: ", ")
+    }
+
+    /// App confirmations (the PaintADE-side YOLO boundary) still apply to
+    /// bridge-delivered work unless the user consciously enabled YOLO. The
+    /// expected-output text joins the check because it lands in the worker's
+    /// terminal as part of the briefing — via the SAME classifier the
+    /// confirmation prompt uses, so the decision and the asking can never
+    /// diverge.
+    private func taskRequiresGate(_ text: String, expect: String? = nil) -> Bool {
+        guard !config.bypassesConfirmations else { return false }
+        return SafetyGate.classify(taskText: text, expectedOutput: expect) != nil || config.confirmMode == "always"
+    }
+
+    /// Task ACL on the resolved authority (pure core in BridgeACL).
+    private func mayReportOn(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
+        BridgeACL.mayReport(on: task, as: authority)
+    }
+
+    private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
+        bridgeResponse(request, ok: false, error: .unavailable, message: "Die Arbeitsfläche startet gerade — bitte kurz warten und erneut versuchen.", data: nil)
+    }
+
+    private func taskTransitionFailure(_ request: BridgeProtocol.Request, id: String) -> BridgeProtocol.Response {
+        if let task = windowManager.task(id: id) {
+            return bridgeResponse(request, ok: false, error: .conflict, message: "Im Status «\(task.state.title)» ist diese Aktion nicht erlaubt.", data: taskData(task, fullText: false))
+        }
+        return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
+    }
+
+    private func cleanArg(_ value: String?, max: Int) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= max else { return nil }
+        return trimmed
+    }
+
+    private func bridgeResponse(_ request: BridgeProtocol.Request, ok: Bool = true, error: BridgeProtocol.ErrorCode? = nil, message: String?, data: Any?) -> BridgeProtocol.Response {
+        var dataJSON: String?
+        if let data, let encoded = try? JSONSerialization.data(withJSONObject: data) {
+            dataJSON = String(data: encoded, encoding: .utf8)
+        }
+        return BridgeProtocol.Response(requestID: request.id, ok: ok, errorCode: error, message: message, dataJSON: dataJSON)
+    }
+
+    private func agentLaunchData(_ result: AgentLaunchResult) -> [String: Any] {
+        var data: [String: Any] = [
+            "agentID": result.agentID,
+            "name": result.name,
+            "provider": result.providerID,
+            "state": result.state.rawValue,
+        ]
+        if let taskID = result.taskID { data["taskID"] = taskID }
+        return data
+    }
+
+    private func agentRecordData(_ record: AgentRecord) -> [String: Any] {
+        var data: [String: Any] = [
+            "id": record.id,
+            "name": record.name,
+            "provider": record.providerID,
+            "state": record.state.rawValue,
+            "orchestrator": record.isOrchestrator,
+        ]
+        if let workspace = record.workspace { data["workspace"] = workspace }
+        if let reason = record.failureReason { data["failureReason"] = reason }
+        return data
+    }
+
+    private func taskData(_ task: TaskActivity, fullText: Bool) -> [String: Any] {
+        let text = fullText || task.text.count <= 300 ? task.text : String(task.text.prefix(300)) + " …"
+        var data: [String: Any] = [
+            "id": task.id,
+            "target": task.targetName,
+            "state": task.state.rawValue,
+            "text": text,
+            "retryCount": task.retryCount,
+            "updatedAt": task.updatedAt.timeIntervalSince1970,
+        ]
+        if let source = task.sourceName { data["source"] = source }
+        if let targetAgentID = task.targetAgentID { data["targetAgentID"] = targetAgentID }
+        if let sourceAgentID = task.sourceAgentID { data["sourceAgentID"] = sourceAgentID }
+        if let expected = task.expectedOutput { data["expectedOutput"] = expected }
+        if let result = task.result { data["result"] = fullText || result.count <= 300 ? result : String(result.prefix(300)) + " …" }
+        if let nextStep = task.nextStep { data["nextStep"] = nextStep }
+        if let runID = task.runID { data["runID"] = runID }
+        if let planEntryID = task.planEntryID { data["planEntryID"] = planEntryID }
+        if task.depth > 0 { data["depth"] = task.depth }
+        data["required"] = task.required
+        return data
     }
 
     private func setupBackground() {
@@ -356,6 +1618,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppConfig.write { $0["confirmMode"] = mode }
         voice?.setConfirmationMode(mode)
         commandBar.setYoloMode(mode == "yolo")
+        audit.record(AuditEvent(action: "yolo.app", source: "user", target: "", outcome: mode, detail: "App-Bestätigungen"))
         windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
     }
 
@@ -363,6 +1626,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard mode != windowManager.currentAutoArrangeMode else { return }
         windowManager.setAutoArrangeMode(mode)
         commandBar.setAutoArrangeMode(mode)
+    }
+
+    private func selectAgentPermissionMode(_ mode: AgentPermissionMode) {
+        guard mode != windowManager.currentAgentPermissionMode else { return }
+        if mode == .yolo {
+            let alert = NSAlert()
+            alert.messageText = "CLI-YOLO für neue Fenster aktivieren?"
+            alert.informativeText = "Neue Agenten überspringen Anbieter-Rückfragen. Codex startet dabei zusätzlich ohne Sandbox. Dieser Modus gilt nur für neue Fenster und verändert keine Anbieter-Konfiguration."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "CLI-YOLO aktivieren")
+            alert.addButton(withTitle: "Abbrechen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        windowManager.setAgentPermissionMode(mode)
+        config.agentPermissionMode = mode
+        AppConfig.write { $0["agentPermissionMode"] = mode.rawValue }
+        let response: String
+        switch mode {
+        case .normal: response = "Neue Agenten fragen wieder selbst nach."
+        case .automatic: response = "Neue Agenten starten im Anbieter-Auto-Modus, falls verfügbar."
+        case .yolo: response = "CLI-YOLO gilt für neue Agenten."
+        }
+        windowManager.speech.respond(response)
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {

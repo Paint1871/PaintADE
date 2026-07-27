@@ -56,6 +56,13 @@ struct AppConfig {
     /// Placement policy for agent cards; browser cards retain their own
     /// research position and are never reflowed implicitly.
     var autoArrangeMode: AutoArrangeMode
+    /// Applied only to newly launched CLI processes; never written into a
+    /// provider's own configuration file.
+    var agentPermissionMode: AgentPermissionMode
+    /// Run limits — hand-editable, clamped DOWN to RunLimits.hardMax at
+    /// load (config lowers limits, never raises them). No bridge verb
+    /// writes AppConfig. A running run snapshots its limits at start.
+    var runLimits: RunLimits
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -94,7 +101,9 @@ struct AppConfig {
             canvasOffsetY: 0,
             canvasZoom: Double(CanvasViewport.defaultZoom),
             orchestratorName: nil,
-            autoArrangeMode: .defaultMode
+            autoArrangeMode: .defaultMode,
+            agentPermissionMode: .defaultMode,
+            runLimits: .defaults
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -139,6 +148,17 @@ struct AppConfig {
             }
             config.orchestratorName = json["orchestratorName"] as? String
             config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
+            config.agentPermissionMode = AgentPermissionMode.resolve(json["agentPermissionMode"] as? String)
+            var limits = RunLimits.defaults
+            if let v = json["runMaxWorkers"] as? Int { limits.maxWorkers = v }
+            if let v = json["runMaxParallel"] as? Int { limits.maxParallel = v }
+            if let v = json["runMaxTasks"] as? Int { limits.maxTasks = v }
+            if let v = json["runMaxRetriesPerTask"] as? Int { limits.maxRetriesPerTask = v }
+            if let v = json["runMaxTotalRetries"] as? Int { limits.maxTotalRetries = v }
+            if let v = json["runMaxRuntimeMinutes"] as? Int { limits.maxRuntimeMinutes = v }
+            if let v = json["runMaxDepth"] as? Int { limits.maxDepth = v }
+            if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
+            config.runLimits = RunLimits.clamped(limits)
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).
@@ -151,8 +171,17 @@ struct AppConfig {
     static func configURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("config.json")
+        // Owner-only: config.json holds the Groq API key. Runs before the
+        // SessionStore/BridgeServer chmods, so the invariant does not depend
+        // on initialization order.
+        BridgeFilePermissions.ensureRestrictedDirectory(dir)
+        let url = dir.appendingPathComponent("config.json")
+        // Pre-hardening installs left config.json 0644; writes publish 0600,
+        // and this tightens the file even for installs that never write.
+        if FileManager.default.fileExists(atPath: url.path) {
+            chmod(url.path, 0o600)
+        }
+        return url
     }
 
     /// Read-modify-write on the RAW JSON dictionary — unknown keys survive,
@@ -167,7 +196,10 @@ struct AppConfig {
         }
         mutate(&json)
         if let data = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: configURL(), options: .atomic)
+            // config.json holds the Groq API key — publish 0600 via the one
+            // audited atomic path (Foundation's .atomic gives no mode control).
+            // Read-modify-write semantics (unknown keys survive) unchanged.
+            _ = BridgeFilePermissions.atomicWriteRestricted(data, to: configURL())
         }
     }
 }

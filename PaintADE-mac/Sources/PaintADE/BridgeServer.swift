@@ -1,0 +1,540 @@
+import Foundation
+
+/// The wire protocol between the `paintade` CLI and the desktop app.
+///
+/// Transport: atomic files under `~/Library/Application Support/PaintADE/bridge/`
+/// (requests in `inbox/`, responses in `outbox/`). Chosen over XPC (needs a
+/// separate bundle) and a unix socket (peer-credential plumbing) because a
+/// temp-file + rename is race-free, trivially observable, and the app stays
+/// the authority: every request carries the per-launch capability token that
+/// only processes spawned by THIS app session (env-injected) can present.
+///
+/// Trust boundary, stated plainly: the user login session. A 0600 session
+/// file keeps other users and stale previous launches out; a malicious
+/// process running as the same user with file access is outside what any
+/// local file token can prevent. Attribution (agentID) is verified against
+/// the live registry, so a stale agent id from an earlier launch is rejected.
+enum BridgeProtocol {
+    static let version = 1
+    /// Requests are one-shot: if the app crashes mid-handling the request is
+    /// gone (already unlinked) and the CLI times out with a clear error.
+    static let requestSuffix = ".req.json"
+    static let responseSuffix = ".res.json"
+
+    struct Request: Equatable {
+        let id: String
+        let token: String
+        /// The calling agent's stable id (env-injected), if any. Verified
+        /// against the registry; nil = a plain user terminal.
+        let agentID: String?
+        let cmd: String
+        let args: [String: String]
+        let wantsJSON: Bool
+    }
+
+    enum Command: String, CaseIterable {
+        case agent, task, agents, tasks, status
+        case report, block, ack, retry, cancel
+        case browser, focus
+        /// Orchestrator-run control; the subverb travels in args["verb"].
+        case run
+    }
+
+    enum ErrorCode: String, Equatable {
+        case malformed        // unreadable / wrong-shape JSON
+        case unauthorized     // missing or wrong capability token
+        case unknownCommand
+        case invalidArgs      // missing/over-long/invalid values
+        case notFound         // agent/task/id unknown
+        case conflict         // illegal state transition
+        case unavailable      // app starting up, provider missing, …
+    }
+
+    struct Response: Equatable {
+        let requestID: String
+        let ok: Bool
+        let errorCode: ErrorCode?
+        /// Human-readable German message — the thin CLI prints this.
+        let message: String?
+        /// Machine-readable payload, already serialized JSON text
+        /// (object or array). Printed verbatim with --json.
+        let dataJSON: String?
+    }
+
+    // MARK: Codec
+
+    static func decodeRequest(_ data: Data) -> Request? {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        guard (json["v"] as? Int) == version,
+              let id = json["id"] as? String, !id.isEmpty, id.count <= 64,
+              let token = json["token"] as? String,
+              let cmd = json["cmd"] as? String else { return nil }
+        // The request id becomes a RESPONSE FILENAME — a strict charset (no
+        // separators, no dots) makes path traversal via crafted ids
+        // impossible before any filesystem access happens.
+        let allowedIDCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        guard id.rangeOfCharacter(from: allowedIDCharacters.inverted) == nil else { return nil }
+        var args: [String: String] = [:]
+        if let rawArgs = json["args"] as? [String: Any] {
+            // Hard wire caps: an over-long value is malformed, never a
+            // silent drop — and bounds what any caller (even an
+            // UNAUTHENTICATED one via onRejected) can push toward audit/
+            // rendering paths.
+            guard rawArgs.count <= 32 else { return nil }
+            for (key, value) in rawArgs {
+                let stringValue: String?
+                if let string = value as? String { stringValue = string }
+                else if let number = value as? NSNumber { stringValue = number.stringValue }
+                else { stringValue = nil }
+                if let stringValue {
+                    guard stringValue.count <= 12_000 else { return nil }
+                    args[key] = stringValue
+                }
+            }
+        }
+        return Request(
+            id: id,
+            token: token,
+            // Empty strings count as absent — shells export empty env vars
+            // readily, and attribution must be exact or nil, never "".
+            agentID: (json["agentID"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            cmd: cmd,
+            args: args,
+            wantsJSON: (json["json"] as? Bool) ?? false
+        )
+    }
+
+    static func encodeRequest(_ request: Request) -> Data {
+        var json: [String: Any] = [
+            "v": version,
+            "id": request.id,
+            "token": request.token,
+            "cmd": request.cmd,
+            "json": request.wantsJSON,
+        ]
+        if let agentID = request.agentID { json["agentID"] = agentID }
+        json["args"] = request.args
+        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data()
+    }
+
+    static func encodeResponse(_ response: Response) -> Data {
+        var json: [String: Any] = [
+            "v": version,
+            "id": response.requestID,
+            "ok": response.ok,
+        ]
+        if let errorCode = response.errorCode { json["error"] = errorCode.rawValue }
+        if let message = response.message { json["message"] = message }
+        if let dataJSON = response.dataJSON,
+           let payload = try? JSONSerialization.jsonObject(with: Data(dataJSON.utf8)) {
+            json["data"] = payload
+        }
+        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data()
+    }
+
+    // MARK: Validation
+
+    /// Token check first, shape second — a wrong token gets `unauthorized`
+    /// regardless of what else is wrong with the request.
+    static func validate(_ request: Request, expectedToken: String) -> ErrorCode? {
+        guard tokenMatches(request.token, expectedToken) else { return .unauthorized }
+        guard Command(rawValue: request.cmd) != nil else { return .unknownCommand }
+        return nil
+    }
+
+    // MARK: Token
+
+    /// 32 cryptographically random bytes, hex-encoded. Generated once per app
+    /// launch; injected into every PTY the app spawns.
+    static func makeToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else {
+            // SecRandomCopyBytes only fails for invalid inputs (not the case
+            // here); UUID concatenation is the paranoid fallback.
+            return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Shapes a request field for AUDIT use: ≤80 chars, control characters
+    /// stripped, trimmed. The audit trail must stay content-free and bounded
+    /// no matter what a caller puts into id-shaped fields.
+    static func auditShape(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let stripped = String(raw.unicodeScalars.filter {
+            !CharacterSet.newlines.contains($0) && !CharacterSet.controlCharacters.contains($0)
+        })
+        return String(stripped.trimmingCharacters(in: .whitespaces).prefix(80))
+    }
+
+    /// Constant-time comparison so the token cannot be brute-forced one byte
+    /// at a time via timing. Equal non-empty length, then XOR-accumulate.
+    static func tokenMatches(_ presented: String, _ expected: String) -> Bool {
+        let presentedBytes = Array(presented.utf8)
+        let expectedBytes = Array(expected.utf8)
+        guard !expectedBytes.isEmpty, presentedBytes.count == expectedBytes.count else { return false }
+        var difference: UInt8 = 0
+        for index in 0..<expectedBytes.count {
+            difference |= presentedBytes[index] ^ expectedBytes[index]
+        }
+        return difference == 0
+    }
+}
+
+/// Per-launch session facts. The USER capability token is created lazily on
+/// first access and lives ONLY in session.json (0600) — it is never injected
+/// into any PTY environment. App-spawned provider cards authenticate with
+/// their own per-card agent tokens instead (see BridgeAgentRegistry); plain
+/// terminal cards and external user terminals take the session.json path.
+enum BridgeSession {
+    static let userToken = BridgeProtocol.makeToken()
+
+    static var directory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport.appendingPathComponent("PaintADE", isDirectory: true)
+            .appendingPathComponent("bridge", isDirectory: true)
+    }
+}
+
+/// Owner-only filesystem posture for the bridge and config. Security claims
+/// are made only when the modes actually took effect: every failure is
+/// logged with a SECURITY prefix, and a session file that could not be
+/// restricted is NOT published (external callers then fail closed instead
+/// of trusting an over-readable token).
+///
+/// umask accounting (pinned by tests):
+/// - open(2) creation mode = requested & ~umask, applied ONLY at creation —
+///   0600 from creation can only come out stricter, never looser; the danger
+///   case is pre-existing files, which is why fchmod exists.
+/// - fchmod/chmod never consult umask — they ARE the enforcement point;
+///   fchmod is fd-based (immune to rename/symlink swaps after open).
+/// - createDirectory attributes pass through mkdir(2) → umask-masked, hence
+///   the explicit chmod.
+/// - Data.write(.atomic)/FileHandle(forWritingTo:) offer NO mode control —
+///   never for anything sensitive; atomicWriteRestricted is the one path.
+enum BridgeFilePermissions {
+    static let directoryMode: Int = 0o700
+    static let fileMode: Int = 0o600
+
+    /// The effective posix mode of a path, or nil when it cannot be read.
+    /// (Extended ACLs are not reflected — documented accepted residual.)
+    static func mode(of url: URL) -> Int? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.posixPermissions] as? Int
+    }
+
+    /// Creates the directory (with parents, 0700 attributes so even
+    /// intermediates start restricted) and forces 0700 on the leaf. The
+    /// explicit chmod neutralizes any umask; failures are reported, never
+    /// swallowed.
+    @discardableResult
+    static func ensureRestrictedDirectory(_ url: URL) -> Bool {
+        do {
+            try FileManager.default.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: directoryMode)]
+            )
+        } catch {
+            NSLog("[Bridge] SECURITY: could not create directory \(url.path): \(error)")
+            return false
+        }
+        guard chmod(url.path, mode_t(directoryMode)) == 0 else {
+            NSLog("[Bridge] SECURITY: could not restrict \(url.path) to 0700 — bridge files may be readable by others")
+            return false
+        }
+        return true
+    }
+
+    /// Writes data to a file that is 0600 from the moment it exists and is
+    /// VERIFIED 0600 before any content lands:
+    /// - O_NOFOLLOW refuses symlinked final components — predictable temp
+    ///   names inside a same-user-writable directory must not become a
+    ///   truncate/fchmod/overwrite vector for a planted symlink (ELOOP →
+    ///   fail closed). Legitimate pre-existing REGULAR files still work.
+    /// - fchmod covers pre-existing files (open's mode applies only at
+    ///   creation); fstat then asserts the mode actually took.
+    /// - write(contentsOf:) is catchable — an I/O error removes the staged
+    ///   file and returns false instead of raising an uncatchable
+    ///   NSException on the main queue.
+    @discardableResult
+    static func writeRestricted(_ data: Data, to url: URL) -> Bool {
+        let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode_t(fileMode))
+        guard descriptor >= 0 else {
+            NSLog("[Bridge] SECURITY: could not open \(url.path) for restricted write (errno \(errno), symlink or permissions)")
+            return false
+        }
+        guard fchmod(descriptor, mode_t(fileMode)) == 0 else {
+            NSLog("[Bridge] SECURITY: could not force 0600 on \(url.path)")
+            close(descriptor)
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, Int(info.st_mode & 0o7777) == fileMode else {
+            NSLog("[Bridge] SECURITY: mode verification failed for \(url.path)")
+            close(descriptor)
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            return true
+        } catch {
+            NSLog("[Bridge] SECURITY: write failed for \(url.path): \(error)")
+            try? handle.close()
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+    }
+
+    /// The ONE audited atomic publish path: tmp file (0600 from creation) +
+    /// rename(2) — a poller never sees a partial write, and no loose-mode
+    /// artifact ever exists, even transiently.
+    @discardableResult
+    static func atomicWriteRestricted(_ data: Data, to destination: URL) -> Bool {
+        let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        guard writeRestricted(data, to: temporary) else {
+            NSLog("[Bridge] SECURITY: could not stage \(destination.lastPathComponent)")
+            return false
+        }
+        let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
+            guard let source else { return false }
+            return destination.withUnsafeFileSystemRepresentation { (target: UnsafePointer<CChar>?) -> Bool in
+                guard let target else { return false }
+                return rename(source, target) == 0
+            }
+        }
+        guard renamed else {
+            try? FileManager.default.removeItem(at: temporary)
+            NSLog("[Bridge] SECURITY: could not publish \(destination.lastPathComponent)")
+            return false
+        }
+        return true
+    }
+}
+
+/// Watches `bridge/inbox/`, validates + executes requests on the main queue,
+/// and writes atomic responses to `bridge/outbox/`. The CLI polls for its
+/// response file. One request file = exactly one execution (unlink before
+/// handling), so a double event can never double-spawn an agent.
+final class BridgeServer {
+    /// Handlers receive the RESOLVED authority — identity decided server-side
+    /// from the presented secret, never from request fields.
+    typealias Handler = (BridgeProtocol.Request, CallerAuthority) -> BridgeProtocol.Response
+    typealias AuthorityResolver = (String) -> CallerAuthority
+
+    private let directory: URL
+    private let userToken: String
+    private let resolveAuthority: AuthorityResolver
+    private let handler: Handler
+    private let ioQueue = DispatchQueue(label: "PaintADE.bridge.io")
+    private var directoryFD: Int32 = -1
+    private var source: DispatchSourceFileSystemObject?
+    private var sweepTimer: Timer?
+    private var isSweeping = false
+
+    /// Injected for tests / non-default layouts.
+    init(
+        directory: URL? = nil,
+        userToken: String = BridgeSession.userToken,
+        resolveAuthority: @escaping AuthorityResolver,
+        handler: @escaping Handler
+    ) {
+        self.directory = directory ?? BridgeSession.directory
+        self.userToken = userToken
+        self.resolveAuthority = resolveAuthority
+        self.handler = handler
+    }
+
+    var sessionToken: String { userToken }
+
+    /// Security-relevant filesystem failures, surfaced to the audit trail —
+    /// "logged loudly" means visible in the activity overview, not only NSLog.
+    var onPermissionsFailure: ((String) -> Void)?
+
+    func start() {
+        let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
+        let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
+        // Owner-only directories: the token and request traffic are nobody
+        // else's business. If ANY directory cannot be made 0700, the USER
+        // capability is not published into the under-restricted tree —
+        // external callers fail closed while env-token agent traffic (blast
+        // radius capped at one card) keeps working.
+        let directoriesRestricted = [directory, inbox, outbox]
+            .allSatisfy { BridgeFilePermissions.ensureRestrictedDirectory($0) }
+
+        // Leftovers belong to earlier sessions whose token no longer exists.
+        clearDirectory(inbox)
+        clearDirectory(outbox)
+        if directoriesRestricted {
+            writeSessionFile()
+        } else {
+            onPermissionsFailure?("Bridge-Verzeichnisse nicht owner-only — session.json nicht veröffentlicht")
+        }
+
+        // Vnode events for promptness + a slow timer as a belt-and-braces
+        // sweep (directory event sources can coalesce or miss edge cases).
+        directoryFD = open(inbox.path, O_EVTONLY)
+        if directoryFD >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD, eventMask: [.write, .rename, .delete], queue: ioQueue)
+            source.setEventHandler { [weak self] in self?.scheduleSweep() }
+            source.setCancelHandler { [fd = directoryFD] in close(fd) }
+            source.resume()
+            self.source = source
+        }
+        sweepTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.scheduleSweep()
+        }
+        scheduleSweep()
+    }
+
+    func stop() {
+        sweepTimer?.invalidate()
+        sweepTimer = nil
+        source?.cancel()
+        source = nil
+    }
+
+    deinit {
+        sweepTimer?.invalidate()
+        source?.cancel()
+    }
+
+    /// Coalesces bursts of inode events into one sweep.
+    private func scheduleSweep() {
+        ioQueue.async { [weak self] in
+            guard let self, !self.isSweeping else { return }
+            self.isSweeping = true
+            defer { self.isSweeping = false }
+            self.sweepInbox()
+        }
+    }
+
+    private func sweepInbox() {
+        let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: inbox,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let requests = entries
+            .filter { $0.path.hasSuffix(BridgeProtocol.requestSuffix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for requestURL in requests {
+            handleRequestFile(requestURL)
+        }
+    }
+
+    private func handleRequestFile(_ url: URL) {
+        let requestID = url.lastPathComponent
+            .replacingOccurrences(of: BridgeProtocol.requestSuffix, with: "")
+        // Unlink FIRST: exactly-once execution even under duplicate events.
+        guard let data = try? Data(contentsOf: url) else {
+            try? FileManager.default.removeItem(at: url)
+            DispatchQueue.main.async { [weak self] in
+                self?.writeResponse(BridgeProtocol.Response(
+                    requestID: requestID,
+                    ok: false,
+                    errorCode: .malformed,
+                    message: "Anfrage war nicht lesbar.",
+                    dataJSON: nil
+                ))
+            }
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+
+        // App state mutations belong on the main queue; the CLI just polls.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let response: BridgeProtocol.Response
+            if let request = BridgeProtocol.decodeRequest(data) {
+                response = self.executeValidated(request)
+            } else {
+                response = BridgeProtocol.Response(
+                    requestID: requestID,
+                    ok: false,
+                    errorCode: .malformed,
+                    message: "Anfrage war nicht lesbar.",
+                    dataJSON: nil
+                )
+            }
+            self.writeResponse(response)
+        }
+    }
+
+    /// Rejected requests are security-relevant — the app shell audits them
+    /// even though no handler ever runs.
+    var onRejected: ((BridgeProtocol.Request, BridgeProtocol.ErrorCode) -> Void)?
+
+    private func executeValidated(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
+        // THE SECURITY CORE: authority comes from the presented secret,
+        // resolved server-side. .none denies everything — an absent or
+        // unknown identity never falls through to user rights.
+        let authority = resolveAuthority(request.token)
+        guard authority != .none else {
+            onRejected?(request, .unauthorized)
+            return BridgeProtocol.Response(
+                requestID: request.id, ok: false, errorCode: .unauthorized,
+                message: "Zugriff verweigert: kein gültiges Token — ohne Berechtigung keine Benutzerrechte.",
+                dataJSON: nil
+            )
+        }
+        guard BridgeProtocol.Command(rawValue: request.cmd) != nil else {
+            onRejected?(request, .unknownCommand)
+            return BridgeProtocol.Response(
+                requestID: request.id, ok: false, errorCode: .unknownCommand,
+                message: "Unbekannter Befehl.", dataJSON: nil
+            )
+        }
+        return handler(request, authority)
+    }
+
+    private func writeResponse(_ response: BridgeProtocol.Response) {
+        let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
+        let destination = outbox.appendingPathComponent(response.requestID + BridgeProtocol.responseSuffix)
+        atomicWrite(BridgeProtocol.encodeResponse(response), to: destination)
+    }
+
+    private func writeSessionFile() {
+        let session: [String: Any] = [
+            "v": BridgeProtocol.version,
+            // Key stays "token": the session file publishes the USER
+            // capability exclusively. Agent tokens never touch disk here.
+            "token": userToken,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+        ]
+        let url = directory.appendingPathComponent("session.json")
+        guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return }
+        // One publish path for everything (tmp + rename): a CLI polling
+        // during startup can never observe a truncated/half-written
+        // session.json, and the file is 0600-verified before rename.
+        // Fail closed: not guaranteed restricted ⇒ not published — external
+        // CLI calls then fail cleanly instead of trusting a token other
+        // local users could read.
+        guard BridgeFilePermissions.atomicWriteRestricted(data, to: url) else {
+            NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
+            try? FileManager.default.removeItem(at: url)
+            onPermissionsFailure?("session.json nicht auf 0600 verifiziert — nicht veröffentlicht")
+            return
+        }
+    }
+
+    /// Responses publish through the one audited atomic path (restricted
+    /// temp file + rename), so a poller never sees a partial write and no
+    /// loose-mode artifact exists, even transiently.
+    private func atomicWrite(_ data: Data, to destination: URL) {
+        if !BridgeFilePermissions.atomicWriteRestricted(data, to: destination) {
+            onPermissionsFailure?("Bridge-Antwort konnte nicht sicher geschrieben werden: \(destination.lastPathComponent)")
+        }
+    }
+
+    private func clearDirectory(_ url: URL) {
+        let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        for entry in entries { try? FileManager.default.removeItem(at: entry) }
+    }
+}

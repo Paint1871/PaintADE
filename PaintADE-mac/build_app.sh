@@ -56,6 +56,12 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <!-- KEEP REGISTERED: the paintade:// scheme stays claimed even though
+         all stateful URL commands are refused (URLBridgePolicy). Removing
+         the registration would let another local app squat the scheme and
+         silently harvest what users/scripts send, and would turn old
+         bookmarks into generic macOS failure dialogs instead of PaintADE's
+         spoken explanation + audit trail. -->
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
