@@ -284,11 +284,17 @@ struct NudgeGate: Equatable {
         pendingConfirmation: Bool,
         now: Date
     ) -> Bool {
-        guard !exhausted, !pendingConfirmation else { return false }
+        guard !pendingConfirmation else { return false }
+        // Exhaustion stops typing — except ONE armed priority nudge (decision
+        // answered) may pierce it; the arm is consumed on use, and the epoch
+        // stays spent until a reaction resets it ("never type forever" holds).
+        if exhausted && !priorityArmed { return false }
         guard newsSeq > lastNudgedSeq else { return false }
         guard let silence else { return false } // no output yet → nothing to nudge
-        // Absolute veto: never type near a yes/no confirmation prompt.
-        if let lastLine, lastLine.contains("(Y/n)") || lastLine.contains("(y/n)") {
+        // Absolute veto: never type near a binary confirmation prompt — a
+        // nudge + '\r' would auto-approve. Broader than one spelling: every
+        // common yes/no marker variant.
+        if let lastLine, Self.looksLikeConfirmationPrompt(lastLine) {
             return false
         }
         let required: TimeInterval
@@ -312,7 +318,7 @@ struct NudgeGate: Equatable {
             exhausted = true
             return false
         }
-        guard nudgesSinceReaction < Self.maxPerEpoch else {
+        guard priorityArmed || nudgesSinceReaction < Self.maxPerEpoch else {
             exhausted = true
             return false
         }
@@ -322,6 +328,15 @@ struct NudgeGate: Equatable {
         recentNudgeTimes.append(now)
         priorityArmed = false
         return true
+    }
+
+    /// Binary confirmation prompt shapes — typing here would answer the
+    /// question. Deliberately broader than one spelling, narrower than
+    /// "any prompt" (a normal CLI prompt is exactly where tasks belong).
+    static func looksLikeConfirmationPrompt(_ line: String) -> Bool {
+        let lowered = line.lowercased()
+        let markers = ["(y/n)", "(n/y)", "[y/n]", "[n/y]", "(j/n)", "(n/j)", "[j/n]", "yes/no", "ja/nein", "j/n)?"]
+        return markers.contains(where: { lowered.contains($0) })
     }
 
     /// Any bridge request from the orchestrator identity counts as a
@@ -422,11 +437,14 @@ enum RunCompletionGate {
             failures.append(.openDecisions(openDecisionIDs))
         }
 
-        // G8 — within limits
+        // G8 — within limits AND a status the transition table allows
+        // completing from (blocked/paused/suspended/terminals cannot
+        // complete; the table is the single authority, same as every
+        // explicit transition).
         if run.accumulatedRuntime > TimeInterval(run.limits.maxRuntimeMinutes) * 60 {
             failures.append(.outsideLimits("Laufzeit"))
         }
-        if !run.status.isActive || run.status == .paused || run.status == .suspended {
+        if !RunTransitions.allows(from: run.status, to: .completed) {
             failures.append(.outsideLimits("Status:\(run.status.rawValue)"))
         }
         if eventCount >= eventCap {

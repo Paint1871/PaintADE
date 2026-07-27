@@ -85,6 +85,12 @@ final class RunCenter {
         store.loadDecisions(runID: runID).filter { $0.state == .open }
     }
 
+    /// All decisions of a run (answers included) — read-scoped by the caller
+    /// (user + own orchestrator only; the answer text is sensitive).
+    func store_decisions(runID: String) -> [RunDecision] {
+        store.loadDecisions(runID: runID)
+    }
+
     func decision(id: String) -> RunDecision? {
         for run in runs {
             if let match = store.loadDecisions(runID: run.id).first(where: { $0.id == id }) {
@@ -153,7 +159,12 @@ final class RunCenter {
     }
 
     private func checkpointRuntime(runID: String) {
-        guard var run = run(id: runID), run.status.isActive, run.status != .paused else { return }
+        // Suspended runs are treated exactly like paused: the clock is dead
+        // (PTY gone, resume user-driven). Without this exclusion, the
+        // run-suspended event itself would re-arm the checkpoint and the
+        // watchdog would bill suspension time as runtime.
+        guard var run = run(id: runID), run.status.isActive,
+              run.status != .paused, run.status != .suspended else { return }
         if let checkpoint = run.runtimeCheckpoint {
             run.accumulatedRuntime += now().timeIntervalSince(checkpoint)
         }
@@ -234,12 +245,25 @@ final class RunCenter {
         } else if isExhaustedBlocked(tasks: tasks, run: run) {
             derived = .blocked
         } else if run.status == .blocked {
-            // A retry/new task/answered decision unblocks.
-            derived = tasks.contains { $0.state == .assigned || $0.state == .acknowledged } ? .running : .blocked
+            // Resolve only on TRAIL EVIDENCE newer than the last block:
+            // a new/retried/acked task or an answered decision since the
+            // most recent run-blocked event. In-flight tasks present at the
+            // assertion time do NOT unblock (that would clobber an explicit
+            // `run blocked`).
+            let lastBlockedSeq = store.loadRunEvents(runID: run.id, since: 0, limit: 200, kinds: [.runBlocked]).last?.seq ?? 0
+            let resolution = store.loadRunEvents(
+                runID: run.id, since: lastBlockedSeq, limit: 200,
+                kinds: [.taskCreated, .taskRetry, .taskAck, .decisionAnswered]
+            )
+            derived = resolution.isEmpty ? .blocked : .running
         } else {
             derived = run.status == .planning ? .planning : .running
         }
         guard derived != run.status else { return }
+        // Derived writes respect the same table explicit transitions use —
+        // e.g. planning can never jump to waiting just because a decision
+        // exists; it must pass through running first.
+        guard RunTransitions.allows(from: run.status, to: derived) else { return }
         let kind: RunEventKind
         switch derived {
         case .running: kind = .runRunning
@@ -313,7 +337,8 @@ final class RunCenter {
     }
 
     /// B2: the orchestrator (or user) declares the run blocked with a
-    /// mandatory stored reason. Resolves via retry/new task/decision.
+    /// mandatory stored reason. The reason stays in failureReason ONLY —
+    /// the event detail must stay content-free (audit trail).
     func blockRun(_ runID: String, reason: String, actor: RunActor) -> Run? {
         guard var run = run(id: runID), run.status.isActive,
               RunTransitions.allows(from: run.status, to: .blocked) else { return nil }
@@ -321,7 +346,7 @@ final class RunCenter {
         run.failureReason = reason
         run.updatedAt = now()
         replace(run)
-        recordEvent(.runBlocked, runID: runID, actor: actor, outcome: "blocked", detail: String(reason.prefix(64)))
+        recordEvent(.runBlocked, runID: runID, actor: actor, outcome: "blocked", detail: "chars:\(reason.count)")
         return run
     }
 
@@ -336,7 +361,7 @@ final class RunCenter {
             run.runtimeCheckpoint = nil
         }
         replace(run)
-        recordEvent(.runFailed, runID: runID, actor: actor, outcome: "failed", detail: String(reason.prefix(64)))
+        recordEvent(.runFailed, runID: runID, actor: actor, outcome: "failed", detail: "chars:\(reason.count)")
         return run
     }
 
@@ -411,7 +436,7 @@ final class RunCenter {
         return run(id: runID)
     }
 
-    func saveDecision(_ decision: RunDecision) {
+    func saveDecision(_ decision: RunDecision, actor: RunActor) {
         store.saveDecision(decision)
         let kind: RunEventKind
         switch decision.state {
@@ -419,15 +444,25 @@ final class RunCenter {
         case .answered: kind = .decisionAnswered
         case .withdrawn: kind = .decisionWithdrawn
         }
-        recordEvent(kind, runID: decision.runID, actor: decision.state == .answered ? .user : .agent,
+        // Actor comes from the resolved principal, not the decision state —
+        // users can ask/withdraw too, and the answerer is always the user.
+        recordEvent(kind, runID: decision.runID, actor: actor,
                     agentID: decision.askedByAgentID, decisionID: decision.id,
                     outcome: decision.state.rawValue)
         if decision.state == .answered {
             // The answer should reach the orchestrator promptly: arm one
-            // priority nudge (still idle-gated, skips the cooldown once).
+            // priority nudge (still idle-gated, skips the cooldown once,
+            // pierces exhaustion once, then silence until a reaction).
             nudgeGate.priorityArmed = true
         }
         recomputeDerivedStatus(runID: decision.runID)
+    }
+
+    /// Advances the --new pull cursor (orchestrator consumed its news).
+    func advanceNotified(runID: String, toSeq seq: Int64) {
+        guard var run = run(id: runID), seq > run.lastNotifiedSeq else { return }
+        run.lastNotifiedSeq = seq
+        replace(run)
     }
 
     /// Any bridge request from the orchestrator identity counts as a
@@ -486,7 +521,9 @@ final class RunCenter {
 
     func tick() {
         let moment = now()
-        for run in runs where run.status.isActive && run.status != .paused {
+        // Suspended runs are excluded like paused: the PTY is dead, resume is
+        // user-driven — no runtime accrual, no watchdog, no stale-failing.
+        for run in runs where run.status.isActive && run.status != .paused && run.status != .suspended {
             var current = run
             if let checkpoint = current.runtimeCheckpoint {
                 current.accumulatedRuntime += moment.timeIntervalSince(checkpoint)

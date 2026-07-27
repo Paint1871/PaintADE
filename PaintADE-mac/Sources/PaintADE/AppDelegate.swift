@@ -481,6 +481,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let spawnDepth: Int
             if case .agent(let identity) = authority {
                 spawnDepth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
+                // Numeric depth ceiling (server-computed; client claims are
+                // ignored): the run's snapshot when in a run, else the global
+                // hard max. Caps task-less spawn chains too.
+                let depthCeiling = runID.flatMap { windowManager.runCenter.run(id: $0)?.limits.maxDepth }
+                    ?? RunLimits.hardMax.maxDepth
+                if spawnDepth > depthCeiling {
+                    if let runID {
+                        windowManager.runCenter.recordEvent(.limitHit, runID: runID, actor: authority.runActor, outcome: "refused", detail: "depth=\(spawnDepth)")
+                    }
+                    return bridgeResponse(request, ok: false, error: .conflict, message: "Delegations-Tiefe überschritten (\(spawnDepth) > \(depthCeiling)).", data: nil)
+                }
             } else {
                 spawnDepth = 0
             }
@@ -815,8 +826,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard run.status.isActive else {
             return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv (\(run.status.title)) — keine neuen Aufgaben.", data: nil))
         }
-        if run.status == .paused {
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run pausiert — keine neuen Aufgaben (Worker-Reports laufen weiter).", data: nil))
+        // Paused AND suspended refuse new work (resume is user-driven; a
+        // suspended run's PTYs are dead). Worker reports reach existing
+        // tasks through the task verbs, not here.
+        if run.status == .paused || run.status == .suspended {
+            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run \(run.status.title) — keine neuen Aufgaben (Worker-Reports laufen weiter).", data: nil))
         }
         // Binary in-run depth: only the run's orchestrator creates run tasks.
         if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
@@ -991,6 +1005,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let maxSeq = runCenter.maxSeq(runID: run.id)
             let hasMore = events.count == limit && (events.last?.seq ?? since) < maxSeq
+            // --new is a CONSUMING cursor for the run's orchestrator — the
+            // pull contract promises incremental polls. User reads never
+            // consume the orchestrator's news.
+            if request.args["new"] == "1",
+               case .agent(let identity) = authority,
+               identity.agentID == run.orchestratorAgentID,
+               let lastSeq = events.last?.seq {
+                runCenter.advanceNotified(runID: run.id, toSeq: lastSeq)
+            }
             let rows = events.map { eventRow($0) }
             return bridgeResponse(request, message: "\(rows.count) Ereignisse.", data: ["runID": run.id, "maxSeq": maxSeq, "hasMore": hasMore, "events": rows])
 
@@ -1051,7 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 askedAt: Date(),
                 answeredAt: nil
             )
-            runCenter.saveDecision(decision)
+            runCenter.saveDecision(decision, actor: authority.runActor)
             return bridgeResponse(request, message: "Entscheidung angefordert — der Run wartet auf den Benutzer.", data: ["decisionID": decision.id, "runID": run.id])
 
         case "ask-cancel":
@@ -1066,7 +1089,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             var withdrawn = decision
             withdrawn.state = .withdrawn
-            runCenter.saveDecision(withdrawn)
+            runCenter.saveDecision(withdrawn, actor: authority.runActor)
             return bridgeResponse(request, message: "Entscheidung zurückgezogen.", data: nil)
 
         case "decide":
@@ -1089,7 +1112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             answered.state = .answered
             answered.answer = answer
             answered.answeredAt = Date()
-            runCenter.saveDecision(answered)
+            // The answerer is always the user (ACL enforced above).
+            runCenter.saveDecision(answered, actor: .user)
             return bridgeResponse(request, message: "Entscheidung übermittelt — der Run läuft weiter.", data: ["decisionID": decision.id])
 
         case "complete":
@@ -1202,7 +1226,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
             }
-            let rows: [[String: Any]] = runCenter.releases(runID: run.id).map { release in
+            var releases = runCenter.releases(runID: run.id)
+            // Worker scope mirrors the events verb: only releases that target
+            // this worker or one of its tasks (page titles/URLs are content-
+            // adjacent and stay scoped like events).
+            if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
+                let ownTaskIDs = Set(runCenter.runTasks(run.id).filter { $0.targetAgentID == identity.agentID }.map { $0.id })
+                releases = releases.filter { release in
+                    release.targetAgentID == identity.agentID ||
+                        (release.taskID.map { ownTaskIDs.contains($0) } ?? false)
+                }
+            }
+            let rows: [[String: Any]] = releases.map { release in
                 var row: [String: Any] = [
                     "releaseID": release.id,
                     "researchID": release.researchID,
@@ -1215,6 +1250,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return row
             }
             return bridgeResponse(request, message: "\(rows.count) Freigaben.", data: rows)
+
+        case "decisions":
+            // The ONLY read path that returns decision ANSWER text — the
+            // orchestrator needs the user's answer to react. Scoped to user
+            // + that run's orchestrator; workers get nothing (decisions are
+            // not per-task).
+            guard let run = resolveRunArg(request, authority: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            let mayReadDecisions: Bool
+            switch authority {
+            case .user:
+                mayReadDecisions = true
+            case .agent(let identity):
+                mayReadDecisions = identity.agentID == run.orchestratorAgentID
+            case .none:
+                mayReadDecisions = false
+            }
+            guard mayReadDecisions else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
+            }
+            var decisions = runCenter.store_decisions(runID: run.id)
+            if let stateFilter = request.args["state"], let filter = DecisionState(rawValue: stateFilter) {
+                decisions = decisions.filter { $0.state == filter }
+            }
+            let rows: [[String: Any]] = decisions.map { decision in
+                var row: [String: Any] = [
+                    "id": decision.id,
+                    "question": decision.question,
+                    "state": decision.state.rawValue,
+                    "askedAt": decision.askedAt.timeIntervalSince1970,
+                ]
+                if let options = decision.options { row["options"] = options }
+                if let answer = decision.answer { row["answer"] = answer }
+                if let answeredAt = decision.answeredAt { row["answeredAt"] = answeredAt.timeIntervalSince1970 }
+                return row
+            }
+            return bridgeResponse(request, message: "\(rows.count) Entscheidungen.", data: rows)
 
         default:
             return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Run-Befehl: \(BridgeProtocol.auditShape(verb))", data: nil)

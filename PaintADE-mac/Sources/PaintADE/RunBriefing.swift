@@ -47,18 +47,24 @@ enum RunBriefing {
         return lines.joined(separator: "\n")
     }
 
-    /// Typed once on user-driven resume after a relaunch — lists interrupted
-    /// tasks so nothing can be claimed as done that a restart killed.
-    static func recoveryNotice(run: Run, interruptedTaskIDs: [String]) -> String {
+    /// Typed once on user-driven resume. After a RELAUNCH it lists the
+    /// interrupted tasks so nothing a restart killed can be claimed as done;
+    /// after a plain pause-resume it only confirms continuation (no
+    /// interruption claim — nothing was interrupted).
+    static func recoveryNotice(run: Run, relaunched: Bool, interruptedTaskIDs: [String]) -> String {
         var lines: [String] = []
-        lines.append("Run \(run.displayLabel) fortgesetzt (nach App-Neustart).")
-        if interruptedTaskIDs.isEmpty {
-            lines.append("Keine Aufgaben wurden unterbrochen.")
-        } else {
-            lines.append("Unterbrochene Aufgaben (nichts davon wurde automatisch abgeschlossen): \(interruptedTaskIDs.joined(separator: ", "))")
-            lines.append("Entscheide je Aufgabe: neu delegieren mit neuem Text oder mit Grund stornieren.")
+        lines.append(relaunched
+            ? "Run \(run.displayLabel) fortgesetzt (nach App-Neustart)."
+            : "Run \(run.displayLabel) fortgesetzt.")
+        if relaunched {
+            if interruptedTaskIDs.isEmpty {
+                lines.append("Keine Aufgaben wurden unterbrochen.")
+            } else {
+                lines.append("Unterbrochene Aufgaben (nichts davon wurde automatisch abgeschlossen): \(interruptedTaskIDs.joined(separator: ", "))")
+                lines.append("Entscheide je Aufgabe: neu delegieren mit neuem Text oder mit Grund stornieren.")
+            }
         }
-        lines.append("Stand: `paintade run events \(run.id) --since 0`.")
+        lines.append("Stand: `paintade run events \(run.id) --new`.")
         return lines.joined(separator: "\n")
     }
 }

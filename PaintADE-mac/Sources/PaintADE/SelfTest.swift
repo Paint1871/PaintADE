@@ -1248,7 +1248,7 @@ enum SelfTest {
               briefing.contains("--expect") && briefing.contains("maximal eine offene"))
         check("recovery notice lists interrupted tasks with the anti-laundering line",
               {
-                  let notice = RunBriefing.recoveryNotice(run: briefingRun, interruptedTaskIDs: ["t-x", "t-y"])
+                  let notice = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-x", "t-y"])
                   return notice.contains("t-x, t-y") && notice.contains("nichts davon wurde automatisch abgeschlossen")
               }())
         check("worker briefing carries the run line for run tasks only",
@@ -1563,13 +1563,13 @@ enum SelfTest {
               }())
         check("an open decision derives waiting; answering derives running",
               {
-                  rc.saveDecision(RunDecision(id: "d-1", runID: run1.id, question: "Wirklich löschen?", options: nil, state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: rcTime, answeredAt: nil))
+                  rc.saveDecision(RunDecision(id: "d-1", runID: run1.id, question: "Wirklich löschen?", options: nil, state: .open, answer: nil, askedByAgentID: "orch-1", askedAt: rcTime, answeredAt: nil), actor: .agent)
                   let waiting = rc.run(id: run1.id)?.status == .waiting
                   var answered = rcStore.loadDecisions(runID: run1.id).first!
                   answered.state = .answered
                   answered.answer = "Ja"
                   answered.answeredAt = rcTime
-                  rc.saveDecision(answered)
+                  rc.saveDecision(answered, actor: .user)
                   return waiting && rc.run(id: run1.id)?.status == .running
               }())
         check("B1: exhausted blocked work with nothing in flight derives blocked",
@@ -1722,7 +1722,7 @@ enum SelfTest {
         _ = mx1.setPlan(rRun.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
         // rWaiting: open a decision
         let rWait = mx1.startRun(goal: "w", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
-        mx1.saveDecision(RunDecision(id: "d-w", runID: rWait.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(timeIntervalSince1970: 3_000_000_000), answeredAt: nil))
+        mx1.saveDecision(RunDecision(id: "d-w", runID: rWait.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(timeIntervalSince1970: 3_000_000_000), answeredAt: nil), actor: .agent)
         // rBlocked: explicit block
         let rBlock = mx1.startRun(goal: "b", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: mxSecurity)
         _ = mx1.blockRun(rBlock.id, reason: "blockiert", actor: .agent)
@@ -1850,6 +1850,147 @@ enum SelfTest {
         } else {
             check("paintade CLI is available for integration tests", false)
         }
+
+        print("\nOrchestrator runs: review fixes:")
+        // Suspended runs must not accrue runtime or be watchdog-failed.
+        check("suspended runs neither accrue runtime nor auto-fail",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-susp-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var clock = Date(timeIntervalSince1970: 4_000_000_000)
+                  var staleFails: [String] = []
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { clock }, tasksProvider: { [] }, failStaleTask: { id, _ in staleFails.append(id) })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: clock))
+                  clock = clock.addingTimeInterval(600)
+                  rc.tick()
+                  let runtimeBefore = rc.run(id: run.id)?.accumulatedRuntime ?? -1
+                  rc.applyRelaunch()
+                  guard rc.run(id: run.id)?.status == .suspended else { return false }
+                  clock = clock.addingTimeInterval(10_000) // far past the 90-min cap
+                  rc.tick()
+                  let stillSuspended = rc.run(id: run.id)?.status == .suspended
+                  let runtimeUnchanged = (rc.run(id: run.id)?.accumulatedRuntime ?? -1) == runtimeBefore
+                  _ = rc.resumeRun(run.id)
+                  clock = clock.addingTimeInterval(100)
+                  rc.tick()
+                  let accruesAfterResume = (rc.run(id: run.id)?.accumulatedRuntime ?? 0) > runtimeBefore
+                  try? FileManager.default.removeItem(at: url)
+                  return stillSuspended && runtimeUnchanged && staleFails.isEmpty && accruesAfterResume
+              }())
+        check("recompute never jumps planning to waiting (transition table binds derived writes)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-plan-\(UUID().uuidString).db")
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  rc.saveDecision(RunDecision(id: "d", runID: run.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: Date(), answeredAt: nil), actor: .agent)
+                  let stillPlanning = rc.run(id: run.id)?.status == .planning
+                  try? FileManager.default.removeItem(at: url)
+                  return stillPlanning
+              }())
+        check("explicit block survives recompute until TRAIL EVIDENCE resolves it",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-blk-\(UUID().uuidString).db")
+                  var liveTasks = [TaskActivity(id: "t-1", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(), updatedAt: Date())]
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { liveTasks }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  liveTasks[0].runID = run.id
+                  rc.recomputeDerivedStatus(runID: run.id) // task present → planning → running
+                  guard rc.run(id: run.id)?.status == .running else { return false }
+                  _ = rc.blockRun(run.id, reason: "blockiert", actor: .agent)
+                  rc.recomputeDerivedStatus(runID: run.id) // in-flight at assertion → stays blocked
+                  let blockedHolds = rc.run(id: run.id)?.status == .blocked
+                  rc.recordEvent(.taskRetry, runID: run.id, actor: .agent, taskID: "t-1", outcome: "assigned")
+                  rc.recomputeDerivedStatus(runID: run.id) // retry AFTER the block → running
+                  let resolves = rc.run(id: run.id)?.status == .running
+                  try? FileManager.default.removeItem(at: url)
+                  return blockedHolds && resolves
+              }())
+        check("completion from blocked is refused by the transition table (G8)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-g8-\(UUID().uuidString).db")
+                  var liveTasks = [TaskActivity(id: "t-1", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(), updatedAt: Date())]
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { liveTasks }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  liveTasks[0].runID = run.id
+                  rc.recomputeDerivedStatus(runID: run.id) // → running
+                  _ = rc.blockRun(run.id, reason: "blockiert", actor: .agent)
+                  let result = rc.completeRun(run.id, submission: RunSynthesisSubmission(facts: "F", assumptions: "keine", openPoints: "keine", sourceIDs: ["t-1"]), forced: false, submittedByAgentID: "o")
+                  try? FileManager.default.removeItem(at: url)
+                  if case .refused(let failures) = result {
+                      return failures.contains(.outsideLimits("Status:blocked"))
+                  }
+                  return false
+              }())
+        check("one armed priority nudge pierces exhaustion, then silence until reaction",
+              {
+                  var g = NudgeGate()
+                  let t = Date(timeIntervalSince1970: 5_000_000_000)
+                  _ = g.mayNudge(newsSeq: 1, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t)
+                  _ = g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(100))
+                  _ = g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(200))
+                  let refused = !g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(300))
+                  g.priorityArmed = true
+                  let pierced = g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(310))
+                  let silentAgain = !g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(400))
+                  g.reactionSeen(now: t.addingTimeInterval(500))
+                  let afterReaction = g.mayNudge(newsSeq: 5, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(600))
+                  return refused && pierced && silentAgain && afterReaction
+              }())
+        check("confirmation veto covers common yes/no spellings, not normal prompts",
+              NudgeGate.looksLikeConfirmationPrompt("Continue? [y/N]") &&
+              NudgeGate.looksLikeConfirmationPrompt("Wirklich? ja/nein") &&
+              NudgeGate.looksLikeConfirmationPrompt("(J/n)?") &&
+              !NudgeGate.looksLikeConfirmationPrompt("❯") &&
+              !NudgeGate.looksLikeConfirmationPrompt("Was soll ich tun?"))
+        check("--new cursor advances only forward (advanceNotified)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-cursor-\(UUID().uuidString).db")
+                  let rc = RunCenter(store: SessionStore(databaseURL: url), audit: { _ in }, now: { Date() }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date()))
+                  rc.advanceNotified(runID: run.id, toSeq: 5)
+                  let advanced = rc.run(id: run.id)?.lastNotifiedSeq == 5
+                  rc.advanceNotified(runID: run.id, toSeq: 3)
+                  let noRewind = rc.run(id: run.id)?.lastNotifiedSeq == 5
+                  try? FileManager.default.removeItem(at: url)
+                  return advanced && noRewind
+              }())
+        check("kinds filter applies BEFORE the limit (SQL-side)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-kinds-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  for i in 1...5 {
+                      _ = store.appendRunEvent(runID: "r", kind: .taskCreated, actor: .agent, taskID: "t\(i)", outcome: "assigned", createdAt: Date())
+                      _ = store.appendRunEvent(runID: "r", kind: .taskDone, actor: .agent, taskID: "t\(i)", outcome: "done", createdAt: Date())
+                  }
+                  // limit 3 over taskDone only — must return 3 taskDone events,
+                  // not the first 3 raw rows (which would be created/done mixes).
+                  let filtered = store.loadRunEvents(runID: "r", since: 0, limit: 3, kinds: [.taskDone])
+                  try? FileManager.default.removeItem(at: url)
+                  return filtered.count == 3 && filtered.allSatisfy { $0.kind == .taskDone }
+              }())
+        check("retention prunes run-aware: active-run rows are never dropped",
+              {
+                  var tasks: [TaskActivity] = []
+                  let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+                  // one assigned task of an ACTIVE run + 84 runless terminal tasks
+                  var protected = TaskActivity(id: "protected", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: t0, updatedAt: t0)
+                  protected.runID = "active-run"
+                  tasks.append(protected)
+                  for i in 0..<84 {
+                      var task = TaskActivity(id: "t\(i)", targetName: "W", sourceName: nil, text: "x", state: .done, createdAt: t0.addingTimeInterval(Double(i)), updatedAt: t0.addingTimeInterval(Double(i)))
+                      task.result = "r"
+                      tasks.append(task)
+                  }
+                  let pruned = TaskActivity.pruned(tasks, cap: 80, activeRunIDs: ["active-run"])
+                  return pruned.contains { $0.id == "protected" } && pruned.count == 80
+              }())
+        check("recovery notice distinguishes relaunch from pause-resume",
+              {
+                  let relaunch = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-1"])
+                  let pauseResume = RunBriefing.recoveryNotice(run: briefingRun, relaunched: false, interruptedTaskIDs: ["t-1"])
+                  return relaunch.contains("App-Neustart") && relaunch.contains("t-1") &&
+                      !pauseResume.contains("App-Neustart") && !pauseResume.contains("t-1")
+              }())
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

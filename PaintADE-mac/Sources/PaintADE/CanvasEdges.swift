@@ -86,7 +86,10 @@ enum RunClusterLayout {
         let rightX = origin.x + orchWidth + gap
         let rightWidth = max(200, area.width - orchWidth - gap)
         let colWidth = (rightWidth - gap) / 2
-        let rowHeight = min(300, max(180, area.height * 0.34))
+        // Row height is COUNT-AWARE: any row count within the hard worker
+        // ceiling fits the area height (clamped to a readable band).
+        let workerRows = max(1, Int(ceil(Double(max(workerCount, 1)) / 2)))
+        let rowHeight = min(300, max(140, (area.height - gap * CGFloat(max(0, workerRows - 1))) / CGFloat(workerRows)))
         var workers: [NSRect] = []
         for index in 0..<workerCount {
             let col = index % 2

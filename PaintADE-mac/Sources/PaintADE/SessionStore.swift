@@ -847,11 +847,20 @@ final class SessionStore {
         guard let db else { return [] }
         var result: [RunEvent] = []
         var stmt: OpaquePointer?
-        let sql = """
+        // The kinds filter lives IN SQL so LIMIT bounds the filtered result
+        // set, not the raw scan window (a Swift-side post-filter would make
+        // --limit return fewer-than-limit matches and break hasMore/cursors).
+        // Kind names come from the RunEventKind enum (injection-safe).
+        var sql = """
             SELECT seq, run_id, kind, actor, task_id, agent_id, research_id, decision_id,
                    outcome, detail, source_title, source_url, created_at
-            FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?;
+            FROM run_events WHERE run_id = ? AND seq > ?
             """
+        if let kinds, !kinds.isEmpty {
+            let placeholders = kinds.map { _ in "?" }.joined(separator: ", ")
+            sql += " AND kind IN (\(placeholders))"
+        }
+        sql += " ORDER BY seq ASC LIMIT ?;"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             log("could not prepare run-event load")
             return []
@@ -859,8 +868,14 @@ final class SessionStore {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int64(stmt, 2, seq)
-        sqlite3_bind_int(stmt, 3, Int32(max(1, min(limit, 200))))
-        let kindFilter = kinds.map { Set($0) }
+        var bindIndex: Int32 = 3
+        if let kinds, !kinds.isEmpty {
+            for kind in kinds {
+                sqlite3_bind_text(stmt, bindIndex, (kind.rawValue as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                bindIndex += 1
+            }
+        }
+        sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, 200))))
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let kindRaw = sqlite3_column_text(stmt, 2),
                   let kind = RunEventKind(rawValue: String(cString: kindRaw)),
@@ -868,7 +883,6 @@ final class SessionStore {
                   let actor = RunActor(rawValue: String(cString: actorRaw)),
                   let runIDText = sqlite3_column_text(stmt, 1),
                   let outcome = sqlite3_column_text(stmt, 8) else { continue }
-            if let kindFilter, !kindFilter.contains(kind) { continue }
             result.append(RunEvent(
                 seq: sqlite3_column_int64(stmt, 0),
                 runID: String(cString: runIDText),

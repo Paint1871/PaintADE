@@ -116,6 +116,29 @@ struct TaskActivity: Equatable {
     var planEntryID: String? = nil
 }
 
+extension TaskActivity {
+    /// Bounded retention with RUN-AWARE protection: rows of non-terminal
+    /// runs are NEVER dropped (the completion gate's evidence must survive
+    /// the UI compactor); everything else prunes terminal-before-active,
+    /// then newest-first. Pure + pinned by self-test.
+    static func pruned(_ tasks: [TaskActivity], cap: Int, activeRunIDs: Set<String>) -> [TaskActivity] {
+        guard tasks.count > cap else { return tasks }
+        func isProtected(_ task: TaskActivity) -> Bool {
+            task.runID.map { activeRunIDs.contains($0) } ?? false
+        }
+        let protected = tasks.filter { isProtected($0) }
+        let rest = tasks
+            .filter { !isProtected($0) }
+            .sorted { lhs, rhs in
+                if lhs.state.isTerminal != rhs.state.isTerminal {
+                    return !lhs.state.isTerminal
+                }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        return Array((protected + rest).prefix(cap))
+    }
+}
+
 /// Compact cross-card representation rendered by the workspace overview.
 /// Browser content itself never enters this model — only its public research
 /// context (title, URL and optional originating agent) is retained.

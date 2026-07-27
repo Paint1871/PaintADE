@@ -75,6 +75,9 @@ Orchestrator runs (user starts; orchestrator orchestrates):
   paintade run pause|resume [run-id]  USER only; pause stops the runtime clock
   paintade run cancel <run-id> ["<reason>"]
                                       Reason required for the orchestrator
+  paintade run decisions [run-id] [--state open|answered|withdrawn]
+                                      Decision texts incl. the user's ANSWER
+                                      (user + own orchestrator only)
   paintade run release-list [run-id]  Citable research-release ids
 
 Desktop:
@@ -86,6 +89,7 @@ Flags:
                                       (MANDATORY for delegations inside a run)
   --next "<text>"                     Next-step recommendation for report/block
   --run <run-id>                      Attach agent/task to a run explicitly
+                                      (run subverbs take the id positionally)
   --after "id1,id2"                   Only if those run tasks are done
   --optional                          Task is not required for completion
   --json                              Print the full response envelope
@@ -410,6 +414,13 @@ case "$command" in
     bridge_call focus "$(args_object "name=$1")"
     ;;
   run)
+    # --run is swallowed by the global flag loop but only agent/task read
+    # it — run subverbs take the run id POSITIONALLY. Refuse loudly instead
+    # of silently ignoring a swallowed --run value.
+    if [ -n "$RUN_VALUE" ]; then
+      echo "--run gilt nur für agent/task — die Run-ID bei run-Unterbefehlen als Positionsargument übergeben." >&2
+      exit 2
+    fi
     sub=${1:-}
     [ -n "$sub" ] || { usage >&2; exit 2; }
     shift
@@ -517,6 +528,17 @@ case "$command" in
           reason="$*"
         fi
         bridge_call run "$(args_object "verb=cancel" "run=$run_id" "reason=$reason")"
+        ;;
+      decisions)
+        run_id=""
+        state=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --state) state=${2:-}; shift 2 || shift ;;
+            *) [ -z "$run_id" ] && run_id=$1; shift ;;
+          esac
+        done
+        bridge_call run "$(args_object "verb=decisions" "run=$run_id" "state=$state")"
         ;;
       release-list)
         bridge_call run "$(args_object "verb=release-list" "run=${1:-}")"

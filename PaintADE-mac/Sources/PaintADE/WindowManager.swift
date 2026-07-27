@@ -835,11 +835,12 @@ final class WindowManager {
         }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
-        // Re-election with a stale run orchestrator (card closed mid-run,
-        // run blocked via B3): rebind so the run can resume under the new
-        // coordinator. The run role is never auto-created — only rebound.
+        // Re-election while an active run's orchestrator binding no longer
+        // matches the live role (card closed mid-run → B3 blocked, or the
+        // user simply moved the role): rebind so the run can resume under
+        // the new coordinator. Role rebinding, never creation.
         if enabling, let active = runCenter.activeRun(),
-           !windows.contains(where: { $0.agentID == active.orchestratorAgentID }) {
+           active.orchestratorAgentID != target.agentID {
             runCenter.rebindOrchestrator(runID: active.id, agentID: target.agentID, name: target.name)
         }
         onActivityChanged?()
@@ -1000,17 +1001,22 @@ final class WindowManager {
             workerCount: uniqueWorkerIDs.count,
             researchCount: releases.count
         )
+        // The layout is computed in SCREEN space (like arrangedWorldFrames);
+        // moveCard expects WORLD frames — unproject through the same camera.
+        func toWorld(_ rect: NSRect) -> NSRect {
+            canvasTransform?.unproject(rect) ?? rect
+        }
         if let orchestrator = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
-            moveCard(orchestrator.window, toWorld: frames.orchestrator)
+            moveCard(orchestrator.window, toWorld: toWorld(frames.orchestrator))
         }
         for (agentID, frame) in zip(uniqueWorkerIDs, frames.workers) {
             if let worker = windows.first(where: { $0.agentID == agentID }) {
-                moveCard(worker.window, toWorld: frame)
+                moveCard(worker.window, toWorld: toWorld(frame))
             }
         }
         for (release, frame) in zip(releases, frames.research) {
             if let browser = browserWindows.first(where: { $0.id == release.researchID }) {
-                moveCard(browser.window, toWorld: frame)
+                moveCard(browser.window, toWorld: toWorld(frame))
             }
         }
         refreshRunVisuals()
@@ -1122,6 +1128,15 @@ final class WindowManager {
         activity.depth = depth
         activity.required = required
         activity.planEntryID = planEntryID
+        // Revalidate run membership at the delivery choke point: a gated
+        // delegation confirmed up to 20 s later must not land in a run that
+        // was paused/cancelled/finished in the meantime.
+        if let runID {
+            guard let run = runCenter.run(id: runID), run.status.isActive,
+                  run.status != .paused, run.status != .suspended else {
+                return nil
+            }
+        }
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
         let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
@@ -1129,18 +1144,16 @@ final class WindowManager {
         controller.lastTask = text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
-        // restart-safe history: completed entries are pruned before active
-        // hand-offs, never the other way around (then by age).
+        // restart-safe history. RUN-AWARE: rows of non-terminal runs are
+        // NEVER pruned — the completion gate's evidence (G2–G6) must not be
+        // destroyed by the UI compactor. Outside runs: terminal entries
+        // prune before active hand-offs, then by age.
         if taskActivities.count > 80 {
-            taskActivities = taskActivities
-                .sorted { lhs, rhs in
-                    if lhs.state.isTerminal != rhs.state.isTerminal {
-                        return !lhs.state.isTerminal // non-terminal first
-                    }
-                    return lhs.updatedAt > rhs.updatedAt
-                }
-                .prefix(80)
-                .map { $0 }
+            taskActivities = TaskActivity.pruned(
+                taskActivities,
+                cap: 80,
+                activeRunIDs: Set(runCenter.runs.filter { $0.status.isActive }.map { $0.id })
+            )
         }
         store.saveTaskActivities(taskActivities)
         onActivityChanged?()
@@ -1216,7 +1229,10 @@ final class WindowManager {
         controller.lastTask = retry.text
         // Retries re-send the full payload — a worker seeing "Retry N" knows
         // the earlier attempt did not land.
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry)), taskID: retry.id)
+        // Retries re-send the FULL briefing (task id, run line, protocol,
+        // retry hint) — not just the bare text.
+        let runLabel = retry.runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry, runLabel: runLabel)), taskID: retry.id)
         return retry
     }
 
@@ -1261,16 +1277,24 @@ final class WindowManager {
         return run
     }
 
-    /// User-driven resume. Types the recovery notice (listing interrupted
-    /// tasks) so nothing a restart killed can be claimed as done.
+    /// User-driven resume. Suspended runs require a live orchestrator card
+    /// (checked here so UI/bar/voice/bridge enforce ONE path). Types the
+    /// recovery notice — with the interrupted-task list only after a relaunch
+    /// (a pause-resume never claims interruptions).
     @discardableResult
     func resumeRun(_ runID: String) -> Run? {
+        guard let before = runCenter.run(id: runID) else { return nil }
+        if before.status == .suspended,
+           !agentRegistry.values.contains(where: { $0.isOrchestrator && $0.state != .failed }) {
+            return nil
+        }
         guard let run = runCenter.resumeRun(runID) else { return nil }
         if let controller = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
-            let interruptedIDs = runCenter.runTasks(run.id)
-                .filter { $0.state == .interrupted }
-                .map { $0.id }
-            controller.sendInput(TerminalInput.submitting(RunBriefing.recoveryNotice(run: run, interruptedTaskIDs: interruptedIDs)))
+            let relaunched = before.status == .suspended
+            let interruptedIDs = relaunched
+                ? runCenter.runTasks(run.id).filter { $0.state == .interrupted }.map { $0.id }
+                : []
+            controller.sendInput(TerminalInput.submitting(RunBriefing.recoveryNotice(run: run, relaunched: relaunched, interruptedTaskIDs: interruptedIDs)))
         }
         return run
     }
