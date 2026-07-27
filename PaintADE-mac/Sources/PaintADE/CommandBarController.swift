@@ -411,6 +411,7 @@ final class CommandBarController {
     var onMicClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var onOpenActivityOverview: (() -> Void)?
+    var onOpenRunOverview: (() -> Void)?
     var onArrangeWindows: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
@@ -718,6 +719,10 @@ final class CommandBarController {
         overview.target = self
         overview.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
         menu.addItem(overview)
+        let runOverview = NSMenuItem(title: "Run-Übersicht anzeigen", action: #selector(openRunOverviewFromSettings), keyEquivalent: "")
+        runOverview.target = self
+        runOverview.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil)
+        menu.addItem(runOverview)
         menu.addItem(NSMenuItem.separator())
 
         let layoutHeading = NSMenuItem(title: "Karten-Anordnung", action: nil, keyEquivalent: "")
@@ -759,6 +764,10 @@ final class CommandBarController {
 
     @objc private func openActivityOverviewFromSettings() {
         onOpenActivityOverview?()
+    }
+
+    @objc private func openRunOverviewFromSettings() {
+        onOpenRunOverview?()
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {

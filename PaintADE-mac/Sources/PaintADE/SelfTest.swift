@@ -1158,6 +1158,35 @@ enum SelfTest {
                   return tooSoon && priority && armedSpent && cooldownBack
               }())
 
+        print("\nCanvas edges & cluster layout:")
+        check("edge segments clip to frame boundaries",
+              {
+                  let a = NSRect(x: 0, y: 0, width: 100, height: 100)
+                  let b = NSRect(x: 300, y: 0, width: 100, height: 100)
+                  guard let segment = CanvasEdgeGeometry.segment(from: a, to: b) else { return false }
+                  // Start on a's right boundary, end on b's left boundary (same midY).
+                  return abs(segment.0.x - 100) < 0.001 && abs(segment.0.y - 50) < 0.001 &&
+                      abs(segment.1.x - 300) < 0.001 && abs(segment.1.y - 50) < 0.001
+              }())
+        check("overlapping or degenerate frames yield no segment",
+              CanvasEdgeGeometry.segment(from: NSRect(x: 0, y: 0, width: 100, height: 100), to: NSRect(x: 50, y: 50, width: 100, height: 100)) == nil &&
+              CanvasEdgeGeometry.segment(from: NSRect.zero, to: NSRect(x: 300, y: 0, width: 100, height: 100)) == nil)
+        check("cluster layout is deterministic and pairwise non-overlapping",
+              {
+                  let frames1 = RunClusterLayout.frames(origin: NSPoint(x: 24, y: 64), area: NSSize(width: 1200, height: 700), orchestratorSize: NSSize(width: 700, height: 440), workerCount: 3, researchCount: 2)
+                  let frames2 = RunClusterLayout.frames(origin: NSPoint(x: 24, y: 64), area: NSSize(width: 1200, height: 700), orchestratorSize: NSSize(width: 700, height: 440), workerCount: 3, researchCount: 2)
+                  guard frames1 == frames2, frames1.workers.count == 3, frames1.research.count == 2 else { return false }
+                  var all = [frames1.orchestrator] + frames1.workers + frames1.research
+                  while let first = all.popLast() {
+                      for other in all where first.intersects(other) { return false }
+                  }
+                  return true
+              }())
+        check("edge styles: research is dashed, states map to colors",
+              CanvasEdgeStyle.research.dashed &&
+              !CanvasEdgeStyle.active.dashed &&
+              CanvasEdgeStyle.allCases.count == 4)
+
         print("\nProvider capabilities table:")
         check("capability flags match the launched commands (no drift)",
               {

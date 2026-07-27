@@ -466,6 +466,55 @@ enum RunCompletionGate {
     }
 }
 
+// MARK: - Run overview (panel snapshot)
+
+/// Pure snapshot the run panel renders — assembled by WindowManager, capped
+/// for compactness. Read-only orientation, not a ticketing surface.
+struct RunOverview: Equatable {
+    enum ControlAction: Hashable {
+        case pause, resume, cancel
+        /// Clustering is always available (explicit layout action, not a
+        /// run-state control) — the panel shows it regardless of `controls`.
+        case cluster
+    }
+
+    struct PlanRow: Equatable {
+        let id: String
+        let title: String
+        let dependsOn: [String]
+        let state: String
+    }
+
+    struct ReportRow: Equatable {
+        let taskID: String
+        let target: String
+        let state: String
+        let excerpt: String
+    }
+
+    struct LimitsProgress: Equatable {
+        let workers: Int
+        let maxWorkers: Int
+        let parallel: Int
+        let maxParallel: Int
+        let retries: Int
+        let maxRetries: Int
+        let minutes: Int
+        let maxMinutes: Int
+    }
+
+    let run: Run
+    let planRows: [PlanRow]
+    let taskRows: [TaskActivity]
+    let reports: [ReportRow]
+    let openDecisions: [RunDecision]
+    let releases: [ResearchReleaseRecord]
+    let controls: Set<ControlAction>
+    let securityDrifted: Bool
+    let readiness: [String: String]
+    let progress: LimitsProgress
+}
+
 // MARK: - Research release metadata
 
 /// A user-consented research release, recorded by the app when the release

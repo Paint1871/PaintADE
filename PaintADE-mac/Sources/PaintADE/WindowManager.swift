@@ -151,6 +151,9 @@ final class WindowManager {
     /// Wired by the app shell: whether a confirmation is pending (the nudge
     /// pump must not talk over an open question).
     var voicePendingConfirmation: (() -> Bool)?
+    /// Live (confirmMode, agentPermissionMode) for the run security-drift
+    /// flag — the run snapshots at start; live values come from the shell.
+    var liveSecurityLevels: (() -> (String, String))?
 
     /// Project list / current project changed — refresh menus + bar label.
     var onProjectsChanged: (() -> Void)?
@@ -668,6 +671,7 @@ final class WindowManager {
         applyWorldFrames()
         saveCanvasViewport()
         saveNow()
+        refreshRunVisuals()
         onCanvasViewportChanged?(canvasViewport)
     }
 
@@ -680,6 +684,7 @@ final class WindowManager {
         applyWorldFrames()
         saveCanvasViewport()
         saveNow()
+        refreshRunVisuals()
         onCanvasViewportChanged?(canvasViewport)
     }
 
@@ -844,6 +849,179 @@ final class WindowManager {
     /// is resolved server-side from the presented secret.
     func bridgeAuthority(forToken token: String) -> CallerAuthority {
         BridgeAuthorityResolver.resolve(token: token, userToken: BridgeSession.userToken, registry: agentCapabilities)
+    }
+
+    // MARK: Run overview, edges, badges, clustering
+
+    /// Pure snapshot the run panel consumes — assembled here (single source
+    /// of truth), capped for compactness.
+    func runOverview() -> RunOverview? {
+        guard var run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else { return nil }
+        runCenter.recomputeDerivedStatus(runID: run.id)
+        if let fresh = runCenter.run(id: run.id) { run = fresh }
+        let tasks = runCenter.runTasks(run.id)
+        let planRows = run.plan.map { entry -> RunOverview.PlanRow in
+            let state: String
+            if let taskID = entry.taskID, let task = tasks.first(where: { $0.id == taskID }) {
+                switch task.state {
+                case .done: state = "erledigt"
+                case .blocked: state = "blockiert"
+                case .failed: state = "fehlgeschlagen"
+                case .cancelled, .interrupted: state = "gestoppt"
+                case .assigned, .acknowledged: state = "aktiv"
+                }
+            } else {
+                state = "offen"
+            }
+            return RunOverview.PlanRow(id: entry.id, title: entry.title, dependsOn: entry.dependsOn, state: state)
+        }
+        let reports = tasks
+            .filter { $0.result != nil }
+            .prefix(3)
+            .map { task in
+                RunOverview.ReportRow(
+                    taskID: task.id,
+                    target: task.targetName,
+                    state: task.state.rawValue,
+                    excerpt: String((task.result ?? "").prefix(80))
+                )
+            }
+        var controls = Set<RunOverview.ControlAction>()
+        switch run.status {
+        case .running, .waiting, .blocked: controls = [.pause, .cancel]
+        case .paused, .suspended: controls = [.resume, .cancel]
+        case .planning, .completed, .failed, .cancelled: controls = [.cancel]
+        }
+        if run.status.isTerminal { controls = [] }
+        let workers = Set(tasks.compactMap { task -> String? in
+            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
+            return agentID
+        })
+        let parallel = tasks.filter { $0.state == .assigned || $0.state == .acknowledged || $0.state == .blocked }.count
+        let totalRetries = runCenter.events(runID: run.id, since: 0, limit: 200, kinds: [.taskRetry]).count
+        let liveLevels = liveSecurityLevels?() ?? (run.security.confirmMode, run.security.agentPermissionMode)
+        return RunOverview(
+            run: run,
+            planRows: planRows,
+            taskRows: Array(tasks.prefix(8)),
+            reports: Array(reports),
+            openDecisions: runCenter.openDecisions(run.id),
+            releases: Array(runCenter.releases(runID: run.id).suffix(3)),
+            controls: controls,
+            securityDrifted: run.security.confirmMode != liveLevels.0 ||
+                run.security.agentPermissionMode != liveLevels.1,
+            readiness: agentReadinessLabels(),
+            progress: RunOverview.LimitsProgress(
+                workers: workers.count, maxWorkers: run.limits.maxWorkers,
+                parallel: parallel, maxParallel: run.limits.maxParallel,
+                retries: totalRetries, maxRetries: run.limits.maxTotalRetries,
+                minutes: Int(run.accumulatedRuntime / 60), maxMinutes: run.limits.maxRuntimeMinutes
+            )
+        )
+    }
+
+    /// Last finished run for the panel when nothing is active.
+    private var runs: [Run] { runCenter.runs }
+
+    /// Screen-space edges from the REAL window frames — the background view
+    /// converts them into its own coordinates. Cap 24, newest tasks first.
+    func canvasEdges() -> [CanvasEdge] {
+        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else { return [] }
+        guard let orchestratorWindow = windows.first(where: { $0.agentID == run.orchestratorAgentID })?.window else { return [] }
+        var edges: [CanvasEdge] = []
+        for task in runCenter.runTasks(run.id).prefix(24) {
+            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID,
+                  let workerWindow = windows.first(where: { $0.agentID == agentID })?.window else { continue }
+            let style: CanvasEdgeStyle
+            switch task.state {
+            case .assigned, .acknowledged: style = .active
+            case .blocked, .failed: style = .blocked
+            case .done: style = .done
+            case .cancelled, .interrupted: continue
+            }
+            edges.append(CanvasEdge(from: orchestratorWindow.frame, to: workerWindow.frame, style: style))
+        }
+        for release in runCenter.releases(runID: run.id) {
+            guard let browserWindow = browserWindows.first(where: { $0.id == release.researchID })?.window,
+                  let targetAgentID = release.targetAgentID,
+                  let targetWindow = windows.first(where: { $0.agentID == targetAgentID })?.window else { continue }
+            edges.append(CanvasEdge(from: browserWindow.frame, to: targetWindow.frame, style: .research))
+        }
+        return edges
+    }
+
+    /// Pushes edges to the background and refreshes title badges — called on
+    /// activity changes, window moves and pan/zoom.
+    var runEdgesSink: (([CanvasEdge]) -> Void)?
+
+    func refreshRunVisuals() {
+        runEdgesSink?(canvasEdges())
+        updateRunBadges()
+    }
+
+    private func updateRunBadges() {
+        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else {
+            for controller in windows { controller.setRunBadge(nil) }
+            for browser in browserWindows { browser.setRunAffinity(nil) }
+            return
+        }
+        let tasks = runCenter.runTasks(run.id)
+        for controller in windows {
+            let count = tasks.filter { $0.targetAgentID == controller.agentID && !$0.state.isTerminal }.count
+            controller.setRunBadge(count > 0 ? "\(run.displayLabel)·\(count)" : nil)
+        }
+        let releases = runCenter.releases(runID: run.id)
+        for browser in browserWindows {
+            let affiliated = releases.contains { $0.researchID == browser.id }
+            browser.setRunAffinity(affiliated ? run.displayLabel : nil)
+        }
+    }
+
+    /// EXPLICIT clustering (menu + panel button); auto on run start only in
+    /// .automatic mode. Research cards keep their world frames unless they
+    /// are run-affiliated. Camera is never moved.
+    func clusterActiveRun() {
+        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }),
+              let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
+        let tasks = runCenter.runTasks(run.id)
+        let workerIDs = tasks.compactMap { task -> String? in
+            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
+            return tasks.contains { $0.targetAgentID == agentID && !$0.state.isTerminal } ? agentID : nil
+        }
+        let uniqueWorkerIDs = Array(NSOrderedSet(array: workerIDs)) as? [String] ?? []
+        let releases = runCenter.releases(runID: run.id)
+        let orchestratorSize = windows.first { $0.agentID == run.orchestratorAgentID }?.window.frame.size ?? minWindowSize
+        let frames = RunClusterLayout.frames(
+            origin: NSPoint(x: visible.minX + layoutMargin, y: visible.minY + layoutBottomInset),
+            area: NSSize(width: visible.width - layoutMargin * 2, height: visible.height - layoutBottomInset - layoutMargin),
+            orchestratorSize: orchestratorSize,
+            workerCount: uniqueWorkerIDs.count,
+            researchCount: releases.count
+        )
+        if let orchestrator = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
+            moveCard(orchestrator.window, toWorld: frames.orchestrator)
+        }
+        for (agentID, frame) in zip(uniqueWorkerIDs, frames.workers) {
+            if let worker = windows.first(where: { $0.agentID == agentID }) {
+                moveCard(worker.window, toWorld: frame)
+            }
+        }
+        for (release, frame) in zip(releases, frames.research) {
+            if let browser = browserWindows.first(where: { $0.id == release.researchID }) {
+                moveCard(browser.window, toWorld: frame)
+            }
+        }
+        refreshRunVisuals()
+        saveNow()
+    }
+
+    private func moveCard(_ window: NSWindow, toWorld world: NSRect) {
+        if let owner = windows.first(where: { $0.window === window }) {
+            agentWorldFrames[ObjectIdentifier(owner)] = world
+        } else if let browser = browserWindows.first(where: { $0.window === window }) {
+            browserWorldFrames[ObjectIdentifier(browser)] = world
+        }
+        window.setFrame(displayFrame(for: world), display: true, animate: true)
     }
 
     private func controller(named name: String) -> AgentWindowController? {
@@ -1327,7 +1505,12 @@ final class WindowManager {
     /// Debounce saves while a window is being dragged or resized.
     private func scheduleSave() {
         saveWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.saveNow() }
+        let item = DispatchWorkItem { [weak self] in
+            self?.saveNow()
+            // Window moves/resizes re-anchor the run edges (debounced with
+            // the save, same 0.4 s cadence as before).
+            self?.refreshRunVisuals()
+        }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
     }

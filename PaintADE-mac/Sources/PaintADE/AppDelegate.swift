@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let commandBar = CommandBarController()
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
+    private lazy var runOverviewPanel = RunOverviewPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var bridgeServer: BridgeServer?
@@ -161,6 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
         }
+        commandBar.onOpenRunOverview = { [weak self] in
+            self?.runOverviewPanel.toggle()
+        }
         commandBar.onArrangeWindows = { [weak self] in
             self?.windowManager.arrangeWindowsNow()
         }
@@ -205,6 +209,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
+            self?.runOverviewPanel.refreshIfVisible()
+            self?.windowManager.refreshRunVisuals()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -245,6 +251,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         activityOverview.onFocusAgent = { [weak self] name in
             _ = self?.windowManager.focus(name: name)
+        }
+
+        // Run/team panel (top-left) + canvas edges + badges.
+        runOverviewPanel.screenProvider = workspaceScreen
+        runOverviewPanel.overviewProvider = { [weak self] in
+            self?.windowManager.runOverview()
+        }
+        runOverviewPanel.onFocusAgent = { [weak self] name in
+            _ = self?.windowManager.focus(name: name)
+        }
+        runOverviewPanel.onPause = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            _ = self.windowManager.runCenter.pauseRun(run.id)
+        }
+        runOverviewPanel.onResume = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            _ = self.windowManager.resumeRun(run.id)
+        }
+        runOverviewPanel.onCancel = { [weak self] in
+            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
+            let alert = NSAlert()
+            alert.messageText = "Run \(run.displayLabel) abbrechen?"
+            alert.informativeText = "Offene Aufgaben werden mit Grund storniert. Das kann nicht rückgängig gemacht werden."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Run abbrechen")
+            alert.addButton(withTitle: "Weiterlaufen lassen")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            _ = self.windowManager.cancelRun(run.id, reason: "Über die Run-Übersicht abgebrochen", actor: .user, actorName: "user")
+        }
+        runOverviewPanel.onCluster = { [weak self] in
+            self?.windowManager.clusterActiveRun()
+        }
+        windowManager.runEdgesSink = { [weak self] edges in
+            self?.backgroundView?.setRunEdges(edges)
+        }
+        windowManager.liveSecurityLevels = { [weak self] in
+            guard let self else { return ("dangerous", "normal") }
+            return (self.config.confirmMode, self.config.agentPermissionMode.rawValue)
         }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()

@@ -60,6 +60,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// The provider CLI reported missing — this card will never accept
     /// provider work in this session; new deliveries are refused.
     var isProviderMissing: Bool { didReportMissingProviderCLI }
+    /// Run badge in the title bar ("R3·2" = run label + open task count);
+    /// nil removes the segment (byte-identical title, pinned).
+    private var runBadge: String?
+
+    func setRunBadge(_ badge: String?) {
+        guard badge != runBadge else { return }
+        runBadge = badge
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
     /// stay user-equivalent (no identity vars in their PTY).
@@ -416,6 +425,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
+            ]))
+        }
+        if let runBadge {
+            result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
+                .foregroundColor: Accent.cyan.color.withAlphaComponent(0.85),
             ]))
         }
         if missingCLI {

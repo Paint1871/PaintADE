@@ -309,9 +309,20 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     func windowDidResize(_ notification: Notification) { onFrameChanged?(self) }
     func windowDidBecomeKey(_ notification: Notification) { onDidBecomeKey?(self) }
 
+    /// Run label when this card has a release in a run (derived from
+    /// research_releases — no browser_cards column, no content stored).
+    private var runAffinity: String?
+
+    func setRunAffinity(_ label: String?) {
+        guard label != runAffinity else { return }
+        runAffinity = label
+        titleLabel.stringValue = titleText()
+    }
+
     private func titleText() -> String {
         let source = sourceName.map { "  ·  \($0.uppercased())" } ?? ""
         let released = releasedCount > 0 ? "  ·  FREIGEGEBEN" : ""
-        return "browser  /  \(pageTitle.uppercased())\(source)\(released)"
+        let run = runAffinity.map { "  ·  \($0)" } ?? ""
+        return "browser  /  \(pageTitle.uppercased())\(source)\(released)\(run)"
     }
 }

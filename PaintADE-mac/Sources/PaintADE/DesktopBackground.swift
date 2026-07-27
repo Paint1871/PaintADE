@@ -140,6 +140,7 @@ final class DesktopBackgroundView: NSView {
         gridLayer.lineWidth = 1
         gridLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         layer?.addSublayer(gridLayer)
+        setupEdgeLayers()
         registerForDraggedTypes([.fileURL])
     }
 
@@ -163,6 +164,47 @@ final class DesktopBackgroundView: NSView {
         guard canvasViewport != viewport else { return }
         canvasViewport = viewport
         updateGridLayer()
+    }
+
+    // MARK: Run edges (under the floating cards by construction)
+
+    /// One shape layer per edge style (each style = color + dash pattern).
+    private var edgeLayers: [CanvasEdgeStyle: CAShapeLayer] = [:]
+    private var runEdges: [CanvasEdge] = []
+
+    private func setupEdgeLayers() {
+        for style in CanvasEdgeStyle.allCases {
+            let shape = CAShapeLayer()
+            shape.fillColor = nil
+            shape.strokeColor = style.color.cgColor
+            shape.lineWidth = 1
+            if style.dashed {
+                shape.lineDashPattern = [4, 4]
+            }
+            shape.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+            layer?.addSublayer(shape)
+            edgeLayers[style] = shape
+        }
+    }
+
+    /// Screen-space edges from WindowManager (projected from the real
+    /// window frames); converted into view coordinates here.
+    func setRunEdges(_ edges: [CanvasEdge]) {
+        runEdges = edges
+        updateEdgeLayers()
+    }
+
+    private func updateEdgeLayers() {
+        let origin = window?.frame.origin ?? .zero
+        for (style, shape) in edgeLayers {
+            let path = CGMutablePath()
+            for edge in runEdges where edge.style == style {
+                guard let segment = CanvasEdgeGeometry.segment(from: edge.from, to: edge.to) else { continue }
+                path.move(to: CGPoint(x: segment.0.x - origin.x, y: segment.0.y - origin.y))
+                path.addLine(to: CGPoint(x: segment.1.x - origin.x, y: segment.1.y - origin.y))
+            }
+            shape.path = path
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
