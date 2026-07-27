@@ -83,6 +83,7 @@ open PaintADE.app
 
 - [Product Spec](./local-agent-desktop-environment-spec.md) (German)
 - [Architecture Notes](./docs/architecture.md)
+- [Runs: Autorisierung, Grenzen, Isolation](./docs/runs.md) (German)
 - [MVP Roadmap](./docs/mvp-roadmap.md)
 - [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
 - [Handoff](./HANDOFF.md) — operational state for contributors
