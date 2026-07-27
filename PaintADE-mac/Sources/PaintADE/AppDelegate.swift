@@ -131,6 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         voice.onConfirmedRunStart = { [weak self] goal in
             _ = self?.executeRunStart(goal: goal)
         }
+        windowManager.voicePendingConfirmation = { [weak self] in
+            self?.voice?.hasPendingConfirmation ?? false
+        }
         // Run bookkeeping tick: runtime checkpointing, stall detection and
         // the runtime/overflow caps. Timers coalesce, so every run verb
         // also checks lazily (defense in depth per design).
@@ -376,6 +379,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     outcome: "spoof-attempt",
                     detail: "claimed:" + claimed
                 ))
+            }
+            // Any request from the active run's orchestrator counts as a
+            // reaction — the nudge epoch resets (escalation stands down).
+            if let active = windowManager.runCenter.activeRun(),
+               active.orchestratorAgentID == identity.agentID {
+                windowManager.runCenter.orchestratorReacted()
             }
         } else {
             sourceIdentity = nil
@@ -1123,7 +1132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                !windowManager.agentRecords().contains(where: { $0.isOrchestrator && $0.state != .failed }) {
                 return bridgeResponse(request, ok: false, error: .unavailable, message: "Kein Orchestrator offen — Run kann nicht fortgesetzt werden.", data: nil)
             }
-            guard runCenter.resumeRun(run.id) != nil else {
+            // Façade types the recovery notice (interrupted tasks listed).
+            guard windowManager.resumeRun(run.id) != nil else {
                 return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht fortgesetzt werden (nicht pausiert/unterbrochen).", data: nil)
             }
             return bridgeResponse(request, message: "Run fortgesetzt.", data: nil)

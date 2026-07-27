@@ -264,6 +264,9 @@ struct NudgeGate: Equatable {
     var nudgesSinceReaction: Int = 0
     var exhausted: Bool = false
     var recentNudgeTimes: [Date] = []
+    /// Set when a decision was answered: the next idle-gated nudge skips
+    /// the 90 s cooldown ONCE, so the orchestrator sees the answer promptly.
+    var priorityArmed: Bool = false
 
     static let promptSilence: TimeInterval = 6   // strictly > the 5 s busy window
     static let idleSilence: TimeInterval = 20
@@ -296,8 +299,11 @@ struct NudgeGate: Equatable {
             required = Self.idleSilence
         }
         guard silence >= required else { return false }
-        if let lastNudgeAt, now.timeIntervalSince(lastNudgeAt) < Self.minInterval {
-            return false
+        // Priority nudge (decision answered) skips the cooldown once.
+        if !priorityArmed {
+            if let lastNudgeAt, now.timeIntervalSince(lastNudgeAt) < Self.minInterval {
+                return false
+            }
         }
         recentNudgeTimes.removeAll { now.timeIntervalSince($0) > 3600 }
         guard recentNudgeTimes.count < Self.maxPerHourGlobal else {
@@ -312,6 +318,7 @@ struct NudgeGate: Equatable {
         lastNudgedSeq = newsSeq
         nudgesSinceReaction += 1
         recentNudgeTimes.append(now)
+        priorityArmed = false
         return true
     }
 

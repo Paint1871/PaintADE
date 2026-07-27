@@ -1146,6 +1146,51 @@ enum SelfTest {
                   return !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "Allow this action? (Y/n)", pendingConfirmation: false, now: t0) &&
                       !g.mayNudge(newsSeq: 1, activity: .waiting, silence: 120, lastLine: "fortfahren (y/n)", pendingConfirmation: false, now: t0)
               }())
+        check("priority nudge (answered decision) skips the cooldown once",
+              {
+                  var g = NudgeGate()
+                  _ = g.mayNudge(newsSeq: 1, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0)
+                  let tooSoon = !g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(10))
+                  g.priorityArmed = true
+                  let priority = g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(10))
+                  let armedSpent = !g.priorityArmed
+                  let cooldownBack = !g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(20))
+                  return tooSoon && priority && armedSpent && cooldownBack
+              }())
+
+        print("\nOrchestrator runs: briefings:")
+        let briefingRun = Run(id: "run-brief", displayIndex: 7, goal: "BRIEFING-ZIELMARKER", plan: [], status: .planning, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
+        let briefing = RunBriefing.prompt(run: briefingRun, agents: [
+            AgentRecord(id: "orch-1", name: "Lead", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: true, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+            AgentRecord(id: "w-1", name: "Researcher", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
+        ])
+        check("run briefing carries goal, run id, team and the pull contract",
+              briefing.contains("BRIEFING-ZIELMARKER") &&
+              briefing.contains("run-brief") &&
+              briefing.contains("Researcher") && !briefing.contains("- Lead ·") &&
+              briefing.contains("paintade run events run-brief --new"))
+        check("run briefing states the limits with exact numbers",
+              briefing.contains("6 Worker") && briefing.contains("3 parallel") &&
+              briefing.contains("2 Retries/Aufgabe") && briefing.contains("90 min"))
+        check("run briefing teaches the completion contract and its app-authority",
+              briefing.contains("paintade run complete run-brief") &&
+              briefing.contains("--facts") && briefing.contains("--sources") &&
+              briefing.contains("dein Text im Terminal bewirkt nichts"))
+        check("run briefing demands --expect and the single-decision rule",
+              briefing.contains("--expect") && briefing.contains("maximal eine offene"))
+        check("recovery notice lists interrupted tasks with the anti-laundering line",
+              {
+                  let notice = RunBriefing.recoveryNotice(run: briefingRun, interruptedTaskIDs: ["t-x", "t-y"])
+                  return notice.contains("t-x, t-y") && notice.contains("nichts davon wurde automatisch abgeschlossen")
+              }())
+        check("worker briefing carries the run line for run tasks only",
+              {
+                  var runTask = TaskActivity(id: "t-run", targetName: "W", sourceName: nil, text: "Aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
+                  runTask.runID = "run-brief"
+                  let humanTask = TaskActivity(id: "t-human", targetName: "W", sourceName: nil, text: "menschliche aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
+                  return WorkerBriefing.terminalPayload(for: runTask, runLabel: "R7").contains("Run: R7") &&
+                      WorkerBriefing.terminalPayload(for: humanTask, runLabel: nil) == "menschliche aufgabe"
+              }())
 
         check("run limits clamp into [1, hardMax] and never exceed it",
               {

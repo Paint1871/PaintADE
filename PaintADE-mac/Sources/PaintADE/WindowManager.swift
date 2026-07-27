@@ -128,9 +128,29 @@ final class WindowManager {
             }
         )
         runCenter.onChanged = { [weak self] in self?.onActivityChanged?() }
+        runCenter.orchestratorProbe = { [weak self] in
+            guard let self, let orchestrator = self.windows.first(where: { $0.isOrchestrator }) else { return nil }
+            let moment = Date()
+            return RunCenter.OrchestratorProbe(
+                activity: orchestrator.recorder.activity(now: moment),
+                silence: orchestrator.recorder.lastOutputAt.map { moment.timeIntervalSince($0) },
+                lastLine: orchestrator.recorder.lastLine,
+                agentID: orchestrator.agentID
+            )
+        }
+        runCenter.typeToOrchestrator = { [weak self] text in
+            guard let orchestrator = self?.windows.first(where: { $0.isOrchestrator }) else { return }
+            orchestrator.sendInput(TerminalInput.submitting(text))
+        }
+        runCenter.speakLine = { [weak self] line in self?.speech.respond(line) }
+        runCenter.pendingConfirmationActive = { [weak self] in self?.voicePendingConfirmation?() ?? false }
         runCenter.applyRelaunch()
         _ = runCenter.pruneFinishedRunEvents()
     }
+
+    /// Wired by the app shell: whether a confirmation is pending (the nudge
+    /// pump must not talk over an open question).
+    var voicePendingConfirmation: (() -> Bool)?
 
     /// Project list / current project changed — refresh menus + bar label.
     var onProjectsChanged: (() -> Void)?
@@ -896,7 +916,8 @@ final class WindowManager {
         activity.planEntryID = planEntryID
         // Interactive terminal UIs (Gemini et al.) submit on the physical
         // Return byte, not a line-feed merely pasted into their editor.
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity)), taskID: activity.id)
+        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)), taskID: activity.id)
         controller.lastTask = text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
@@ -1003,18 +1024,38 @@ final class WindowManager {
     // MARK: Runs (façades over RunCenter — UI, bar, voice and bridge share one path)
 
     /// User-driven run start. Requires a live elected orchestrator; limits
-    /// and security levels are snapshotted into the run row.
+    /// and security levels are snapshotted into the run row. The run
+    /// briefing is typed into the orchestrator's terminal as INVITED input
+    /// (FIFO-queued behind provider readiness).
     @discardableResult
     func startRun(goal: String, security: RunSecuritySnapshot) -> Run? {
         guard runCenter.activeRun() == nil else { return nil }
         guard let orchestrator = agentRegistry.values.first(where: { $0.isOrchestrator }) else { return nil }
-        return runCenter.startRun(
+        let run = runCenter.startRun(
             goal: goal,
             orchestratorAgentID: orchestrator.id,
             orchestratorName: orchestrator.name,
             limits: runLimits,
             security: security
         )
+        if let controller = windows.first(where: { $0.agentID == orchestrator.id }) {
+            controller.sendInput(TerminalInput.submitting(RunBriefing.prompt(run: run, agents: agentRecords())))
+        }
+        return run
+    }
+
+    /// User-driven resume. Types the recovery notice (listing interrupted
+    /// tasks) so nothing a restart killed can be claimed as done.
+    @discardableResult
+    func resumeRun(_ runID: String) -> Run? {
+        guard let run = runCenter.resumeRun(runID) else { return nil }
+        if let controller = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
+            let interruptedIDs = runCenter.runTasks(run.id)
+                .filter { $0.state == .interrupted }
+                .map { $0.id }
+            controller.sendInput(TerminalInput.submitting(RunBriefing.recoveryNotice(run: run, interruptedTaskIDs: interruptedIDs)))
+        }
+        return run
     }
 
     /// Cancel a run and sweep every non-terminal run task through the

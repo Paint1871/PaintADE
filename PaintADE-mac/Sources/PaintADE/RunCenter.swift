@@ -15,6 +15,15 @@ final class RunCenter {
     static let eventRetentionDays = 30    // finished-run pruning age
     static let maxGoalLength = 4000
 
+    /// What the orchestrator's terminal looks like right now — injected by
+    /// WindowManager (TerminalRecorder), pure data.
+    struct OrchestratorProbe: Equatable {
+        let activity: AgentActivity
+        let silence: TimeInterval?
+        let lastLine: String?
+        let agentID: String
+    }
+
     private let store: SessionStore
     private let audit: (AuditEvent) -> Void
     private let now: () -> Date
@@ -23,7 +32,16 @@ final class RunCenter {
     /// Stale-task failures must flow through the transitionTask choke point.
     let failStaleTask: (String, String) -> Void
 
+    /// Reactivity wiring (set by WindowManager): the nudge pump is the ONLY
+    /// uninvited typing, behind the pure NudgeGate.
+    var orchestratorProbe: (() -> OrchestratorProbe?)?
+    var typeToOrchestrator: ((String) -> Void)?
+    var speakLine: ((String) -> Void)?
+    var pendingConfirmationActive: (() -> Bool)?
+
     private(set) var runs: [Run] = []
+    private var nudgeGate = NudgeGate()
+    private var unresponsiveAnnounced = false
     var onChanged: (() -> Void)?
 
     init(
@@ -404,7 +422,19 @@ final class RunCenter {
         recordEvent(kind, runID: decision.runID, actor: decision.state == .answered ? .user : .agent,
                     agentID: decision.askedByAgentID, decisionID: decision.id,
                     outcome: decision.state.rawValue)
+        if decision.state == .answered {
+            // The answer should reach the orchestrator promptly: arm one
+            // priority nudge (still idle-gated, skips the cooldown once).
+            nudgeGate.priorityArmed = true
+        }
         recomputeDerivedStatus(runID: decision.runID)
+    }
+
+    /// Any bridge request from the orchestrator identity counts as a
+    /// reaction — the nudge epoch resets (escalation stands down).
+    func orchestratorReacted() {
+        nudgeGate.reactionSeen(now: now())
+        unresponsiveAnnounced = false
     }
 
     // MARK: Research releases
@@ -470,6 +500,40 @@ final class RunCenter {
                     recordEvent(.taskStale, runID: current.id, actor: .app, taskID: task.id, outcome: "failed")
                 }
             }
+        }
+        nudgePump()
+    }
+
+    /// The ONLY uninvited typing: behind the pure NudgeGate (news since the
+    /// last nudge, terminal provably quiet, interval/epoch/hour caps, Y/n
+    /// veto). Carries only app-minted labels + integer counts — injection-
+    /// proof and SafetyGate-irrelevant. Exhaustion escalates to the human
+    /// ONCE, then typing stops until a reaction resets the epoch.
+    private func nudgePump() {
+        guard let run = activeRun(), run.status == .running || run.status == .waiting else { return }
+        guard let probe = orchestratorProbe?(), probe.agentID == run.orchestratorAgentID else { return }
+        let maxSeq = store.maxRunEventSeq(runID: run.id)
+        guard maxSeq > nudgeGate.lastNudgedSeq else { return }
+        let newCount = store.loadRunEvents(runID: run.id, since: nudgeGate.lastNudgedSeq, limit: 200, kinds: nil).count
+        if nudgeGate.mayNudge(
+            newsSeq: maxSeq,
+            activity: probe.activity,
+            silence: probe.silence,
+            lastLine: probe.lastLine,
+            pendingConfirmation: pendingConfirmationActive?() ?? false,
+            now: now()
+        ) {
+            typeToOrchestrator?("[PaintADE · \(run.displayLabel)] \(newCount) neue Ereignisse seit deinem letzten Check. Prüfe `paintade run events \(run.id) --new` und reagiere genau einmal: nächste Teilaufgabe starten · Ergebnis integrieren · blockierten Worker befragen · Retry vorschlagen · oder `paintade run ask` (Nutzerentscheidung).")
+            if var updated = self.run(id: run.id) {
+                updated.lastNotifiedSeq = maxSeq
+                replace(updated)
+            }
+            recordEvent(.nudgeSent, runID: run.id, actor: .app, outcome: "sent", detail: "new:\(newCount)")
+        }
+        if nudgeGate.exhausted, !unresponsiveAnnounced {
+            unresponsiveAnnounced = true
+            recordEvent(.orchestratorUnresponsive, runID: run.id, actor: .app, outcome: "exhausted")
+            speakLine?("Der Orchestrator reagiert nicht auf neue Ereignisse — bitte prüfe \(run.displayLabel).")
         }
     }
 

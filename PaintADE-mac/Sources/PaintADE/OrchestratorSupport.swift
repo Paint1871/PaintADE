@@ -44,11 +44,18 @@ enum OrchestratorBriefing {
 /// its parent, the expected output, and the exact report path. Human-given
 /// tasks (voice/typed/URL) stay untouched — no protocol noise in prose.
 enum WorkerBriefing {
-    static func terminalPayload(for task: TaskActivity) -> String {
-        guard task.sourceAgentID != nil else { return task.text }
+    /// The briefing block typed with a delivery. Human tasks OUTSIDE a run
+    /// (sourceAgentID nil, runLabel nil) stay EXACTLY the bare text — pinned
+    /// by self-test. Run tasks carry the run line even when user-started, so
+    /// the worker knows which run/task to report against.
+    static func terminalPayload(for task: TaskActivity, runLabel: String? = nil) -> String {
+        guard task.sourceAgentID != nil || runLabel != nil else { return task.text }
         var lines: [String] = [
             "[PaintADE-Aufgabe · Task-ID \(task.id)]",
         ]
+        if let runLabel {
+            lines.append("Run: \(runLabel) — Reports zählen für diesen Run; `paintade run events` zeigt dir der Orchestrator.")
+        }
         if let source = task.sourceName {
             lines.append("Von: \(source)")
         }
