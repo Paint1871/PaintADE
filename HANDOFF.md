@@ -284,7 +284,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 
 Ignored (see `.gitignore`): SwiftPM build artifacts (`.build/`, `.swiftpm/`), `.DS_Store`, local env, app state DBs, IDE files.
 
-## Quality loop — 2026-07-28 (uncommitted working tree)
+## Quality loop — 2026-07-28 (commit `1d0892f`, local `main`, not pushed)
 
 ### Changed
 
