@@ -309,9 +309,9 @@ Before this loop: A 54, B 41, C 61, D 76, E 58, F 84, G 72. The reviewer confirm
 2. Verify `agy --prompt-interactive` accepts an initial worker briefing in the real logged-in CLI and emits the mandatory `ack` before the 90-second receipt deadline; verify `done`/`failed`/`blocked` also settle that deadline.
 3. Re-review the now-bound browser release dialog and MCP behavior, then continue with visual/UX evaluation rather than relying on headless tests.
 
-### Follow-up receipt/artifact hardening (uncommitted after `1d0892f`)
+### Follow-up receipt/artifact hardening (commit `cfe2e71`; focus follow-up `db3b61c`)
 
 - Gemini launch-time tasks now have a separate **90-second receipt deadline**. They settle only on `ack`, `done`, `failed`, `blocked`, or cancellation; otherwise the assigned task becomes `failed` with an explicit non-receipt reason. The worker briefing requests `paintade ack <task-id>` first, and bridge spawn replies say that worker confirmation is still pending.
 - A browser card already bound to a task now displays that task id read-only in the release panel. Both the panel path and `releaseResearch` reject a task/run mismatch, so a release cannot detach an artifact from its originating task/run.
 - Background worker spawns also preserve `lastFocused`, so a worker that never received visual focus cannot become the target of a later pronoun command or automatic lead selection.
-- Verification after this follow-up: `swift build` and `swift run PaintADE --selftest` ✓ **402 passed, 0 failed**. Fresh release-bundle test still needs re-run after this uncommitted follow-up.
+- Verification after this follow-up: `swift build`, `swift run PaintADE --selftest`, and the fresh `PaintADE.app` selftest ✓ **402 passed, 0 failed**.
