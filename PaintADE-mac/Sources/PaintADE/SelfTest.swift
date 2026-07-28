@@ -1192,6 +1192,19 @@ enum SelfTest {
         let externalDisplay = NSRect(x: 1_920, y: 24, width: 1_440, height: 876)
         check("workspace resolver stores the active non-primary display", workspaceFrame.resolve(externalDisplay) == externalDisplay)
         check("workspace resolver keeps the last workspace while AppKit has no screen", workspaceFrame.resolve(nil) == externalDisplay)
+        let primaryDisplay = NSRect(x: 0, y: 0, width: 1_920, height: 1_080)
+        check("workspace screen geometry finds the display containing the background frame", WorkspaceScreenGeometry.displayFrame(
+            containing: NSRect(x: 1_920, y: 24, width: 1_440, height: 876),
+            displays: [primaryDisplay, externalDisplay]
+        ) == externalDisplay)
+        check("workspace screen geometry refuses a frame outside every display", WorkspaceScreenGeometry.displayFrame(
+            containing: NSRect(x: 4_000, y: 4_000, width: 200, height: 200),
+            displays: [primaryDisplay, externalDisplay]
+        ) == nil)
+        check("workspace screen geometry refuses an ambiguous even display split", WorkspaceScreenGeometry.displayFrame(
+            containing: NSRect(x: 1_800, y: 100, width: 240, height: 600),
+            displays: [primaryDisplay, externalDisplay]
+        ) == nil)
         check("agent-originated cards do not activate PaintADE", !CanvasPresentation.shouldActivate(sourceAgentID: "worker-1"))
         check("user-originated cards may activate PaintADE", CanvasPresentation.shouldActivate(sourceAgentID: nil))
         check("background workers preserve the existing command focus", !CanvasPresentation.shouldReplaceFocus(sourceAgentID: "worker-1") && CanvasPresentation.shouldReplaceFocus(sourceAgentID: nil))

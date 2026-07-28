@@ -40,6 +40,28 @@ struct WorkspaceFrameResolver {
     }
 }
 
+/// Resolves a workspace display from its actual background-window frame when
+/// AppKit temporarily (or, on some full-screen Spaces, persistently) reports
+/// `window.screen == nil`. It deliberately returns nil for a frame that does
+/// not overlap any connected display — guessing `NSScreen.main` would move
+/// controls to the wrong workspace.
+enum WorkspaceScreenGeometry {
+    static func displayFrame(containing windowFrame: NSRect?, displays: [NSRect]) -> NSRect? {
+        guard let windowFrame, windowFrame.width > 0, windowFrame.height > 0 else { return nil }
+        let overlaps = displays
+            .map { frame in (frame, frame.intersection(windowFrame)) }
+            .map { ($0.0, $0.1.width * $0.1.height) }
+            .filter { $0.1 > 0 }
+        guard let best = overlaps.max(by: { $0.1 < $1.1 }) else { return nil }
+        // A frame split evenly over two displays is not a trustworthy
+        // workspace anchor. Avoid an accidental dependency on NSScreen's
+        // enumeration order (which may put the primary display first).
+        let equallyBest = overlaps.filter { abs($0.1 - best.1) < 0.5 }
+        guard equallyBest.count == 1 else { return nil }
+        return best.0
+    }
+}
+
 /// Pure, deterministic window geometry. Keeping this separate from AppKit
 /// window ownership makes every arrangement testable without launching UI.
 enum WindowLayout {

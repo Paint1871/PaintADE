@@ -36,7 +36,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // opening a launcher or bar on the primary monitor when the full-
         // screen PaintADE workspace lives on another display.
         let workspaceScreen: () -> NSScreen? = { [weak self] in
-            self?.backgroundWindow?.screen
+            guard let background = self?.backgroundWindow else { return nil }
+            if let screen = background.screen { return screen }
+            // On a full-screen Space AppKit can occasionally leave
+            // `NSWindow.screen` nil after the transition. The background
+            // frame still belongs to one concrete display, which is a safe
+            // anchor; a non-overlapping frame remains nil rather than
+            // defaulting to the user's primary monitor.
+            let displays = NSScreen.screens
+            guard let frame = WorkspaceScreenGeometry.displayFrame(
+                containing: background.frame,
+                displays: displays.map(\.frame)
+            ) else { return nil }
+            return displays.first { $0.frame == frame }
         }
         windowManager.screenProvider = workspaceScreen
         commandBar.screenProvider = workspaceScreen

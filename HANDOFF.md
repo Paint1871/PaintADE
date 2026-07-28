@@ -388,3 +388,10 @@ Remaining priorities:
 
 - The reviewer rechecked the final anchoring path and confirmed all three reported defects are closed: visible Spotlight/activity/run panels now re-anchor immediately and again after 220 ms on screen changes; deferred first presentations retain a cancellable `wantsPresentation` intent; and the artifact panel receives only the resolver-protected workspace frame (no invented 1280×800 origin).
 - No remaining `NSScreen.main` fallback was found in the Commandbar, Spotlight, Activity overview, Run overview, or their artifact presentation path. Final verification for this follow-up: Debug and freshly assembled Release bundle SelfTests ✓ **421 passed, 0 failed**.
+
+### Runtime canvas recovery follow-up (local, uncommitted while this note was written)
+
+- **New live evidence:** a read-only Computer Use screenshot of the still-running bundle showed the cloud canvas with no Dock or cards at all. The earlier transient-nil repair was therefore insufficient: `backgroundWindow.screen` can remain nil on some full-screen Space paths.
+- **Changed:** the app now resolves the workspace display from the largest real overlap of `backgroundWindow.frame` and the connected display frames whenever `backgroundWindow.screen` is nil. It returns `nil` for no overlap **and** for an exact tie instead of relying on `NSScreen.screens` order or guessing the primary display. The existing deferred overlay re-anchor then resumes the requested Dock/palette when a concrete workspace is available.
+- **Tests/review:** added normal external-display, no-overlap, and exact 50/50 split tests. Debug SelfTest ✓ **424 passed, 0 failed**; Release build + fresh bundle SelfTest ✓ **424 passed, 0 failed**. Independent review confirmed the no-primary-fallback normal path and the equality case are closed with no remaining P1/P2 findings in this fix.
+- **Manual gate:** the screenshot belongs to the already-running pre-fix process. Restarting the newly assembled bundle is required before visually confirming the Dock/card recovery; do not claim that visual confirmation until that is done.
