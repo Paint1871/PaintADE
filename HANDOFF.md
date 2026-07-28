@@ -360,3 +360,14 @@ Remaining priorities:
 - A valid pre-existing user `paintade` entry remains usable and fully unowned by PaintADE; malformed/symlinked configurations fail closed. This is the remaining honest boundary: it is not inferred from any global `~/.gemini` configuration.
 - Latest independent review before the follow-up scored **A 71 · B 79 · C 75 · D 93 · E 58 · F 82 · G 84**. The work above specifically closes its workspace-MCP lease rights, crash recovery, and invisible-failure findings; another independent score is still required after this final follow-up. Real logged-in Gemini and multi-Space/visual acceptance tests remain manual blockers for a higher claim.
 - Verification: Debug SelfTest ✓ **420 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **420 passed, 0 failed**; `git diff --check` ✓.
+
+### Reviewer follow-up: compatible MCP only (local, uncommitted while this note was written)
+
+- Independent review correctly found that an arbitrary `mcpServers.paintade.command` was too weak to prove worker receipt capability. PaintADE now accepts a retained user-managed workspace entry only when its command resolves to the **current bundled** `paintade-mcp` helper and neither `.agents` nor its config is a symlink. Any other external/missing command stays fail-closed: no initial task prompt is injected and the task reports the MCP availability failure immediately.
+- New tests pin both paths: a compatible user entry remains untouched/usable; `/definitely/missing` cannot unlock task delivery. Latest verification: Debug SelfTest ✓ **421 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **421 passed, 0 failed**; `git diff --check` ✓.
+
+### Remaining non-fabricable acceptance work
+
+1. With the freshly built bundle, in a temporary workspace: spawn a logged-in Gemini worker from a real PaintADE run, verify `.agents/mcp_config.json` appears only while the card is alive, the CLI sees the MCP tools, it sends `ack`, then a real `done`/`failed` report reaches the run. This cannot be claimed from string/unit tests.
+2. Manually test PaintADE on a second display/Space while another app is foreground: spawn worker, browser card and close card; verify no focus/Space jump, no external browser/Finder, and no wrong-workspace file action.
+3. Perform a fresh visual acceptance pass (canvas, Dock, Spotlight, browser, settings). Current reviewer scores remain below goal: A 71, B 82, C 78, D 93, E 58, F 89, G 86 prior to the compatible-command follow-up; do not claim ≥95 yet.

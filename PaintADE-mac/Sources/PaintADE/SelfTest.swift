@@ -1124,12 +1124,16 @@ enum SelfTest {
         let userManagedConfig = userManagedWorkspace.appendingPathComponent(".agents/mcp_config.json")
         defer { try? FileManager.default.removeItem(at: userManagedWorkspace) }
         try? FileManager.default.createDirectory(at: userManagedConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let userManagedData = Data("{\"mcpServers\":{\"paintade\":{\"command\":\"/opt/user/paintade-mcp\"}}}".utf8)
+        let userManagedData = Data("{\"mcpServers\":{\"paintade\":{\"command\":\"\(mcpHelper.path)\"}}}".utf8)
         try? userManagedData.write(to: userManagedConfig)
-        check("a valid user-managed PaintADE MCP server remains usable but unowned",
-              WorkspaceMCPConfiguration.hasUserManagedPaintADEServer(workspace: userManagedWorkspace.path) &&
+        check("a compatible user-managed PaintADE MCP server remains usable but unowned",
+              WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: mcpHelper, workspace: userManagedWorkspace.path) &&
               WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: userManagedWorkspace.path) == nil &&
               (try? Data(contentsOf: userManagedConfig)) == userManagedData)
+        let incompatibleMCPData = Data("{\"mcpServers\":{\"paintade\":{\"command\":\"/definitely/missing\"}}}".utf8)
+        try? incompatibleMCPData.write(to: userManagedConfig)
+        check("an unverified external MCP command cannot unlock worker task delivery",
+              !WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: mcpHelper, workspace: userManagedWorkspace.path))
 
         let crashWorkspace = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-selftest-mcp-crash-\(UUID().uuidString)", isDirectory: true)

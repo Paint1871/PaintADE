@@ -217,19 +217,23 @@ enum WorkspaceMCPConfiguration {
         }
     }
 
-    /// A user may deliberately own a workspace PaintADE server. It is a
-    /// usable MCP path, but PaintADE does not lease, rewrite, or clean it.
-    static func hasUserManagedPaintADEServer(workspace: String?) -> Bool {
-        guard let workspace, !workspace.isEmpty else { return false }
-        let config = URL(fileURLWithPath: workspace, isDirectory: true)
-            .appendingPathComponent(".agents/mcp_config.json")
-        guard !isSymbolicLink(config),
+    /// A user may deliberately retain a PaintADE entry after a prior setup.
+    /// It is task-capable only when it invokes this exact bundled helper. A
+    /// random command string is not evidence of a receipt channel, so it may
+    /// never unlock an automatic worker briefing.
+    static func hasCompatiblePaintADEServer(helper: URL?, workspace: String?) -> Bool {
+        guard let helper, let workspace, !workspace.isEmpty else { return false }
+        let agentsDirectory = URL(fileURLWithPath: workspace, isDirectory: true)
+            .appendingPathComponent(".agents", isDirectory: true)
+        let config = agentsDirectory.appendingPathComponent("mcp_config.json")
+        guard !isSymbolicLink(agentsDirectory),
+              !isSymbolicLink(config),
               let data = try? Data(contentsOf: config),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let servers = root["mcpServers"] as? [String: Any],
               let server = servers["paintade"] as? [String: Any],
-              server["command"] as? String != nil else { return false }
-        return true
+              let command = server["command"] as? String else { return false }
+        return URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL
     }
 
     /// `Data.write(.atomic)` chooses the replacement file's mode. Explicitly

@@ -538,12 +538,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard provider.id == "gemini" else { return true }
         if didPrepareWorkspaceMCP { return workspaceMCPAvailable }
         didPrepareWorkspaceMCP = true
-        if let helper = PaintADEMCPSession.helperURL(),
+        let helper = PaintADEMCPSession.helperURL()
+        if let helper,
            let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
             workspaceMCPLease = lease
             workspaceMCPAvailable = true
         } else {
-            workspaceMCPAvailable = WorkspaceMCPConfiguration.hasUserManagedPaintADEServer(workspace: workspace)
+            workspaceMCPAvailable = WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
         }
         return workspaceMCPAvailable
     }
