@@ -99,12 +99,18 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         )
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.hasShadow = true
+        // Match agent cards: a rounded card shadow avoids the rectangular
+        // system shadow from a borderless NSWindow.
+        window.hasShadow = false
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenAuxiliary]
         window.delegate = self
 
         let contentView = window.contentView!
+        let exteriorInset = Theme.cardExteriorInset
+        let shadow = Theme.makeCardShadow(cornerRadius: 18)
+        shadow.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(shadow)
         let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
@@ -184,10 +190,15 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         card.addSubview(resizeHandle)
 
         NSLayoutConstraint.activate([
-            card.topAnchor.constraint(equalTo: contentView.topAnchor),
-            card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            shadow.topAnchor.constraint(equalTo: contentView.topAnchor, constant: exteriorInset),
+            shadow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: exteriorInset),
+            shadow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -exteriorInset),
+            shadow.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -exteriorInset),
+
+            card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: exteriorInset),
+            card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: exteriorInset),
+            card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -exteriorInset),
+            card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -exteriorInset),
 
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),

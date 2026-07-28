@@ -22,6 +22,10 @@ enum Theme {
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
+    /// Clear breathing room inside a borderless window. It gives the custom
+    /// rounded shadow a real canvas to fade into instead of clipping it at
+    /// the window's rectangular backing edge.
+    static let cardExteriorInset: CGFloat = 14
 
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
@@ -43,6 +47,13 @@ enum Theme {
         GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds)
     }
 
+    /// Borderless NSWindows still cast a rectangular system shadow. Cards use
+    /// this sibling instead, so their elevation follows the same rounded
+    /// silhouette as the glass and never leaves square corners behind.
+    static func makeCardShadow(cornerRadius: CGFloat) -> NSView {
+        RoundedCardShadowView(cornerRadius: cornerRadius)
+    }
+
     /// Central animation helper honoring Reduce Motion: runs `changes`
     /// instantly when the accessibility setting is on, otherwise animates.
     /// Read at call time so toggling the setting takes effect immediately.
@@ -62,6 +73,42 @@ enum Theme {
             if let timingFunction { ctx.timingFunction = timingFunction }
             changes()
         }, completionHandler: completion)
+    }
+}
+
+private final class RoundedCardShadowView: NSView {
+    private let shadowCornerRadius: CGFloat
+
+    init(cornerRadius: CGFloat) {
+        shadowCornerRadius = cornerRadius
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        // A nearly transparent fill gives Core Animation a shape to cast
+        // without introducing another visible dark card behind the glass.
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.012).cgColor
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.32
+        // Keep the entire falloff inside `cardExteriorInset` (14pt): 10pt
+        // radius plus 3pt downward offset leaves a soft, unclipped edge on
+        // every side while staying quieter than the old system rectangle.
+        layer?.shadowRadius = 10
+        layer?.shadowOffset = CGSize(width: 0, height: -3)
+        layer?.masksToBounds = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.shadowPath = CGPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            cornerWidth: max(0, shadowCornerRadius - 0.5),
+            cornerHeight: max(0, shadowCornerRadius - 0.5),
+            transform: nil
+        )
     }
 }
 
