@@ -16,6 +16,12 @@ let package = Package(
                 .product(name: "SwiftTerm", package: "SwiftTerm")
             ],
             path: "Sources/PaintADE"
+        ),
+        // A tiny stdio facade.  It owns no state or permissions: all calls
+        // are delegated to PaintADE's already capability-gated bridge.
+        .executableTarget(
+            name: "PaintADEMCP",
+            path: "Sources/PaintADEMCP"
         )
     ]
 )

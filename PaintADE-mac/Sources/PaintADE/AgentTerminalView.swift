@@ -40,9 +40,10 @@ final class AgentTerminalView: LocalProcessTerminalView {
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {
+        let output = String(decoding: slice, as: UTF8.self)
         onOutput?(slice)
         super.dataReceived(slice: slice)
-        switch readiness.receivedOutput() {
+        switch readiness.receivedOutput(output) {
         case .none:
             break
         case .ready:

@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // opening a launcher or bar on the primary monitor when the full-
         // screen PaintADE workspace lives on another display.
         let workspaceScreen: () -> NSScreen? = { [weak self] in
-            self?.backgroundWindow?.screen ?? NSScreen.main
+            self?.backgroundWindow?.screen
         }
         windowManager.screenProvider = workspaceScreen
         commandBar.screenProvider = workspaceScreen
@@ -759,6 +759,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         case .browser:
             guard didCreateWorkspace else { return workspaceStarting(request) }
+            guard let taskReference = cleanArg(request.args["task_id"], max: 80),
+                  let task = windowManager.task(id: taskReference) else {
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karten aus Agenten brauchen eine gültige Task-ID.", data: nil)
+            }
+            guard BridgeACL.mayRead(task, as: authority) else {
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine lesbare Aufgabe mit dieser ID.", data: nil)
+            }
             let target: URL
             if let rawURL = cleanArg(request.args["url"], max: 12_000) {
                 guard let parsed = URL(string: rawURL),
@@ -770,7 +777,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 target = URL(string: "https://www.google.com")!
             }
-            guard let researchID = windowManager.openBrowser(url: target, sourceName: sourceIdentity?.name) else {
+            guard let researchID = windowManager.openBrowser(
+                url: target,
+                sourceName: sourceIdentity?.name,
+                taskID: task.id,
+                runID: task.runID
+            ) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
             }
             return bridgeResponse(request, message: "Research-Karte geöffnet.", data: ["researchID": researchID, "url": target.absoluteString])

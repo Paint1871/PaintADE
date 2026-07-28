@@ -115,30 +115,17 @@ enum SelfTest {
             AgentRecord(id: "BBBB2222-0000-0000-0000-000000000002", name: "Researcher", providerID: "claude", state: .created, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
         ]
         let contract = OrchestratorBriefing.prompt(agents: contractTeam, orchestratorName: "Marshall")
-        check("briefing names the local paintade command",
-              contract.contains("`paintade agent") &&
-              contract.contains("`paintade task"))
-        check("briefing exposes the full report protocol",
-              contract.contains("`paintade report") &&
-              contract.contains("`paintade block") &&
-              contract.contains("`paintade ack") &&
-              contract.contains("`paintade retry") &&
-              contract.contains("`paintade cancel") &&
-              contract.contains("`paintade status"))
-        check("briefing exposes browser and focus controls",
-              contract.contains("`paintade browser") &&
-              contract.contains("`paintade focus"))
+        check("briefing directs orchestration through PaintADE tools",
+              contract.contains("PaintADE-Tools") && contract.contains("ausschließlich darüber"))
+        check("briefing stays compact instead of duplicating a CLI manual",
+              !contract.contains("`paintade agent") && contract.count < 1_000)
         check("contract forbids invented results",
-              contract.contains("erfinde niemals Ergebnisse"))
-        check("contract documents the --expect and --next flags exactly",
-              contract.contains("--expect") && contract.contains("--next"))
-        check("contract demands exact-ID addressing",
-              contract.contains("exakten IDs"))
+              contract.contains("nur gemeldete Ergebnisse"))
         check("contract lists the live team with stable ids",
               contract.contains("Chase") && contract.contains("AAAA1111-0000-0000-0000-000000000001") &&
               contract.contains("Researcher") && !contract.contains("Marshall · "))
-        check("empty team briefing still teaches the protocol and spawning",
-              OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("keine weiteren Agenten"))
+        check("empty team briefing still names worker spawning",
+              OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("Tool für neue Worker"))
 
         print("\nWorker briefing:")
         var workerTask = TaskActivity(
@@ -155,12 +142,8 @@ enum SelfTest {
               workerPayload.contains("Von: Marshall") &&
               workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
               workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
-        check("worker briefing teaches the exact report path",
-              workerPayload.contains("`paintade ack task-xyz-123`") &&
-              workerPayload.contains("`paintade report task-xyz-123 done") &&
-              workerPayload.contains("`paintade block task-xyz-123"))
-        check("worker briefing offers the --next flag for recommendations",
-              workerPayload.contains("--next"))
+        check("worker briefing directs the agent to structured reporting",
+              workerPayload.contains("PaintADE-Report-Tool") && workerPayload.contains("Blockade-Tool"))
         let humanTask = TaskActivity(
             id: "task-human", targetName: "Chase", sourceName: nil,
             text: "Bitte kurz aufräumen", state: .assigned,
@@ -350,11 +333,16 @@ enum SelfTest {
 
         print("\nProvider launch readiness:")
         var providerReadiness = ProviderLaunchReadiness()
-        providerReadiness.configure(command: "codex")
-        check("provider waits for shell output before launch", providerReadiness.receivedOutput() == .sendProviderCommand)
-        check("provider does not become ready before command is sent", providerReadiness.receivedOutput() == .none)
+        providerReadiness.configure(command: "agy --dangerously-skip-permissions")
+        check("provider waits for shell output before launch", providerReadiness.receivedOutput("% ") == .sendProviderCommand)
+        check("provider does not become ready before command is sent", providerReadiness.receivedOutput("") == .none)
         providerReadiness.providerCommandDidSend()
-        check("provider becomes ready only after provider output", providerReadiness.receivedOutput() == .ready)
+        check("shell echo is never mistaken for provider readiness",
+              providerReadiness.receivedOutput("agy --dangerously-skip-permissions\r\n") == .none)
+        check("provider banner is not mistaken for an input field",
+              providerReadiness.receivedOutput("Antigravity CLI 1.1.8\r\n") == .none)
+        check("provider becomes ready only at an interactive prompt",
+              providerReadiness.receivedOutput("? for shortcuts\r\n> ") == .ready)
         var shellReadiness = ProviderLaunchReadiness()
         shellReadiness.configure(command: nil)
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
@@ -671,7 +659,7 @@ enum SelfTest {
         check("workspace round-trips (NULL, never empty string)", reloaded.last?.workspace == nil)
         check("canvas world frame round-trips", reloaded.first?.worldX == -120 && reloaded.first?.worldY == 88 && reloaded.first?.worldWidth == 700 && reloaded.first?.worldHeight == 440)
         let browserSample = [
-            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520, worldX: 210, worldY: -40, worldWidth: 760, worldHeight: 520),
+            StoredBrowser(id: "research-1", url: "https://example.com", title: "Example", sourceName: "Lead", x: 12, y: 34, width: 760, height: 520, worldX: 210, worldY: -40, worldWidth: 760, worldHeight: 520, taskID: "task-1", runID: "run-1"),
         ]
         store.saveBrowsers(browserSample)
         let loadedBrowsers = store.loadBrowsers()
@@ -679,6 +667,7 @@ enum SelfTest {
         check("browser research geometry round-trips", loadedBrowsers.first?.x == 12 && loadedBrowsers.first?.height == 520)
         check("browser research source round-trips", loadedBrowsers.first?.sourceName == "Lead")
         check("browser canvas world frame round-trips", loadedBrowsers.first?.worldX == 210 && loadedBrowsers.first?.worldY == -40 && loadedBrowsers.first?.worldWidth == 760 && loadedBrowsers.first?.worldHeight == 520)
+        check("browser task/run artifact context round-trips", loadedBrowsers.first?.taskID == "task-1" && loadedBrowsers.first?.runID == "run-1")
         let taskSample = TaskActivity(
             id: "task-1",
             targetName: "Researcher",
@@ -1019,6 +1008,15 @@ enum SelfTest {
               TerminalInput.submitting("über die Weltwirtschaft recherchieren") == "über die Weltwirtschaft recherchieren\r")
         check("agent task does not duplicate carriage return",
               TerminalInput.submitting("fertig\r") == "fertig\r")
+        let geminiWorkerLaunch = ProviderCommandBuilder.launchCommand(
+            base: "agy --dangerously-skip-permissions",
+            providerID: "gemini",
+            initialPrompt: "[PaintADE-Aufgabe · Task-ID t-1]\nAufgabe: teste 'sicher'"
+        )
+        check("Gemini worker receives its first task through the native launch prompt",
+              geminiWorkerLaunch == "agy --dangerously-skip-permissions --prompt-interactive '[PaintADE-Aufgabe · Task-ID t-1]\nAufgabe: teste '\"'\"'sicher'\"'\"''")
+        check("non-Gemini providers keep their normal launch command",
+              ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialPrompt: "x") == "claude")
 
         print("\nSystem speech profile:")
         check("system speech keeps ordinary feedback intact",
@@ -1056,6 +1054,15 @@ enum SelfTest {
             abs(expected.minX - actual.minX) < 0.001 && abs(expected.minY - actual.minY) < 0.001 &&
             abs(expected.width - actual.width) < 0.001 && abs(expected.height - actual.height) < 0.001
         })
+        var workspaceFrame = WorkspaceFrameResolver()
+        let externalDisplay = NSRect(x: 1_920, y: 24, width: 1_440, height: 876)
+        check("workspace resolver stores the active non-primary display", workspaceFrame.resolve(externalDisplay) == externalDisplay)
+        check("workspace resolver keeps the last workspace while AppKit has no screen", workspaceFrame.resolve(nil) == externalDisplay)
+        check("agent-originated cards do not activate PaintADE", !CanvasPresentation.shouldActivate(sourceAgentID: "worker-1"))
+        check("user-originated cards may activate PaintADE", CanvasPresentation.shouldActivate(sourceAgentID: nil))
+        check("agent-originated browser cards do not activate PaintADE", !CanvasPresentation.shouldActivate(sourceName: "worker"))
+        check("delegated worker inherits the delegating workspace", SpawnWorkspace.resolve(sourceWorkspace: "/tmp/project-a", currentProjectWorkspace: "/tmp/project-b") == "/tmp/project-a")
+        check("user-originated worker uses the current project workspace", SpawnWorkspace.resolve(sourceWorkspace: nil, currentProjectWorkspace: "/tmp/project-b") == "/tmp/project-b")
 
         print("\nWindowLayout:")
         let layoutCanvas = NSRect(x: 0, y: 0, width: 1_200, height: 800)
@@ -1232,24 +1239,15 @@ enum SelfTest {
             AgentRecord(id: "orch-1", name: "Lead", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: true, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
             AgentRecord(id: "w-1", name: "Researcher", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
         ])
-        check("run briefing carries goal, run id, team and the pull contract",
+        check("run briefing carries goal, run id, team and the tool contract",
               briefing.contains("BRIEFING-ZIELMARKER") &&
               briefing.contains("run-brief") &&
               briefing.contains("Researcher") && !briefing.contains("- Lead ·") &&
-              briefing.contains("paintade run events run-brief --new"))
-        check("run briefing states the limits with exact numbers",
-              briefing.contains("6 Worker") && briefing.contains("3 parallel") &&
-              briefing.contains("2 Retries/Aufgabe") && briefing.contains("90 min"))
-        check("run briefing teaches the completion contract and its app-authority",
-              briefing.contains("paintade run complete run-brief") &&
-              briefing.contains("--facts") && briefing.contains("--sources") &&
-              briefing.contains("dein Text im Terminal bewirkt nichts"))
-        check("run briefing demands --expect and the single-decision rule",
-              briefing.contains("--expect") && briefing.contains("maximal eine offene"))
-        check("recovery notice lists interrupted tasks with the anti-laundering line",
+              briefing.contains("PaintADE-Tools") && briefing.count < 1_500)
+        check("recovery notice lists interrupted tasks without a second protocol manual",
               {
                   let notice = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-x", "t-y"])
-                  return notice.contains("t-x, t-y") && notice.contains("nichts davon wurde automatisch abgeschlossen")
+                  return notice.contains("t-x, t-y") && notice.contains("PaintADE-Tools")
               }())
         check("worker briefing carries the run line for run tasks only",
               {
@@ -1414,7 +1412,7 @@ enum SelfTest {
                       v6Store.loadWindows().first?.id == "win-1"
               }())
         let reopenedV6 = SessionStore(databaseURL: v5URL)
-        check("double-open is idempotent and bumps to version 6",
+        check("double-open is idempotent and bumps to version 7",
               {
                   var versionDB: OpaquePointer?
                   sqlite3_open(v5URL.path, &versionDB)
@@ -1425,7 +1423,7 @@ enum SelfTest {
                   }
                   sqlite3_finalize(stmt)
                   sqlite3_close(versionDB)
-                  return version == 6 && reopenedV6.loadTaskActivities().count == 1
+                  return version == 7 && reopenedV6.loadTaskActivities().count == 1
               }())
 
         // Run round-trip incl. plan/limits/security/synthesis JSON columns.

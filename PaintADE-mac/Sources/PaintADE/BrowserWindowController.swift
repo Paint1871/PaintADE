@@ -60,6 +60,10 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// visible context only; the browser never exposes page contents back to
     /// that agent automatically.
     let sourceName: String?
+    /// Immutable task/run attribution selected by the app bridge. These are
+    /// identifiers only; the card never exposes page content to the agent.
+    let taskID: String?
+    let runID: String?
     /// How often the user explicitly released a summary from this card, and
     /// when last. Releases are the only content path to agents.
     private(set) var releasedCount = 0
@@ -74,11 +78,13 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// explicit release dialog.
     var onReleaseRequested: ((BrowserWindowController) -> Void)?
 
-    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil) {
+    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil, taskID: String? = nil, runID: String? = nil) {
         self.id = id
         self.currentURL = url
         self.pageTitle = title
         self.sourceName = sourceName
+        self.taskID = taskID
+        self.runID = runID
         super.init()
         build()
         navigate(to: url)
@@ -241,10 +247,16 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         ])
     }
 
-    func show(frame: NSRect) {
+    func show(frame: NSRect, activate: Bool = true) {
         window.setFrame(frame, display: true)
-        window.makeKeyAndOrderFront(nil)
-        activateApp()
+        if activate {
+            window.makeKeyAndOrderFront(nil)
+            activateApp()
+        } else {
+            // Browser cards opened by a worker are artifacts in PaintADE's
+            // canvas, not a reason to interrupt the user in another app.
+            window.orderFront(nil)
+        }
     }
 
     func close() {
@@ -323,6 +335,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         let source = sourceName.map { "  ·  \($0.uppercased())" } ?? ""
         let released = releasedCount > 0 ? "  ·  FREIGEGEBEN" : ""
         let run = runAffinity.map { "  ·  \($0)" } ?? ""
-        return "browser  /  \(pageTitle.uppercased())\(source)\(released)\(run)"
+        let task = taskID.map { "  ·  TASK \($0.prefix(8))" } ?? ""
+        return "browser  /  \(pageTitle.uppercased())\(source)\(task)\(released)\(run)"
     }
 }

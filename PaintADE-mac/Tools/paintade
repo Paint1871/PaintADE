@@ -29,6 +29,7 @@ NEXT_VALUE=""
 RUN_VALUE=""
 AFTER_VALUE=""
 OPTIONAL_MODE=0
+BROWSER_TASK_VALUE=""
 
 usage() {
   cat <<'EOF'
@@ -81,7 +82,8 @@ Orchestrator runs (user starts; orchestrator orchestrates):
   paintade run release-list [run-id]  Citable research-release ids
 
 Desktop:
-  paintade browser [https-url]        Open a research card
+  paintade browser [https-url] --task <task-id>
+                                      Open a research card bound to a task
   paintade focus <agent-id|name>      Bring a card to the front
 
 Flags:
@@ -309,7 +311,7 @@ while [ "$remaining" -gt 0 ]; do
       shift
       remaining=$((remaining - 1))
       ;;
-    --expect|--next|--run|--after)
+    --expect|--next|--run|--after|--task)
       if [ "$remaining" -lt 2 ]; then
         echo "$1 braucht einen Wert." >&2
         exit 2
@@ -323,6 +325,7 @@ while [ "$remaining" -gt 0 ]; do
         --next) NEXT_VALUE=$value ;;
         --run) RUN_VALUE=$value ;;
         --after) AFTER_VALUE=$value ;;
+        --task) BROWSER_TASK_VALUE=$value ;;
       esac
       ;;
     --optional)
@@ -407,7 +410,8 @@ case "$command" in
     bridge_call cancel "$(args_object "id=$id" "reason=$*")"
     ;;
   browser)
-    bridge_call browser "$(args_object "url=${1:-}")"
+    [ -n "$BROWSER_TASK_VALUE" ] || { echo "browser braucht --task <task-id>." >&2; exit 2; }
+    bridge_call browser "$(args_object "url=${1:-}" "task_id=$BROWSER_TASK_VALUE")"
     ;;
   focus)
     [ "$#" -ge 1 ] || { usage >&2; exit 2; }

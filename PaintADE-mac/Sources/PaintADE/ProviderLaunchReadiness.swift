@@ -21,13 +21,21 @@ struct ProviderLaunchReadiness: Equatable {
 
     private var state: State = .unconfigured
     private var needsProvider = false
+    /// zsh echoes `agy`, `codex`, … before the provider accepts a message.
+    /// That echo is never evidence that a queued assignment is deliverable.
+    private var providerCommand = ""
+    private var postCommandBuffer = ""
+    private var observedCommandEcho = false
 
     mutating func configure(command: String?) {
         needsProvider = command?.isEmpty == false
+        providerCommand = Self.visibleText(command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        postCommandBuffer = ""
+        observedCommandEcho = false
         state = .waitingForShell
     }
 
-    mutating func receivedOutput() -> Event {
+    mutating func receivedOutput(_ rawOutput: String = "") -> Event {
         switch state {
         case .waitingForShell:
             if needsProvider {
@@ -37,8 +45,26 @@ struct ProviderLaunchReadiness: Equatable {
             state = .ready
             return .ready
         case .waitingForProviderOutput:
-            state = .ready
-            return .ready
+            let output = Self.visibleText(rawOutput)
+            guard !output.isEmpty else { return .none }
+
+            // A normal shell sends the command text back through the PTY.
+            // Neither that echo nor a provider banner proves an input field
+            // exists. Release queued work only on an actual interactive
+            // provider prompt; otherwise the task stays safely queued and
+            // eventually fails visibly rather than being pasted into a TUI
+            // banner, login question, or raw shell.
+            postCommandBuffer = String((postCommandBuffer + output).suffix(4_096))
+            if !observedCommandEcho, !providerCommand.isEmpty,
+               let range = postCommandBuffer.range(of: providerCommand, options: .caseInsensitive) {
+                observedCommandEcho = true
+                postCommandBuffer = String(postCommandBuffer[range.upperBound...])
+            }
+            if Self.hasInteractivePrompt(postCommandBuffer) {
+                state = .ready
+                return .ready
+            }
+            return .none
         case .unconfigured, .waitingToSendProvider, .ready:
             return .none
         }
@@ -47,6 +73,30 @@ struct ProviderLaunchReadiness: Equatable {
     mutating func providerCommandDidSend() {
         guard state == .waitingToSendProvider else { return }
         state = .waitingForProviderOutput
+        postCommandBuffer = ""
+        observedCommandEcho = false
+    }
+
+    private static func visibleText(_ raw: String) -> String {
+        raw.replacingOccurrences(
+            of: "\\u{001B}\\[[0-?]*[ -/]*[@-~]",
+            with: "",
+            options: .regularExpression
+        )
+    }
+
+    private static func hasInteractivePrompt(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        // Prompt/footer forms emitted by the supported interactive CLIs. A
+        // bare `>` must be at the end of a line so prose/Markdown cannot
+        // unlock queued work accidentally.
+        if lower.contains("? for shortcuts") || lower.contains("ctrl+x:shortcuts") || lower.contains("shift+tab:mode") {
+            return true
+        }
+        return lower.range(
+            of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
+            options: .regularExpression
+        ) != nil
     }
 }
 

@@ -283,3 +283,28 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 ## Repo Hygiene
 
 Ignored (see `.gitignore`): SwiftPM build artifacts (`.build/`, `.swiftpm/`), `.DS_Store`, local env, app state DBs, IDE files.
+
+## Quality loop — 2026-07-28 (uncommitted working tree)
+
+### Changed
+
+- **Canvas/spawn stability:** agent- or agent-opened-browser cards no longer call `activateApp()` while the user is in another app. They stay in the existing PaintADE Space without stealing focus. `WorkspaceFrameResolver` retains the last real workspace frame during AppKit's short nil-screen/full-screen transition; `WindowManager` no longer falls back to `NSScreen.main` for a late spawn.
+- **Workspace boundary:** a delegated worker inherits its delegating agent's stored workspace. The currently selected project is used only for user-originated cards.
+- **Delivery honesty:** provider banners and command echoes no longer release queued task input. `ProviderLaunchReadiness` requires an interactive CLI prompt; queued task ids fail after 30 seconds as `failed` with an explicit non-delivery reason, rather than being pasted into a shell/banner or left silently assigned. `assigned` now displays as `In Zustellung`; only `ack` is a worker receipt confirmation.
+- **Browser artifacts:** the MCP browser tool requires `task_id`; AppDelegate checks the task ACL and persists only its task/run ids on the browser card. `browser_cards` schema is now v7 (`task_id`, `run_id`); no page body/cookies/summary are stored.
+
+### Verification
+
+- Debug: `swift build` ✓
+- Selftest: `swift run PaintADE --selftest` ✓ **400 passed, 0 failed**
+- Added tests for cached non-primary workspace frames, non-activating agent/browser presentation, workspace inheritance, prompt-vs-banner readiness, and browser task/run persistence.
+
+### Independent review snapshot
+
+Before this loop: A 54, B 41, C 61, D 76, E 58, F 84, G 72. The reviewer confirmed no `NSWorkspace`/Finder/Safari launching in app code, but requested real GUI/provider E2E proof. Scores are not yet re-reviewed after the above fixes; do not claim the >=95 goal is reached.
+
+### Remaining precise next steps
+
+1. Run an actual fresh-bundle, multi-display/deactivation spawn scenario with a real Gemini worker and verify no focus/Space jump.
+2. Verify `agy --prompt-interactive` accepts an initial worker briefing in the real logged-in CLI and ensure task state transitions are visible through `ack/report`.
+3. Re-review browser task/run artifact display and MCP behavior, then continue with visual/UX evaluation rather than relying on headless tests.

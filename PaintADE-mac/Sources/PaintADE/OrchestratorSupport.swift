@@ -12,28 +12,17 @@ enum OrchestratorBriefing {
     /// orchestrator itself.
     static func prompt(agents: [AgentRecord], orchestratorName: String) -> String {
         var lines: [String] = [
-            "Du bist der PaintADE-Orchestrator für dieses Projekt (\(orchestratorName)). Dein Job: Arbeit zerlegen, die richtigen Worker auswählen, erwartete Ergebnisse festlegen, Status prüfen und Ergebnisse zusammenführen — statt alles selbst zu erledigen.",
-            "",
-            "Arbeitsvertrag — verbindlich:",
-            "1. Definiere pro Teilaufgabe ein klares erwartetes Ergebnis, bevor du delegierst.",
-            "2. Starte Worker mit `paintade agent <provider> <name> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"` — die Antwort liefert dir Agent-ID und Task-ID (löst eine Aufgabe eine Sicherheitsabfrage aus, entsteht sie erst bei Bestätigung; eine Antwort ohne Task-ID bedeutet: nicht gesendet). Delegiere an bestehende Agenten mit `paintade task <agent-id> \"<aufgabe>\" --expect \"<erwartetes Ergebnis>\"`.",
-            "3. Adressiere Agenten und Aufgaben über ihre exakten IDs (eindeutige Präfixe ab 8 Zeichen genügen), nie über ungefähr geratene Namen.",
-            "4. Prüfe den Fortschritt mit `paintade tasks` und `paintade status <id>`. Ein Worker kann `ack` (empfangen), `done`/`failed` (Bericht) oder `blocked` (blockiert) melden; mit `paintade retry <id>` sendest du eine blockierte/fehlgeschlagene Aufgabe erneut, `paintade cancel <id>` bricht ab.",
-            "5. Berichte von Workern haben das Format done | blocked | failed mit Ergebnis und nächstem Schritt. Ohne echten Report gilt eine Aufgabe als offen oder blockiert — erfinde niemals Ergebnisse oder behaupte Erfolg, den kein Report belegt.",
-            "6. Führe die geprüften Ergebnisse zusammen und antworte dem Nutzer. Research im Browser bekommst du nur, wenn der Nutzer Inhalte ausdrücklich freigibt — lese niemals selbst Webseiten oder Terminals anderer Karten aus.",
-            "",
-            "Verfügbare Befehle: `paintade agent`, `paintade task`, `paintade agents`, `paintade tasks`, `paintade status <id>`, `paintade ack <id>`, `paintade report <id> done|failed \"<ergebnis>\" [--next \"<nächster Schritt>\"]`, `paintade block <id> \"<grund>\" [--next \"<nächster Schritt>\"]`, `paintade retry <id>`, `paintade cancel <id>`, `paintade browser \"https://…\"`, `paintade focus <id|name>`. Bei agent/task übergibt `--expect \"<text>\"` das erwartete Ergebnis.",
-            "Nutze nur vorhandene Provider (codex, claude, gemini, grok, qwen, opencode, terminal). PaintADE validiert alle Anfragen; gefährliche Aufgaben lösen weiterhin eine Sicherheitsabfrage aus.",
+            "Du koordinierst diese PaintADE-Mission (\(orchestratorName)). Die PaintADE-Tools sind deine Schnittstelle: delegiere ausschließlich darüber, warte auf echte Tool-Ergebnisse und fasse nur gemeldete Ergebnisse zusammen.",
         ]
         if agents.isEmpty {
-            lines.append("Momentan sind keine weiteren Agenten offen — starte bei Bedarf selbst welche. Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.")
+            lines.append("Es gibt noch keine Worker. Starte sie bei Bedarf mit dem Tool für neue Worker.")
         } else {
             lines.append("Offenes Team:")
             for agent in agents where !agent.isOrchestrator {
                 let state = agent.state == .ready ? "bereit" : agent.state.title.lowercased()
                 lines.append("- \(agent.name) · \(agent.providerID) · \(state) · ID \(agent.id)")
             }
-            lines.append("Antworte jetzt kurz mit „Orchestrator bereit“ und warte dann auf die eigentliche Aufgabe.")
+            lines.append("Nutze die zurückgegebenen IDs aus Tool-Ergebnissen, nicht geratenen Text.")
         }
         return lines.joined(separator: "\n")
     }
@@ -65,7 +54,7 @@ enum WorkerBriefing {
         lines.append("Aufgabe:")
         lines.append(task.text)
         lines.append("")
-        lines.append("Protokoll: Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde das Ergebnis mit `paintade report \(task.id) done \"<ergebnis>\"` (bei Erfolg, mit echtem Ergebnis) oder `paintade report \(task.id) failed \"<grund>\"`. Wenn du nicht weiterkommst: `paintade block \(task.id) \"<was fehlt>\"`. Optional übergibt `--next \"<nächster Schritt>\"` dem Orchestrator eine Empfehlung. Erfinde kein Ergebnis — ohne Meldung bleibt die Aufgabe offen.")
+        lines.append("Melde das echte Ergebnis über das PaintADE-Report-Tool mit dieser Task-ID. Bei einer Blockade nutze das Blockade-Tool. Erfinde kein Ergebnis.")
         if task.retryCount > 0 {
             lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
         }

@@ -41,6 +41,10 @@ struct StoredBrowser {
     var worldY: Double? = nil
     var worldWidth: Double? = nil
     var worldHeight: Double? = nil
+    /// Explicit orchestration context. Metadata only: no browser contents
+    /// ever enter persistence.
+    var taskID: String? = nil
+    var runID: String? = nil
 }
 
 /// A project: a real folder on disk + a name. Windows opened while the
@@ -137,6 +141,8 @@ final class SessionStore {
                 world_y    REAL,
                 world_width REAL,
                 world_height REAL,
+                task_id    TEXT,
+                run_id     TEXT,
                 sort_order INTEGER NOT NULL
             );
             """, nil, nil, nil)
@@ -343,6 +349,21 @@ final class SessionStore {
             }
             if ok { sqlite3_exec(db, "PRAGMA user_version = 6;", nil, nil, nil) }
         }
+
+        if version < 7 {
+            // Browser cards are durable run/task artifacts. Only ids are
+            // stored; page bodies, cookies and summaries remain outside this
+            // table and the explicit release flow.
+            var ok = true
+            for column in ["task_id", "run_id"] where !columnExists("browser_cards", column) {
+                if sqlite3_exec(db, "ALTER TABLE browser_cards ADD COLUMN \(column) TEXT;", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add browser_cards.\(column) — will retry on next launch")
+                    break
+                }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 7;", nil, nil, nil) }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -482,7 +503,7 @@ final class SessionStore {
         guard let db else { return [] }
         var result: [StoredBrowser] = []
         var stmt: OpaquePointer?
-        let sql = "SELECT id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height FROM browser_cards ORDER BY sort_order;"
+        let sql = "SELECT id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, task_id, run_id FROM browser_cards ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 guard let id = sqlite3_column_text(stmt, 0),
@@ -502,7 +523,9 @@ final class SessionStore {
                     worldX: optionalDouble(stmt, index: 8),
                     worldY: optionalDouble(stmt, index: 9),
                     worldWidth: optionalDouble(stmt, index: 10),
-                    worldHeight: optionalDouble(stmt, index: 11)
+                    worldHeight: optionalDouble(stmt, index: 11),
+                    taskID: sqlite3_column_type(stmt, 12) == SQLITE_NULL ? nil : sqlite3_column_text(stmt, 12).map { String(cString: $0) },
+                    runID: sqlite3_column_type(stmt, 13) == SQLITE_NULL ? nil : sqlite3_column_text(stmt, 13).map { String(cString: $0) }
                 ))
             }
         } else {
@@ -520,7 +543,7 @@ final class SessionStore {
         }
         var ok = sqlite3_exec(db, "DELETE FROM browser_cards;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, task_id, run_id, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for (index, browser) in browsers.enumerated() {
                 sqlite3_reset(stmt)
@@ -540,7 +563,13 @@ final class SessionStore {
                 bindOptionalDouble(stmt, index: 10, value: browser.worldY)
                 bindOptionalDouble(stmt, index: 11, value: browser.worldWidth)
                 bindOptionalDouble(stmt, index: 12, value: browser.worldHeight)
-                sqlite3_bind_int(stmt, 13, Int32(index))
+                if let taskID = browser.taskID {
+                    sqlite3_bind_text(stmt, 13, (taskID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else { sqlite3_bind_null(stmt, 13) }
+                if let runID = browser.runID {
+                    sqlite3_bind_text(stmt, 14, (runID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                } else { sqlite3_bind_null(stmt, 14) }
+                sqlite3_bind_int(stmt, 15, Int32(index))
                 if sqlite3_step(stmt) != SQLITE_DONE {
                     ok = false
                     break

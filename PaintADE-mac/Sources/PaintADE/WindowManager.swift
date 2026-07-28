@@ -1,5 +1,41 @@
 import AppKit
 
+/// Presentation policy for cards created by an already-running agent. A
+/// background delegation must be visible in its own workspace without
+/// stealing the user's active application/Space.
+enum CanvasPresentation {
+    static func shouldActivate(sourceAgentID: String?) -> Bool {
+        sourceAgentID == nil
+    }
+
+    static func shouldActivate(sourceName: String?) -> Bool {
+        sourceName == nil
+    }
+}
+
+/// A delegated worker continues in the delegating agent's project. The
+/// currently selected project is only a fallback for user-originated cards;
+/// using it for a live agent creates cross-project writes after a switch.
+enum SpawnWorkspace {
+    static func resolve(sourceWorkspace: String?, currentProjectWorkspace: String?) -> String? {
+        sourceWorkspace ?? currentProjectWorkspace
+    }
+}
+
+/// Keeps the last real PaintADE workspace frame through the short interval in
+/// which AppKit reports no screen while a full-screen Space changes. There is
+/// deliberately no `NSScreen.main` fallback: that fallback sends a late card
+/// to the wrong display.
+struct WorkspaceFrameResolver {
+    private(set) var lastKnown: NSRect?
+
+    mutating func resolve(_ current: NSRect?) -> NSRect? {
+        guard let current, current.width > 0, current.height > 0 else { return lastKnown }
+        lastKnown = current
+        return current
+    }
+}
+
 /// Pure, deterministic window geometry. Keeping this separate from AppKit
 /// window ownership makes every arrangement testable without launching UI.
 enum WindowLayout {
@@ -165,6 +201,10 @@ final class WindowManager {
     /// All floating UI follows the desktop/full-screen display rather than
     /// accidentally jumping to `NSScreen.main` on a multi-display setup.
     var screenProvider: (() -> NSScreen?)?
+    /// A spawn may arrive while the full-screen window is between Spaces and
+    /// AppKit momentarily reports no screen. Keep the actual workspace frame
+    /// rather than silently moving the card to the primary display.
+    private var workspaceFrameResolver = WorkspaceFrameResolver()
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
     /// Compact, content-free audit trail (wired to the app's AuditRecorder).
@@ -212,7 +252,7 @@ final class WindowManager {
             let agentID = sw.id ?? UUID().uuidString
             // Restore with the STORED workspace — after a mid-session project
             // switch + relaunch every window returns to the folder it ran in.
-            let controller = makeController(provider: provider, name: sw.name, agentID: agentID, workspace: sw.workspace, sendOrchestratorBriefing: false)
+            let controller = makeController(provider: provider, name: sw.name, agentID: agentID, workspace: sw.workspace)
             registerAgent(controller, state: .created)
             windows.append(controller)
             // Clamp to the minimum size so a stale or hand-edited frame can
@@ -233,10 +273,6 @@ final class WindowManager {
             self.orchestratorName = nil
             persistOrchestratorName()
         }
-        // The orchestrator briefing goes out ONCE the whole registry exists,
-        // so "Offenes Team" lists every restored card, not whichever cards
-        // happened to restore before the coordinator.
-        windows.first(where: { $0.isOrchestrator })?.sendOrchestratorBriefingIfNeeded()
         restoreBrowsers()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
@@ -278,7 +314,12 @@ final class WindowManager {
         }
         let name = uniqueName(base)
 
-        let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: effectiveWorkspace)
+        let sourceWorkspace = sourceAgentID.flatMap { agentRegistry[$0]?.workspace }
+        let workspace = SpawnWorkspace.resolve(
+            sourceWorkspace: sourceWorkspace,
+            currentProjectWorkspace: effectiveWorkspace
+        )
+        let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: workspace)
         registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
 
@@ -292,15 +333,44 @@ final class WindowManager {
         }
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
-        controller.show(frame: displayFrame(for: world))
+
+        // Antigravity/Gemini has a verified native first-message channel.
+        // Build the task before launch and pass it through that channel so a
+        // worker can never receive its first assignment in zsh.
+        var initialTask: TaskActivity?
+        if provider.id == "gemini",
+           let task,
+           !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            initialTask = makeAssignedTask(
+                for: controller,
+                text: task,
+                sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
+                sourceAgentID: sourceAgentID,
+                expectedOutput: expectedOutput,
+                runID: runID,
+                depth: spawnDepth,
+                required: required,
+                planEntryID: planEntryID
+            )
+            if let initialTask {
+                let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+                controller.setInitialProviderPrompt(
+                    WorkerBriefing.terminalPayload(for: initialTask, runLabel: runLabel)
+                )
+            }
+        }
+        controller.show(frame: displayFrame(for: world), activate: CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID))
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         lastFocused = name
         onActivityChanged?()
         speech.speak("\(name) gestartet")
 
-        var taskID: String?
-        if let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        var taskID = initialTask.map { task in
+            recordAssignedTask(task, to: controller, actor: actor)
+            return task.id
+        }
+        if taskID == nil, let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             taskID = deliverTask(
                 to: controller,
                 text: task,
@@ -356,7 +426,7 @@ final class WindowManager {
         return "\(name) \(suffix)"
     }
 
-    private func makeController(provider: Provider, name: String, agentID: String, workspace: String?, sendOrchestratorBriefing: Bool = true) -> AgentWindowController {
+    private func makeController(provider: Provider, name: String, agentID: String, workspace: String?) -> AgentWindowController {
         let controller = AgentWindowController(
             provider: provider,
             name: name,
@@ -383,18 +453,12 @@ final class WindowManager {
         controller.onLaunchStateChanged = { [weak self] state in
             self?.agentBecame(controller, state: state)
         }
-        controller.orchestratorBriefingProvider = { [weak self, weak controller] in
-            guard let self, let controller else {
-                return OrchestratorBriefing.prompt(agents: [], orchestratorName: "Orchestrator")
-            }
-            return OrchestratorBriefing.prompt(
-                agents: self.agentRecords(),
-                orchestratorName: controller.name
-            )
-        }
         controller.onProviderUnavailable = { [weak self] c in
             self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
+        }
+        controller.onPendingInputTimedOut = { [weak self] _, taskIDs in
+            self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
         }
         // Provider cards authenticate with their own per-card capability —
         // never with the user token, never self-asserted. Plain shells get
@@ -405,7 +469,7 @@ final class WindowManager {
         }
         if let orchestratorName,
            orchestratorName.caseInsensitiveCompare(name) == .orderedSame {
-            controller.setOrchestrator(true, sendBriefing: sendOrchestratorBriefing)
+            controller.setOrchestrator(true)
         }
         return controller
     }
@@ -457,8 +521,12 @@ final class WindowManager {
 
     var currentCanvasViewport: CanvasViewport { canvasViewport }
 
+    private func workspaceVisibleFrame() -> NSRect? {
+        workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
+    }
+
     private var canvasTransform: CanvasTransform? {
-        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return nil }
+        guard let visible = workspaceVisibleFrame() else { return nil }
         return CanvasTransform(viewport: canvasViewport, center: NSPoint(x: visible.midX, y: visible.midY))
     }
 
@@ -522,10 +590,12 @@ final class WindowManager {
         id: String = UUID().uuidString,
         title: String = "Research",
         sourceName: String? = nil,
+        taskID: String? = nil,
+        runID: String? = nil,
         frame: NSRect? = nil
     ) -> String? {
         guard BrowserNavigation.isWebURL(url) else { return nil }
-        let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName)
+        let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName, taskID: taskID, runID: runID)
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
             self?.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
@@ -549,7 +619,7 @@ final class WindowManager {
             index: canvasWindows.count - 1
         )
         browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
-        controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)))
+        controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)), activate: CanvasPresentation.shouldActivate(sourceName: sourceName))
         saveNow()
         onActivityChanged?()
         return id
@@ -654,7 +724,7 @@ final class WindowManager {
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
             let world = worldFrame(from: browser, legacyFrame: legacyFrame)
-            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: displayFrame(for: world))
+            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, taskID: browser.taskID, runID: browser.runID, frame: displayFrame(for: world))
             if let restored = browserWindows.last {
                 browserWorldFrames[ObjectIdentifier(restored)] = world
                 restored.window.setFrame(displayFrame(for: world), display: true)
@@ -731,7 +801,7 @@ final class WindowManager {
     }
 
     private func arrangedWorldFrames(count: Int) -> [NSRect] {
-        guard count > 0, let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return [] }
+        guard count > 0, let visible = workspaceVisibleFrame() else { return [] }
         let canvas = NSRect(
             x: visible.minX + layoutMargin,
             y: visible.minY + layoutBottomInset,
@@ -747,7 +817,7 @@ final class WindowManager {
     /// This is intentionally separate from auto-layout: a new card must not
     /// zoom the whole workspace back to a full-screen desktop arrangement.
     private func spawnCanvasFrame(size: NSSize, index: Int) -> NSRect {
-        guard let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else {
+        guard let visible = workspaceVisibleFrame() else {
             return NSRect(origin: .zero, size: size)
         }
         let zoomedSize = NSSize(
@@ -828,8 +898,8 @@ final class WindowManager {
             // toggle — it is never controllable from the wire.
             agentCapabilities.setOrchestrator(agentID: controller.agentID, isTheOne)
         }
-        // Pass 2: controllers (the new orchestrator's briefing fires here,
-        // against the fully updated registry).
+        // Pass 2: role is App state only. Do not type an instructional prompt
+        // into a provider merely because the user toggled a title-bar badge.
         for controller in windows {
             controller.setOrchestrator(enabling && controller === target)
         }
@@ -975,7 +1045,7 @@ final class WindowManager {
         }
         let releases = runCenter.releases(runID: run.id)
         for browser in browserWindows {
-            let affiliated = releases.contains { $0.researchID == browser.id }
+            let affiliated = browser.runID == run.id || releases.contains { $0.researchID == browser.id }
             browser.setRunAffinity(affiliated ? run.displayLabel : nil)
         }
     }
@@ -985,7 +1055,7 @@ final class WindowManager {
     /// are run-affiliated. Camera is never moved.
     func clusterActiveRun() {
         guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }),
-              let visible = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
+              let visible = workspaceVisibleFrame() else { return }
         let tasks = runCenter.runTasks(run.id)
         let workerIDs = tasks.compactMap { task -> String? in
             guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
@@ -1108,6 +1178,40 @@ final class WindowManager {
         planEntryID: String? = nil,
         actor: RunActor = .user
     ) -> TaskActivity? {
+        guard let activity = makeAssignedTask(
+            for: controller,
+            text: text,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            depth: depth,
+            required: required,
+            planEntryID: planEntryID
+        ) else { return nil }
+        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
+        controller.sendInput(
+            TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)),
+            taskID: activity.id
+        )
+        recordAssignedTask(activity, to: controller, actor: actor)
+        return activity
+    }
+
+    /// Build an assignment before delivery. Gemini's initial message needs a
+    /// real task ID before the provider process is launched, so it can travel
+    /// through `--prompt-interactive` rather than a raw terminal paste.
+    private func makeAssignedTask(
+        for controller: AgentWindowController,
+        text: String,
+        sourceName: String?,
+        sourceAgentID: String? = nil,
+        expectedOutput: String? = nil,
+        runID: String? = nil,
+        depth: Int = 0,
+        required: Bool = true,
+        planEntryID: String? = nil
+    ) -> TaskActivity? {
         // A card whose provider CLI is missing will never execute work —
         // refuse the delivery instead of pretending it landed.
         guard !controller.isProviderMissing else { return nil }
@@ -1137,11 +1241,13 @@ final class WindowManager {
                 return nil
             }
         }
-        // Interactive terminal UIs (Gemini et al.) submit on the physical
-        // Return byte, not a line-feed merely pasted into their editor.
-        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)), taskID: activity.id)
-        controller.lastTask = text
+        return activity
+    }
+
+    /// Persist only after a concrete delivery mechanism has been chosen:
+    /// a readiness-gated terminal input or Gemini's launch-time message.
+    private func recordAssignedTask(_ activity: TaskActivity, to controller: AgentWindowController, actor: RunActor) {
+        controller.lastTask = activity.text
         taskActivities.insert(activity, at: 0)
         // Keep the overview compact and bounded while retaining a useful
         // restart-safe history. RUN-AWARE: rows of non-terminal runs are
@@ -1159,16 +1265,15 @@ final class WindowManager {
         onActivityChanged?()
         // Run trail: creation is recorded here (creation never passes through
         // transitionTask); status recompute may promote planning → running.
-        if let runID {
+        if let runID = activity.runID {
             runCenter.recordEvent(
                 .taskCreated, runID: runID, actor: actor,
                 taskID: activity.id, agentID: controller.agentID,
                 outcome: "assigned",
-                detail: depth > 0 ? "depth:\(depth)" : (required ? "" : "optional")
+                detail: activity.depth > 0 ? "depth:\(activity.depth)" : (activity.required ? "" : "optional")
             )
             runCenter.recomputeDerivedStatus(runID: runID)
         }
-        return activity
     }
 
     // MARK: Task protocol operations (exact ids, real state transitions)
@@ -1247,14 +1352,23 @@ final class WindowManager {
 
     // MARK: Runs (façades over RunCenter — UI, bar, voice and bridge share one path)
 
-    /// User-driven run start. Requires a live elected orchestrator; limits
-    /// and security levels are snapshotted into the run row. The run
-    /// briefing is typed into the orchestrator's terminal as INVITED input
-    /// (FIFO-queued behind provider readiness).
+    /// User-driven run start. The app elects a lead automatically when none
+    /// exists: the focused provider card wins, otherwise the first ready
+    /// provider. The visible role badge is therefore status, never setup the
+    /// user has to perform before issuing a mission.
     @discardableResult
     func startRun(goal: String, security: RunSecuritySnapshot) -> Run? {
         guard runCenter.activeRun() == nil else { return nil }
-        guard let orchestrator = agentRegistry.values.first(where: { $0.isOrchestrator }) else { return nil }
+        let orchestrator: AgentRecord?
+        if let elected = agentRegistry.values.first(where: { $0.isOrchestrator && $0.state != .failed }) {
+            orchestrator = elected
+        } else if let candidate = automaticLeadCandidate() {
+            _ = toggleOrchestrator(named: candidate.name)
+            orchestrator = agentRegistry[candidate.agentID]
+        } else {
+            orchestrator = nil
+        }
+        guard let orchestrator else { return nil }
         let run = runCenter.startRun(
             goal: goal,
             orchestratorAgentID: orchestrator.id,
@@ -1275,6 +1389,18 @@ final class WindowManager {
             controller.sendInput(TerminalInput.submitting(RunBriefing.prompt(run: run, agents: agentRecords(), readiness: readiness)))
         }
         return run
+    }
+
+    private func automaticLeadCandidate() -> AgentWindowController? {
+        let usable: (AgentWindowController) -> Bool = { controller in
+            !controller.provider.isPlainShell && !controller.isProviderMissing &&
+                (self.agentRegistry[controller.agentID]?.state ?? .created) != .failed
+        }
+        if let focused = lastFocused.flatMap({ controller(named: $0) }), usable(focused) {
+            return focused
+        }
+        return windows.first { usable($0) && (agentRegistry[$0.agentID]?.state == .ready) }
+            ?? windows.first(where: usable)
     }
 
     /// User-driven resume. Suspended runs require a live orchestrator card
@@ -1437,6 +1563,17 @@ final class WindowManager {
         }
     }
 
+    /// Queued input never reached an interactive provider prompt. Mark the
+    /// hand-off failed through the same state-transition choke point rather
+    /// than leaving a misleading assigned task behind.
+    private func failQueuedTasks(_ taskIDs: [String], reason: String) {
+        for taskID in Set(taskIDs) {
+            _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
+                task.result = reason
+            }
+        }
+    }
+
     private func targetsAgent(_ task: TaskActivity, _ agent: AgentWindowController) -> Bool {
         if let targetAgentID = task.targetAgentID {
             return targetAgentID == agent.agentID
@@ -1574,7 +1711,9 @@ final class WindowManager {
                 worldX: world.minX,
                 worldY: world.minY,
                 worldWidth: world.width,
-                worldHeight: world.height
+                worldHeight: world.height,
+                taskID: browser.taskID,
+                runID: browser.runID
             )
         }
         store.saveBrowsers(storedBrowsers)

@@ -9,6 +9,25 @@ enum TerminalInput {
     }
 }
 
+/// Gemini/Antigravity accepts the first user message as a launch argument.
+/// Use that path for a newly spawned worker: it is atomic with process start
+/// and cannot be consumed by zsh or by a half-started TUI.
+enum ProviderCommandBuilder {
+    static func launchCommand(base: String?, providerID: String, initialPrompt: String?) -> String? {
+        guard let base, !base.isEmpty else { return nil }
+        guard providerID == "gemini",
+              let initialPrompt,
+              !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return base
+        }
+        return "\(base) --prompt-interactive \(shellQuote(initialPrompt))"
+    }
+
+    static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     /// Stable identity for agent-to-agent addressing, independent of the
@@ -24,6 +43,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// opened cards, never a running provider process.
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
+    private var initialProviderPrompt: String?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -34,7 +54,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var expectsProviderLaunch = false
     private var didReportMissingProviderCLI = false
     private var recentLaunchOutput = ""
-    private var didSendOrchestratorBriefing = false
     private var displayedCanvasScale: CGFloat = 1
     private(set) var isOrchestrator = false
     var onClose: ((AgentWindowController) -> Void)?
@@ -46,12 +65,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
+    /// A task that never reaches an interactive provider prompt must fail
+    /// honestly; keeping it in an eternal queued state looks like delivery.
+    var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
-    /// Builds the orchestrator contract at SEND time with the live team —
-    /// wired by the WindowManager, which owns the registry.
-    var orchestratorBriefingProvider: (() -> String)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
@@ -258,14 +277,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         ])
     }
 
-    func show(at origin: NSPoint) {
+    func show(at origin: NSPoint, activate: Bool = true) {
         window.setFrameOrigin(origin)
-        launch()
+        launch(activate: activate)
     }
 
-    func show(frame: NSRect) {
+    func show(frame: NSRect, activate: Bool = true) {
         window.setFrame(frame, display: true)
-        launch()
+        launch(activate: activate)
     }
 
     /// Native terminal windows cannot be layer-scaled like regular Canvas
@@ -280,10 +299,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
-    private func launch() {
+    private func launch(activate: Bool) {
         window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
-        activateApp()
+        if activate {
+            window.makeKeyAndOrderFront(nil)
+            activateApp()
+        } else {
+            // A worker can be spawned while the user is in another app. It
+            // belongs to the existing PaintADE workspace, but must never pull
+            // that Space/app to the front merely because its parent delegated.
+            window.orderFront(nil)
+        }
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         // Project cwd — a missing/trashed folder falls back to home, never
         // refuses the window.
@@ -296,8 +322,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        expectsProviderLaunch = launchConfiguration.command?.isEmpty == false
-        terminal.setLaunchCommand(launchConfiguration.command)
+        let mcpCommand = PaintADEMCPSession.command(
+            base: launchConfiguration.command,
+            providerID: provider.id
+        )
+        let command = ProviderCommandBuilder.launchCommand(
+            base: mcpCommand,
+            providerID: provider.id,
+            initialPrompt: initialProviderPrompt
+        )
+        expectsProviderLaunch = command?.isEmpty == false
+        terminal.setLaunchCommand(command)
         terminal.startProcess(
             executable: shell,
             environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
@@ -328,6 +363,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         onClose?(self)
     }
 
+    /// Must be set before `show`. Only the verified Gemini/Antigravity launch
+    /// path consumes it; other providers keep the readiness-gated queue.
+    func setInitialProviderPrompt(_ prompt: String) {
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        initialProviderPrompt = prompt
+    }
+
     /// Write text into this agent's terminal exactly as given (no newline added).
     /// If the provider CLI has not been launched yet, the input is queued and
     /// flushed once the launch command has been sent — this keeps an early
@@ -340,12 +382,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
     private var isReadyForInput = false
     private var pendingInputs: [PendingInput] = []
+    private var pendingInputTimeout: DispatchWorkItem?
+    private let pendingInputTimeoutInterval: TimeInterval = 30
 
     func sendInput(_ text: String, taskID: String? = nil) {
         // FIFO: while a pre-launch backlog is awaiting its deferred flush,
         // new input queues behind it instead of cutting ahead.
         guard isReadyForInput, pendingInputs.isEmpty else {
             pendingInputs.append(PendingInput(taskID: taskID, text: text))
+            schedulePendingInputTimeout()
             return
         }
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
@@ -356,46 +401,51 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// source of truth there.
     func dropPendingInput(taskID: String) {
         pendingInputs.removeAll { $0.taskID == taskID }
+        if pendingInputs.isEmpty {
+            pendingInputTimeout?.cancel()
+            pendingInputTimeout = nil
+        }
     }
 
-    func setOrchestrator(_ enabled: Bool, sendBriefing: Bool = true) {
+    /// The orchestrator role is application state, not terminal input. The
+    /// connected MCP tools expose that role to the provider when it needs it.
+    func setOrchestrator(_ enabled: Bool) {
         guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
-        if !enabled {
-            // Re-election must re-brief: the contract may have changed and
-            // the team certainly has.
-            didSendOrchestratorBriefing = false
-        }
         orchestratorButton.contentTintColor = enabled
             ? provider.accent.color.withAlphaComponent(0.95)
             : Theme.textDim.withAlphaComponent(0.72)
         orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
         orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
-        if enabled, sendBriefing { sendOrchestratorBriefingIfNeeded() }
     }
 
     @objc private func toggleOrchestrator() {
         onToggleOrchestrator?(self)
     }
 
-    /// Sends the contract exactly once per election. Called eagerly on
-    /// election, and once more by the WindowManager after a layout restore
-    /// so the team list in the briefing is complete.
-    func sendOrchestratorBriefingIfNeeded() {
-        guard isOrchestrator, !didSendOrchestratorBriefing, !didReportMissingProviderCLI else { return }
-        didSendOrchestratorBriefing = true
-        let prompt = orchestratorBriefingProvider?()
-            ?? OrchestratorBriefing.prompt(agents: [], orchestratorName: name)
-        sendInput(TerminalInput.submitting(prompt))
-    }
-
     private func flushPendingInputs() {
+        pendingInputTimeout?.cancel()
+        pendingInputTimeout = nil
         let queued = pendingInputs
         pendingInputs = []
         for pending in queued {
             terminal.process.send(data: ArraySlice(Array(pending.text.utf8)))
         }
+    }
+
+    private func schedulePendingInputTimeout() {
+        guard pendingInputTimeout == nil else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingInputTimeout = nil
+            let timedOutIDs = self.pendingInputs.compactMap(\.taskID)
+            self.pendingInputs.removeAll()
+            guard !timedOutIDs.isEmpty else { return }
+            self.onPendingInputTimedOut?(self, timedOutIDs)
+        }
+        pendingInputTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputTimeoutInterval, execute: timeout)
     }
 
     private func setWindowTitle(missingCLI: Bool = false) {
@@ -456,6 +506,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         expectsProviderLaunch = false
         // Never let a queued task / orchestration prompt fall through to the
         // raw shell after a missing provider command.
+        pendingInputTimeout?.cancel()
+        pendingInputTimeout = nil
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
         onLaunchStateChanged?(.failed)

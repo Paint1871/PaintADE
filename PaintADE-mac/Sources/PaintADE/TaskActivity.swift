@@ -7,7 +7,8 @@ import Foundation
 /// PaintADE records the hand-off, its origin, and a clear terminal state so
 /// the Canvas remains understandable after a relaunch.
 enum TaskActivityState: String, CaseIterable, Equatable {
-    /// Delivered into the agent's terminal.
+    /// App has selected a delivery path, but the worker has not confirmed
+    /// receipt yet. It may still fail if the provider never reaches a prompt.
     case assigned
     /// The agent confirmed receipt via `paintade ack`.
     case acknowledged
@@ -34,7 +35,7 @@ enum TaskActivityState: String, CaseIterable, Equatable {
 
     var title: String {
         switch self {
-        case .assigned: return "Gesendet"
+        case .assigned: return "In Zustellung"
         case .acknowledged: return "Bestätigt"
         case .done: return "Erledigt"
         case .blocked: return "Blockiert"
