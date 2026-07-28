@@ -8,8 +8,17 @@ let canvasMinimumWindowSize = NSSize(width: 120, height: 82)
 // MARK: - Floating window (borderless, but key-capable so the terminal receives keyboard input)
 
 final class FloatingWindow: NSWindow {
+    /// Real keyboard events entering this card. Programmatic PTY writes never
+    /// travel through NSWindow, which makes this safe for confirmation state.
+    var onUserKeyDown: ((NSEvent) -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown { onUserKeyDown?(event) }
+        super.sendEvent(event)
+    }
 }
 
 // MARK: - Title bar that drags the window

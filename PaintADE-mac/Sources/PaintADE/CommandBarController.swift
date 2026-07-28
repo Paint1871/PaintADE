@@ -133,7 +133,7 @@ final class MicStatusView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.backgroundColor = Theme.hover.cgColor
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -193,7 +193,7 @@ final class CommandField: NSTextField {
         font = Theme.mono(13)
         textColor = Theme.text
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = Theme.Radius.control
         layer?.borderWidth = 1
         layer?.borderColor = NSColor.clear.cgColor
         delegate = self
@@ -318,7 +318,7 @@ private final class BarButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.backgroundColor = Theme.hover.cgColor
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -351,7 +351,7 @@ private final class ProjectTriggerView: NSView {
         label = NSTextField(labelWithString: "(Standard)")
         chevron = NSImageView()
         super.init(frame: .zero)
-        label.font = Theme.mono(12)
+        label.font = Theme.font(.role)
         label.textColor = Theme.textDim
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -383,6 +383,69 @@ private final class ProjectTriggerView: NSView {
     }
 }
 
+/// A compact, optically quiet run anchor. It is intentionally not another
+/// control surface: clicking it opens the existing detailed run overview.
+private final class MissionChipView: NSView {
+    private let dot = NSView()
+    private let goalLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let stateLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dot)
+
+        goalLabel.font = Theme.font(.body)
+        goalLabel.textColor = Theme.text
+        goalLabel.lineBreakMode = .byTruncatingTail
+        goalLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(goalLabel)
+
+        detailLabel.font = Theme.font(.role)
+        detailLabel.textColor = Theme.textDim
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(detailLabel)
+
+        stateLabel.font = Theme.font(.status)
+        stateLabel.alignment = .right
+        stateLabel.lineBreakMode = .byTruncatingTail
+        stateLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stateLabel)
+
+        NSLayoutConstraint.activate([
+            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+            goalLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
+            goalLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            goalLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 160),
+            detailLabel.leadingAnchor.constraint(equalTo: goalLabel.trailingAnchor, constant: 8),
+            detailLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: stateLabel.leadingAnchor, constant: -8),
+            stateLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            stateLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stateLabel.widthAnchor.constraint(equalToConstant: 92),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func setMission(_ mission: MissionPresentation) {
+        goalLabel.stringValue = mission.goal
+        detailLabel.stringValue = mission.detail
+        stateLabel.stringValue = mission.status
+        dot.layer?.backgroundColor = mission.color.cgColor
+        stateLabel.textColor = mission.color
+        toolTip = "\(mission.goal) · \(mission.detail)"
+    }
+}
+
 // MARK: - Command bar controller
 
 /// The persistent glass bar at the bottom: mic state + transcript/input
@@ -399,6 +462,8 @@ final class CommandBarController {
     private let arrangeButton: BarButton
     private let plusButton: BarButton
     private let settingsButton: BarButton
+    private let missionButton: BarButton
+    private let missionContent = MissionChipView()
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
@@ -416,10 +481,12 @@ final class CommandBarController {
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onSelectAgentPermissionMode: ((AgentPermissionMode) -> Void)?
+    var onSelectBackgroundScrim: ((Double) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
     var confirmationModeProvider: (() -> String)?
     var autoArrangeModeProvider: (() -> AutoArrangeMode)?
     var agentPermissionModeProvider: (() -> AgentPermissionMode)?
+    var backgroundScrimProvider: (() -> Double)?
     var screenProvider: (() -> NSScreen?)?
 
     private var isYoloMode = false
@@ -427,6 +494,8 @@ final class CommandBarController {
 
     private static let capsuleW: CGFloat = 636
     private static let capsuleH: CGFloat = 34
+    private static let missionH: CGFloat = 20
+    private static let missionGap: CGFloat = 5
 
     init() {
         panel = CommandBarPanel(
@@ -439,7 +508,10 @@ final class CommandBarController {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.isReleasedWhenClosed = false
-        panel.level = .floating
+        // Agent windows can temporarily become floating while a provider
+        // opens its own prompt. The command bar is the persistent canvas
+        // anchor, so it lives one deliberate layer above those cards.
+        panel.level = .statusBar
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.fullScreenAuxiliary, .stationary]
@@ -450,9 +522,22 @@ final class CommandBarController {
         container = CommandBarContainer(frame: NSRect(origin: .zero, size: NSSize(width: Self.capsuleW, height: Self.capsuleH)))
         panel.contentView = container
 
-        capsule = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaBar)
+        capsule = Theme.makeGlass(.dock)
         capsule.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH)
         container.addSubview(capsule)
+
+        missionButton = BarButton(
+            content: missionContent,
+            frame: NSRect(x: 88, y: Self.capsuleH + Self.missionGap, width: 460, height: Self.missionH),
+            cornerRadius: Theme.Radius.control,
+            accessibilityLabel: "Aktuelle Mission anzeigen"
+        )
+        missionButton.wantsLayer = true
+        missionButton.layer?.backgroundColor = Theme.insetFill.cgColor
+        missionButton.layer?.borderWidth = 1
+        missionButton.layer?.borderColor = Theme.divider.cgColor
+        missionButton.isHidden = true
+        container.addSubview(missionButton)
 
         // Zones left→right inside the capsule.
         mic = MicStatusView()
@@ -461,7 +546,7 @@ final class CommandBarController {
 
         let hairline = NSView()
         hairline.wantsLayer = true
-        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        hairline.layer?.backgroundColor = Theme.divider.cgColor
         hairline.frame = NSRect(x: 38, y: 7, width: 1, height: 20)
         capsule.addSubview(hairline)
 
@@ -472,7 +557,7 @@ final class CommandBarController {
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 355, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 355, y: 2, width: 130, height: 30), cornerRadius: Theme.Radius.control, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
 
         let search = NSImageView()
@@ -481,7 +566,7 @@ final class CommandBarController {
         search.contentTintColor = Theme.textDim
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
+        searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: Theme.Radius.control, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
 
@@ -491,7 +576,7 @@ final class CommandBarController {
         arrange.contentTintColor = Theme.textDim
         arrange.imageScaling = .scaleNone
         arrange.imageAlignment = .alignCenter
-        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Fenster anordnen")
+        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: Theme.Radius.control, accessibilityLabel: "Fenster anordnen")
         arrangeButton.toolTip = "Fenster anordnen"
         capsule.addSubview(arrangeButton)
 
@@ -501,7 +586,7 @@ final class CommandBarController {
         plus.contentTintColor = Theme.textDim
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: Theme.Radius.control, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
 
         let settings = NSImageView()
@@ -510,7 +595,7 @@ final class CommandBarController {
         settings.contentTintColor = Theme.textDim
         settings.imageScaling = .scaleNone
         settings.imageAlignment = .alignCenter
-        settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: Theme.Radius.control, accessibilityLabel: "Einstellungen")
         settingsButton.toolTip = "Einstellungen"
         capsule.addSubview(settingsButton)
 
@@ -531,6 +616,7 @@ final class CommandBarController {
         arrangeButton.onClick = { [weak self] in self?.onArrangeWindows?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
         settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
+        missionButton.onClick = { [weak self] in self?.onOpenRunOverview?() }
     }
 
     // MARK: Public API
@@ -574,8 +660,28 @@ final class CommandBarController {
         refreshSettingsPresentation()
     }
 
+    func setMission(_ mission: MissionPresentation?) {
+        let visible = mission != nil
+        missionButton.isHidden = !visible
+        if let mission { missionContent.setMission(mission) }
+
+        let height = visible ? Self.capsuleH + Self.missionGap + Self.missionH : Self.capsuleH
+        guard panel.contentView?.frame.height != height else {
+            updateHitRects()
+            return
+        }
+        panel.setContentSize(NSSize(width: Self.capsuleW, height: height))
+        container.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: height)
+        capsule.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH)
+        missionButton.frame = NSRect(x: 88, y: Self.capsuleH + Self.missionGap, width: 460, height: Self.missionH)
+        updateHitRects()
+        positionAtBottom()
+    }
+
     private func refreshSettingsPresentation() {
-        settingsButton.setPersistentAccent(isYoloMode ? Accent.red.color : nil)
+        // YOLO remains explicit in the menu; the gear is a selected control,
+        // not a destructive action, so its ring stays in the cool palette.
+        settingsButton.setPersistentAccent(isYoloMode ? Theme.controlFocus : nil)
         let yolo = isYoloMode ? " · YOLO aktiv" : ""
         settingsButton.toolTip = "Einstellungen · Anordnung: \(currentAutoArrangeMode.title)\(yolo)"
     }
@@ -595,7 +701,7 @@ final class CommandBarController {
     }
 
     private func updateHitRects() {
-        container.hitRects = [capsule.frame]
+        container.hitRects = missionButton.isHidden ? [capsule.frame] : [capsule.frame, missionButton.frame]
     }
 
     // MARK: Menus (pop UPWARD — bar sits at the screen bottom)
@@ -715,6 +821,28 @@ final class CommandBarController {
         menu.addItem(agentNote)
         menu.addItem(NSMenuItem.separator())
 
+        let canvasHeading = NSMenuItem(title: "Arbeitsfläche", action: nil, keyEquivalent: "")
+        canvasHeading.isEnabled = false
+        menu.addItem(canvasHeading)
+        let currentScrim = backgroundScrimProvider?() ?? 0.18
+        let brightness: [(Double, String)] = [
+            (0.12, "Hell — Wallpaper im Vordergrund"),
+            (0.18, "Ausgewogen — empfohlen"),
+            (0.28, "Gedämpft — mehr Kontrast"),
+            (0.38, "Dunkel — konzentriert"),
+        ]
+        for (value, title) in brightness {
+            let item = NSMenuItem(title: title, action: #selector(backgroundScrimPick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = abs(currentScrim - value) < 0.035 ? .on : .off
+            menu.addItem(item)
+        }
+        let canvasBrightnessNote = NSMenuItem(title: "Helligkeit wird direkt auf dein Hintergrundbild angewendet.", action: nil, keyEquivalent: "")
+        canvasBrightnessNote.isEnabled = false
+        menu.addItem(canvasBrightnessNote)
+        menu.addItem(NSMenuItem.separator())
+
         let overview = NSMenuItem(title: "Arbeitsübersicht anzeigen", action: #selector(openActivityOverviewFromSettings), keyEquivalent: "")
         overview.target = self
         overview.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
@@ -760,6 +888,11 @@ final class CommandBarController {
         guard let raw = sender.representedObject as? String,
               let mode = AgentPermissionMode(rawValue: raw) else { return }
         onSelectAgentPermissionMode?(mode)
+    }
+
+    @objc private func backgroundScrimPick(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double else { return }
+        onSelectBackgroundScrim?(value)
     }
 
     @objc private func openActivityOverviewFromSettings() {

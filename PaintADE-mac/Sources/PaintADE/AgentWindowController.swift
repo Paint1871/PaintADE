@@ -81,6 +81,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Emits when visible terminal activity changes so the product-level
     /// status can stay truthful without exposing raw terminal heuristics.
     var onTerminalActivityChanged: ((AgentWindowController) -> Void)?
+    /// The provider is ready and a task's complete payload was physically
+    /// submitted to its terminal. This is the app-owned acknowledgement
+    /// boundary — not an LLM promise embedded in terminal prose.
+    var onTaskInputDelivered: ((AgentWindowController, [String]) -> Void)?
     /// Builds the orchestrator contract at SEND time with the live team —
     /// wired by the WindowManager, which owns the registry.
     var orchestratorBriefingProvider: (() -> String)?
@@ -108,6 +112,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         workStatusLabel.stringValue = state.title
         workStatusLabel.textColor = state.color.withAlphaComponent(0.86)
         workStatusLabel.setAccessibilityLabel(state.accessibilityTitle)
+        // Status motion is a state-change cue, never ambient decoration.
+        workStatusLabel.alphaValue = 0.45
+        Theme.animate(.stateChange) { [weak self] in
+            self?.workStatusLabel.animator().alphaValue = 1
+        }
     }
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
@@ -144,11 +153,21 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenAuxiliary]
         window.delegate = self
+        window.onUserKeyDown = { [weak self] event in
+            guard let self else { return }
+            // Enter/Return is the explicit submit gesture across the
+            // provider trust dialogs we support. Merely typing a choice does
+            // not hide the amber state until it has actually been submitted.
+            guard event.keyCode == 36 || event.keyCode == 76 else { return }
+            self.recorder.userSubmittedDecision()
+            self.terminal.clearProviderDecisionMarker()
+            self.onTerminalActivityChanged?(self)
+        }
 
         let contentView = window.contentView!
 
         // Card (liquid glass floating over the desktop background)
-        let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
+        let card = Theme.makeGlass(.card)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -195,13 +214,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // than one uniformly coloured sentence. It reads quieter and makes
         // the provider recognisable at a glance without Mac-style traffic UI.
         titleLabel = NSTextField(labelWithString: "")
-        titleLabel.font = Theme.mono(12)
+        titleLabel.font = Theme.font(.agentName)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
 
         workStatusLabel = NSTextField(labelWithString: presentationState.title)
-        workStatusLabel.font = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
+        workStatusLabel.font = Theme.font(.status)
         workStatusLabel.textColor = presentationState.color.withAlphaComponent(0.86)
         workStatusLabel.alignment = .right
         workStatusLabel.lineBreakMode = .byTruncatingTail
@@ -215,25 +234,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleDivider.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleDivider)
 
-        // Terminal ink layer: enough contrast for code, but no longer a black
-        // slab that hides the wallpaper and defeats the glass treatment.
+        // A faint ink layer. The terminal is composited above it, so code can
+        // stay legible without returning to a solid black slab.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.08).cgColor
+        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.10).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
-        terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.18)
+        terminal.font = Theme.font(.terminal)
+        terminal.nativeBackgroundColor = Theme.terminalInk
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
+        // SwiftTerm's terminal Color model drops alpha for individual cell
+        // backgrounds. Compositing the complete renderer is the stable point
+        // at which blank cells and ANSI-painted rows both reveal the glass.
+        terminal.alphaValue = 0.86
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             guard let self else { return }
             self.recorder.append(slice)
             self.inspectProviderLaunchOutput(slice)
+            self.onTerminalActivityChanged?(self)
+        }
+        terminal.onProviderDecision = { [weak self] in
+            guard let self else { return }
+            self.recorder.markUserDecisionRequired()
             self.onTerminalActivityChanged?(self)
         }
         terminal.onLaunchSent = { [weak self] in
@@ -243,8 +271,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 return
             }
             self.isReadyForInput = true
-            self.onLaunchStateChanged?(.ready)
             self.flushPendingInputs()
+            self.onLaunchStateChanged?(.ready)
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
@@ -336,7 +364,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard abs(scale - displayedCanvasScale) > 0.001 else { return }
         displayedCanvasScale = scale
         titleBarHeightConstraint.constant = max(20, 30 * scale)
-        terminal.font = Theme.mono(max(8, 13 * scale))
+        terminal.font = Theme.mono(max(8, 13 * scale)) // scaled terminal token
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
@@ -384,11 +412,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         window.makeFirstResponder(terminal)
         // Gentle fade-in (Reduce Motion: appear instantly).
-        Theme.animate(
-            duration: 0.35,
-            timingFunction: CAMediaTimingFunction(name: .easeOut),
-            changes: { [weak self] in self?.window.animator().alphaValue = 1 }
-        )
+        Theme.animate(.appear) { [weak self] in self?.window.animator().alphaValue = 1 }
     }
 
     func close() {
@@ -420,6 +444,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             return
         }
         terminal.process.send(data: ArraySlice(Array(text.utf8)))
+        if let taskID { onTaskInputDelivered?(self, [taskID]) }
     }
 
     /// Withdraws a still-queued payload (task cancelled during provider boot).
@@ -464,9 +489,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func flushPendingInputs() {
         let queued = pendingInputs
         pendingInputs = []
+        var deliveredTaskIDs: [String] = []
         for pending in queued {
             terminal.process.send(data: ArraySlice(Array(pending.text.utf8)))
+            if let taskID = pending.taskID { deliveredTaskIDs.append(taskID) }
         }
+        if !deliveredTaskIDs.isEmpty { onTaskInputDelivered?(self, deliveredTaskIDs) }
     }
 
     private func failStalledPendingInputs() {
@@ -488,7 +516,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         ]
         let providerAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .medium),
-            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.58 : 0.72),
+            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.52 : 0.60),
         ]
         let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
         result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
@@ -496,7 +524,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if let badge = launchConfiguration.badge {
             let badgeColor: NSColor = badge.contains("UNSANDBOXED")
                 ? NSColor.systemRed.withAlphaComponent(0.90)
-                : provider.accent.color.withAlphaComponent(0.82)
+                : provider.accent.color.withAlphaComponent(0.68)
             result.append(NSAttributedString(string: "  ·  \(badge)", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .bold),
                 .foregroundColor: badgeColor,
@@ -505,7 +533,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if isOrchestrator {
             result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
-                .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
+                .foregroundColor: provider.accent.color.withAlphaComponent(0.70),
             ]))
         }
         if let runBadge {

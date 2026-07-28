@@ -6,14 +6,91 @@ enum Theme {
     static let bg      = NSColor(srgbRed: 0.039, green: 0.047, blue: 0.059, alpha: 1) // #0a0c0f
     static let card    = NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
     static let well    = NSColor(srgbRed: 0.031, green: 0.039, blue: 0.051, alpha: 1) // #080a0d
+    static let terminalInk = NSColor(srgbRed: 0.035, green: 0.078, blue: 0.114, alpha: 1) // #09141d
     static let text    = NSColor(srgbRed: 0.875, green: 0.890, blue: 0.914, alpha: 1) // #dfe3e9
     static let textDim = NSColor(srgbRed: 0.541, green: 0.576, blue: 0.639, alpha: 1) // #8a93a3
     static let cursor  = NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1) // #6fb3c7
     static let border  = NSColor(white: 1, alpha: 0.08)
+    static let divider = NSColor(white: 1, alpha: 0.07)
+    static let hover = NSColor.white.withAlphaComponent(0.06)
+    static let selected = NSColor.white.withAlphaComponent(0.09)
+    static let insetFill = NSColor.black.withAlphaComponent(0.20)
+    static let controlFocus = NSColor(srgbRed: 0.68, green: 0.80, blue: 0.90, alpha: 1)
+    static let floatingGlow = NSColor(srgbRed: 0.48, green: 0.67, blue: 0.80, alpha: 1)
+
+    // MARK: Design system tokens
+
+    /// PaintADE uses a deliberately small 4pt grid. Controls may use half
+    /// steps only when pixel-alignment needs it (hairlines, dots, cursors).
+    enum Space {
+        static let xxs: CGFloat = 4
+        static let xs: CGFloat = 8
+        static let sm: CGFloat = 12
+        static let md: CGFloat = 16
+        static let lg: CGFloat = 24
+    }
+
+    enum Radius {
+        static let control: CGFloat = 8
+        static let dock: CGFloat = 12
+        static let panel: CGFloat = 14
+        static let card: CGFloat = 18
+    }
+
+    enum Typography {
+        case agentName, role, status, body, meta, section, terminal
+
+        var font: NSFont {
+            switch self {
+            case .agentName: return NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+            case .role: return mono(10)
+            case .status: return NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+            case .body: return mono(11)
+            case .meta: return mono(9)
+            case .section: return NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+            case .terminal: return mono(13)
+            }
+        }
+    }
+
+    enum GlassStyle {
+        case card, dock, panel, inset
+
+        var radius: CGFloat {
+            switch self {
+            case .card: return Radius.card
+            case .dock: return Radius.dock
+            case .panel: return Radius.panel
+            case .inset: return Radius.control
+            }
+        }
+
+        var tintAlpha: CGFloat {
+            switch self {
+            case .card: return glassAlphaCard
+            case .dock: return glassAlphaBar
+            case .panel: return glassAlphaPopup
+            case .inset: return 0.16
+            }
+        }
+    }
+
+    enum Motion {
+        case appear, focus, stateChange, attention
+
+        var duration: TimeInterval {
+            switch self {
+            case .appear: return 0.16
+            case .focus: return 0.12
+            case .stateChange: return 0.18
+            case .attention: return 0.24
+            }
+        }
+    }
 
     // MARK: Liquid glass treatment (Tahoe-style)
-    static let rimBody = NSColor(white: 1, alpha: 0.09)   // inner 1px rim, sides/bottom
-    static let rimTop  = NSColor(white: 1, alpha: 0.28)   // inner top specular band
+    static let rimBody = NSColor(white: 1, alpha: 0.12)   // inner 1px rim, sides/bottom
+    static let rimTop  = NSColor(white: 1, alpha: 0.34)   // inner top specular band
     static let glassAlphaCard = 0.055                     // agent window scrim
     static let glassAlphaBar = 0.075                      // command bar (text field over wallpaper)
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
@@ -23,6 +100,8 @@ enum Theme {
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
     }
+
+    static func font(_ role: Typography) -> NSFont { role.font }
 
     /// A dark Liquid Glass surface.
     ///
@@ -38,6 +117,10 @@ enum Theme {
     /// both constraint- and frame-laid-out parents.
     static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32, clipsToBounds: Bool = true) -> NSView {
         GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds)
+    }
+
+    static func makeGlass(_ style: GlassStyle, clipsToBounds: Bool = true) -> NSView {
+        makeGlass(cornerRadius: style.radius, tintAlpha: style.tintAlpha, clipsToBounds: clipsToBounds)
     }
 
     /// Central animation helper honoring Reduce Motion: runs `changes`
@@ -60,6 +143,10 @@ enum Theme {
             changes()
         }, completionHandler: completion)
     }
+
+    static func animate(_ motion: Motion, changes: @escaping () -> Void, completion: (() -> Void)? = nil) {
+        animate(duration: motion.duration, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: changes, completion: completion)
+    }
 }
 
 // MARK: - Glass surface
@@ -72,9 +159,15 @@ final class GlassSurface: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
-        // The dock passes false so magnified icons can overhang the capsule;
-        // the glass/tint layers below carry their own corner clipping then.
-        layer?.masksToBounds = clipsToBounds
+        // Blur/tint sublayers clip independently. Keeping the host layer
+        // unclipped lets elevated cards cast a quiet cool glow past the rim.
+        layer?.masksToBounds = false
+        if clipsToBounds, cornerRadius >= Theme.Radius.card {
+            layer?.shadowColor = Theme.floatingGlow.cgColor
+            layer?.shadowOpacity = 0.22
+            layer?.shadowRadius = 18
+            layer?.shadowOffset = CGSize(width: 0, height: -2)
+        }
 
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         if #available(macOS 26.0, *), !reduceTransparency {

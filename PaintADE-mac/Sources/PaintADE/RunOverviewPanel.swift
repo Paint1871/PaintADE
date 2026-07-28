@@ -10,6 +10,8 @@ private final class RunRowButton: NSButton {
 final class RunOverviewPanel {
     private let panel: NSPanel
     private let glass: NSView
+    private let artifactPanel = ArtifactDocumentPanel()
+    private var currentArtifact: ArtifactDocument?
     private var isPresented = false
     private var outsideClickMonitor: Any?
 
@@ -42,7 +44,7 @@ final class RunOverviewPanel {
         panel.isMovableByWindowBackground = false
         panel.isFloatingPanel = true
 
-        glass = Theme.makeGlass(cornerRadius: 12, tintAlpha: Theme.glassAlphaPopup)
+        glass = Theme.makeGlass(.panel)
         panel.contentView = glass
     }
 
@@ -62,7 +64,7 @@ final class RunOverviewPanel {
         installDismissMonitor()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
+        Theme.animate(.appear) { [weak self] in
             self?.panel.animator().alphaValue = 1
         }
     }
@@ -85,6 +87,7 @@ final class RunOverviewPanel {
 
     private func rebuild() {
         glass.subviews.forEach { $0.removeFromSuperview() }
+        currentArtifact = nil
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
@@ -94,7 +97,7 @@ final class RunOverviewPanel {
         glass.addSubview(root)
 
         guard let overview = overviewProvider?() else {
-            root.addArrangedSubview(emptyRow("Kein aktiver Run — starte einen mit `paintade run start \"<ziel>\"`."))
+            root.addArrangedSubview(emptyRow("Kein aktiver Ablauf. Gib ein Ziel in die Command Bar, um Arbeit zu koordinieren."))
             layout(root: root, height: 90)
             return
         }
@@ -145,6 +148,8 @@ final class RunOverviewPanel {
             root.addArrangedSubview(synthesisRow("Annahmen", synthesis.assumptions))
             root.addArrangedSubview(synthesisRow("Offen", synthesis.openPoints))
             root.addArrangedSubview(synthesisRow("Quellen", synthesis.sourceIDs.joined(separator: ", ")))
+            currentArtifact = makeArtifactDocument(overview, synthesis: synthesis)
+            root.addArrangedSubview(artifactButton())
         }
 
         layout(root: root, height: min(Self.maxHeight, max(160, root.fittingSize.height)))
@@ -172,13 +177,13 @@ final class RunOverviewPanel {
     private func makeHeader(_ overview: RunOverview) -> NSView {
         let row = NSView()
         let title = NSTextField(labelWithString: "Run \(overview.run.displayLabel) · \(overview.run.status.title)")
-        title.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+        title.font = Theme.font(.agentName)
         title.textColor = Theme.text
         title.lineBreakMode = .byTruncatingTail
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
         let goal = NSTextField(labelWithString: truncated(overview.run.goal, at: 64))
-        goal.font = Theme.mono(10)
+        goal.font = Theme.font(.role)
         goal.textColor = Theme.textDim
         goal.lineBreakMode = .byTruncatingTail
         goal.translatesAutoresizingMaskIntoConstraints = false
@@ -283,13 +288,51 @@ final class RunOverviewPanel {
         return text
     }
 
+    private func artifactButton() -> NSButton {
+        let button = NSButton(title: "Abschlussdokument öffnen", target: self, action: #selector(openArtifactDocument))
+        button.bezelStyle = .rounded
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = Theme.Radius.control
+        button.layer?.backgroundColor = Theme.hover.cgColor
+        button.contentTintColor = Theme.controlFocus
+        button.font = Theme.font(.status)
+        button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        return button
+    }
+
+    private func makeArtifactDocument(_ overview: RunOverview, synthesis: RunSynthesis) -> ArtifactDocument {
+        var parts = [
+            "# Ergebnis",
+            "## Fakten",
+            synthesis.facts,
+            "## Annahmen",
+            synthesis.assumptions,
+            "## Offene Risiken",
+            synthesis.openPoints,
+        ]
+        let cited = overview.releases.filter { synthesis.sourceIDs.contains($0.id) }
+        if !cited.isEmpty {
+            parts.append("## Freigegebene Quellen")
+            parts.append("| Quelle | URL |")
+            parts.append("| --- | --- |")
+            for release in cited {
+                let title = release.pageTitle.replacingOccurrences(of: "|", with: "/")
+                let url = release.pageURL.replacingOccurrences(of: "|", with: "/")
+                parts.append("| \(title) | \(url) |")
+            }
+        }
+        let subtitle = "Run \(overview.run.displayLabel) · \(overview.run.status.title) · nur bestätigte Reports und freigegebene Artefakte"
+        return ArtifactDocument(title: overview.run.goal, subtitle: subtitle, markdown: parts.joined(separator: "\n\n"))
+    }
+
     private func compactRow(title: String, subtitle: String, trailing: String, color: NSColor, symbol: String, focusName: String?) -> RunRowButton {
         let row = RunRowButton(title: "", target: focusName == nil ? nil : self, action: focusName == nil ? nil : #selector(focusAgent(_:)))
         row.agentName = focusName
         row.isBordered = false
         row.bezelStyle = .regularSquare
         row.wantsLayer = true
-        row.layer?.cornerRadius = 7
+        row.layer?.cornerRadius = Theme.Radius.control
         row.contentTintColor = .clear
         row.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
@@ -300,19 +343,19 @@ final class RunOverviewPanel {
         icon.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(icon)
         let label = NSTextField(labelWithString: title)
-        label.font = Theme.mono(10)
+        label.font = Theme.font(.body)
         label.textColor = Theme.text
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(label)
         let detail = NSTextField(labelWithString: subtitle)
-        detail.font = Theme.mono(8)
+        detail.font = Theme.font(.meta)
         detail.textColor = Theme.textDim
         detail.lineBreakMode = .byTruncatingTail
         detail.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(detail)
         let state = NSTextField(labelWithString: trailing)
-        state.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        state.font = Theme.font(.status)
         state.textColor = color.withAlphaComponent(0.92)
         state.alignment = .right
         state.translatesAutoresizingMaskIntoConstraints = false
@@ -390,11 +433,16 @@ final class RunOverviewPanel {
         onFocusAgent?(name)
     }
 
+    @objc private func openArtifactDocument() {
+        guard let currentArtifact else { return }
+        artifactPanel.present(currentArtifact, on: screenProvider?())
+    }
+
     // MARK: Helpers
 
     private func sectionLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        label.font = Theme.font(.section)
         label.textColor = Theme.textDim.withAlphaComponent(0.75)
         return label
     }
@@ -402,7 +450,7 @@ final class RunOverviewPanel {
     private func divider() -> NSView {
         let line = NSView()
         line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.07).cgColor
+        line.layer?.backgroundColor = Theme.divider.cgColor
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return line
     }

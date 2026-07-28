@@ -76,8 +76,8 @@ private final class ResultRowView: NSView {
     init(title: String, subtitle: String, hint: String, symbol: String, accent: Accent, selected: Bool) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+        layer?.cornerRadius = Theme.Radius.control
+        layer?.backgroundColor = (selected ? Theme.selected : .clear).cgColor
 
         selectionMarker.wantsLayer = true
         selectionMarker.layer?.cornerRadius = 1
@@ -96,7 +96,7 @@ private final class ResultRowView: NSView {
         addSubview(icon)
 
         let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = Theme.mono(12)
+        titleLabel.font = Theme.font(.body)
         titleLabel.textColor = Theme.text
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -107,7 +107,7 @@ private final class ResultRowView: NSView {
         _ = subtitle
 
         let hintLabel = NSTextField(labelWithString: hint)
-        hintLabel.font = Theme.mono(10)
+        hintLabel.font = Theme.font(.role)
         hintLabel.textColor = Theme.textDim
         hintLabel.alignment = .right
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -139,7 +139,7 @@ private final class ResultRowView: NSView {
     }
 
     func setSelected(_ selected: Bool) {
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+        layer?.backgroundColor = (selected ? Theme.selected : .clear).cgColor
         selectionMarker.isHidden = !selected
     }
 
@@ -247,7 +247,7 @@ final class CommandCenterPopup {
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
 
-        glass = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaPopup)
+        glass = Theme.makeGlass(.panel)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: Self.searchRowH))
         panel.contentView = glass
 
@@ -327,7 +327,7 @@ final class CommandCenterPopup {
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
-        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: { [weak self] in
+        Theme.animate(.appear, changes: { [weak self] in
             self?.panel.animator().alphaValue = 1
         })
     }

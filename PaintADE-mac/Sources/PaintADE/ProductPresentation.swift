@@ -73,3 +73,50 @@ enum AgentPresentationState: Equatable {
         }
     }
 }
+
+/// The one-line summary above the command bar. It deliberately answers just
+/// three questions: what is happening, who owns it, and whether the user is
+/// needed. The detailed graph stays behind the Run overview instead of
+/// competing with the canvas.
+struct MissionPresentation: Equatable {
+    let goal: String
+    let detail: String
+    let status: String
+    let color: NSColor
+
+    static func resolve(
+        status: RunStatus,
+        goal: String,
+        lead: String,
+        activeTasks: Int,
+        attentionTasks: Int
+    ) -> MissionPresentation {
+        let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = cleanGoal.isEmpty ? "Unbenannte Mission" : cleanGoal
+
+        switch status {
+        case .planning:
+            return MissionPresentation(goal: title, detail: "\(lead) plant den Ablauf", status: "PLANT", color: Theme.textDim)
+        case .running:
+            if attentionTasks > 0 {
+                return MissionPresentation(goal: title, detail: "\(lead) braucht eine Entscheidung", status: "BRAUCHT HILFE", color: Accent.amber.color)
+            }
+            let work = activeTasks == 1 ? "1 Agent aktiv" : "\(activeTasks) Agenten aktiv"
+            return MissionPresentation(goal: title, detail: "\(lead) führt · \(work)", status: "LÄUFT", color: Accent.cyan.color)
+        case .waiting:
+            return MissionPresentation(goal: title, detail: "\(lead) wartet auf deine Entscheidung", status: "FREIGABE NÖTIG", color: Accent.amber.color)
+        case .blocked:
+            return MissionPresentation(goal: title, detail: "\(lead) kann nicht weiterarbeiten", status: "BRAUCHT HILFE", color: Accent.amber.color)
+        case .paused:
+            return MissionPresentation(goal: title, detail: "\(lead) ist pausiert", status: "PAUSIERT", color: Theme.textDim)
+        case .suspended:
+            return MissionPresentation(goal: title, detail: "\(lead) kann fortgesetzt werden", status: "FORTSETZEN", color: Accent.purple.color)
+        case .completed:
+            return MissionPresentation(goal: title, detail: "\(lead) hat das Ergebnis bereit", status: "FERTIG", color: Accent.mint.color)
+        case .failed:
+            return MissionPresentation(goal: title, detail: "\(lead) ist fehlgeschlagen", status: "FEHLER", color: Accent.red.color)
+        case .cancelled:
+            return MissionPresentation(goal: title, detail: "\(lead) wurde abgebrochen", status: "ABGEBROCHEN", color: Theme.textDim)
+        }
+    }
+}

@@ -45,7 +45,8 @@ struct AppConfig {
     /// (never an absolute path — panel entitlements don't survive relaunch).
     /// nil/absent (or file missing at launch) = the gradient fallback.
     var backgroundImage: String?
-    /// Flat black scrim alpha baked under the wallpaper, clamped 0.30…0.60.
+    /// Flat black scrim alpha baked under the wallpaper. It stays restrained:
+    /// contrast comes from glass cards, not a blanket over the user's photo.
     var backgroundScrim: Double
     /// Persisted navigation state for the shared agent canvas.
     var canvasOffsetX: Double
@@ -96,7 +97,7 @@ struct AppConfig {
             rewriteModel: "qwen/qwen3.6-27b",
             rewriteModelFallback: "openai/gpt-oss-20b",
             backgroundImage: nil,
-            backgroundScrim: 0.42,
+            backgroundScrim: 0.18,
             canvasOffsetX: 0,
             canvasOffsetY: 0,
             canvasZoom: Double(CanvasViewport.defaultZoom),
@@ -136,7 +137,10 @@ struct AppConfig {
             }
             config.backgroundImage = json["backgroundImage"] as? String
             if let scrim = json["backgroundScrim"] as? Double {
-                config.backgroundScrim = min(max(scrim, 0.30), 0.60)
+                // 0.42 was the old implicit default, before this was a user
+                // choice. Migrate it instead of preserving accidental gloom.
+                let migrated = abs(scrim - 0.42) < 0.001 ? 0.18 : scrim
+                config.backgroundScrim = min(max(migrated, 0.10), 0.38)
             }
             config.canvasOffsetX = (json["canvasOffsetX"] as? Double) ?? 0
             config.canvasOffsetY = (json["canvasOffsetY"] as? Double) ?? 0

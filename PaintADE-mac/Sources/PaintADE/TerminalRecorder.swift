@@ -18,16 +18,7 @@ final class TerminalRecorder {
     private var decisionDetectionTail: [UInt8] = []
 
     func append(_ slice: ArraySlice<UInt8>) {
-        let freshText = TerminalRecorder.stripANSI(String(decoding: slice, as: UTF8.self))
-        if decisionPending,
-           freshText.trimmingCharacters(in: .whitespacesAndNewlines).count > 16,
-           !Self.looksLikeDecision(freshText) {
-            // A provider only emits meaningful new prose after the user has
-            // answered a decision. Tiny cursor/redraw fragments must not
-            // clear the latch.
-            decisionPending = false
-            decisionDetectionTail = Array(slice.suffix(512))
-        } else if !decisionPending {
+        if !decisionPending {
             // PTY reads can split "Enter to confirm" across callbacks. Keep
             // only a tiny rolling tail, never the terminal history, so the
             // phrase becomes detectable without making old prompts sticky.
@@ -88,6 +79,22 @@ final class TerminalRecorder {
         // terminal buffer: otherwise an old trust prompt could reappear as a
         // false blocker after the provider has already continued.
         decisionPending
+    }
+
+    /// A decision is only cleared by a real key submission from the person
+    /// using the terminal. Provider screen redraws routinely repeat earlier
+    /// "workspace" text and cannot safely prove that the prompt was answered.
+    func userSubmittedDecision() {
+        guard decisionPending else { return }
+        decisionPending = false
+        decisionDetectionTail.removeAll(keepingCapacity: true)
+    }
+
+    /// Terminal adapters may already have parsed screen-control sequences
+    /// before the recorder sees a chunk. Keep a direct signal path for a
+    /// confirmed raw PTY decision marker as a conservative second detector.
+    func markUserDecisionRequired() {
+        decisionPending = true
     }
 
     static func looksLikePrompt(_ line: String?) -> Bool {

@@ -217,15 +217,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onSelectAgentPermissionMode = { [weak self] mode in
             self?.selectAgentPermissionMode(mode)
         }
+        commandBar.backgroundScrimProvider = { [weak self] in self?.config.backgroundScrim ?? 0.18 }
+        commandBar.onSelectBackgroundScrim = { [weak self] value in
+            guard let self else { return }
+            self.backgroundView?.setBackgroundScrim(value)
+            self.config = AppConfig.load()
+        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
+        commandBar.setMission(windowManager.missionPresentation())
         windowManager.onCloseRequest = { [weak self] name in
             self?.confirmCloseAgent(named: name)
         }
         windowManager.onActivityChanged = { [weak self] in
-            self?.activityOverview.refreshIfVisible()
-            self?.runOverviewPanel.refreshIfVisible()
-            self?.windowManager.refreshRunVisuals()
+            guard let self else { return }
+            self.commandBar.setMission(self.windowManager.missionPresentation())
+            self.activityOverview.refreshIfVisible()
+            self.runOverviewPanel.refreshIfVisible()
+            self.windowManager.refreshRunVisuals()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -373,15 +382,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             didCreateWorkspace = true
             commandBar.show()
             windowManager.restoreOrCreateDefaults()
+            // Restored cards become key windows while launching. Re-raise the
+            // command bar afterwards so it remains the persistent canvas
+            // anchor instead of being hidden behind the last terminal.
+            commandBar.panel.orderFrontRegardless()
             let queued = pendingDesktopURLs
             pendingDesktopURLs.removeAll()
             queued.forEach(handleDesktopURL)
         } else {
             // Re-anchor against the (possibly full-screen) visibleFrame —
             // fixes the race where full-screen completes after the safety net.
-            commandBar.positionAtBottom()
-            commandBar.panel.orderFront(nil)
             windowManager.bringAllToFront()
+            commandBar.positionAtBottom()
+            commandBar.panel.orderFrontRegardless()
         }
     }
 

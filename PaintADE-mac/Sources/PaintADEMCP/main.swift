@@ -71,6 +71,17 @@ enum PaintADEMCP {
         case "paintade_get_status":
             guard let ref = string(arguments, "id") else { return invalidArguments(id, "id fehlt") }
             command = "status"; args = [ref]
+        case "paintade_get_run_status":
+            command = "run"; args = ["status"]
+            if let runID = string(arguments, "run_id") { args.append(runID) }
+        case "paintade_set_run_plan":
+            guard let runID = string(arguments, "run_id"),
+                  let entries = arguments["entries"] as? [[String: Any]],
+                  let data = try? JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]),
+                  let plan = String(data: data, encoding: .utf8), plan.count <= 20_000 else {
+                return invalidArguments(id, "run_id und gültige entries sind erforderlich")
+            }
+            command = "run"; args = ["plan", runID, plan]
         case "paintade_spawn_worker":
             guard let provider = string(arguments, "provider"), let worker = string(arguments, "name"), let task = string(arguments, "task"), let expected = string(arguments, "expected_output") else {
                 return invalidArguments(id, "provider, name, task und expected_output sind erforderlich")
@@ -96,6 +107,13 @@ enum PaintADEMCP {
         case "paintade_retry_task":
             guard let taskID = string(arguments, "task_id") else { return invalidArguments(id, "task_id fehlt") }
             command = "retry"; args = [taskID]
+        case "paintade_ask_decision":
+            guard let runID = string(arguments, "run_id"), let question = string(arguments, "question") else {
+                return invalidArguments(id, "run_id und question sind erforderlich")
+            }
+            command = "run"; args = ["ask", question]
+            if let options = string(arguments, "options") { args += ["--options", options] }
+            args.append(runID)
         case "paintade_open_browser":
             command = "browser"; args = string(arguments, "url").map { [$0] } ?? []
         case "paintade_focus_agent":
@@ -105,6 +123,16 @@ enum PaintADEMCP {
             command = "run"; args = ["events"]
             if let runID = string(arguments, "run_id") { args.append(runID) }
             args.append("--new")
+        case "paintade_complete_run":
+            guard let runID = string(arguments, "run_id"),
+                  let facts = string(arguments, "facts"),
+                  let assumptions = string(arguments, "assumptions"),
+                  let openPoints = string(arguments, "open_points"),
+                  let sourceIDs = stringArray(arguments, "source_ids") else {
+                return invalidArguments(id, "run_id, facts, assumptions, open_points und source_ids sind erforderlich")
+            }
+            command = "run"
+            args = ["complete", runID, "--facts", facts, "--assumptions", assumptions, "--open", openPoints, "--sources", sourceIDs.joined(separator: ",")]
         default:
             return toolResult(id: id, text: "Unbekanntes PaintADE-Tool: \(name)", isError: true)
         }
@@ -118,6 +146,13 @@ enum PaintADEMCP {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 12_000 else { return nil }
         return trimmed
+    }
+
+    private static func stringArray(_ arguments: [String: Any], _ key: String) -> [String]? {
+        guard let values = arguments[key] as? [String], !values.isEmpty, values.count <= 100 else { return nil }
+        let clean = values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard clean.allSatisfy({ !$0.isEmpty && $0.count <= 80 }) else { return nil }
+        return clean
     }
 
     private static func invokePaintADE(command: String, arguments: [String]) -> (output: String, exitCode: Int32) {
@@ -193,19 +228,25 @@ enum PaintADEMCP {
         tool("paintade_list_agents", "Liefert alle offenen PaintADE-Agenten samt stabilen IDs und Bereitschaft."),
         tool("paintade_list_tasks", "Liefert Aufgaben und ihren belastbaren Zustand.", properties: ["agent": stringSchema, "state": stringSchema]),
         tool("paintade_get_status", "Liefert Details zu einer Agent- oder Task-ID.", properties: ["id": requiredStringSchema], required: ["id"]),
+        tool("paintade_get_run_status", "Liefert den belastbaren Zustand eines Runs.", properties: ["run_id": stringSchema]),
+        tool("paintade_set_run_plan", "Speichert den strukturierten Ablaufplan eines Runs.", properties: ["run_id": requiredStringSchema, "entries": planEntriesSchema], required: ["run_id", "entries"]),
         tool("paintade_spawn_worker", "Erstellt einen Worker und übergibt Aufgabe sowie erwartetes Ergebnis atomar.", properties: ["provider": providerSchema, "name": requiredStringSchema, "task": requiredStringSchema, "expected_output": requiredStringSchema], required: ["provider", "name", "task", "expected_output"]),
         tool("paintade_assign_task", "Delegiert eine Aufgabe an einen bereits offenen Worker.", properties: ["target": requiredStringSchema, "task": requiredStringSchema, "expected_output": requiredStringSchema], required: ["target", "task", "expected_output"]),
         tool("paintade_acknowledge_task", "Bestätigt den Empfang einer eigenen Aufgabe.", properties: ["task_id": requiredStringSchema], required: ["task_id"]),
         tool("paintade_report_task", "Meldet ein echtes Worker-Ergebnis an PaintADE.", properties: ["task_id": requiredStringSchema, "status": ["type": "string", "enum": ["done", "failed"]], "result": requiredStringSchema, "next_step": stringSchema], required: ["task_id", "status", "result"]),
         tool("paintade_block_task", "Meldet eine Blockade mit konkretem Grund.", properties: ["task_id": requiredStringSchema, "reason": requiredStringSchema], required: ["task_id", "reason"]),
         tool("paintade_retry_task", "Sendet eine blockierte, fehlgeschlagene oder unterbrochene Aufgabe erneut.", properties: ["task_id": requiredStringSchema], required: ["task_id"]),
+        tool("paintade_ask_decision", "Fordert bei einer nicht autonom lösbaren Blockade eine Nutzerentscheidung an.", properties: ["run_id": requiredStringSchema, "question": requiredStringSchema, "options": stringSchema], required: ["run_id", "question"]),
         tool("paintade_open_browser", "Öffnet eine Browserkarte; Seiteninhalt bleibt bis zur Nutzerfreigabe privat.", properties: ["url": stringSchema]),
         tool("paintade_focus_agent", "Fokussiert eine Agentenkarte.", properties: ["target": requiredStringSchema], required: ["target"]),
         tool("paintade_run_events", "Liest neue Orchestrierungsereignisse; nach Delegation und Reports verwenden.", properties: ["run_id": stringSchema]),
+        tool("paintade_complete_run", "Schließt einen Run nur mit belegten Fakten, Annahmen, offenen Punkten und Quellen-IDs.", properties: ["run_id": requiredStringSchema, "facts": requiredStringSchema, "assumptions": requiredStringSchema, "open_points": requiredStringSchema, "source_ids": sourceIDsSchema], required: ["run_id", "facts", "assumptions", "open_points", "source_ids"]),
     ]
 
     private static let stringSchema: [String: Any] = ["type": "string", "maxLength": 12_000]
     private static let requiredStringSchema: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 12_000]
+    private static let sourceIDsSchema: [String: Any] = ["type": "array", "items": ["type": "string", "minLength": 1, "maxLength": 80], "minItems": 1, "maxItems": 100]
+    private static let planEntriesSchema: [String: Any] = ["type": "array", "items": ["type": "object"], "maxItems": 100]
     private static let providerSchema: [String: Any] = ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode", "terminal"]]
 
     private static func tool(_ name: String, _ description: String, properties: [String: Any] = [:], required: [String] = []) -> [String: Any] {

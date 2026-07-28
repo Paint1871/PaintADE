@@ -115,24 +115,26 @@ enum SelfTest {
             AgentRecord(id: "BBBB2222-0000-0000-0000-000000000002", name: "Researcher", providerID: "claude", state: .created, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
         ]
         let contract = OrchestratorBriefing.prompt(agents: contractTeam, orchestratorName: "Marshall")
-        check("briefing names the local paintade command",
-              contract.contains("`paintade agent") &&
-              contract.contains("`paintade task"))
-        check("briefing exposes the full structured report protocol",
+        check("briefing makes MCP the only delegation contract",
+              contract.contains("`paintade_spawn_worker`") &&
+              contract.contains("`paintade_assign_task`") &&
+              !contract.contains("`paintade agent"))
+        check("briefing exposes the structured report protocol",
               contract.contains("paintade_report_task") &&
               contract.contains("paintade_block_task") &&
-              contract.contains("paintade_acknowledge_task") &&
               contract.contains("paintade_retry_task") &&
               contract.contains("paintade_get_status"))
-        check("briefing exposes structured browser and focus controls",
+        check("briefing exposes structured browser and run controls",
               contract.contains("paintade_open_browser") &&
-              contract.contains("paintade_focus_agent"))
+              contract.contains("paintade_set_run_plan") &&
+              contract.contains("paintade_complete_run") &&
+              contract.contains("paintade_ask_decision"))
         check("contract forbids invented results",
               contract.contains("erfinde niemals Ergebnisse"))
-        check("contract documents expected output and next-step fields",
-              contract.contains("expected_output") && contract.contains("next_step"))
-        check("contract demands exact-ID addressing",
-              contract.contains("exakten IDs"))
+        check("contract documents expected output and evidence fields",
+              contract.contains("expected_output") && contract.contains("source_ids"))
+        check("contract defines tool responses as the source of truth",
+              contract.contains("einzige Wahrheit"))
         check("contract lists the live team with stable ids",
               contract.contains("Chase") && contract.contains("AAAA1111-0000-0000-0000-000000000001") &&
               contract.contains("Researcher") && !contract.contains("Marshall · "))
@@ -154,13 +156,13 @@ enum SelfTest {
               workerPayload.contains("Von: Marshall") &&
               workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
               workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
-        check("worker briefing teaches MCP plus CLI report paths",
-              workerPayload.contains("`paintade_acknowledge_task`") &&
+        check("worker briefing teaches MCP-only reporting after app acknowledgement",
+              workerPayload.contains("Eingang wird von PaintADE") &&
               workerPayload.contains("`paintade_report_task`") &&
               workerPayload.contains("`paintade_block_task`") &&
-              workerPayload.contains("`paintade ack task-xyz-123`"))
-        check("worker briefing offers the --next flag for recommendations",
-              workerPayload.contains("--next"))
+              !workerPayload.contains("`paintade ack task-xyz-123`"))
+        check("worker briefing offers next_step for recommendations",
+              workerPayload.contains("next_step"))
         let humanTask = TaskActivity(
             id: "task-human", targetName: "Chase", sourceName: nil,
             text: "Bitte kurz aufräumen", state: .assigned,
@@ -394,8 +396,34 @@ enum SelfTest {
             recorder.append(ArraySlice("\u{1B}[2K> ".utf8))
             let afterRedraw = recorder.requiresUserDecision
             recorder.append(ArraySlice("Accessing workspace and preparing the task now.\n".utf8))
-            return held && afterRedraw && !recorder.requiresUserDecision
+            let afterWorkspaceRedraw = recorder.requiresUserDecision
+            recorder.userSubmittedDecision()
+            return held && afterRedraw && afterWorkspaceRedraw && !recorder.requiresUserDecision
         }())
+        check("ordinary redraw prose cannot hide a provider decision", {
+            let recorder = TerminalRecorder()
+            recorder.append(ArraySlice("Enter to confirm\n".utf8))
+            recorder.append(ArraySlice("Quick safety check: review the folder before continuing.\n".utf8))
+            return recorder.requiresUserDecision
+        }())
+        check("raw terminal decision signal latches user attention", {
+            let recorder = TerminalRecorder()
+            recorder.markUserDecisionRequired()
+            return recorder.requiresUserDecision
+        }())
+        check("visible confirmation line is independently classifiable", {
+            TerminalRecorder.looksLikeDecision("Enter to confirm · Esc to cancel")
+        }())
+        let runningMission = MissionPresentation.resolve(
+            status: .running, goal: "Quellen prüfen", lead: "Zuma", activeTasks: 2, attentionTasks: 0
+        )
+        check("mission presentation keeps the running flow compact",
+              runningMission.status == "LÄUFT" && runningMission.detail == "Zuma führt · 2 Agenten aktiv")
+        let waitingMission = MissionPresentation.resolve(
+            status: .waiting, goal: "Quellen prüfen", lead: "Zuma", activeTasks: 0, attentionTasks: 0
+        )
+        check("mission presentation foregrounds user decisions",
+              waitingMission.status == "FREIGABE NÖTIG" && waitingMission.detail.contains("deine Entscheidung"))
         check("task UI wording distinguishes delivery from real completion",
               TaskActivityState.assigned.productTitle == "Wird zugestellt" &&
               TaskActivityState.done.productTitle == "Ergebnis bereit" &&

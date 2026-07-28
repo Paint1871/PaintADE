@@ -415,6 +415,9 @@ final class WindowManager {
         controller.onTerminalActivityChanged = { [weak self] changed in
             self?.refreshPresentation(of: changed)
         }
+        controller.onTaskInputDelivered = { [weak self] delivered, taskIDs in
+            self?.acknowledgeDeliveredTasks(taskIDs, for: delivered)
+        }
         controller.orchestratorBriefingProvider = { [weak self, weak controller] in
             guard let self, let controller else {
                 return OrchestratorBriefing.prompt(agents: [], orchestratorName: "Orchestrator")
@@ -461,10 +464,35 @@ final class WindowManager {
         if state == .failed { record.failureReason = "\(controller.provider.label)-CLI fehlt" }
         agentRegistry[controller.agentID] = record
         refreshPresentation(of: controller)
+        if state == .ready {
+            // Gemini's launch-time prompt is passed as a provider argument,
+            // so it has no queued terminal-input id. Any assignment already
+            // attached to this now-ready card crossed the same boundary.
+            let assigned = taskActivities
+                .filter { $0.targetAgentID == controller.agentID && $0.state == .assigned }
+                .map(\.id)
+            acknowledgeDeliveredTasks(assigned, for: controller)
+        }
         if state == .failed {
             auditEvent?(AuditEvent(action: "agent.failed", source: controller.name, target: controller.name, outcome: "failed", detail: controller.provider.id))
         }
         onActivityChanged?()
+    }
+
+    /// The app, not the model, records the acknowledgement once a task has
+    /// crossed the only reliable boundary we control: an input-ready provider
+    /// terminal accepted its full payload. Repeated callbacks are harmless —
+    /// TaskTransitions rejects a second acknowledged transition.
+    private func acknowledgeDeliveredTasks(_ taskIDs: [String], for controller: AgentWindowController) {
+        for taskID in Set(taskIDs) {
+            guard let current = task(id: taskID), current.targetAgentID == controller.agentID else { continue }
+            _ = transitionTask(
+                id: taskID,
+                to: .acknowledged,
+                actorName: controller.name,
+                actor: .app
+            )
+        }
     }
 
     private func remove(_ controller: AgentWindowController) {
@@ -962,6 +990,27 @@ final class WindowManager {
                 retries: totalRetries, maxRetries: run.limits.maxTotalRetries,
                 minutes: Int(run.accumulatedRuntime / 60), maxMinutes: run.limits.maxRuntimeMinutes
             )
+        )
+    }
+
+    /// Compact active-run summary for the persistent command bar. The same
+    /// stored facts feed the detailed overview, so the two cannot drift into
+    /// conflicting product states.
+    func missionPresentation() -> MissionPresentation? {
+        guard var run = runCenter.activeRun() else { return nil }
+        runCenter.recomputeDerivedStatus(runID: run.id)
+        if let fresh = runCenter.run(id: run.id) { run = fresh }
+        let tasks = runCenter.runTasks(run.id)
+        let active = tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count
+        let attention = tasks.filter {
+            $0.state == .blocked || $0.state == .failed || $0.state == .interrupted
+        }.count
+        return MissionPresentation.resolve(
+            status: run.status,
+            goal: run.goal,
+            lead: run.orchestratorName,
+            activeTasks: active,
+            attentionTasks: attention
         )
     }
 
@@ -1610,6 +1659,12 @@ final class WindowManager {
     /// the task state machine so no view starts inventing its own meaning.
     private func presentation(for controller: AgentWindowController) -> AgentPresentationState {
         let launch = agentRegistry[controller.agentID]?.state ?? .created
+        // The recorder keeps a stream latch, while the last visible terminal
+        // line is a second, independent truth source. Providers occasionally
+        // redraw after a split PTY callback; never present such a card as
+        // ready while its visible prompt still asks for confirmation.
+        let needsDecision = controller.recorder.requiresUserDecision ||
+            TerminalRecorder.looksLikeDecision(controller.recorder.lastLine)
         let latestTask = taskActivities
             .filter { task in
                 if let targetID = task.targetAgentID { return targetID == controller.agentID }
@@ -1620,7 +1675,7 @@ final class WindowManager {
             launch: launch,
             latestTask: latestTask?.state,
             terminal: controller.recorder.activity(now: Date()),
-            requiresUserDecision: controller.recorder.requiresUserDecision
+            requiresUserDecision: needsDecision
         )
     }
 

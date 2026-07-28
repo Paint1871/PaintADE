@@ -10,8 +10,8 @@ final class DesktopBackgroundWindow: NSWindow {}
 
 /// Decodes the wallpaper (EXIF-aware, pixel-size capped), aspect-fills it into
 /// a screen-sized bitmap, and BAKES the legibility treatment into the image:
-/// flat scrim + bottom-weighted gradient + vignette. Glass surfaces above then
-/// only ever see a controlled-dark photo — contrast survives even snow scenes.
+/// restrained scrim + bottom-weighted gradient + vignette. Glass surfaces
+/// above carry contrast without painting over the user's photo.
 enum BackgroundRenderer {
     static func composite(
         sourceURL: URL,
@@ -62,13 +62,13 @@ enum BackgroundRenderer {
         ctx.setFillColor(NSColor.black.withAlphaComponent(scrimAlpha).cgColor)
         ctx.fill(CGRect(origin: .zero, size: pixelSize))
 
-        // Bottom-weighted linear gradient (0.55 bottom → 0.22 top) — the dock
-        // end of the photo gets the most darkening.
+        // A quiet bottom-weighted gradient. Contrast belongs in the glass
+        // surfaces, not in a second black wallpaper over the entire canvas.
         let linear = CGGradient(
             colorsSpace: space,
             colors: [
-                NSColor.black.withAlphaComponent(0.55).cgColor,
-                NSColor.black.withAlphaComponent(0.22).cgColor,
+                NSColor.black.withAlphaComponent(0.18).cgColor,
+                NSColor.black.withAlphaComponent(0.06).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -81,13 +81,13 @@ enum BackgroundRenderer {
             )
         }
 
-        // Radial vignette (transparent center → black 0.25 at the corners).
+        // Just enough edge falloff to keep bright photos calm.
         let span = max(pixelSize.width, pixelSize.height)
         let vignette = CGGradient(
             colorsSpace: space,
             colors: [
                 NSColor.black.withAlphaComponent(0).cgColor,
-                NSColor.black.withAlphaComponent(0.25).cgColor,
+                NSColor.black.withAlphaComponent(0.10).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -283,6 +283,19 @@ final class DesktopBackgroundView: NSView {
 
     var hasWallpaper: Bool { currentImageURL != nil }
 
+    /// Persist and immediately apply the user's workspace brightness choice.
+    /// The scrim is baked rather than a live overlay, so the canvas always has
+    /// one deterministic visual treatment after a resize or display move.
+    func setBackgroundScrim(_ value: Double) {
+        let clamped = min(max(value, 0.10), 0.38)
+        AppConfig.write { $0["backgroundScrim"] = clamped }
+        guard currentImageURL != nil else {
+            needsDisplay = true
+            return
+        }
+        scheduleRebake()
+    }
+
     /// Launch: apply the persisted wallpaper if its file still exists,
     /// otherwise clear a stale config key. Decode runs off the main thread —
     /// never blocks the full-screen transition.
@@ -421,11 +434,11 @@ final class DesktopBackgroundView: NSView {
         noteDismiss?.cancel()
 
         let label = NSTextField(labelWithString: text)
-        label.font = Theme.mono(13)
+        label.font = Theme.font(.body)
         label.textColor = Theme.text
         let width = label.intrinsicContentSize.width + 28
 
-        let pill = Theme.makeGlass(cornerRadius: 15, tintAlpha: 0.75)
+        let pill = Theme.makeGlass(.panel)
         pill.frame = NSRect(
             x: (bounds.width - width) / 2,
             y: 24,
@@ -438,12 +451,12 @@ final class DesktopBackgroundView: NSView {
         addSubview(pill)
         notePill = pill
 
-        Theme.animate(duration: 0.15, changes: {
+        Theme.animate(.appear, changes: {
             pill.animator().alphaValue = 1
         })
         let dismiss = DispatchWorkItem { [weak self] in
             guard let pill = self?.notePill else { return }
-            Theme.animate(duration: 0.3, changes: {
+            Theme.animate(.attention, changes: {
                 pill.animator().alphaValue = 0
             }, completion: {
                 pill.removeFromSuperview()

@@ -40,7 +40,7 @@ final class ActivityOverviewPanel {
         panel.isMovableByWindowBackground = false
         panel.isFloatingPanel = true
 
-        glass = Theme.makeGlass(cornerRadius: 12, tintAlpha: Theme.glassAlphaPopup)
+        glass = Theme.makeGlass(.panel)
         panel.contentView = glass
     }
 
@@ -60,7 +60,7 @@ final class ActivityOverviewPanel {
         installDismissMonitor()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
+        Theme.animate(.appear) { [weak self] in
             self?.panel.animator().alphaValue = 1
         }
     }
@@ -87,8 +87,8 @@ final class ActivityOverviewPanel {
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
-        root.spacing = 8
-        root.edgeInsets = NSEdgeInsets(top: 14, left: 15, bottom: 14, right: 15)
+        root.spacing = Theme.Space.xs
+        root.edgeInsets = NSEdgeInsets(top: Theme.Space.md, left: Theme.Space.md, bottom: Theme.Space.md, right: Theme.Space.md)
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
 
@@ -97,7 +97,7 @@ final class ActivityOverviewPanel {
         root.addArrangedSubview(divider())
 
         if overview.agents.isEmpty {
-            root.addArrangedSubview(makeEmptyRow("Noch keine aktiven Agenten."))
+            root.addArrangedSubview(makeEmptyRow("Bereit für ein Ziel — öffne einen Agenten über + oder die Command Bar."))
         } else {
             root.addArrangedSubview(sectionLabel("TEAM"))
             let visibleAgents = Array(overview.agents.prefix(6))
@@ -153,7 +153,7 @@ final class ActivityOverviewPanel {
     private func makeHeader(_ overview: WorkspaceActivityOverview) -> NSView {
         let row = NSView(frame: .zero)
         let title = NSTextField(labelWithString: "Jetzt in Arbeit")
-        title.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+        title.font = Theme.font(.agentName)
         title.textColor = Theme.text
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
@@ -171,7 +171,7 @@ final class ActivityOverviewPanel {
         if attention > 0 { facts.append("\(attention) Hilfe") }
         if facts.isEmpty { facts.append(overview.agents.isEmpty ? "Bereit zum Start" : "Team bereit") }
         let summary = NSTextField(labelWithString: facts.joined(separator: " · "))
-        summary.font = Theme.mono(10)
+        summary.font = Theme.font(.role)
         summary.textColor = Theme.textDim
         summary.alignment = .right
         summary.translatesAutoresizingMaskIntoConstraints = false
@@ -188,7 +188,7 @@ final class ActivityOverviewPanel {
 
     private func sectionLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        label.font = Theme.font(.section)
         label.textColor = Theme.textDim.withAlphaComponent(0.75)
         return label
     }
@@ -196,7 +196,7 @@ final class ActivityOverviewPanel {
     private func divider() -> NSView {
         let line = NSView(frame: .zero)
         line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.07).cgColor
+        line.layer?.backgroundColor = Theme.divider.cgColor
         line.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return line
     }
@@ -296,7 +296,7 @@ final class ActivityOverviewPanel {
         row.isBordered = false
         row.bezelStyle = .regularSquare
         row.wantsLayer = true
-        row.layer?.cornerRadius = 7
+        row.layer?.cornerRadius = Theme.Radius.control
         row.contentTintColor = .clear
         row.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
@@ -307,19 +307,19 @@ final class ActivityOverviewPanel {
         icon.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(icon)
         let label = NSTextField(labelWithString: title)
-        label.font = Theme.mono(11)
+        label.font = Theme.font(.body)
         label.textColor = Theme.text
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(label)
         let detail = NSTextField(labelWithString: subtitle)
-        detail.font = Theme.mono(9)
+        detail.font = Theme.font(.meta)
         detail.textColor = Theme.textDim
         detail.lineBreakMode = .byTruncatingTail
         detail.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(detail)
         let state = NSTextField(labelWithString: trailing)
-        state.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        state.font = Theme.font(.status)
         state.textColor = color.withAlphaComponent(0.92)
         state.alignment = .right
         state.translatesAutoresizingMaskIntoConstraints = false

@@ -11,7 +11,7 @@ private final class BrowserAddressField: NSTextField {
         isBordered = false
         drawsBackground = false
         focusRingType = .none
-        font = Theme.mono(12)
+        font = Theme.font(.body)
         textColor = Theme.text
         placeholderString = "Adresse oder Suche eingeben"
         target = self
@@ -35,12 +35,35 @@ private final class BrowserToolbarButton: NSButton {
         contentTintColor = Theme.textDim
         isBordered = false
         bezelStyle = .regularSquare
+        wantsLayer = true
+        layer?.cornerRadius = Theme.Radius.control
         toolTip = label
         setAccessibilityLabel(label)
+        updateTrackingAreas()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    override func updateTrackingAreas() {
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = Theme.hover.cgColor
+        contentTintColor = Theme.text
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+        contentTintColor = Theme.textDim
     }
 }
 
@@ -99,7 +122,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         window.delegate = self
 
         let contentView = window.contentView!
-        let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
+        let card = Theme.makeGlass(.card)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -114,7 +137,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         dot.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(dot)
 
-        titleLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        titleLabel.font = Theme.font(.agentName)
         titleLabel.textColor = Theme.text.withAlphaComponent(0.92)
         titleLabel.stringValue = titleText()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -127,7 +150,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         let toolbar = NSView()
         toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = Theme.well.withAlphaComponent(0.22).cgColor
+        toolbar.layer?.backgroundColor = Theme.insetFill.cgColor
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(toolbar)
 
@@ -157,10 +180,10 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         let addressWell = NSView()
         addressWell.wantsLayer = true
-        addressWell.layer?.cornerRadius = 7
-        addressWell.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.20).cgColor
+        addressWell.layer?.cornerRadius = Theme.Radius.control
+        addressWell.layer?.backgroundColor = Theme.insetFill.cgColor
         addressWell.layer?.borderWidth = 1
-        addressWell.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        addressWell.layer?.borderColor = Theme.divider.cgColor
         addressWell.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(addressWell)
 

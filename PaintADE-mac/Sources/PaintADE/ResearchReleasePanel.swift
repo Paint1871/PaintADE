@@ -38,23 +38,23 @@ final class ResearchReleasePanel: NSPanel {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 380))
         contentView = content
 
-        let card = Theme.makeGlass(cornerRadius: 16, tintAlpha: Theme.glassAlphaPopup)
+        let card = Theme.makeGlass(.panel)
         card.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(card)
 
         let heading = NSTextField(labelWithString: "Research-Zusammenfassung freigeben")
-        heading.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+        heading.font = Theme.font(.agentName)
         heading.textColor = Theme.text
         heading.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(heading)
 
         let note = NSTextField(wrappingLabelWithString: "Karte \(researchID) · Nur was du hier freigibst, gelangt an einen Agenten — niemals automatisch.")
-        note.font = Theme.mono(10)
+        note.font = Theme.font(.role)
         note.textColor = Theme.textDim
         note.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(note)
 
-        targetPopup.font = Theme.mono(12)
+        targetPopup.font = Theme.font(.body)
         targetPopup.translatesAutoresizingMaskIntoConstraints = false
         // The orchestrator (when present) is the natural release target; ids
         // travel in parallel so the popup text stays human.
@@ -71,7 +71,7 @@ final class ResearchReleasePanel: NSPanel {
         card.addSubview(targetPopup)
 
         taskField.placeholderString = "Task-ID als Bezug (optional)"
-        taskField.font = Theme.mono(11)
+        taskField.font = Theme.font(.body)
         taskField.isBordered = false
         taskField.drawsBackground = false
         taskField.focusRingType = .none
@@ -86,7 +86,7 @@ final class ResearchReleasePanel: NSPanel {
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
         summaryView.isRichText = false
-        summaryView.font = Theme.mono(12)
+        summaryView.font = Theme.font(.body)
         summaryView.textColor = Theme.text
         summaryView.backgroundColor = .clear
         summaryView.insertionPointColor = Theme.cursor
@@ -151,10 +151,10 @@ final class ResearchReleasePanel: NSPanel {
     private func glassWell() -> NSView {
         let well = NSView()
         well.wantsLayer = true
-        well.layer?.cornerRadius = 7
-        well.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.20).cgColor
+        well.layer?.cornerRadius = Theme.Radius.control
+        well.layer?.backgroundColor = Theme.insetFill.cgColor
         well.layer?.borderWidth = 1
-        well.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        well.layer?.borderColor = Theme.divider.cgColor
         well.translatesAutoresizingMaskIntoConstraints = false
         return well
     }
