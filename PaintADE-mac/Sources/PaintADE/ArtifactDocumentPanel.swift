@@ -30,9 +30,12 @@ final class ArtifactDocumentPanel {
         if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
     }
 
-    func present(title: String, subtitle: String, synthesis: RunSynthesis, releases: [ResearchReleaseRecord], on screen: NSScreen?) {
+    func present(title: String, subtitle: String, synthesis: RunSynthesis, releases: [ResearchReleaseRecord], in workspaceFrame: NSRect?) {
+        // This action originates from a positioned run panel. If AppKit still
+        // has no workspace frame, defer to the next user action rather than
+        // inventing a primary-display-sized rectangle.
+        guard let visible = workspaceFrame, visible.width > 0, visible.height > 0 else { return }
         rebuild(title: title, subtitle: subtitle, synthesis: synthesis, releases: releases)
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2))
         panel.alphaValue = 0

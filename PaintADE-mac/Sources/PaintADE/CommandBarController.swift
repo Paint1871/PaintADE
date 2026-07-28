@@ -426,6 +426,11 @@ final class CommandBarController {
 
     private var isYoloMode = false
     private var currentAutoArrangeMode = AutoArrangeMode.defaultMode
+    private var wantsPresentation = false
+    /// AppKit can briefly report no screen while moving into a full-screen
+    /// Space. Keep the bar on its last real workspace instead of silently
+    /// falling back to the primary display.
+    private var workspaceFrameResolver = WorkspaceFrameResolver()
 
     private static let capsuleW: CGFloat = 636
     private static let capsuleH: CGFloat = 34
@@ -538,16 +543,28 @@ final class CommandBarController {
     // MARK: Public API
 
     func show() {
-        positionAtBottom()
+        wantsPresentation = true
+        guard positionAtBottom() else { return }
         panel.orderFrontRegardless()
     }
 
-    func positionAtBottom() {
-        guard let screen = screenProvider?() ?? NSScreen.main else { return }
-        let f = screen.visibleFrame
+    /// Called after the workspace changes displays or completes a full-screen
+    /// transition. A deferred first show is retried here, but never anchored
+    /// to an unrelated primary display.
+    @discardableResult
+    func reanchorWorkspace() -> Bool {
+        guard positionAtBottom() else { return false }
+        if wantsPresentation { panel.orderFront(nil) }
+        return true
+    }
+
+    @discardableResult
+    func positionAtBottom() -> Bool {
+        guard let f = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
         let x = f.minX + (f.width - panel.frame.width) / 2
         let y = f.minY + 10
         panel.setFrameOrigin(NSPoint(x: x, y: y))
+        return true
     }
 
     func setListening(_ listening: Bool) {

@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Finder / shell URL events can arrive before the full-screen workspace
     /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
     private var pendingDesktopURLs: [URL] = []
+    private var deferredOverlayReanchor: DispatchWorkItem?
 
     private var backgroundView: DesktopBackgroundView? {
         backgroundWindow?.contentView as? DesktopBackgroundView
@@ -370,10 +371,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             // Re-anchor against the (possibly full-screen) visibleFrame —
             // fixes the race where full-screen completes after the safety net.
-            commandBar.positionAtBottom()
-            commandBar.panel.orderFront(nil)
+            reanchorWorkspaceOverlays()
             windowManager.bringAllToFront()
         }
+        scheduleWorkspaceOverlayReanchor()
     }
 
     /// Throttle state for the spoken URL refusal (every attempt is audited;
@@ -1568,8 +1569,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func backgroundNeedsRebake(_ notification: Notification) {
         backgroundView?.scheduleRebake()
-        // Re-anchor on every resize/display move, not only in ensureWorkspace.
-        commandBar.positionAtBottom()
+        // Re-anchor every overlay on resize/display moves, not just the Dock.
+        // A short defer covers AppKit's nil-screen interval while entering a
+        // full-screen Space without ever using the primary display as a fall-
+        // back.
+        reanchorWorkspaceOverlays()
+        scheduleWorkspaceOverlayReanchor()
+    }
+
+    private func reanchorWorkspaceOverlays() {
+        _ = commandBar.reanchorWorkspace()
+        popup.reanchorWorkspace()
+        activityOverview.reanchorWorkspace()
+        runOverviewPanel.reanchorWorkspace()
+    }
+
+    private func scheduleWorkspaceOverlayReanchor() {
+        deferredOverlayReanchor?.cancel()
+        let retry = DispatchWorkItem { [weak self] in self?.reanchorWorkspaceOverlays() }
+        deferredOverlayReanchor = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: retry)
     }
 
     @objc private func toggleFullScreen(_ sender: Any?) {

@@ -207,6 +207,10 @@ final class CommandCenterPopup {
     /// intentionally independent from `NSWindow.isVisible`, so two delivery
     /// paths for the same shortcut cannot immediately undo one another.
     private var isPresented = false
+    private var wantsPresentation = false
+    /// Never send the palette to NSScreen.main when the workspace temporarily
+    /// has no screen during a full-screen/Space transition.
+    private var workspaceFrameResolver = WorkspaceFrameResolver()
     private var outsideClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
 
@@ -306,20 +310,46 @@ final class CommandCenterPopup {
     var isVisible: Bool { isPresented }
 
     func toggle() {
-        if isVisible { hide() } else { show() }
+        if isVisible || wantsPresentation { hide() } else { show() }
     }
 
     func show() {
         guard !isPresented else {
-            panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(searchField)
+            if sizeAndPosition(rowsVisible: rowViews.count) {
+                panel.makeKeyAndOrderFront(nil)
+                panel.makeFirstResponder(searchField)
+            }
             return
         }
-        isPresented = true
-        installDismissObservers()
+        wantsPresentation = true
         searchField.stringValue = ""
         rebuildResults()
-        sizeAndPosition(rowsVisible: rowViews.count)
+        guard sizeAndPosition(rowsVisible: rowViews.count) else { return }
+        presentAnchored()
+    }
+
+    func hide() {
+        guard isPresented || wantsPresentation else { return }
+        wantsPresentation = false
+        guard isPresented else { return }
+        isPresented = false
+        removeDismissObservers()
+        panel.orderOut(nil)
+        panel.alphaValue = 0
+    }
+
+    /// Reposition a visible palette on the active workspace, or complete a
+    /// user-requested presentation that happened during AppKit's nil-screen
+    /// transition.
+    func reanchorWorkspace() {
+        guard wantsPresentation else { return }
+        guard sizeAndPosition(rowsVisible: rowViews.count) else { return }
+        if !isPresented { presentAnchored() }
+    }
+
+    private func presentAnchored() {
+        isPresented = true
+        installDismissObservers()
         panel.alphaValue = 0
         // A key-capable panel reliably accepts input after a mouse click,
         // hot key, or menu action. The palette, not the command bar, owns
@@ -330,14 +360,6 @@ final class CommandCenterPopup {
         Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: { [weak self] in
             self?.panel.animator().alphaValue = 1
         })
-    }
-
-    func hide() {
-        guard isPresented else { return }
-        isPresented = false
-        removeDismissObservers()
-        panel.orderOut(nil)
-        panel.alphaValue = 0
     }
 
     // MARK: Results
@@ -409,7 +431,7 @@ final class CommandCenterPopup {
         )
         selectedIndex = results.isEmpty ? -1 : 0
         renderRows()
-        sizeAndPosition(rowsVisible: rowViews.count)
+        _ = sizeAndPosition(rowsVisible: rowViews.count)
     }
 
     private func renderRows() {
@@ -453,8 +475,9 @@ final class CommandCenterPopup {
         if rowViews.indices.contains(index) { rowViews[index].setSelected(true) }
     }
 
-    private func sizeAndPosition(rowsVisible: Int) {
-        guard let screen = (screenProvider?() ?? NSScreen.main)?.visibleFrame else { return }
+    @discardableResult
+    private func sizeAndPosition(rowsVisible: Int) -> Bool {
+        guard let screen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
         let rowsH = CGFloat(rowsVisible) * Self.rowH + (rowsVisible > 0 ? 8 : 0)
         let height = Self.searchRowH + rowsH
         let x = screen.midX - Self.width / 2
@@ -462,6 +485,7 @@ final class CommandCenterPopup {
         panel.setFrame(NSRect(x: x, y: topY - height, width: Self.width, height: height), display: false)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: height))
         layoutRows()
+        return true
     }
 
     // MARK: Dismissal

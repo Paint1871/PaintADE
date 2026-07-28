@@ -371,3 +371,20 @@ Remaining priorities:
 1. With the freshly built bundle, in a temporary workspace: spawn a logged-in Gemini worker from a real PaintADE run, verify `.agents/mcp_config.json` appears only while the card is alive, the CLI sees the MCP tools, it sends `ack`, then a real `done`/`failed` report reaches the run. This cannot be claimed from string/unit tests.
 2. Manually test PaintADE on a second display/Space while another app is foreground: spawn worker, browser card and close card; verify no focus/Space jump, no external browser/Finder, and no wrong-workspace file action.
 3. Perform a fresh visual acceptance pass (canvas, Dock, Spotlight, browser, settings). Current reviewer scores remain below goal: A 71, B 82, C 78, D 93, E 58, F 89, G 86 prior to the compatible-command follow-up; do not claim ≥95 yet.
+
+### Workspace overlay anchoring follow-up (local, uncommitted while this note was written)
+
+- **Observed product failure:** the running fresh bundle could show an empty canvas with no visible Dock. The likely path was not a missing Dock view but a short AppKit `nil` screen during a full-screen/Space transition: Commandbar, Spotlight and both overview panels still used `NSScreen.main` as a fallback, which can place them on the primary display instead of PaintADE's workspace display.
+- **Changed:** Commandbar, Command Center (Spotlight), activity overview and run overview now each retain the last valid `workspaceScreen.visibleFrame` through `WorkspaceFrameResolver`. They never fall back to `NSScreen.main`. A first presentation with no valid workspace frame does not order the panel front; after the frame returns it anchors to the correct workspace. `ensureWorkspace` no longer forcibly orders the Commandbar if it could not anchor it.
+- **Why:** this keeps every supported overlay with the full-screen canvas rather than creating a misleading blank workspace or stealing a different monitor. It also avoids inventing coordinates on the primary display during a transient system state.
+- **Verification:** `swift build` ✓; `swift run PaintADE --selftest` ✓ **421 passed, 0 failed**; `swift build -c release`, freshly assembled `PaintADE.app`, and bundle SelfTest ✓ **421 passed, 0 failed**; `git diff --check` ✓. Existing pure coverage pins `WorkspaceFrameResolver`'s external-display and transient-nil behavior. An independent source review is pending.
+
+### Next precise step
+
+1. Review the overlay anchoring patch independently, then manually exercise the freshly built app across a Space/display transition. The Dock and Spotlight must remain on the PaintADE canvas; if `workspaceScreen` is initially unavailable, they may wait but must never appear on another display.
+2. Resume the real logged-in Gemini worker/MCP receipt test in a temporary workspace. The task remains unverified until the real provider acknowledges and reports through its workspace-local MCP.
+
+### Independent overlay review follow-up
+
+- The reviewer rechecked the final anchoring path and confirmed all three reported defects are closed: visible Spotlight/activity/run panels now re-anchor immediately and again after 220 ms on screen changes; deferred first presentations retain a cancellable `wantsPresentation` intent; and the artifact panel receives only the resolver-protected workspace frame (no invented 1280×800 origin).
+- No remaining `NSScreen.main` fallback was found in the Commandbar, Spotlight, Activity overview, Run overview, or their artifact presentation path. Final verification for this follow-up: Debug and freshly assembled Release bundle SelfTests ✓ **421 passed, 0 failed**.

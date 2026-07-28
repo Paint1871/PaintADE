@@ -14,7 +14,9 @@ final class RunOverviewPanel {
     private var currentRun: Run?
     private var currentReleases: [ResearchReleaseRecord] = []
     private var isPresented = false
+    private var wantsPresentation = false
     private var outsideClickMonitor: Any?
+    private var workspaceFrameResolver = WorkspaceFrameResolver()
 
     var overviewProvider: (() -> RunOverview?)?
     var onFocusAgent: ((String) -> Void)?
@@ -56,21 +58,18 @@ final class RunOverviewPanel {
     var isVisible: Bool { isPresented }
 
     func toggle() {
-        if isPresented { hide() } else { show() }
+        if isPresented || wantsPresentation { hide() } else { show() }
     }
 
     func show() {
-        isPresented = true
-        rebuild()
-        installDismissMonitor()
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
-            self?.panel.animator().alphaValue = 1
-        }
+        wantsPresentation = true
+        guard rebuild() else { return }
+        presentAnchored()
     }
 
     func hide() {
+        guard isPresented || wantsPresentation else { return }
+        wantsPresentation = false
         guard isPresented else { return }
         isPresented = false
         if let outsideClickMonitor {
@@ -83,10 +82,26 @@ final class RunOverviewPanel {
 
     func refreshIfVisible() {
         guard isPresented else { return }
-        rebuild()
+        _ = rebuild()
     }
 
-    private func rebuild() {
+    func reanchorWorkspace() {
+        guard wantsPresentation, rebuild() else { return }
+        if !isPresented { presentAnchored() }
+    }
+
+    private func presentAnchored() {
+        isPresented = true
+        installDismissMonitor()
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
+            self?.panel.animator().alphaValue = 1
+        }
+    }
+
+    @discardableResult
+    private func rebuild() -> Bool {
         glass.subviews.forEach { $0.removeFromSuperview() }
         currentRun = nil
         currentReleases = []
@@ -100,8 +115,7 @@ final class RunOverviewPanel {
 
         guard let overview = overviewProvider?() else {
             root.addArrangedSubview(emptyRow("Kein aktiver Run — starte einen mit `paintade run start \"<ziel>\"`."))
-            layout(root: root, height: 90)
-            return
+            return layout(root: root, height: 90)
         }
 
         root.addArrangedSubview(makeHeader(overview))
@@ -155,10 +169,10 @@ final class RunOverviewPanel {
             root.addArrangedSubview(artifactButton())
         }
 
-        layout(root: root, height: min(Self.maxHeight, max(160, root.fittingSize.height)))
+        return layout(root: root, height: min(Self.maxHeight, max(160, root.fittingSize.height)))
     }
 
-    private func layout(root: NSStackView, height: CGFloat) {
+    private func layout(root: NSStackView, height: CGFloat) -> Bool {
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: glass.topAnchor),
             root.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
@@ -169,10 +183,11 @@ final class RunOverviewPanel {
             view.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         }
         glass.layoutSubtreeIfNeeded()
-        let screen = (screenProvider?() ?? NSScreen.main)?.visibleFrame
-        let x = (screen?.minX ?? 0) + 24
-        let y = (screen?.maxY ?? height) - height - 24
+        guard let screen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
+        let x = screen.minX + 24
+        let y = screen.maxY - height - 24
         panel.setFrame(NSRect(x: x, y: y, width: Self.width, height: height), display: false)
+        return true
     }
 
     // MARK: Rows
@@ -418,7 +433,7 @@ final class RunOverviewPanel {
             subtitle: "Run \(run.displayLabel) · \(run.status.title) · nur bestätigte Reports und freigegebene Artefakte",
             synthesis: synthesis,
             releases: currentReleases,
-            on: screenProvider?()
+            in: workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
         )
     }
 

@@ -11,7 +11,9 @@ final class ActivityOverviewPanel {
     private let panel: NSPanel
     private let glass: NSView
     private var isPresented = false
+    private var wantsPresentation = false
     private var outsideClickMonitor: Any?
+    private var workspaceFrameResolver = WorkspaceFrameResolver()
 
     var overviewProvider: (() -> WorkspaceActivityOverview)?
     var onFocusAgent: ((String) -> Void)?
@@ -51,21 +53,18 @@ final class ActivityOverviewPanel {
     var isVisible: Bool { isPresented }
 
     func toggle() {
-        if isPresented { hide() } else { show() }
+        if isPresented || wantsPresentation { hide() } else { show() }
     }
 
     func show() {
-        isPresented = true
-        rebuild()
-        installDismissMonitor()
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
-            self?.panel.animator().alphaValue = 1
-        }
+        wantsPresentation = true
+        guard rebuild() else { return }
+        presentAnchored()
     }
 
     func hide() {
+        guard isPresented || wantsPresentation else { return }
+        wantsPresentation = false
         guard isPresented else { return }
         isPresented = false
         if let outsideClickMonitor {
@@ -78,10 +77,26 @@ final class ActivityOverviewPanel {
 
     func refreshIfVisible() {
         guard isPresented else { return }
-        rebuild()
+        _ = rebuild()
     }
 
-    private func rebuild() {
+    func reanchorWorkspace() {
+        guard wantsPresentation, rebuild() else { return }
+        if !isPresented { presentAnchored() }
+    }
+
+    private func presentAnchored() {
+        isPresented = true
+        installDismissMonitor()
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
+            self?.panel.animator().alphaValue = 1
+        }
+    }
+
+    @discardableResult
+    private func rebuild() -> Bool {
         glass.subviews.forEach { $0.removeFromSuperview() }
         let overview = overviewProvider?() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
         let root = NSStackView()
@@ -144,10 +159,11 @@ final class ActivityOverviewPanel {
         }
         glass.layoutSubtreeIfNeeded()
         let targetHeight = min(Self.maxHeight, max(118, root.fittingSize.height))
-        let screen = (screenProvider?() ?? NSScreen.main)?.visibleFrame
-        let x = (screen?.maxX ?? Self.width) - Self.width - 24
-        let y = (screen?.maxY ?? targetHeight) - targetHeight - 72
+        guard let screen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
+        let x = screen.maxX - Self.width - 24
+        let y = screen.maxY - targetHeight - 72
         panel.setFrame(NSRect(x: x, y: y, width: Self.width, height: targetHeight), display: false)
+        return true
     }
 
     private func makeHeader(agentCount: Int, taskCount: Int) -> NSView {
