@@ -695,7 +695,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if outcome == .done, result == nil {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
             }
-            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next, actorName: authority.auditName) else {
+            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next, actorName: authority.auditName, actor: authority.runActor, resultOrigin: TaskResultOrigin.reported(by: authority, on: existing, outcome: outcome)) else {
                 return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
@@ -716,7 +716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let message = rawReason != nil ? "Grund zu lang (max. 12000 Zeichen)." : "Grund fehlt."
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
             }
-            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000), actorName: authority.auditName) else {
+            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000), actorName: authority.auditName, actor: authority.runActor, resultOrigin: TaskResultOrigin.reported(by: authority, on: existing, outcome: .blocked)) else {
                 return taskTransitionFailure(request, id: existing.id)
             }
             return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))

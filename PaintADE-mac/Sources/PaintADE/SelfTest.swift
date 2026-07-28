@@ -808,6 +808,7 @@ enum SelfTest {
         reportTask.sourceAgentID = "lead-uuid"
         reportTask.expectedOutput = "Drei geprüfte Primärquellen"
         reportTask.result = "Erledigt: 3 Quellen"
+        reportTask.resultOrigin = .targetAgentReport
         reportTask.nextStep = "Zusammenfassung schreiben"
         reportTask.retryCount = 2
         check("task carries exact source/target ids and the full report format",
@@ -815,8 +816,40 @@ enum SelfTest {
               reportTask.sourceAgentID == "lead-uuid" &&
               reportTask.expectedOutput == "Drei geprüfte Primärquellen" &&
               reportTask.result == "Erledigt: 3 Quellen" &&
+              reportTask.resultOrigin == .targetAgentReport &&
               reportTask.nextStep == "Zusammenfassung schreiben" &&
               reportTask.retryCount == 2)
+        func resultFixture(_ id: String, origin: TaskResultOrigin?, result: String, at seconds: TimeInterval) -> TaskActivity {
+            var task = TaskActivity(
+                id: id, targetName: "Worker", sourceName: "Lead", text: "Aufgabe",
+                state: .done, createdAt: Date(timeIntervalSince1970: 1),
+                updatedAt: Date(timeIntervalSince1970: seconds)
+            )
+            task.expectedOutput = "Vollständiger Bericht"
+            task.result = result
+            task.resultOrigin = origin
+            return task
+        }
+        let newestWorker = resultFixture("worker-new", origin: .targetAgentReport, result: "# Vollständig\n- [x] Beleg\n```text\nQuelle\n```", at: 30)
+        let olderWorker = resultFixture("worker-old", origin: .targetAgentBlock, result: "Warte auf Zugriff", at: 20)
+        let appFailure = resultFixture("delivery-failure", origin: .appDeliveryFailure, result: "Kein Provider-Prompt", at: 40)
+        let cancellation = resultFixture("cancelled", origin: .userCancellation, result: "Nutzer abgebrochen", at: 50)
+        let legacyUnknown = resultFixture("legacy", origin: nil, result: "Altes Ergebnis", at: 60)
+        let visibleResponses = TaskActivity.recentAgentResponses(
+            from: [olderWorker, legacyUnknown, appFailure, newestWorker, cancellation]
+        )
+        check("native report list keeps only real worker responses, newest first and untruncated",
+              visibleResponses.map(\.id) == ["worker-new", "worker-old"] &&
+              visibleResponses.first?.result == newestWorker.result &&
+              visibleResponses.first?.expectedOutput == "Vollständiger Bericht")
+        var ownedTask = resultFixture("owned", origin: nil, result: "Antwort", at: 1)
+        ownedTask.targetAgentID = "worker-1"
+        let targetAuthority = CallerAuthority.agent(AgentIdentity(agentID: "worker-1", name: "Worker", isOrchestrator: false))
+        let leadAuthority = CallerAuthority.agent(AgentIdentity(agentID: "lead-1", name: "Lead", isOrchestrator: true))
+        check("target agent and orchestrator keep distinct report provenance",
+              TaskResultOrigin.reported(by: targetAuthority, on: ownedTask, outcome: .done) == .targetAgentReport &&
+              TaskResultOrigin.reported(by: leadAuthority, on: ownedTask, outcome: .done) == .orchestratorReport &&
+              TaskResultOrigin.reported(by: .user, on: ownedTask, outcome: .done) == .userReport)
 
         print("\nBridge protocol:")
         let tokenA = BridgeProtocol.makeToken()
@@ -997,6 +1030,7 @@ enum SelfTest {
         fullTask.sourceAgentID = "source-uuid"
         fullTask.expectedOutput = "Liste von Quellen"
         fullTask.result = "Zugriff hinter Login"
+        fullTask.resultOrigin = .targetAgentBlock
         fullTask.nextStep = "Login freigeben"
         fullTask.retryCount = 3
         protoStore.saveTaskActivities([fullTask])
@@ -1006,6 +1040,7 @@ enum SelfTest {
               storedFull?.id == "new-1" && storedFull?.state == .blocked &&
               storedFull?.targetAgentID == "target-uuid" && storedFull?.sourceAgentID == "source-uuid" &&
               storedFull?.expectedOutput == "Liste von Quellen" && storedFull?.result == "Zugriff hinter Login" &&
+              storedFull?.resultOrigin == .targetAgentBlock &&
               storedFull?.nextStep == "Login freigeben" && storedFull?.retryCount == 3)
         let storedWithID = [StoredWindow(providerID: "codex", name: "Chase", x: 1, y: 2, width: 700, height: 440, workspace: nil, worldX: 1, worldY: 2, worldWidth: 700, worldHeight: 440, id: "stable-agent-uuid")]
         protoReopen.saveWindows(storedWithID)
@@ -1547,20 +1582,21 @@ enum SelfTest {
                 target_agent_id TEXT, source_agent_id TEXT, expected_output TEXT, result TEXT,
                 next_step TEXT, retry_count INTEGER NOT NULL DEFAULT 0
             );
-            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010, NULL, NULL, NULL, NULL, NULL, 0);
+            INSERT INTO task_activity VALUES ('old-1', 'Chase', NULL, 'Alte Aufgabe', 'completed', 1700000000, 1700000010, NULL, NULL, NULL, 'Alter unklassifizierter Bericht', NULL, 0);
             PRAGMA user_version = 5;
             """, nil, nil, nil)
         sqlite3_close(v5Db)
         let v6Store = SessionStore(databaseURL: v5URL)
-        check("v5→v6 migration leaves legacy rows intact (run fields defaulted)",
+        check("v5→v8 migration keeps unclassified legacy results outside agent provenance",
               {
                   let tasks = v6Store.loadTaskActivities()
                   return tasks.count == 1 && tasks.first?.state == .done &&
                       tasks.first?.runID == nil && tasks.first?.depth == 0 && tasks.first?.required == true &&
+                      tasks.first?.result == "Alter unklassifizierter Bericht" && tasks.first?.resultOrigin == nil &&
                       v6Store.loadWindows().first?.id == "win-1"
               }())
         let reopenedV6 = SessionStore(databaseURL: v5URL)
-        check("double-open is idempotent and bumps to version 7",
+        check("double-open is idempotent and bumps to version 8",
               {
                   var versionDB: OpaquePointer?
                   sqlite3_open(v5URL.path, &versionDB)
@@ -1571,7 +1607,7 @@ enum SelfTest {
                   }
                   sqlite3_finalize(stmt)
                   sqlite3_close(versionDB)
-                  return version == 7 && reopenedV6.loadTaskActivities().count == 1
+                  return version == 8 && reopenedV6.loadTaskActivities().count == 1
               }())
 
         // Run round-trip incl. plan/limits/security/synthesis JSON columns.

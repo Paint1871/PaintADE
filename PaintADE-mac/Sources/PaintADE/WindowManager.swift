@@ -186,6 +186,7 @@ final class WindowManager {
             failStaleTask: { [weak self] taskID, reason in
                 self?.transitionTask(id: taskID, to: .failed, actor: .app) { task in
                     task.result = reason
+                    task.resultOrigin = .appDeliveryFailure
                 }
             }
         )
@@ -1012,14 +1013,14 @@ final class WindowManager {
             }
             return RunOverview.PlanRow(id: entry.id, title: entry.title, dependsOn: entry.dependsOn, state: state)
         }
-        let reports = tasks
-            .filter { $0.result != nil }
-            .prefix(3)
+        let reports = TaskActivity.recentAgentResponses(from: tasks)
             .map { task in
                 RunOverview.ReportRow(
                     taskID: task.id,
                     target: task.targetName,
                     state: task.state.rawValue,
+                    expectedOutput: task.expectedOutput,
+                    result: task.result ?? "",
                     excerpt: String((task.result ?? "").prefix(80))
                 )
             }
@@ -1364,13 +1365,14 @@ final class WindowManager {
     /// step. A done without a real report text is refused — the protocol
     /// does not allow inventing results.
     @discardableResult
-    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil, actorName: String? = nil) -> TaskActivity? {
+    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil, actorName: String? = nil, actor: RunActor = .user, resultOrigin: TaskResultOrigin? = nil) -> TaskActivity? {
         guard outcome == .done || outcome == .failed else { return nil }
         if outcome == .done, (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return nil // no success without an actual result
         }
-        let task = transitionTask(id: id, to: outcome, actorName: actorName) { task in
+        let task = transitionTask(id: id, to: outcome, actorName: actorName, actor: actor) { task in
             task.result = result
+            task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: outcome)
             task.nextStep = nextStep
         }
         if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
@@ -1380,9 +1382,10 @@ final class WindowManager {
     /// blocked carries the reason in `result` so the overview and the
     /// orchestrator see WHAT is missing.
     @discardableResult
-    func blockTask(id: String, reason: String, nextStep: String? = nil, actorName: String? = nil) -> TaskActivity? {
-        let task = transitionTask(id: id, to: .blocked, actorName: actorName) { task in
+    func blockTask(id: String, reason: String, nextStep: String? = nil, actorName: String? = nil, actor: RunActor = .user, resultOrigin: TaskResultOrigin? = nil) -> TaskActivity? {
+        let task = transitionTask(id: id, to: .blocked, actorName: actorName, actor: actor) { task in
             task.result = reason
+            task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: .blocked)
             task.nextStep = nextStep
         }
         if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
@@ -1399,6 +1402,7 @@ final class WindowManager {
         var retry = updated
         retry.retryCount += 1
         retry.result = nil
+        retry.resultOrigin = nil
         retry.nextStep = nil
         replaceTask(retry)
         controller.lastTask = retry.text
@@ -1415,7 +1419,10 @@ final class WindowManager {
     /// (provider booting), it is withdrawn from the terminal backlog too.
     @discardableResult
     func cancelTask(id: String, actorName: String? = nil, actor: RunActor = .user, reason: String? = nil) -> TaskActivity? {
-        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName, actor: actor, mutate: reason.map { reasonText in { task in task.result = reasonText } }) else { return nil }
+        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName, actor: actor, mutate: reason.map { reasonText in { task in
+            task.result = reasonText
+            task.resultOrigin = actor == .user ? .userCancellation : .appCancellation
+        } }) else { return nil }
         controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
         controllerForTask(cancelled)?.settleInitialTaskReceipt(taskID: cancelled.id)
         return cancelled
@@ -1618,6 +1625,7 @@ final class WindowManager {
             && (taskActivities[index].state == .assigned || taskActivities[index].state == .acknowledged) {
             taskActivities[index].state = .failed
             taskActivities[index].result = reason
+            taskActivities[index].resultOrigin = .appDeliveryFailure
             taskActivities[index].updatedAt = Date()
             if let runID = taskActivities[index].runID {
                 runTaskIDs.append((runID, taskActivities[index].id))
@@ -1641,6 +1649,7 @@ final class WindowManager {
         for taskID in Set(taskIDs) {
             _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
                 task.result = reason
+                task.resultOrigin = .appDeliveryFailure
             }
         }
     }
@@ -1651,6 +1660,7 @@ final class WindowManager {
     ) {
         _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
             task.result = reason
+            task.resultOrigin = .appDeliveryFailure
         }
     }
 

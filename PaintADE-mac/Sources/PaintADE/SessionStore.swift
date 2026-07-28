@@ -159,6 +159,7 @@ final class SessionStore {
                 source_agent_id TEXT,
                 expected_output TEXT,
                 result      TEXT,
+                result_origin TEXT,
                 next_step   TEXT,
                 retry_count INTEGER NOT NULL DEFAULT 0
             );
@@ -363,6 +364,18 @@ final class SessionStore {
                 }
             }
             if ok { sqlite3_exec(db, "PRAGMA user_version = 7;", nil, nil, nil) }
+        }
+
+        if version < 8 {
+            // Result provenance is separate from state: an app delivery
+            // failure must never render as a confirmed worker response.
+            let ok = columnExists("task_activity", "result_origin") ||
+                sqlite3_exec(db, "ALTER TABLE task_activity ADD COLUMN result_origin TEXT;", nil, nil, nil) == SQLITE_OK
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 8;", nil, nil, nil)
+            } else {
+                log("could not add task_activity.result_origin — will retry on next launch")
+            }
         }
     }
 
@@ -592,7 +605,7 @@ final class SessionStore {
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, target_name, source_name, text, state, created_at, updated_at,
-                   target_agent_id, source_agent_id, expected_output, result, next_step, retry_count,
+                   target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
                    run_id, plan_entry_id, depth, required
             FROM task_activity ORDER BY created_at DESC;
             """
@@ -617,14 +630,15 @@ final class SessionStore {
                 activity.sourceAgentID = optionalText(stmt, index: 8)
                 activity.expectedOutput = optionalText(stmt, index: 9)
                 activity.result = optionalText(stmt, index: 10)
-                activity.nextStep = optionalText(stmt, index: 11)
-                activity.retryCount = Int(sqlite3_column_int(stmt, 12))
-                activity.runID = optionalText(stmt, index: 13)
-                activity.planEntryID = optionalText(stmt, index: 14)
-                activity.depth = Int(sqlite3_column_int(stmt, 15))
+                activity.resultOrigin = optionalText(stmt, index: 11).flatMap(TaskResultOrigin.init(rawValue:))
+                activity.nextStep = optionalText(stmt, index: 12)
+                activity.retryCount = Int(sqlite3_column_int(stmt, 13))
+                activity.runID = optionalText(stmt, index: 14)
+                activity.planEntryID = optionalText(stmt, index: 15)
+                activity.depth = Int(sqlite3_column_int(stmt, 16))
                 // Legacy rows read 1 (the DEFAULT) = required; 0 would only
                 // ever come from an explicit --optional flag.
-                activity.required = sqlite3_column_int(stmt, 16) != 0
+                activity.required = sqlite3_column_int(stmt, 17) != 0
                 result.append(activity)
             }
         } else {
@@ -645,9 +659,9 @@ final class SessionStore {
         let sql = """
             INSERT INTO task_activity
                 (id, target_name, source_name, text, state, created_at, updated_at,
-                 target_agent_id, source_agent_id, expected_output, result, next_step, retry_count,
+                 target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
                  run_id, plan_entry_id, depth, required)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for activity in activities {
@@ -663,12 +677,13 @@ final class SessionStore {
                 bindOptionalText(stmt, index: 9, value: activity.sourceAgentID)
                 bindOptionalText(stmt, index: 10, value: activity.expectedOutput)
                 bindOptionalText(stmt, index: 11, value: activity.result)
-                bindOptionalText(stmt, index: 12, value: activity.nextStep)
-                sqlite3_bind_int(stmt, 13, Int32(activity.retryCount))
-                bindOptionalText(stmt, index: 14, value: activity.runID)
-                bindOptionalText(stmt, index: 15, value: activity.planEntryID)
-                sqlite3_bind_int(stmt, 16, Int32(activity.depth))
-                sqlite3_bind_int(stmt, 17, activity.required ? 1 : 0)
+                bindOptionalText(stmt, index: 12, value: activity.resultOrigin?.rawValue)
+                bindOptionalText(stmt, index: 13, value: activity.nextStep)
+                sqlite3_bind_int(stmt, 14, Int32(activity.retryCount))
+                bindOptionalText(stmt, index: 15, value: activity.runID)
+                bindOptionalText(stmt, index: 16, value: activity.planEntryID)
+                sqlite3_bind_int(stmt, 17, Int32(activity.depth))
+                sqlite3_bind_int(stmt, 18, activity.required ? 1 : 0)
                 if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
             }
         } else {

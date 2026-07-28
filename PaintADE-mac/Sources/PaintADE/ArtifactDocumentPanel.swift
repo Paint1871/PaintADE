@@ -36,6 +36,19 @@ final class ArtifactDocumentPanel {
         // inventing a primary-display-sized rectangle.
         guard let visible = workspaceFrame, visible.width > 0, visible.height > 0 else { return }
         rebuild(title: title, subtitle: subtitle, synthesis: synthesis, releases: releases)
+        presentCentered(in: visible)
+    }
+
+    /// Opens an already confirmed worker report as native content. This stays
+    /// deliberately read-only: opening a result never focuses a terminal,
+    /// submits input, opens a browser or changes task state.
+    func presentReport(title: String, subtitle: String, expectedOutput: String?, result: String, in workspaceFrame: NSRect?) {
+        guard let visible = workspaceFrame, visible.width > 0, visible.height > 0 else { return }
+        rebuildReport(title: title, subtitle: subtitle, expectedOutput: expectedOutput, result: result)
+        presentCentered(in: visible)
+    }
+
+    private func presentCentered(in visible: NSRect) {
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2))
         panel.alphaValue = 0
@@ -103,6 +116,71 @@ final class ArtifactDocumentPanel {
             root.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
             root.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
         ])
+        for view in root.arrangedSubviews { view.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true }
+    }
+
+    private func rebuildReport(title: String, subtitle: String, expectedOutput: String?, result: String) {
+        glass.subviews.forEach { $0.removeFromSuperview() }
+        let root = documentRoot(title: title, subtitle: subtitle)
+        let content = NSStackView()
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 12
+        content.translatesAutoresizingMaskIntoConstraints = false
+        if let expectedOutput, !expectedOutput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            content.addArrangedSubview(section("ERWARTETES ERGEBNIS", text: expectedOutput, color: Accent.cyan.color))
+        }
+        content.addArrangedSubview(section("BESTÄTIGTE AGENTENMELDUNG", text: result, color: Accent.mint.color))
+        addScrollable(content: content, to: root)
+    }
+
+    private func documentRoot(title: String, subtitle: String) -> NSStackView {
+        let root = NSStackView()
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 12
+        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        root.translatesAutoresizingMaskIntoConstraints = false
+        glass.addSubview(root)
+
+        let titleLabel = NSTextField(wrappingLabelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        titleLabel.textColor = Theme.text
+        root.addArrangedSubview(titleLabel)
+        let subtitleLabel = NSTextField(labelWithString: subtitle)
+        subtitleLabel.font = Theme.mono(9)
+        subtitleLabel.textColor = Theme.textDim
+        root.addArrangedSubview(subtitleLabel)
+        root.addArrangedSubview(divider())
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: glass.topAnchor),
+            root.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            root.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+        ])
+        return root
+    }
+
+    private func addScrollable(content: NSStackView, to root: NSStackView) {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        let document = NSView()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: document.topAnchor),
+            content.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            content.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+            content.widthAnchor.constraint(equalTo: document.widthAnchor),
+        ])
+        scroll.documentView = document
+        root.addArrangedSubview(scroll)
+        scroll.heightAnchor.constraint(equalToConstant: 500).isActive = true
         for view in root.arrangedSubviews { view.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true }
     }
 

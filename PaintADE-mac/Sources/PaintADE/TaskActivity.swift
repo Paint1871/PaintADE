@@ -53,6 +53,78 @@ enum TaskActivityState: String, CaseIterable, Equatable {
     }
 }
 
+/// Where the text in `TaskActivity.result` came from. State alone is not
+/// enough: a worker response and an app-side delivery failure can both be
+/// `.failed`. Persisting the origin keeps the native result UI honest across
+/// relaunches instead of inferring provenance from wording.
+enum TaskResultOrigin: String, Equatable {
+    case targetAgentReport
+    case targetAgentFailure
+    case targetAgentBlock
+    case orchestratorReport
+    case orchestratorFailure
+    case orchestratorBlock
+    case userReport
+    case userFailure
+    case userBlock
+    case appDeliveryFailure
+    case userCancellation
+    case appCancellation
+
+    var isAgentResponse: Bool {
+        switch self {
+        case .targetAgentReport, .targetAgentFailure, .targetAgentBlock,
+             .orchestratorReport, .orchestratorFailure, .orchestratorBlock: return true
+        case .userReport, .userFailure, .userBlock, .appDeliveryFailure, .userCancellation, .appCancellation: return false
+        }
+    }
+
+    static func reported(by actor: RunActor, outcome: TaskActivityState) -> TaskResultOrigin {
+        switch (actor, outcome) {
+        case (.agent, .done): return .targetAgentReport
+        case (.agent, .failed): return .targetAgentFailure
+        case (.agent, .blocked): return .targetAgentBlock
+        case (.user, .done): return .userReport
+        case (.user, .failed): return .userFailure
+        case (.user, .blocked): return .userBlock
+        // App code never synthesizes a report. This defensive value prevents
+        // a future app-side caller from acquiring a worker-report label.
+        case (.app, _): return .appDeliveryFailure
+        default: return .appDeliveryFailure
+        }
+    }
+
+    /// The bridge resolves identity before reaching this point. A target agent
+    /// and the elected orchestrator have different meanings even though both
+    /// pass the task ACL; preserve that distinction in the durable result.
+    static func reported(by authority: CallerAuthority, on task: TaskActivity, outcome: TaskActivityState) -> TaskResultOrigin {
+        switch authority {
+        case .agent(let identity):
+            if identity.agentID == task.targetAgentID {
+                switch outcome {
+                case .done: return .targetAgentReport
+                case .failed: return .targetAgentFailure
+                case .blocked: return .targetAgentBlock
+                default: return .appDeliveryFailure
+                }
+            }
+            if identity.isOrchestrator {
+                switch outcome {
+                case .done: return .orchestratorReport
+                case .failed: return .orchestratorFailure
+                case .blocked: return .orchestratorBlock
+                default: return .appDeliveryFailure
+                }
+            }
+            return .appDeliveryFailure
+        case .user:
+            return reported(by: .user, outcome: outcome)
+        case .none:
+            return .appDeliveryFailure
+        }
+    }
+}
+
 /// The only legal transitions. `done`, `cancelled` and `interrupted` are
 /// terminal; `blocked` and `failed` can be revived through a retry, which
 /// re-delivers the assignment and bumps `retryCount`.
@@ -106,6 +178,9 @@ struct TaskActivity: Equatable {
     var expectedOutput: String? = nil
     /// The reported result (done) or blocking reason (blocked).
     var result: String? = nil
+    /// Legacy rows remain nil and are never upgraded into a worker report
+    /// merely because they carry old result text.
+    var resultOrigin: TaskResultOrigin? = nil
     var nextStep: String? = nil
     var retryCount: Int = 0
 
@@ -118,6 +193,26 @@ struct TaskActivity: Equatable {
 }
 
 extension TaskActivity {
+    /// The only rows allowed into the human-facing report surface. Transport
+    /// failures, cancellations and unknown legacy provenance remain visible
+    /// as task state but never masquerade as worker content.
+    static func recentAgentResponses(from tasks: [TaskActivity], limit: Int = 3) -> [TaskActivity] {
+        guard limit > 0 else { return [] }
+        return tasks
+            .filter { task in
+                guard let result = task.result,
+                      !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let origin = task.resultOrigin else { return false }
+                return origin.isAgentResponse
+            }
+            .sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id > rhs.id
+            }
+            .prefix(limit)
+            .map { $0 }
+    }
+
     /// Bounded retention with RUN-AWARE protection: rows of non-terminal
     /// runs are NEVER dropped (the completion gate's evidence must survive
     /// the UI compactor); everything else prunes terminal-before-active,

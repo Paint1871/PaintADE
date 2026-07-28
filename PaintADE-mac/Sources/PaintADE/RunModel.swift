@@ -507,6 +507,12 @@ struct RunOverview: Equatable {
         let taskID: String
         let target: String
         let state: String
+        /// The requested shape of the outcome gives the native report view
+        /// useful context without making a terminal transcript the UI.
+        let expectedOutput: String?
+        /// Full, confirmed worker result. The compact run overview keeps its
+        /// excerpt, while a deliberate click can render this in a document.
+        let result: String
         let excerpt: String
     }
 

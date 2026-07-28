@@ -2,6 +2,7 @@ import AppKit
 
 private final class RunRowButton: NSButton {
     var agentName: String?
+    var report: RunOverview.ReportRow?
 }
 
 /// The run/team orientation panel (top-left; the activity overview keeps
@@ -287,7 +288,13 @@ final class RunOverviewPanel {
 
     private func makeReportRow(_ report: RunOverview.ReportRow) -> NSView {
         let color = report.state == "done" ? Accent.mint.color : Accent.amber.color
-        return compactRow(title: truncated(report.excerpt, at: 52), subtitle: "\(report.target) · \(report.state)", trailing: "Bericht", color: color, symbol: "text.quote", focusName: report.target)
+        let row = compactRow(title: truncated(report.excerpt, at: 52), subtitle: "\(report.target) · \(report.state)", trailing: "Öffnen", color: color, symbol: "text.quote", focusName: nil)
+        row.report = report
+        row.target = self
+        row.action = #selector(openReport(_:))
+        row.toolTip = "Bestätigte Agentenmeldung öffnen"
+        row.setAccessibilityLabel("Agentenmeldung zu \(report.target) öffnen")
+        return row
     }
 
     private func makeDecisionRow(_ decision: RunDecision) -> NSView {
@@ -424,6 +431,17 @@ final class RunOverviewPanel {
         guard let name = sender.agentName else { return }
         hide()
         onFocusAgent?(name)
+    }
+
+    @objc private func openReport(_ sender: RunRowButton) {
+        guard let report = sender.report else { return }
+        artifactPanel.presentReport(
+            title: "Agentenmeldung zu \(report.target)",
+            subtitle: "Task \(String(report.taskID.prefix(8))) · \(report.state) · nur bestätigter Inhalt",
+            expectedOutput: report.expectedOutput,
+            result: report.result,
+            in: workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
+        )
     }
 
     @objc private func openArtifactDocument() {
