@@ -11,6 +11,10 @@ enum CanvasPresentation {
     static func shouldActivate(sourceName: String?) -> Bool {
         sourceName == nil
     }
+
+    static func shouldReplaceFocus(sourceAgentID: String?) -> Bool {
+        shouldActivate(sourceAgentID: sourceAgentID)
+    }
 }
 
 /// A delegated worker continues in the delegating agent's project. The
@@ -360,10 +364,13 @@ final class WindowManager {
                 )
             }
         }
-        controller.show(frame: displayFrame(for: world), activate: CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID))
+        let shouldActivate = CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
+        controller.show(frame: displayFrame(for: world), activate: shouldActivate)
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
-        lastFocused = name
+        // Background delegation must not rewrite the target behind pronouns
+        // such as "sag ihm …" or influence automatic lead selection.
+        if CanvasPresentation.shouldReplaceFocus(sourceAgentID: sourceAgentID) { lastFocused = name }
         onActivityChanged?()
         speech.speak("\(name) gestartet")
 

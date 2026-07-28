@@ -1062,6 +1062,7 @@ enum SelfTest {
         check("workspace resolver keeps the last workspace while AppKit has no screen", workspaceFrame.resolve(nil) == externalDisplay)
         check("agent-originated cards do not activate PaintADE", !CanvasPresentation.shouldActivate(sourceAgentID: "worker-1"))
         check("user-originated cards may activate PaintADE", CanvasPresentation.shouldActivate(sourceAgentID: nil))
+        check("background workers preserve the existing command focus", !CanvasPresentation.shouldReplaceFocus(sourceAgentID: "worker-1") && CanvasPresentation.shouldReplaceFocus(sourceAgentID: nil))
         check("agent-originated browser cards do not activate PaintADE", !CanvasPresentation.shouldActivate(sourceName: "worker"))
         check("delegated worker inherits the delegating workspace", SpawnWorkspace.resolve(sourceWorkspace: "/tmp/project-a", currentProjectWorkspace: "/tmp/project-b") == "/tmp/project-a")
         check("user-originated worker uses the current project workspace", SpawnWorkspace.resolve(sourceWorkspace: nil, currentProjectWorkspace: "/tmp/project-b") == "/tmp/project-b")
