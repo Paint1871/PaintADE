@@ -65,7 +65,18 @@ enum WorkspaceMCPConfiguration {
         var count: Int
         let configurationURL: URL
         let originalData: Data?
+        let originalMode: Int?
         let managedData: Data
+        let createdAgentsDirectory: Bool
+        let recoveryURL: URL
+    }
+
+    private struct RecoveryRecord: Codable {
+        let pid: Int32
+        let configurationPath: String
+        let managedDataBase64: String
+        let originalDataBase64: String?
+        let originalMode: Int?
         let createdAgentsDirectory: Bool
     }
 
@@ -78,6 +89,7 @@ enum WorkspaceMCPConfiguration {
         let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
         let agentsDirectory = workspaceURL.appendingPathComponent(".agents", isDirectory: true)
         let configurationURL = agentsDirectory.appendingPathComponent("mcp_config.json")
+        let recoveryURL = agentsDirectory.appendingPathComponent(".paintade-mcp-lease.json")
         let key = configurationURL.standardizedFileURL.path
 
         lock.lock()
@@ -89,12 +101,19 @@ enum WorkspaceMCPConfiguration {
         }
 
         let files = FileManager.default
+        guard !isSymbolicLink(agentsDirectory) else { return nil }
+        guard recoverStaleLease(configurationURL: configurationURL, recoveryURL: recoveryURL) else { return nil }
         let originalData: Data?
+        let originalMode: Int?
         if files.fileExists(atPath: configurationURL.path) {
+            guard !isSymbolicLink(configurationURL),
+                  let mode = BridgeFilePermissions.mode(of: configurationURL) else { return nil }
             guard let data = try? Data(contentsOf: configurationURL) else { return nil }
             originalData = data
+            originalMode = mode
         } else {
             originalData = nil
+            originalMode = nil
         }
         var root: [String: Any] = [:]
         if let originalData {
@@ -102,16 +121,32 @@ enum WorkspaceMCPConfiguration {
                   let dictionary = object as? [String: Any] else { return nil }
             root = dictionary
         }
-        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        let servers: [String: Any]
+        if let storedServers = root["mcpServers"] {
+            // A malformed user configuration is not ours to repair.  A
+            // silent replacement here would be data loss, so refuse the
+            // workspace-local setup and leave the file exactly as found.
+            guard let dictionary = storedServers as? [String: Any] else { return nil }
+            servers = dictionary
+        } else {
+            servers = [:]
+        }
         // An existing entry is explicitly user-managed and must not be
         // overwritten or claimed by this session.
         guard servers["paintade"] == nil else { return nil }
-        servers["paintade"] = [
+        var updatedServers = servers
+        updatedServers["paintade"] = [
             "command": helper.path,
             "args": [],
-            "env": ["PAINTADE_MCP_REQUIRE_AGENT_TOKEN": "1"],
+            "env": [
+                "PAINTADE_MCP_REQUIRE_AGENT_TOKEN": "1",
+                // The marker is not a credential. It lets a later PaintADE
+                // process identify only its own orphaned lease after a
+                // crash, never a user-managed `paintade` entry.
+                "PAINTADE_MCP_LEASE_ID": UUID().uuidString,
+            ],
         ]
-        root["mcpServers"] = servers
+        root["mcpServers"] = updatedServers
         guard JSONSerialization.isValidJSONObject(root),
               let managedData = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .prettyPrinted]) else {
             return nil
@@ -120,7 +155,26 @@ enum WorkspaceMCPConfiguration {
         let createdAgentsDirectory = !files.fileExists(atPath: agentsDirectory.path)
         do {
             try files.createDirectory(at: agentsDirectory, withIntermediateDirectories: true)
-            try managedData.write(to: configurationURL, options: .atomic)
+            guard writeAtomically(managedData, to: configurationURL, mode: 0o600) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let recovery = RecoveryRecord(
+                pid: getpid(),
+                configurationPath: configurationURL.standardizedFileURL.path,
+                managedDataBase64: managedData.base64EncodedString(),
+                originalDataBase64: originalData?.base64EncodedString(),
+                originalMode: originalMode,
+                createdAgentsDirectory: createdAgentsDirectory
+            )
+            guard let recoveryData = try? JSONEncoder().encode(recovery),
+                  writeAtomically(recoveryData, to: recoveryURL, mode: 0o600) else {
+                // Publishing a managed config without a recovery record would
+                // make a crash leave it behind. Best-effort rollback now.
+                _ = restore(originalData: originalData, originalMode: originalMode,
+                            configurationURL: configurationURL, createdAgentsDirectory: createdAgentsDirectory,
+                            recoveryURL: recoveryURL)
+                throw CocoaError(.fileWriteUnknown)
+            }
         } catch {
             NSLog("[MCP] could not create workspace-local Gemini configuration: \(error.localizedDescription)")
             return nil
@@ -129,8 +183,10 @@ enum WorkspaceMCPConfiguration {
             count: 1,
             configurationURL: configurationURL,
             originalData: originalData,
+            originalMode: originalMode,
             managedData: managedData,
-            createdAgentsDirectory: createdAgentsDirectory
+            createdAgentsDirectory: createdAgentsDirectory,
+            recoveryURL: recoveryURL
         )
         return Lease(key: key)
     }
@@ -148,20 +204,94 @@ enum WorkspaceMCPConfiguration {
         sessions.removeValue(forKey: lease.key)
         let files = FileManager.default
         // Never overwrite a configuration changed outside this lease.
-        guard (try? Data(contentsOf: session.configurationURL)) == session.managedData else { return }
-        do {
-            if let originalData = session.originalData {
-                try originalData.write(to: session.configurationURL, options: .atomic)
-            } else {
-                try files.removeItem(at: session.configurationURL)
-                let directory = session.configurationURL.deletingLastPathComponent()
-                if session.createdAgentsDirectory,
-                   (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
-                    try? files.removeItem(at: directory)
-                }
-            }
-        } catch {
-            NSLog("[MCP] could not restore workspace configuration: \(error.localizedDescription)")
+        guard (try? Data(contentsOf: session.configurationURL)) == session.managedData else {
+            try? files.removeItem(at: session.recoveryURL)
+            return
         }
+        guard restore(originalData: session.originalData, originalMode: session.originalMode,
+                      configurationURL: session.configurationURL,
+                      createdAgentsDirectory: session.createdAgentsDirectory,
+                      recoveryURL: session.recoveryURL) else {
+            NSLog("[MCP] could not restore workspace configuration")
+            return
+        }
+    }
+
+    /// `Data.write(.atomic)` chooses the replacement file's mode. Explicitly
+    /// restoring/verifying it prevents an existing 0600 configuration (which
+    /// may contain provider environment secrets) from being widened by a
+    /// short-lived PaintADE lease.
+    private static func writeAtomically(_ data: Data, to url: URL, mode: Int) -> Bool {
+        guard !isSymbolicLink(url) else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            return false
+        }
+        guard chmod(url.path, mode_t(mode)) == 0,
+              BridgeFilePermissions.mode(of: url) == mode else {
+            return false
+        }
+        return true
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    /// Reclaims only a record written by an earlier PaintADE process whose
+    /// PID is no longer alive and whose config still equals its recorded
+    /// managed bytes. Any user edit, foreign record or living process wins.
+    static func recoverStaleLease(configurationURL: URL, recoveryURL: URL) -> Bool {
+        let files = FileManager.default
+        guard files.fileExists(atPath: recoveryURL.path) else { return true }
+        guard !isSymbolicLink(recoveryURL),
+              let data = try? Data(contentsOf: recoveryURL),
+              let record = try? JSONDecoder().decode(RecoveryRecord.self, from: data),
+              record.configurationPath == configurationURL.standardizedFileURL.path,
+              let managedData = Data(base64Encoded: record.managedDataBase64) else {
+            return false
+        }
+        guard !processIsAlive(record.pid) else { return false }
+        let originalData = record.originalDataBase64.flatMap { Data(base64Encoded: $0) }
+        guard (try? Data(contentsOf: configurationURL)) == managedData else {
+            try? files.removeItem(at: recoveryURL)
+            return true
+        }
+        return restore(originalData: originalData, originalMode: record.originalMode,
+                       configurationURL: configurationURL,
+                       createdAgentsDirectory: record.createdAgentsDirectory,
+                       recoveryURL: recoveryURL)
+    }
+
+    private static func restore(
+        originalData: Data?, originalMode: Int?, configurationURL: URL,
+        createdAgentsDirectory: Bool, recoveryURL: URL
+    ) -> Bool {
+        let files = FileManager.default
+        if let originalData {
+            guard let originalMode,
+                  writeAtomically(originalData, to: configurationURL, mode: originalMode) else { return false }
+            try? files.removeItem(at: recoveryURL)
+            return true
+        }
+        do {
+            try files.removeItem(at: configurationURL)
+            try? files.removeItem(at: recoveryURL)
+            let directory = configurationURL.deletingLastPathComponent()
+            if createdAgentsDirectory,
+               (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                try? files.removeItem(at: directory)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func processIsAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 }

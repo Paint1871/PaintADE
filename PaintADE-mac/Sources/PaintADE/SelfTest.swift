@@ -1075,10 +1075,66 @@ enum SelfTest {
         try? FileManager.default.createDirectory(at: originalConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
         let originalMCPData = Data("{\"mcpServers\":{\"other\":{\"command\":\"/bin/other\"}}}".utf8)
         try? originalMCPData.write(to: originalConfig)
+        chmod(originalConfig.path, 0o600)
         let restoreLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: originalWorkspace.path)
+        let managedMode = BridgeFilePermissions.mode(of: originalConfig)
         WorkspaceMCPConfiguration.release(restoreLease)
         check("workspace MCP lease restores an existing user configuration byte-for-byte",
               (try? Data(contentsOf: originalConfig)) == originalMCPData)
+        check("workspace MCP lease preserves a user's restrictive file mode",
+              managedMode == 0o600 && BridgeFilePermissions.mode(of: originalConfig) == 0o600)
+
+        let concurrentWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-concurrent-\(UUID().uuidString)", isDirectory: true)
+        let concurrentConfig = concurrentWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        defer { try? FileManager.default.removeItem(at: concurrentWorkspace) }
+        let concurrentLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: concurrentWorkspace.path)
+        let concurrentUserData = Data("{\"mcpServers\":{\"user-edit\":{\"command\":\"/bin/user\"}}}".utf8)
+        try? concurrentUserData.write(to: concurrentConfig)
+        WorkspaceMCPConfiguration.release(concurrentLease)
+        check("workspace MCP lease never overwrites a concurrent user edit on cleanup",
+              (try? Data(contentsOf: concurrentConfig)) == concurrentUserData)
+
+        let malformedWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-malformed-\(UUID().uuidString)", isDirectory: true)
+        let malformedConfig = malformedWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        defer { try? FileManager.default.removeItem(at: malformedWorkspace) }
+        try? FileManager.default.createDirectory(at: malformedConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let malformedData = Data("{\"mcpServers\":true}".utf8)
+        try? malformedData.write(to: malformedConfig)
+        check("workspace MCP refuses malformed server dictionaries without rewriting them",
+              WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: malformedWorkspace.path) == nil &&
+              (try? Data(contentsOf: malformedConfig)) == malformedData)
+
+        let symlinkWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-symlink-\(UUID().uuidString)", isDirectory: true)
+        let symlinkConfig = symlinkWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        let symlinkTarget = symlinkWorkspace.appendingPathComponent("user-config.json")
+        defer { try? FileManager.default.removeItem(at: symlinkWorkspace) }
+        try? FileManager.default.createDirectory(at: symlinkConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let symlinkTargetData = Data("{\"mcpServers\":{\"user\":{}}}".utf8)
+        try? symlinkTargetData.write(to: symlinkTarget)
+        try? FileManager.default.createSymbolicLink(atPath: symlinkConfig.path, withDestinationPath: symlinkTarget.path)
+        check("workspace MCP refuses a symlinked config without touching its target",
+              WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: symlinkWorkspace.path) == nil &&
+              (try? Data(contentsOf: symlinkTarget)) == symlinkTargetData)
+
+        let crashWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-crash-\(UUID().uuidString)", isDirectory: true)
+        let crashConfig = crashWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        let crashRecovery = crashWorkspace.appendingPathComponent(".agents/.paintade-mcp-lease.json")
+        defer { try? FileManager.default.removeItem(at: crashWorkspace) }
+        let crashLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: crashWorkspace.path)
+        var staleRecord = ((try? Data(contentsOf: crashRecovery)).flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] ?? [:]
+        staleRecord["pid"] = -1
+        let staleRecordData = (try? JSONSerialization.data(withJSONObject: staleRecord)) ?? Data()
+        try? staleRecordData.write(to: crashRecovery)
+        check("stale workspace MCP lease is recovered only after its owning process is gone",
+              crashLease != nil && WorkspaceMCPConfiguration.recoverStaleLease(
+                  configurationURL: crashConfig, recoveryURL: crashRecovery
+              ) && !FileManager.default.fileExists(atPath: crashConfig.path) &&
+              !FileManager.default.fileExists(atPath: crashRecovery.path))
+        WorkspaceMCPConfiguration.release(crashLease)
 
         print("\nSystem speech profile:")
         check("system speech keeps ordinary feedback intact",

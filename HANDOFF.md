@@ -347,3 +347,9 @@ Remaining priorities:
 - The lease is reference-counted across cards in one workspace. On the last close it restores a pre-existing config byte-for-byte, or removes only the exact temporary file it created. If another process edits the config meanwhile, PaintADE intentionally leaves it untouched. Existing user-owned `paintade` entries are never overwritten or claimed.
 - This removes the app's operational dependency on the previously present global `~/.gemini/config/mcp_config.json`; that file was never modified by this loop.
 - Verification: debug build + SelfTest ✓ **414 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **414 passed, 0 failed**; `git diff --check` ✓.
+
+### Workspace MCP security follow-up (local, uncommitted while this note was written)
+
+- Hardened the workspace lease after independent review: temporary and restored configs retain an existing file's exact POSIX mode (and use 0600 while PaintADE owns the lease); a symbolic-link `.agents` directory or config is refused without touching its target; malformed `mcpServers` is refused rather than silently replaced; and a concurrent user edit always wins at cleanup.
+- Crash/force-quit recovery is now explicit. A 0600 lease record stores only the old bytes/mode plus the non-secret owner PID and managed-byte fingerprint. On a later launch, PaintADE rolls back only when that PID is gone **and** the config exactly still matches its own record. Unknown/edited/user-owned files are left intact. The recovery record is removed on ordinary close or after a safe stale recovery.
+- Verification: Debug SelfTest ✓ **419 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **419 passed, 0 failed**; includes restrictive-mode, symlink, malformed-config, concurrent-edit, and stale-lease checks. `git diff --check` ✓.
