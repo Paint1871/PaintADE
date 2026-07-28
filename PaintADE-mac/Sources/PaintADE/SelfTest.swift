@@ -1050,6 +1050,36 @@ enum SelfTest {
         check("cancelled receipt cannot later expire into a false delivery failure",
               receipt.arm(taskID: "task-cancel") && { receipt.cancel(); return !receipt.expire(taskID: "task-cancel") }())
 
+        let mcpWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-\(UUID().uuidString)", isDirectory: true)
+        let mcpHelper = URL(fileURLWithPath: "/tmp/paintade-mcp-test-helper")
+        defer { try? FileManager.default.removeItem(at: mcpWorkspace) }
+        let firstLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: mcpWorkspace.path)
+        let mcpConfig = mcpWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        let managedMCPObject = (try? Data(contentsOf: mcpConfig)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        check("Gemini MCP is configured in the workspace, never the global profile",
+              firstLease != nil &&
+              ((managedMCPObject?["mcpServers"] as? [String: Any])?["paintade"] as? [String: Any])?["command"] as? String == mcpHelper.path)
+        let secondLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: mcpWorkspace.path)
+        WorkspaceMCPConfiguration.release(firstLease)
+        check("workspace MCP lease survives until the final Gemini card closes",
+              FileManager.default.fileExists(atPath: mcpConfig.path))
+        WorkspaceMCPConfiguration.release(secondLease)
+        check("workspace MCP lease removes its own temporary configuration on close",
+              !FileManager.default.fileExists(atPath: mcpConfig.path))
+
+        let originalWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-original-\(UUID().uuidString)", isDirectory: true)
+        let originalConfig = originalWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        defer { try? FileManager.default.removeItem(at: originalWorkspace) }
+        try? FileManager.default.createDirectory(at: originalConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let originalMCPData = Data("{\"mcpServers\":{\"other\":{\"command\":\"/bin/other\"}}}".utf8)
+        try? originalMCPData.write(to: originalConfig)
+        let restoreLease = WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: originalWorkspace.path)
+        WorkspaceMCPConfiguration.release(restoreLease)
+        check("workspace MCP lease restores an existing user configuration byte-for-byte",
+              (try? Data(contentsOf: originalConfig)) == originalMCPData)
+
         print("\nSystem speech profile:")
         check("system speech keeps ordinary feedback intact",
               SystemSpeechProfile.speakable("Chase ist fertig.") == "Chase ist fertig.")

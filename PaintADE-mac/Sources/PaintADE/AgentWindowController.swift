@@ -73,6 +73,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var initialProviderPrompt: String?
     private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
+    private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -354,6 +355,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
+        if provider.id == "gemini", let helper = PaintADEMCPSession.helperURL() {
+            workspaceMCPLease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace)
+        }
         let mcpCommand = PaintADEMCPSession.command(
             base: launchConfiguration.command,
             providerID: provider.id
@@ -394,6 +398,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
         initialTaskReceipt.cancel()
+        releaseWorkspaceMCPConfiguration()
         terminal.terminate()
         window.close()
         onClose?(self)
@@ -506,6 +511,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
     }
 
+    private func releaseWorkspaceMCPConfiguration() {
+        WorkspaceMCPConfiguration.release(workspaceMCPLease)
+        workspaceMCPLease = nil
+    }
+
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
@@ -569,6 +579,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
         initialTaskReceipt.cancel()
+        releaseWorkspaceMCPConfiguration()
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
         onLaunchStateChanged?(.failed)

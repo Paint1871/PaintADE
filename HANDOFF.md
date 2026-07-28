@@ -340,3 +340,10 @@ Remaining priorities:
 - The native-launch receipt deadline now delegates its identity-sensitive state to `InitialTaskReceipt`, a small pure state machine. Only one launch task can be armed; a foreign/late acknowledgement cannot settle it; the exact deadline consumes it once; cancellation clears it before a stale timer can create a false delivery failure.
 - This did not make a claim about a real provider. It makes the existing fail-closed behavior deterministic and regression-tested while the logged-in provider E2E remains a separate manual gate.
 - Verification: debug build + SelfTest ✓ **410 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **410 passed, 0 failed**; `git diff --check` ✓.
+
+### Workspace-local Gemini MCP lease (local, uncommitted while this note was written)
+
+- Verified current Antigravity documentation: `agy` discovers workspace MCP definitions at `<workspace>/.agents/mcp_config.json`; it does **not** need a global `~/.gemini` edit. PaintADE now creates a minimal `paintade` stdio definition only while a Gemini card for that workspace is open. It includes the existing per-card token requirement and inherits the token from the PTY environment.
+- The lease is reference-counted across cards in one workspace. On the last close it restores a pre-existing config byte-for-byte, or removes only the exact temporary file it created. If another process edits the config meanwhile, PaintADE intentionally leaves it untouched. Existing user-owned `paintade` entries are never overwritten or claimed.
+- This removes the app's operational dependency on the previously present global `~/.gemini/config/mcp_config.json`; that file was never modified by this loop.
+- Verification: debug build + SelfTest ✓ **414 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **414 passed, 0 failed**; `git diff --check` ✓.

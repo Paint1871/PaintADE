@@ -53,3 +53,115 @@ enum PaintADEMCPSession {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
     }
 }
+
+/// Antigravity discovers `.agents/mcp_config.json` in its workspace. PaintADE
+/// leases a minimal entry only while a Gemini card is alive: it never mutates
+/// `~/.gemini`, never replaces an existing PaintADE entry, and restores the
+/// exact previous file after the last lease. A concurrent user edit wins.
+enum WorkspaceMCPConfiguration {
+    struct Lease: Equatable { fileprivate let key: String }
+
+    private struct Session {
+        var count: Int
+        let configurationURL: URL
+        let originalData: Data?
+        let managedData: Data
+        let createdAgentsDirectory: Bool
+    }
+
+    private static let lock = NSLock()
+    private static var sessions: [String: Session] = [:]
+
+    @discardableResult
+    static func acquire(helper: URL, workspace: String?) -> Lease? {
+        guard let workspace, !workspace.isEmpty else { return nil }
+        let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+        let agentsDirectory = workspaceURL.appendingPathComponent(".agents", isDirectory: true)
+        let configurationURL = agentsDirectory.appendingPathComponent("mcp_config.json")
+        let key = configurationURL.standardizedFileURL.path
+
+        lock.lock()
+        defer { lock.unlock() }
+        if var session = sessions[key] {
+            session.count += 1
+            sessions[key] = session
+            return Lease(key: key)
+        }
+
+        let files = FileManager.default
+        let originalData: Data?
+        if files.fileExists(atPath: configurationURL.path) {
+            guard let data = try? Data(contentsOf: configurationURL) else { return nil }
+            originalData = data
+        } else {
+            originalData = nil
+        }
+        var root: [String: Any] = [:]
+        if let originalData {
+            guard let object = try? JSONSerialization.jsonObject(with: originalData),
+                  let dictionary = object as? [String: Any] else { return nil }
+            root = dictionary
+        }
+        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        // An existing entry is explicitly user-managed and must not be
+        // overwritten or claimed by this session.
+        guard servers["paintade"] == nil else { return nil }
+        servers["paintade"] = [
+            "command": helper.path,
+            "args": [],
+            "env": ["PAINTADE_MCP_REQUIRE_AGENT_TOKEN": "1"],
+        ]
+        root["mcpServers"] = servers
+        guard JSONSerialization.isValidJSONObject(root),
+              let managedData = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .prettyPrinted]) else {
+            return nil
+        }
+
+        let createdAgentsDirectory = !files.fileExists(atPath: agentsDirectory.path)
+        do {
+            try files.createDirectory(at: agentsDirectory, withIntermediateDirectories: true)
+            try managedData.write(to: configurationURL, options: .atomic)
+        } catch {
+            NSLog("[MCP] could not create workspace-local Gemini configuration: \(error.localizedDescription)")
+            return nil
+        }
+        sessions[key] = Session(
+            count: 1,
+            configurationURL: configurationURL,
+            originalData: originalData,
+            managedData: managedData,
+            createdAgentsDirectory: createdAgentsDirectory
+        )
+        return Lease(key: key)
+    }
+
+    static func release(_ lease: Lease?) {
+        guard let lease else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var session = sessions[lease.key] else { return }
+        session.count -= 1
+        guard session.count <= 0 else {
+            sessions[lease.key] = session
+            return
+        }
+        sessions.removeValue(forKey: lease.key)
+        let files = FileManager.default
+        // Never overwrite a configuration changed outside this lease.
+        guard (try? Data(contentsOf: session.configurationURL)) == session.managedData else { return }
+        do {
+            if let originalData = session.originalData {
+                try originalData.write(to: session.configurationURL, options: .atomic)
+            } else {
+                try files.removeItem(at: session.configurationURL)
+                let directory = session.configurationURL.deletingLastPathComponent()
+                if session.createdAgentsDirectory,
+                   (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                    try? files.removeItem(at: directory)
+                }
+            }
+        } catch {
+            NSLog("[MCP] could not restore workspace configuration: \(error.localizedDescription)")
+        }
+    }
+}
