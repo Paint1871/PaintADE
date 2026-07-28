@@ -866,6 +866,25 @@ enum SelfTest {
               statusMatrix && deliveryFailure.hasStatusDetail &&
               !completed.hasStatusDetail && completed.statusDetail == nil &&
               !whitespaceReason.hasStatusDetail && whitespaceReason.statusDetail == nil)
+        func overviewFixture(_ id: String, state: TaskActivityState, at seconds: TimeInterval) -> TaskActivity {
+            TaskActivity(id: id, targetName: "Worker", sourceName: "Lead", text: "Aufgabe", state: state,
+                         createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: seconds))
+        }
+        let overviewRows = TaskActivity.runOverviewRows(from: [
+            overviewFixture("done-new", state: .done, at: 90),
+            overviewFixture("assigned-old", state: .assigned, at: 10),
+            overviewFixture("blocked-old", state: .blocked, at: 20),
+            overviewFixture("failed-new", state: .failed, at: 80),
+            overviewFixture("interrupted-new", state: .interrupted, at: 70),
+        ])
+        check("run overview prioritizes current problems over persistence order",
+              overviewRows.map(\.id) == ["failed-new", "interrupted-new", "blocked-old", "assigned-old", "done-new"])
+        let eightLive = (0..<8).map { index in
+            overviewFixture("live-\(index)", state: .assigned, at: TimeInterval(index))
+        }
+        let interruptedRecovery = overviewFixture("recovery", state: .interrupted, at: 1)
+        check("required interrupted work remains visible ahead of eight live tasks",
+              TaskActivity.runOverviewRows(from: eightLive + [interruptedRecovery]).first?.id == "recovery")
 
         print("\nBridge protocol:")
         let tokenA = BridgeProtocol.makeToken()

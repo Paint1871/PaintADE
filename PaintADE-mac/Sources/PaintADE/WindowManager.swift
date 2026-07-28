@@ -1041,7 +1041,7 @@ final class WindowManager {
         return RunOverview(
             run: run,
             planRows: planRows,
-            taskRows: Array(tasks.prefix(8)),
+            taskRows: TaskActivity.runOverviewRows(from: tasks),
             reports: Array(reports),
             openDecisions: runCenter.openDecisions(run.id),
             releases: Array(runCenter.releases(runID: run.id).suffix(3)),

@@ -226,6 +226,29 @@ extension TaskActivity {
             .map { $0 }
     }
 
+    /// The run overview is an orientation surface, not a history dump:
+    /// actionable problems lead, then live work, then settled work. Within a
+    /// band the newest transition wins, so a fresh blocker cannot hide behind
+    /// an older assignment just because of persistence order.
+    static func runOverviewRows(from tasks: [TaskActivity], limit: Int = 8) -> [TaskActivity] {
+        guard limit > 0 else { return [] }
+        func priority(_ state: TaskActivityState) -> Int {
+            switch state {
+            case .blocked, .failed, .interrupted: return 0
+            case .assigned, .acknowledged: return 1
+            case .cancelled, .done: return 2
+            }
+        }
+        return tasks.sorted { lhs, rhs in
+            let left = priority(lhs.state), right = priority(rhs.state)
+            if left != right { return left < right }
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            return lhs.id > rhs.id
+        }
+        .prefix(limit)
+        .map { $0 }
+    }
+
     /// Bounded retention with RUN-AWARE protection: rows of non-terminal
     /// runs are NEVER dropped (the completion gate's evidence must survive
     /// the UI compactor); everything else prunes terminal-before-active,
