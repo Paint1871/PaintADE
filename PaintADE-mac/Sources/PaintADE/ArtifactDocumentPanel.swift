@@ -51,9 +51,9 @@ final class ArtifactDocumentPanel {
     /// Read-only explanation for a terminal task state. Unlike a report this
     /// does not claim that a worker produced the text: the caller supplies an
     /// explicit state label and the panel performs no task action.
-    func presentTaskStatus(title: String, subtitle: String, state: String, detail: String, in workspaceFrame: NSRect?) {
+    func presentTaskStatus(title: String, subtitle: String, state: String, detail: String, recommendedNextStep: String?, in workspaceFrame: NSRect?) {
         guard let visible = workspaceFrame, visible.width > 0, visible.height > 0 else { return }
-        rebuildStatus(title: title, subtitle: subtitle, state: state, detail: detail)
+        rebuildStatus(title: title, subtitle: subtitle, state: state, detail: detail, recommendedNextStep: recommendedNextStep)
         presentCentered(in: visible)
     }
 
@@ -143,7 +143,7 @@ final class ArtifactDocumentPanel {
         addScrollable(content: content, to: root)
     }
 
-    private func rebuildStatus(title: String, subtitle: String, state: String, detail: String) {
+    private func rebuildStatus(title: String, subtitle: String, state: String, detail: String, recommendedNextStep: String?) {
         glass.subviews.forEach { $0.removeFromSuperview() }
         let root = documentRoot(title: title, subtitle: subtitle)
         let content = NSStackView()
@@ -152,6 +152,9 @@ final class ArtifactDocumentPanel {
         content.spacing = 12
         content.translatesAutoresizingMaskIntoConstraints = false
         content.addArrangedSubview(section("TASK-STATUS · \(state.uppercased())", text: detail, color: Accent.amber.color))
+        if let recommendedNextStep, !recommendedNextStep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            content.addArrangedSubview(section("EMPFOHLENER NÄCHSTER SCHRITT", text: recommendedNextStep, color: Accent.cyan.color))
+        }
         addScrollable(content: content, to: root)
     }
 

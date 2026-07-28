@@ -206,6 +206,17 @@ extension TaskActivity {
 
     var statusDetail: String? { hasStatusDetail ? result : nil }
 
+    /// A worker may propose what would unblock or validate its result. Keep
+    /// this separate from the status reason: the native overview can make a
+    /// useful next action visible without turning a suggestion into an
+    /// automatic retry or pretending the app has already acted on it.
+    var recommendedNextStep: String? {
+        guard statusDetail != nil,
+              let next = nextStep?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !next.isEmpty else { return nil }
+        return next
+    }
+
     /// The only rows allowed into the human-facing report surface. Transport
     /// failures, cancellations and unknown legacy provenance remain visible
     /// as task state but never masquerade as worker content.

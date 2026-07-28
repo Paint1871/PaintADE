@@ -451,3 +451,11 @@ Remaining priorities:
 - **Tests/Verifikation:** Debug + SelfTest ✓ **432 passed, 0 failed**; Release-Build + frisch assembliertes `PaintADE.app` + Bundle-SelfTest ✓ **432 passed, 0 failed**; MCP-Helper-SelfTest ✓; `git diff --check` ✓. Ein Token-Test verhindert den Rückfall auf die alte, dunklere 0.46-Platte.
 - **Unabhängiges Review:** keine P1/P2. Snapshot: **A 90 · B 88 · C 88 · D 94 · E 83 · F 93 · G 93**. Sichtbare Akzeptanz (helles Wallpaper, Terminaltext, Browser, Dock) bleibt dennoch ein manueller Frisch-Bundle-Gate; sie wird nicht aus einem Headless-Test behauptet.
 - **Nächster präziser Schritt:** Frisches Bundle in einem temporären Workspace mit realem Provider-Lead/Worker testen, danach denselben Workspace während Spawn und Browser-Öffnung über Space/zweites Display bewegen. Parallel eine manuelle visuelle Prüfung der neuen Transparenz auf hellem und dunklem Wallpaper durchführen.
+
+### Statusansicht zeigt den empfohlenen nächsten Schritt (lokal, uncommitted while this note was written)
+
+- **Geändert:** Eine native Task-Statusansicht zeigt neben dem ehrlichen Grund nun auch `next_step` als „Empfohlener nächster Schritt“, wenn ein Worker oder der Run diesen konkret gemeldet hat. Damit endet der Nutzer nicht bei „Fehler/Blockiert“, sondern sieht die vorgeschlagene Auflösung direkt in der Canvas-UI.
+- **Sicherheits-/Interaktionsgrenze:** Die Empfehlung ist reiner Text. Sie startet keinen Retry, fokussiert kein Terminal, sendet keine Eingabe und mutiert keinen Task. Erfolgreiche, leere oder Whitespace-Status erhalten bewusst keine Empfehlung.
+- **Tests/Verifikation:** Debug + SelfTest ✓ **433 passed, 0 failed**; Release-Build + frisches Bundle-SelfTest ✓ **433 passed, 0 failed**; MCP-Helper-SelfTest ✓; `git diff --check` ✓. Der Test pinnt genau die Bindung an echte nicht-erfolgreiche Statusdetails.
+- **Unabhängiges Review:** keine P1/P2. Snapshot: **A 91 · B 88 · C 89 · D 94 · E 84 · F 94 · G 94**.
+- **Nächster präziser Schritt:** Realen Lead→Worker→Ack/Report/Synthese-Flow im frischen Bundle und temporären Workspace testen; im Fehlerfall muss die neue Statusansicht Grund plus nächste Aktion zeigen. Danach den Multi-Space-/zweiten-Display- und Sichtbarkeits-Gate erneut prüfen.

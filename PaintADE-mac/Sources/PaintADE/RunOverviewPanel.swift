@@ -469,6 +469,7 @@ final class RunOverviewPanel {
             subtitle: "Task \(String(task.id.prefix(8))) · \(task.state.title) · keine Aktion ausgeführt",
             state: task.state.title,
             detail: detail,
+            recommendedNextStep: task.recommendedNextStep,
             in: workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
         )
     }

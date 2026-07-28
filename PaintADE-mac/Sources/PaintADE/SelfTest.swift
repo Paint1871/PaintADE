@@ -872,6 +872,11 @@ enum SelfTest {
               statusMatrix && deliveryFailure.hasStatusDetail &&
               !completed.hasStatusDetail && completed.statusDetail == nil &&
               !whitespaceReason.hasStatusDetail && whitespaceReason.statusDetail == nil)
+        var recommendedBlock = deliveryFailure
+        recommendedBlock.nextStep = "Login freigeben"
+        check("native task status exposes a real next-step recommendation without promoting success",
+              recommendedBlock.recommendedNextStep == "Login freigeben" &&
+              completed.recommendedNextStep == nil && whitespaceReason.recommendedNextStep == nil)
         func overviewFixture(_ id: String, state: TaskActivityState, at seconds: TimeInterval) -> TaskActivity {
             TaskActivity(id: id, targetName: "Worker", sourceName: "Lead", text: "Aufgabe", state: state,
                          createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: seconds))
