@@ -48,6 +48,15 @@ final class ArtifactDocumentPanel {
         presentCentered(in: visible)
     }
 
+    /// Read-only explanation for a terminal task state. Unlike a report this
+    /// does not claim that a worker produced the text: the caller supplies an
+    /// explicit state label and the panel performs no task action.
+    func presentTaskStatus(title: String, subtitle: String, state: String, detail: String, in workspaceFrame: NSRect?) {
+        guard let visible = workspaceFrame, visible.width > 0, visible.height > 0 else { return }
+        rebuildStatus(title: title, subtitle: subtitle, state: state, detail: detail)
+        presentCentered(in: visible)
+    }
+
     private func presentCentered(in visible: NSRect) {
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2))
@@ -131,6 +140,18 @@ final class ArtifactDocumentPanel {
             content.addArrangedSubview(section("ERWARTETES ERGEBNIS", text: expectedOutput, color: Accent.cyan.color))
         }
         content.addArrangedSubview(section("BESTÄTIGTE AGENTENMELDUNG", text: result, color: Accent.mint.color))
+        addScrollable(content: content, to: root)
+    }
+
+    private func rebuildStatus(title: String, subtitle: String, state: String, detail: String) {
+        glass.subviews.forEach { $0.removeFromSuperview() }
+        let root = documentRoot(title: title, subtitle: subtitle)
+        let content = NSStackView()
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 12
+        content.translatesAutoresizingMaskIntoConstraints = false
+        content.addArrangedSubview(section("TASK-STATUS · \(state.uppercased())", text: detail, color: Accent.amber.color))
         addScrollable(content: content, to: root)
     }
 

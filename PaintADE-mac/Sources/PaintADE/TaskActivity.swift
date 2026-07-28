@@ -193,6 +193,19 @@ struct TaskActivity: Equatable {
 }
 
 extension TaskActivity {
+    /// A native run row should surface a concrete non-success reason rather
+    /// than force the user back into a terminal just to learn why work
+    /// stopped. Successful work stays in the separate agent-message lane.
+    var hasStatusDetail: Bool {
+        guard let result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        switch state {
+        case .blocked, .failed, .cancelled, .interrupted: return true
+        case .assigned, .acknowledged, .done: return false
+        }
+    }
+
+    var statusDetail: String? { hasStatusDetail ? result : nil }
+
     /// The only rows allowed into the human-facing report surface. Transport
     /// failures, cancellations and unknown legacy provenance remain visible
     /// as task state but never masquerade as worker content.

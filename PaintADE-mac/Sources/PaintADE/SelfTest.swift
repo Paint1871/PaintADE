@@ -850,6 +850,22 @@ enum SelfTest {
               TaskResultOrigin.reported(by: targetAuthority, on: ownedTask, outcome: .done) == .targetAgentReport &&
               TaskResultOrigin.reported(by: leadAuthority, on: ownedTask, outcome: .done) == .orchestratorReport &&
               TaskResultOrigin.reported(by: .user, on: ownedTask, outcome: .done) == .userReport)
+        var deliveryFailure = resultFixture("delivery-failure-status", origin: .appDeliveryFailure, result: "Provider nicht bereit", at: 2)
+        deliveryFailure.state = .failed
+        var completed = resultFixture("completed-status", origin: .targetAgentReport, result: "Erledigt", at: 3)
+        completed.state = .done
+        let statusStates: [TaskActivityState] = [.blocked, .failed, .cancelled, .interrupted]
+        let statusMatrix = statusStates.allSatisfy { state in
+            var task = resultFixture("status-\(state.rawValue)", origin: .appDeliveryFailure, result: "konkreter Grund", at: 4)
+            task.state = state
+            return task.hasStatusDetail && task.statusDetail == "konkreter Grund"
+        }
+        var whitespaceReason = deliveryFailure
+        whitespaceReason.result = " \n\t "
+        check("native task status exposes every non-success reason and rejects success/empty text",
+              statusMatrix && deliveryFailure.hasStatusDetail &&
+              !completed.hasStatusDetail && completed.statusDetail == nil &&
+              !whitespaceReason.hasStatusDetail && whitespaceReason.statusDetail == nil)
 
         print("\nBridge protocol:")
         let tokenA = BridgeProtocol.makeToken()

@@ -3,6 +3,7 @@ import AppKit
 private final class RunRowButton: NSButton {
     var agentName: String?
     var report: RunOverview.ReportRow?
+    var task: TaskActivity?
 }
 
 /// The run/team orientation panel (top-left; the activity overview keeps
@@ -283,7 +284,24 @@ final class RunOverviewPanel {
         }
         let state = readiness.map { "\(task.state.title) · \($0)" } ?? task.state.title
         let required = task.required ? "" : " · optional"
-        return compactRow(title: "\(truncated(task.targetName, at: 16))\(required): \(truncated(task.text, at: 34))", subtitle: "ID \(String(task.id.prefix(8)))", trailing: state, color: color, symbol: "arrow.turn.down.right", focusName: task.targetName)
+        let isStatusDetail = task.hasStatusDetail
+        let detail = task.statusDetail ?? task.text
+        let row = compactRow(
+            title: "\(truncated(task.targetName, at: 16))\(required): \(truncated(detail, at: 34))",
+            subtitle: "ID \(String(task.id.prefix(8)))",
+            trailing: isStatusDetail ? "\(task.state.title) · Details" : state,
+            color: color,
+            symbol: isStatusDetail ? "exclamationmark.circle" : "arrow.turn.down.right",
+            focusName: isStatusDetail ? nil : task.targetName
+        )
+        if isStatusDetail {
+            row.task = task
+            row.target = self
+            row.action = #selector(openTaskStatus(_:))
+            row.toolTip = "Task-Status öffnen"
+            row.setAccessibilityLabel("Status von \(task.targetName) öffnen")
+        }
+        return row
     }
 
     private func makeReportRow(_ report: RunOverview.ReportRow) -> NSView {
@@ -440,6 +458,17 @@ final class RunOverviewPanel {
             subtitle: "Task \(String(report.taskID.prefix(8))) · \(report.state) · nur bestätigter Inhalt",
             expectedOutput: report.expectedOutput,
             result: report.result,
+            in: workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
+        )
+    }
+
+    @objc private func openTaskStatus(_ sender: RunRowButton) {
+        guard let task = sender.task, let detail = task.statusDetail else { return }
+        artifactPanel.presentTaskStatus(
+            title: "Task-Status: \(task.targetName)",
+            subtitle: "Task \(String(task.id.prefix(8))) · \(task.state.title) · keine Aktion ausgeführt",
+            state: task.state.title,
+            detail: detail,
             in: workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
         )
     }
