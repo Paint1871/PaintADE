@@ -1037,6 +1037,18 @@ enum SelfTest {
               geminiWorkerLaunch == "agy --dangerously-skip-permissions --prompt-interactive '[PaintADE-Aufgabe · Task-ID t-1]\nAufgabe: teste '\"'\"'sicher'\"'\"''")
         check("non-Gemini providers keep their normal launch command",
               ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialPrompt: "x") == "claude")
+        var receipt = InitialTaskReceipt()
+        check("initial task receipt arms exactly one task",
+              receipt.arm(taskID: "task-a") && !receipt.arm(taskID: "task-b") && receipt.taskID == "task-a")
+        check("foreign acknowledgement cannot settle the launch receipt",
+              !receipt.settle(taskID: "task-b") && receipt.taskID == "task-a")
+        check("real acknowledgement settles the launch receipt",
+              receipt.settle(taskID: "task-a") && receipt.taskID == nil)
+        check("timeout consumes the exact outstanding receipt once",
+              receipt.arm(taskID: "task-timeout") && receipt.expire(taskID: "task-timeout") &&
+              !receipt.settle(taskID: "task-timeout") && receipt.taskID == nil)
+        check("cancelled receipt cannot later expire into a false delivery failure",
+              receipt.arm(taskID: "task-cancel") && { receipt.cancel(); return !receipt.expire(taskID: "task-cancel") }())
 
         print("\nSystem speech profile:")
         check("system speech keeps ordinary feedback intact",

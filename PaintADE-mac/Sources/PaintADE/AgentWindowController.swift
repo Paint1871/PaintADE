@@ -28,6 +28,33 @@ enum ProviderCommandBuilder {
     }
 }
 
+/// Small, deterministic receipt gate for a worker's native launch prompt.
+/// The UI owns only scheduling; this type owns the state transition so a
+/// stale timer or a late `ack` can never settle a different task.
+struct InitialTaskReceipt: Equatable {
+    private(set) var taskID: String?
+
+    mutating func arm(taskID: String) -> Bool {
+        guard !taskID.isEmpty, self.taskID == nil else { return false }
+        self.taskID = taskID
+        return true
+    }
+
+    mutating func settle(taskID: String) -> Bool {
+        guard self.taskID == taskID else { return false }
+        self.taskID = nil
+        return true
+    }
+
+    mutating func expire(taskID: String) -> Bool {
+        settle(taskID: taskID)
+    }
+
+    mutating func cancel() {
+        taskID = nil
+    }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     /// Stable identity for agent-to-agent addressing, independent of the
@@ -44,7 +71,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
     private var initialProviderPrompt: String?
-    private var initialTaskAwaitingReceipt: String?
+    private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
@@ -366,6 +393,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         isClosed = true
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
+        initialTaskReceipt.cancel()
         terminal.terminate()
         window.close()
         onClose?(self)
@@ -375,15 +403,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// path consumes it; other providers keep the readiness-gated queue.
     func setInitialProviderPrompt(_ prompt: String, taskID: String) {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard initialTaskReceipt.arm(taskID: taskID) else { return }
         initialProviderPrompt = prompt
-        initialTaskAwaitingReceipt = taskID
     }
 
     /// `ack`, `done`, `failed`, `blocked` or cancellation is evidence that
     /// the worker actually saw the launch-time task.
     func settleInitialTaskReceipt(taskID: String) {
-        guard initialTaskAwaitingReceipt == taskID else { return }
-        initialTaskAwaitingReceipt = nil
+        guard initialTaskReceipt.settle(taskID: taskID) else { return }
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
     }
@@ -467,11 +494,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func scheduleInitialTaskReceiptTimeout() {
-        guard let taskID = initialTaskAwaitingReceipt, initialTaskReceiptTimeout == nil else { return }
+        guard let taskID = initialTaskReceipt.taskID, initialTaskReceiptTimeout == nil else { return }
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.initialTaskAwaitingReceipt == taskID else { return }
+            guard let self, self.initialTaskReceipt.expire(taskID: taskID) else { return }
             self.initialTaskReceiptTimeout = nil
-            self.initialTaskAwaitingReceipt = nil
             self.onInitialTaskReceiptTimedOut?(self, taskID)
         }
         initialTaskReceiptTimeout = timeout
@@ -542,7 +568,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         pendingInputTimeout = nil
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
-        initialTaskAwaitingReceipt = nil
+        initialTaskReceipt.cancel()
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
         onLaunchStateChanged?(.failed)

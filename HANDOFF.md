@@ -334,3 +334,9 @@ Remaining priorities:
 2. Prove the native multi-display/deactivation spawn flow manually — pure frame/focus tests cannot emulate Spaces/AppKit ownership.
 3. Gemini/Antigravity currently discovers PaintADE MCP from the user's pre-existing `~/.gemini/config/mcp_config.json`; do not alter it blindly. Find a documented session/project-scoped provider mechanism or present it as an explicit opt-in setup, not a hidden global dependency.
 4. Perform a fresh visual/interactions acceptance pass for canvas, Dock, Spotlight, browser, and Settings before claiming UX polish.
+
+### Follow-up receipt state-machine coverage (local, uncommitted while this note was written)
+
+- The native-launch receipt deadline now delegates its identity-sensitive state to `InitialTaskReceipt`, a small pure state machine. Only one launch task can be armed; a foreign/late acknowledgement cannot settle it; the exact deadline consumes it once; cancellation clears it before a stale timer can create a false delivery failure.
+- This did not make a claim about a real provider. It makes the existing fail-closed behavior deterministic and regression-tested while the logged-in provider E2E remains a separate manual gate.
+- Verification: debug build + SelfTest ✓ **410 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **410 passed, 0 failed**; `git diff --check` ✓.
