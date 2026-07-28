@@ -330,8 +330,12 @@ enum SelfTest {
             let dualName = environment.contains("PAINTADE_AGENT_TOKEN=" + agentToken)
             let agentID = environment.contains("PAINTADE_AGENT_ID=agent-uuid-1")
             let name = environment.contains("PAINTADE_AGENT_NAME=Chase")
+            let liveness = BridgeSession.processLiveness.map {
+                environment.contains("PAINTADE_SESSION_PID=\($0.pid)") &&
+                environment.contains("PAINTADE_SESSION_START=\($0.start)")
+            } ?? false
             let notUserToken = !environment.contains("PAINTADE_TOKEN=" + BridgeSession.userToken)
-            return token == "PAINTADE_TOKEN=" + agentToken && dualName && agentID && name && notUserToken
+            return token == "PAINTADE_TOKEN=" + agentToken && dualName && agentID && name && liveness && notUserToken
         }())
         check("plain terminal PTY carries NO identity variables (user-equivalent)", {
             let environment = PaintADETooling.terminalEnvironment()
@@ -1971,7 +1975,8 @@ enum SelfTest {
             try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
             try? FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true)
             let sessionToken = String(repeating: "c7", count: 32)
-            let sessionJSON = "{\"token\":\"\(sessionToken)\",\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"v\":1}"
+            let sessionStart = BridgeSession.processLiveness?.start ?? ""
+            let sessionJSON = "{\"token\":\"\(sessionToken)\",\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"start\":\"\(sessionStart)\",\"v\":1}"
             try? sessionJSON.write(to: bridgeRoot.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
 
             struct CLIResult {
@@ -2025,12 +2030,20 @@ enum SelfTest {
             let user = runCLI(["agents"])
             check("user context authenticates with the session.json capability",
                   user.exit == 0 && (user.request?["token"] as? String) == sessionToken && user.request != nil)
-            let agent = runCLI(["agents"], extras: ["PAINTADE_AGENT_TOKEN": agentToken, "PAINTADE_AGENT_ID": "agent-y", "PAINTADE_AGENT_NAME": "Researcher"])
-            check("agent context presents the per-card token, never the user token",
+            let livenessExtras = BridgeSession.processLiveness.map {
+                ["PAINTADE_SESSION_PID": "\($0.pid)", "PAINTADE_SESSION_START": $0.start]
+            } ?? [:]
+            try? FileManager.default.removeItem(at: bridgeRoot.appendingPathComponent("session.json"))
+            let agent = runCLI(["agents"], extras: livenessExtras.merging(["PAINTADE_AGENT_TOKEN": agentToken, "PAINTADE_AGENT_ID": "agent-y", "PAINTADE_AGENT_NAME": "Researcher"], uniquingKeysWith: { _, right in right }))
+            check("agent context stays live without session.json and never reads the user token",
                   agent.exit == 0 && (agent.request?["token"] as? String) == agentToken && (agent.request?["agentID"] as? String) == "agent-y")
+            try? sessionJSON.write(to: bridgeRoot.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
             let stripped = runCLI(["agents"], extras: ["PAINTADE_AGENT_ID": "agent-y"])
             check("agent context WITHOUT token fails hard — no fall-through to user",
                   stripped.exit == 1 && stripped.request == nil && stripped.stderr.contains("Agent-Kontext ohne Token"))
+            let staleAgent = runCLI(["agents"], extras: ["PAINTADE_AGENT_TOKEN": agentToken, "PAINTADE_AGENT_ID": "agent-y", "PAINTADE_SESSION_PID": "999999", "PAINTADE_SESSION_START": "Mon Jan  1 00:00:00 2001"])
+            check("orphaned agent MCP context fails before it can publish a bridge request",
+                  staleAgent.exit == 1 && staleAgent.request == nil && staleAgent.stderr.contains("PaintADE läuft nicht"))
             let expect = runCLI(["agent", "claude", "Ed", "schreibe einen Test", "--expect", "Zwei Absätze"])
             let expectArgs = expect.request?["args"] as? [String: Any]
             check("--expect is transmitted separately and kept out of the task text",
@@ -2063,6 +2076,11 @@ enum SelfTest {
             let terminatorArgs = terminator.request?["args"] as? [String: Any]
             check("-- terminator keeps standalone flag-looking text positional",
                   terminator.exit == 0 && (terminatorArgs?["text"] as? String) == "--expect literal" && terminatorArgs?["expect"] == nil)
+            let staleUserJSON = "{\"token\":\"\(sessionToken)\",\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"start\":\"Mon Jan  1 00:00:00 2001\",\"v\":1}"
+            try? staleUserJSON.write(to: bridgeRoot.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
+            let staleUser = runCLI(["agents"])
+            check("stale user session identity fails before it can publish a bridge request",
+                  staleUser.exit == 1 && staleUser.request == nil && staleUser.stderr.contains("PaintADE läuft nicht"))
             try? FileManager.default.removeItem(at: bridgeRoot)
         } else {
             check("paintade CLI is available for integration tests", false)

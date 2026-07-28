@@ -117,14 +117,61 @@ jxa() {
 }
 
 read_token() {
+  # An AGENT capability is intentionally independent of the user token, but
+  # it is still meaningful only while the PaintADE session that minted it is
+  # alive. Provider MCP children can outlive a closed card (or the whole app)
+  # for a while. Without this check they would publish a request and wait the
+  # full transport timeout for an app that cannot answer. The process handle
+  # is injected into agent PTYs; it is not a credential and never reads or
+  # falls back to the user authority in session.json.
+  agent_session_is_live() {
+    pid="${PAINTADE_SESSION_PID:-}"
+    expected_start="${PAINTADE_SESSION_START:-}"
+    case "$pid" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -n "$expected_start" ] || return 1
+    actual_start=$(LC_ALL=C /bin/ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ "$actual_start" = "$expected_start" ]
+  }
+
+  user_session_is_live() {
+    session="$BRIDGE_DIR/session.json"
+    [ -f "$session" ] || return 1
+    identity=$(PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
+      const env = $.NSProcessInfo.processInfo.environment;
+      const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
+      const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+      if (data.isNil()) { "" } else {
+        try {
+          const session = JSON.parse(ObjC.unwrap(data));
+          const pid = session.pid;
+          const start = session.start;
+          Number.isInteger(pid) && pid > 0 && typeof start === "string" && start.length > 0
+            ? String(pid) + "\n" + start : "";
+        } catch (_) { ""; }
+      }')
+    pid=$(printf '%s\n' "$identity" | sed -n '1p')
+    expected_start=$(printf '%s\n' "$identity" | sed -n '2p')
+    case "$pid" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -n "$expected_start" ] || return 1
+    actual_start=$(LC_ALL=C /bin/ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    [ "$actual_start" = "$expected_start" ]
+  }
+
   # (a) AGENT context: the app injects the per-card token into provider
-  # PTYs. session.json is deliberately NOT consulted here — a worker that
-  # strips its env must fail, never escalate to user rights.
+  # PTYs. The injected process handle is consulted only for liveness, never
+  # the user token — a worker that strips its env must fail, never escalate
+  # to user rights.
   if [ -n "${PAINTADE_AGENT_TOKEN:-}" ]; then
+    agent_session_is_live || return 4
     printf '%s' "$PAINTADE_AGENT_TOKEN"
     return 0
   fi
   if [ -n "${PAINTADE_TOKEN:-}" ]; then
+    agent_session_is_live || return 4
     printf '%s' "$PAINTADE_TOKEN"
     return 0
   fi
@@ -138,14 +185,7 @@ read_token() {
   # session file is 0600 and same-user readable by design — this shell IS
   # the user. A stale file (app exited) fails fast via the pid check.
   session="$BRIDGE_DIR/session.json"
-  [ -f "$session" ] || return 1
-  pid=$(PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
-    const env = $.NSProcessInfo.processInfo.environment;
-    const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
-    const data = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
-    data.isNil() ? "" : String(JSON.parse(ObjC.unwrap(data)).pid || "")')
-  [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
+  user_session_is_live || return 1
   PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
     const env = $.NSProcessInfo.processInfo.environment;
     const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));

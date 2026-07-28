@@ -108,6 +108,14 @@ enum PaintADETooling {
         if let agentToken, !agentToken.isEmpty {
             values["PAINTADE_TOKEN"] = agentToken
             values["PAINTADE_AGENT_TOKEN"] = agentToken
+            // This is a liveness handle, not a capability. The MCP facade
+            // compares it to the live PaintADE process so an orphaned
+            // provider fails before publishing a bridge request, even when
+            // session.json was deliberately withheld in degraded mode.
+            if let liveness = BridgeSession.processLiveness {
+                values["PAINTADE_SESSION_PID"] = "\(liveness.pid)"
+                values["PAINTADE_SESSION_START"] = liveness.start
+            }
             if let agentName, !agentName.isEmpty {
                 values["PAINTADE_AGENT_NAME"] = agentName
             }

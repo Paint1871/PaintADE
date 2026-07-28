@@ -190,6 +190,36 @@ enum BridgeProtocol {
 enum BridgeSession {
     static let userToken = BridgeProtocol.makeToken()
 
+    /// Non-secret process identity handed only to provider PTYs alongside
+    /// their scoped agent token. It lets the bundled MCP facade reject an
+    /// orphaned provider after PaintADE has exited without reading the user
+    /// capability from session.json. `lstart` changes when a PID is reused,
+    /// which makes this stricter than a bare `kill(pid, 0)` probe.
+    static let processLiveness: (pid: Int32, start: String)? = {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-p", "\(pid)", "-o", "lstart="]
+        // The CLI verifier uses the same fixed POSIX locale. `lstart` is
+        // otherwise localized, which would make a healthy agent appear stale
+        // when its provider child has a different locale from the app.
+        process.environment = ["LC_ALL": "C"]
+        let output = Pipe()
+        process.standardOutput = output
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            return nil
+        }
+        guard process.terminationStatus == 0 else { return nil }
+        let start = String(
+            decoding: output.fileHandleForReading.readDataToEndOfFile(),
+            as: UTF8.self
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        return start.isEmpty ? nil : (pid, start)
+    }()
+
     static var directory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         return appSupport.appendingPathComponent("PaintADE", isDirectory: true)
@@ -501,12 +531,20 @@ final class BridgeServer {
     }
 
     private func writeSessionFile() {
+        guard let liveness = BridgeSession.processLiveness else {
+            NSLog("[Bridge] SECURITY: session.json not published — process liveness unavailable")
+            onPermissionsFailure?("session.json nicht veröffentlicht — Prozessidentität nicht prüfbar")
+            return
+        }
         let session: [String: Any] = [
             "v": BridgeProtocol.version,
             // Key stays "token": the session file publishes the USER
             // capability exclusively. Agent tokens never touch disk here.
             "token": userToken,
-            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "pid": Int(liveness.pid),
+            // Non-secret process identity; the CLI checks it with the same
+            // C locale before trusting either user or agent transport.
+            "start": liveness.start,
         ]
         let url = directory.appendingPathComponent("session.json")
         guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return }
