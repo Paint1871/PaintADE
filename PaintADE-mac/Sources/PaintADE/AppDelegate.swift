@@ -202,6 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onSelectAgentPermissionMode = { [weak self] mode in
             self?.selectAgentPermissionMode(mode)
         }
+        commandBar.backgroundScrimProvider = { [weak self] in self?.config.backgroundScrim ?? 0.18 }
+        commandBar.onSelectBackgroundScrim = { [weak self] value in
+            guard let self else { return }
+            self.backgroundView?.setBackgroundScrim(value)
+            self.config = AppConfig.load()
+        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
         windowManager.onCloseRequest = { [weak self] name in

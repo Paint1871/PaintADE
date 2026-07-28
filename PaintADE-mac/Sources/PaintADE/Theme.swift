@@ -6,14 +6,17 @@ enum Theme {
     static let bg      = NSColor(srgbRed: 0.039, green: 0.047, blue: 0.059, alpha: 1) // #0a0c0f
     static let card    = NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
     static let well    = NSColor(srgbRed: 0.031, green: 0.039, blue: 0.051, alpha: 1) // #080a0d
+    static let terminalInk = NSColor(srgbRed: 0.035, green: 0.078, blue: 0.114, alpha: 1) // #09141d
     static let text    = NSColor(srgbRed: 0.875, green: 0.890, blue: 0.914, alpha: 1) // #dfe3e9
     static let textDim = NSColor(srgbRed: 0.541, green: 0.576, blue: 0.639, alpha: 1) // #8a93a3
     static let cursor  = NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1) // #6fb3c7
     static let border  = NSColor(white: 1, alpha: 0.08)
+    static let controlFocus = NSColor(srgbRed: 0.68, green: 0.80, blue: 0.90, alpha: 1)
+    static let floatingGlow = NSColor(srgbRed: 0.48, green: 0.67, blue: 0.80, alpha: 1)
 
     // MARK: Liquid glass treatment (Tahoe-style)
-    static let rimBody = NSColor(white: 1, alpha: 0.09)   // inner 1px rim, sides/bottom
-    static let rimTop  = NSColor(white: 1, alpha: 0.28)   // inner top specular band
+    static let rimBody = NSColor(white: 1, alpha: 0.12)   // inner 1px rim, sides/bottom
+    static let rimTop  = NSColor(white: 1, alpha: 0.34)   // inner top specular band
     static let glassAlphaCard = 0.055                     // agent window scrim
     static let glassAlphaBar = 0.075                      // command bar (text field over wallpaper)
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
@@ -72,9 +75,15 @@ final class GlassSurface: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
-        // The dock passes false so magnified icons can overhang the capsule;
-        // the glass/tint layers below carry their own corner clipping then.
-        layer?.masksToBounds = clipsToBounds
+        // Blur/tint sublayers clip independently. Keeping the host layer
+        // unclipped lets elevated cards cast a subtle cool glow past the rim.
+        layer?.masksToBounds = false
+        if clipsToBounds, cornerRadius >= 18 {
+            layer?.shadowColor = Theme.floatingGlow.cgColor
+            layer?.shadowOpacity = 0.22
+            layer?.shadowRadius = 18
+            layer?.shadowOffset = CGSize(width: 0, height: -2)
+        }
 
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         if #available(macOS 26.0, *), !reduceTransparency {

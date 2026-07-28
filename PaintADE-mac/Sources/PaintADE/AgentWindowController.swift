@@ -166,20 +166,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleDivider.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleDivider)
 
-        // Terminal ink layer: enough contrast for code, but no longer a black
-        // slab that hides the wallpaper and defeats the glass treatment.
+        // A faint ink layer. The terminal is composited above it, so code can
+        // stay legible without returning to a solid black slab.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.bg.withAlphaComponent(0.08).cgColor
+        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.10).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.well.withAlphaComponent(0.18)
+        terminal.nativeBackgroundColor = Theme.terminalInk
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
+        // SwiftTerm's terminal Color model drops alpha for individual cell
+        // backgrounds. Compositing the whole renderer makes blank cells and
+        // ANSI-painted rows genuinely reveal the glass below.
+        terminal.alphaValue = 0.86
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             self?.recorder.append(slice)

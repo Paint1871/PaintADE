@@ -10,6 +10,9 @@ private final class RunRowButton: NSButton {
 final class RunOverviewPanel {
     private let panel: NSPanel
     private let glass: NSView
+    private let artifactPanel = ArtifactDocumentPanel()
+    private var currentRun: Run?
+    private var currentReleases: [ResearchReleaseRecord] = []
     private var isPresented = false
     private var outsideClickMonitor: Any?
 
@@ -85,6 +88,8 @@ final class RunOverviewPanel {
 
     private func rebuild() {
         glass.subviews.forEach { $0.removeFromSuperview() }
+        currentRun = nil
+        currentReleases = []
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
@@ -145,6 +150,9 @@ final class RunOverviewPanel {
             root.addArrangedSubview(synthesisRow("Annahmen", synthesis.assumptions))
             root.addArrangedSubview(synthesisRow("Offen", synthesis.openPoints))
             root.addArrangedSubview(synthesisRow("Quellen", synthesis.sourceIDs.joined(separator: ", ")))
+            currentRun = overview.run
+            currentReleases = overview.releases.filter { synthesis.sourceIDs.contains($0.id) }
+            root.addArrangedSubview(artifactButton())
         }
 
         layout(root: root, height: min(Self.maxHeight, max(160, root.fittingSize.height)))
@@ -283,6 +291,19 @@ final class RunOverviewPanel {
         return text
     }
 
+    private func artifactButton() -> NSButton {
+        let button = NSButton(title: "Abschlussdokument öffnen", target: self, action: #selector(openArtifactDocument))
+        button.bezelStyle = .rounded
+        button.isBordered = false
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 8
+        button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        button.contentTintColor = Theme.controlFocus
+        button.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        return button
+    }
+
     private func compactRow(title: String, subtitle: String, trailing: String, color: NSColor, symbol: String, focusName: String?) -> RunRowButton {
         let row = RunRowButton(title: "", target: focusName == nil ? nil : self, action: focusName == nil ? nil : #selector(focusAgent(_:)))
         row.agentName = focusName
@@ -388,6 +409,17 @@ final class RunOverviewPanel {
         guard let name = sender.agentName else { return }
         hide()
         onFocusAgent?(name)
+    }
+
+    @objc private func openArtifactDocument() {
+        guard let run = currentRun, let synthesis = run.synthesis else { return }
+        artifactPanel.present(
+            title: run.goal,
+            subtitle: "Run \(run.displayLabel) · \(run.status.title) · nur bestätigte Reports und freigegebene Artefakte",
+            synthesis: synthesis,
+            releases: currentReleases,
+            on: screenProvider?()
+        )
     }
 
     // MARK: Helpers

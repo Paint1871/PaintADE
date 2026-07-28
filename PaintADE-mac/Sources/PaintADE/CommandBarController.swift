@@ -416,10 +416,12 @@ final class CommandBarController {
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onSelectAgentPermissionMode: ((AgentPermissionMode) -> Void)?
+    var onSelectBackgroundScrim: ((Double) -> Void)?
     var projectMenuModel: (() -> [ProjectItem])?
     var confirmationModeProvider: (() -> String)?
     var autoArrangeModeProvider: (() -> AutoArrangeMode)?
     var agentPermissionModeProvider: (() -> AgentPermissionMode)?
+    var backgroundScrimProvider: (() -> Double)?
     var screenProvider: (() -> NSScreen?)?
 
     private var isYoloMode = false
@@ -575,7 +577,9 @@ final class CommandBarController {
     }
 
     private func refreshSettingsPresentation() {
-        settingsButton.setPersistentAccent(isYoloMode ? Accent.red.color : nil)
+        // YOLO remains explicit in the menu; the gear itself is a selected
+        // control, not a destructive action, so its ring stays cool.
+        settingsButton.setPersistentAccent(isYoloMode ? Theme.controlFocus : nil)
         let yolo = isYoloMode ? " · YOLO aktiv" : ""
         settingsButton.toolTip = "Einstellungen · Anordnung: \(currentAutoArrangeMode.title)\(yolo)"
     }
@@ -715,6 +719,28 @@ final class CommandBarController {
         menu.addItem(agentNote)
         menu.addItem(NSMenuItem.separator())
 
+        let canvasHeading = NSMenuItem(title: "Arbeitsfläche", action: nil, keyEquivalent: "")
+        canvasHeading.isEnabled = false
+        menu.addItem(canvasHeading)
+        let currentScrim = backgroundScrimProvider?() ?? 0.18
+        let brightness: [(Double, String)] = [
+            (0.12, "Hell — Wallpaper im Vordergrund"),
+            (0.18, "Ausgewogen — empfohlen"),
+            (0.28, "Gedämpft — mehr Kontrast"),
+            (0.38, "Dunkel — konzentriert"),
+        ]
+        for (value, title) in brightness {
+            let item = NSMenuItem(title: title, action: #selector(backgroundScrimPick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = value
+            item.state = abs(currentScrim - value) < 0.035 ? .on : .off
+            menu.addItem(item)
+        }
+        let brightnessNote = NSMenuItem(title: "Helligkeit wird direkt auf dein Hintergrundbild angewendet.", action: nil, keyEquivalent: "")
+        brightnessNote.isEnabled = false
+        menu.addItem(brightnessNote)
+        menu.addItem(NSMenuItem.separator())
+
         let overview = NSMenuItem(title: "Arbeitsübersicht anzeigen", action: #selector(openActivityOverviewFromSettings), keyEquivalent: "")
         overview.target = self
         overview.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
@@ -760,6 +786,11 @@ final class CommandBarController {
         guard let raw = sender.representedObject as? String,
               let mode = AgentPermissionMode(rawValue: raw) else { return }
         onSelectAgentPermissionMode?(mode)
+    }
+
+    @objc private func backgroundScrimPick(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double else { return }
+        onSelectBackgroundScrim?(value)
     }
 
     @objc private func openActivityOverviewFromSettings() {

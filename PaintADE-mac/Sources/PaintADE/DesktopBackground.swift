@@ -10,8 +10,8 @@ final class DesktopBackgroundWindow: NSWindow {}
 
 /// Decodes the wallpaper (EXIF-aware, pixel-size capped), aspect-fills it into
 /// a screen-sized bitmap, and BAKES the legibility treatment into the image:
-/// flat scrim + bottom-weighted gradient + vignette. Glass surfaces above then
-/// only ever see a controlled-dark photo — contrast survives even snow scenes.
+/// restrained scrim + bottom-weighted gradient + vignette. Glass surfaces
+/// carry contrast without painting over the user's photo.
 enum BackgroundRenderer {
     static func composite(
         sourceURL: URL,
@@ -62,13 +62,13 @@ enum BackgroundRenderer {
         ctx.setFillColor(NSColor.black.withAlphaComponent(scrimAlpha).cgColor)
         ctx.fill(CGRect(origin: .zero, size: pixelSize))
 
-        // Bottom-weighted linear gradient (0.55 bottom → 0.22 top) — the dock
-        // end of the photo gets the most darkening.
+        // A quiet bottom-weighted gradient. Contrast belongs in the glass
+        // surfaces, not in a second black wallpaper across the canvas.
         let linear = CGGradient(
             colorsSpace: space,
             colors: [
-                NSColor.black.withAlphaComponent(0.55).cgColor,
-                NSColor.black.withAlphaComponent(0.22).cgColor,
+                NSColor.black.withAlphaComponent(0.18).cgColor,
+                NSColor.black.withAlphaComponent(0.06).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -81,13 +81,13 @@ enum BackgroundRenderer {
             )
         }
 
-        // Radial vignette (transparent center → black 0.25 at the corners).
+        // Just enough edge falloff to keep bright photos calm.
         let span = max(pixelSize.width, pixelSize.height)
         let vignette = CGGradient(
             colorsSpace: space,
             colors: [
                 NSColor.black.withAlphaComponent(0).cgColor,
-                NSColor.black.withAlphaComponent(0.25).cgColor,
+                NSColor.black.withAlphaComponent(0.10).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -282,6 +282,18 @@ final class DesktopBackgroundView: NSView {
     }
 
     var hasWallpaper: Bool { currentImageURL != nil }
+
+    /// Persist and immediately apply the workspace brightness choice. The
+    /// treatment is baked so it stays deterministic across resize/relaunch.
+    func setBackgroundScrim(_ value: Double) {
+        let clamped = min(max(value, 0.10), 0.38)
+        AppConfig.write { $0["backgroundScrim"] = clamped }
+        guard currentImageURL != nil else {
+            needsDisplay = true
+            return
+        }
+        scheduleRebake()
+    }
 
     /// Launch: apply the persisted wallpaper if its file still exists,
     /// otherwise clear a stale config key. Decode runs off the main thread —
