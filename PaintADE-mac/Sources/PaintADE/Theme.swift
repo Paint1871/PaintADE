@@ -75,15 +75,10 @@ final class GlassSurface: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
-        // Blur/tint sublayers clip independently. Keeping the host layer
-        // unclipped lets elevated cards cast a subtle cool glow past the rim.
-        layer?.masksToBounds = false
-        if clipsToBounds, cornerRadius >= 18 {
-            layer?.shadowColor = Theme.floatingGlow.cgColor
-            layer?.shadowOpacity = 0.22
-            layer?.shadowRadius = 18
-            layer?.shadowOffset = CGSize(width: 0, height: -2)
-        }
+        // The terminal renderer is rectangular. The card must own the mask so
+        // its ink can never leak into square corners; NSWindow's normal shadow
+        // supplies the outside elevation without compromising that clipping.
+        layer?.masksToBounds = clipsToBounds
 
         let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         if #available(macOS 26.0, *), !reduceTransparency {

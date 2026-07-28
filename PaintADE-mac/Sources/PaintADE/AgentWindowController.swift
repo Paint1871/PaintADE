@@ -170,7 +170,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // stay legible without returning to a solid black slab.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.10).cgColor
+        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.06).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
 
@@ -181,9 +181,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         // SwiftTerm's terminal Color model drops alpha for individual cell
-        // backgrounds. Compositing the whole renderer makes blank cells and
-        // ANSI-painted rows genuinely reveal the glass below.
-        terminal.alphaValue = 0.86
+        // backgrounds. Its backing layer is the one stable compositing point;
+        // 0.62 leaves the wallpaper clearly legible without sacrificing code.
+        terminal.applyGlassOpacity(0.62)
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             self?.recorder.append(slice)
