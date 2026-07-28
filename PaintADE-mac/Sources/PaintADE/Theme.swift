@@ -20,6 +20,10 @@ enum Theme {
     static let glassAlphaCard = 0.055                     // agent window scrim
     static let glassAlphaBar = 0.075                      // command bar (text field over wallpaper)
     static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
+    /// Default-cell ink for SwiftTerm. Glyphs are painted independently and
+    /// stay fully opaque, so this may be substantially lighter than a normal
+    /// terminal background without sacrificing code/text legibility.
+    static let terminalTextPlaneAlpha: CGFloat = 0.36
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
     /// Clear breathing room inside a borderless window. It gives the custom

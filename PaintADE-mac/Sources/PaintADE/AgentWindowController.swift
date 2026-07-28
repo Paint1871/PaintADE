@@ -245,7 +245,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.caretColor = Theme.cursor
         // The background cells are translucent, but foreground glyphs remain
         // fully white. This gives us material depth without dimming code.
-        terminal.applyTextPreservingGlass(background: Theme.terminalInk.withAlphaComponent(0.46))
+        terminal.applyTextPreservingGlass(
+            background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
+        )
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             self?.recorder.append(slice)

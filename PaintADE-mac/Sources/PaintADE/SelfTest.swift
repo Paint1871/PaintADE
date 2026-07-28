@@ -346,6 +346,8 @@ enum SelfTest {
                 entry.hasPrefix("PAINTADE_AGENT_NAME=")
             }
         }())
+        check("terminal glass keeps its text plane translucent while glyphs stay separate",
+              Theme.terminalTextPlaneAlpha > 0 && Theme.terminalTextPlaneAlpha < 0.46)
 
         print("\nAuto-arrange policy:")
         check("unknown auto-arrange policy stays manual",
