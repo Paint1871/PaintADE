@@ -182,8 +182,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.caretColor = Theme.cursor
         // SwiftTerm's terminal Color model drops alpha for individual cell
         // backgrounds. Its backing layer is the one stable compositing point;
-        // 0.62 leaves the wallpaper clearly legible without sacrificing code.
-        terminal.applyGlassOpacity(0.62)
+        // 0.50 keeps technical text readable while letting the canvas become
+        // a visible part of the terminal material.
+        terminal.applyGlassOpacity(0.50)
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             self?.recorder.append(slice)
