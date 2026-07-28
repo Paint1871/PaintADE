@@ -355,7 +355,8 @@ final class WindowManager {
             if let initialTask {
                 let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
                 controller.setInitialProviderPrompt(
-                    WorkerBriefing.terminalPayload(for: initialTask, runLabel: runLabel)
+                    WorkerBriefing.terminalPayload(for: initialTask, runLabel: runLabel),
+                    taskID: initialTask.id
                 )
             }
         }
@@ -459,6 +460,9 @@ final class WindowManager {
         }
         controller.onPendingInputTimedOut = { [weak self] _, taskIDs in
             self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
+        }
+        controller.onInitialTaskReceiptTimedOut = { [weak self] _, taskID in
+            self?.failInitialTaskWithoutReceipt(taskID)
         }
         // Provider cards authenticate with their own per-card capability —
         // never with the user token, never self-asserted. Plain shells get
@@ -639,7 +643,8 @@ final class WindowManager {
             researchID: browser.id,
             pageTitle: browser.pageTitle,
             url: browser.currentURL,
-            agents: windows.map { (id: $0.agentID, name: $0.name, isOrchestrator: $0.isOrchestrator) }
+            agents: windows.map { (id: $0.agentID, name: $0.name, isOrchestrator: $0.isOrchestrator) },
+            boundTaskID: browser.taskID
         )
         panel.onRelease = { [weak self, weak panel, weak browser] release in
             panel?.orderOut(nil)
@@ -667,6 +672,13 @@ final class WindowManager {
     /// never read out by the app itself. An explicit target wins; otherwise
     /// the release goes to the agent owning the referenced task.
     private func releaseResearch(from browser: BrowserWindowController, summary: String, targetAgentID: String?, taskID: String?) {
+        // A card opened by an agent belongs to its originating task. The
+        // release dialog displays that id read-only; enforce it here too so a
+        // future UI change cannot silently detach the artifact from its run.
+        if let boundTaskID = browser.taskID, taskID != boundTaskID {
+            speech.respond("Diese Research-Karte ist fest an Aufgabe \(boundTaskID.prefix(8)) gebunden.")
+            return
+        }
         // A dangling task reference would mislead the orchestrator, so it is
         // validated before anything is delivered.
         var referencedTask: TaskActivity?
@@ -676,6 +688,12 @@ final class WindowManager {
                 return
             }
             referencedTask = task
+        }
+        if let boundRunID = browser.runID,
+           let taskRunID = referencedTask?.runID,
+           taskRunID != boundRunID {
+            speech.respond("Diese Research-Karte gehört zu einem anderen Run — Freigabe abgebrochen.")
+            return
         }
         let target = targetAgentID.flatMap { id in windows.first { $0.agentID == id } }
             ?? referencedTask.flatMap { controllerForTask($0) }
@@ -1291,7 +1309,9 @@ final class WindowManager {
     /// Agent confirms receipt (`paintade ack`). assigned → acknowledged.
     @discardableResult
     func acknowledgeTask(id: String, actorName: String? = nil) -> TaskActivity? {
-        transitionTask(id: id, to: .acknowledged, actorName: actorName)
+        let task = transitionTask(id: id, to: .acknowledged, actorName: actorName)
+        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        return task
     }
 
     /// The binding report: done | failed with a result and optional next
@@ -1303,20 +1323,24 @@ final class WindowManager {
         if outcome == .done, (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return nil // no success without an actual result
         }
-        return transitionTask(id: id, to: outcome, actorName: actorName) { task in
+        let task = transitionTask(id: id, to: outcome, actorName: actorName) { task in
             task.result = result
             task.nextStep = nextStep
         }
+        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        return task
     }
 
     /// blocked carries the reason in `result` so the overview and the
     /// orchestrator see WHAT is missing.
     @discardableResult
     func blockTask(id: String, reason: String, nextStep: String? = nil, actorName: String? = nil) -> TaskActivity? {
-        transitionTask(id: id, to: .blocked, actorName: actorName) { task in
+        let task = transitionTask(id: id, to: .blocked, actorName: actorName) { task in
             task.result = reason
             task.nextStep = nextStep
         }
+        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        return task
     }
 
     /// Re-delivers the assignment to the same agent and re-opens the task
@@ -1347,6 +1371,7 @@ final class WindowManager {
     func cancelTask(id: String, actorName: String? = nil, actor: RunActor = .user, reason: String? = nil) -> TaskActivity? {
         guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName, actor: actor, mutate: reason.map { reasonText in { task in task.result = reasonText } }) else { return nil }
         controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
+        controllerForTask(cancelled)?.settleInitialTaskReceipt(taskID: cancelled.id)
         return cancelled
     }
 
@@ -1571,6 +1596,12 @@ final class WindowManager {
             _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
                 task.result = reason
             }
+        }
+    }
+
+    private func failInitialTaskWithoutReceipt(_ taskID: String) {
+        _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
+            task.result = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
         }
     }
 

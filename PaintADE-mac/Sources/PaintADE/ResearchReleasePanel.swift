@@ -19,7 +19,7 @@ final class ResearchReleasePanel: NSPanel {
     private let taskField = NSTextField(string: "")
     private var targetIDs: [String?] = []
 
-    init(researchID: String, pageTitle: String, url: URL, agents: [(id: String, name: String, isOrchestrator: Bool)]) {
+    init(researchID: String, pageTitle: String, url: URL, agents: [(id: String, name: String, isOrchestrator: Bool)], boundTaskID: String? = nil) {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -71,6 +71,11 @@ final class ResearchReleasePanel: NSPanel {
         card.addSubview(targetPopup)
 
         taskField.placeholderString = "Task-ID als Bezug (optional)"
+        if let boundTaskID {
+            taskField.stringValue = boundTaskID
+            taskField.isEditable = false
+            taskField.toolTip = "Diese Browserkarte ist dauerhaft an diese Aufgabe gebunden."
+        }
         taskField.font = Theme.mono(11)
         taskField.isBordered = false
         taskField.drawsBackground = false

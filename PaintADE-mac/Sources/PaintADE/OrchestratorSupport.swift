@@ -54,7 +54,7 @@ enum WorkerBriefing {
         lines.append("Aufgabe:")
         lines.append(task.text)
         lines.append("")
-        lines.append("Melde das echte Ergebnis über das PaintADE-Report-Tool mit dieser Task-ID. Bei einer Blockade nutze das Blockade-Tool. Erfinde kein Ergebnis.")
+        lines.append("Bestätige den Eingang sofort mit `paintade ack \(task.id)`. Melde danach das echte Ergebnis über das PaintADE-Report-Tool mit dieser Task-ID. Bei einer Blockade nutze das Blockade-Tool. Erfinde kein Ergebnis.")
         if task.retryCount > 0 {
             lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
         }

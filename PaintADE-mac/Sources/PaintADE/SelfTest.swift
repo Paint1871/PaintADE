@@ -144,6 +144,8 @@ enum SelfTest {
               workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
         check("worker briefing directs the agent to structured reporting",
               workerPayload.contains("PaintADE-Report-Tool") && workerPayload.contains("Blockade-Tool"))
+        check("worker briefing requires an early delivery receipt",
+              workerPayload.contains("paintade ack task-xyz-123"))
         let humanTask = TaskActivity(
             id: "task-human", targetName: "Chase", sourceName: nil,
             text: "Bitte kurz aufräumen", state: .assigned,

@@ -306,5 +306,11 @@ Before this loop: A 54, B 41, C 61, D 76, E 58, F 84, G 72. The reviewer confirm
 ### Remaining precise next steps
 
 1. Run an actual fresh-bundle, multi-display/deactivation spawn scenario with a real Gemini worker and verify no focus/Space jump.
-2. Verify `agy --prompt-interactive` accepts an initial worker briefing in the real logged-in CLI and ensure task state transitions are visible through `ack/report`.
-3. Re-review browser task/run artifact display and MCP behavior, then continue with visual/UX evaluation rather than relying on headless tests.
+2. Verify `agy --prompt-interactive` accepts an initial worker briefing in the real logged-in CLI and emits the mandatory `ack` before the 90-second receipt deadline; verify `done`/`failed`/`blocked` also settle that deadline.
+3. Re-review the now-bound browser release dialog and MCP behavior, then continue with visual/UX evaluation rather than relying on headless tests.
+
+### Follow-up receipt/artifact hardening (uncommitted after `1d0892f`)
+
+- Gemini launch-time tasks now have a separate **90-second receipt deadline**. They settle only on `ack`, `done`, `failed`, `blocked`, or cancellation; otherwise the assigned task becomes `failed` with an explicit non-receipt reason. The worker briefing requests `paintade ack <task-id>` first, and bridge spawn replies say that worker confirmation is still pending.
+- A browser card already bound to a task now displays that task id read-only in the release panel. Both the panel path and `releaseResearch` reject a task/run mismatch, so a release cannot detach an artifact from its originating task/run.
+- Verification after this follow-up: `swift build` and `swift run PaintADE --selftest` ✓ **401 passed, 0 failed**. Fresh release-bundle test still needs re-run after this uncommitted follow-up.

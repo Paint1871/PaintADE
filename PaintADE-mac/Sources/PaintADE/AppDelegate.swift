@@ -516,7 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, spawnDepth: spawnDepth, runID: runID, required: taskRequired, actor: authority.runActor)
             let message = result.taskID != nil
-                ? "\(result.name) gestartet, Aufgabe übergeben."
+                ? "\(result.name) gestartet, Aufgabe wird zugestellt; Bestätigung des Workers steht aus."
                 : "\(result.name) gestartet."
             return bridgeResponse(request, message: message, data: agentLaunchData(result))
 

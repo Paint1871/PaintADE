@@ -44,6 +44,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
     private var initialProviderPrompt: String?
+    private var initialTaskAwaitingReceipt: String?
+    private var initialTaskReceiptTimeout: DispatchWorkItem?
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -68,6 +70,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// A task that never reaches an interactive provider prompt must fail
     /// honestly; keeping it in an eternal queued state looks like delivery.
     var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
+    /// Native launch prompts bypass the queued-input path. They still need a
+    /// real bridge receipt before the app can claim delivery.
+    var onInitialTaskReceiptTimedOut: ((AgentWindowController, String) -> Void)?
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
@@ -338,6 +343,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
             currentDirectory: directory
         )
+        scheduleInitialTaskReceiptTimeout()
         if expectsProviderLaunch {
             // Only interpret the shell response directly after our own launch
             // command. A later user command must not relabel the whole window.
@@ -358,6 +364,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        initialTaskReceiptTimeout?.cancel()
+        initialTaskReceiptTimeout = nil
         terminal.terminate()
         window.close()
         onClose?(self)
@@ -365,9 +373,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     /// Must be set before `show`. Only the verified Gemini/Antigravity launch
     /// path consumes it; other providers keep the readiness-gated queue.
-    func setInitialProviderPrompt(_ prompt: String) {
+    func setInitialProviderPrompt(_ prompt: String, taskID: String) {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         initialProviderPrompt = prompt
+        initialTaskAwaitingReceipt = taskID
+    }
+
+    /// `ack`, `done`, `failed`, `blocked` or cancellation is evidence that
+    /// the worker actually saw the launch-time task.
+    func settleInitialTaskReceipt(taskID: String) {
+        guard initialTaskAwaitingReceipt == taskID else { return }
+        initialTaskAwaitingReceipt = nil
+        initialTaskReceiptTimeout?.cancel()
+        initialTaskReceiptTimeout = nil
     }
 
     /// Write text into this agent's terminal exactly as given (no newline added).
@@ -448,6 +466,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputTimeoutInterval, execute: timeout)
     }
 
+    private func scheduleInitialTaskReceiptTimeout() {
+        guard let taskID = initialTaskAwaitingReceipt, initialTaskReceiptTimeout == nil else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.initialTaskAwaitingReceipt == taskID else { return }
+            self.initialTaskReceiptTimeout = nil
+            self.initialTaskAwaitingReceipt = nil
+            self.onInitialTaskReceiptTimedOut?(self, taskID)
+        }
+        initialTaskReceiptTimeout = timeout
+        // Model boot and first tool call can take longer than a normal prompt
+        // render. This is a receipt deadline, not a UI responsiveness timer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
+    }
+
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
@@ -508,6 +540,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // raw shell after a missing provider command.
         pendingInputTimeout?.cancel()
         pendingInputTimeout = nil
+        initialTaskReceiptTimeout?.cancel()
+        initialTaskReceiptTimeout = nil
+        initialTaskAwaitingReceipt = nil
         pendingInputs.removeAll()
         setWindowTitle(missingCLI: true)
         onLaunchStateChanged?(.failed)
