@@ -55,6 +55,12 @@ enum PaintADEMCP {
         case "paintade_assign_task":
             guard let target = string(input, "target"), let task = string(input, "task"), let expected = string(input, "expected_output") else { toolResult(id, "target, task and expected_output are required", true); return }
             command = "task"; arguments = [target, task, "--expect", expected]
+        case "paintade_ack_task":
+            guard let taskID = string(input, "task_id") else { toolResult(id, "task_id is required", true); return }
+            // This deliberately reaches the same capability-gated bridge
+            // command as `paintade ack`; the MCP facade never grants a
+            // worker authority it could not exercise from its own card.
+            command = "ack"; arguments = [taskID]
         case "paintade_report_task":
             guard let taskID = string(input, "task_id"), let status = string(input, "status"), ["done", "failed"].contains(status), let result = string(input, "result") else { toolResult(id, "task_id, status (done|failed), result are required", true); return }
             command = "report"; arguments = [taskID, status, result]
@@ -114,11 +120,32 @@ enum PaintADEMCP {
         tool("paintade_get_status", "Get a task or agent by ID.", ["id": text], ["id"]),
         tool("paintade_spawn_worker", "Atomically create a worker and assign its first task.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
         tool("paintade_assign_task", "Assign a task to an existing worker.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
+        tool("paintade_ack_task", "Confirm that this worker has actually received its assigned task. Call immediately after the task is visible, before work starts.", ["task_id": text], ["task_id"]),
         tool("paintade_report_task", "Report a genuine worker result.", ["task_id": text, "status": ["type": "string", "enum": ["done", "failed"]], "result": text, "next_step": optionalText], ["task_id", "status", "result"]),
         tool("paintade_block_task", "Report a concrete blocker.", ["task_id": text, "reason": text], ["task_id", "reason"]),
         tool("paintade_run_events", "Read new orchestration events."),
         tool("paintade_open_browser", "Open a PaintADE browser card bound to the calling task.", ["url": optionalText, "task_id": text], ["task_id"]),
     ]
+
+    /// Small helper-level regression check. The app's selftests cover the
+    /// bridge transition and ACL; this pins the separate MCP executable's
+    /// advertised contract so a future tools-list edit cannot silently remove
+    /// the receipt route again.
+    static func runSelfTest() -> Bool {
+        guard let ack = tools.first(where: { ($0["name"] as? String) == "paintade_ack_task" }),
+              let schema = ack["inputSchema"] as? [String: Any],
+              let required = schema["required"] as? [String],
+              required == ["task_id"] else {
+            print("FAIL  MCP receipt tool contract")
+            return false
+        }
+        print("PASS  MCP receipt tool contract")
+        return true
+    }
 }
 
-PaintADEMCP.run()
+if CommandLine.arguments.contains("--selftest") {
+    exit(PaintADEMCP.runSelfTest() ? 0 : 1)
+} else {
+    PaintADEMCP.run()
+}
