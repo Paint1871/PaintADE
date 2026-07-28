@@ -14,15 +14,16 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// the glass/window layers underneath.
     override var isOpaque: Bool { false }
 
-    /// SwiftTerm stores terminal cell colours without an alpha component, so
-    /// setting `nativeBackgroundColor` translucent cannot make its ink glass.
-    /// Composite the renderer's backing layer instead: this is the one level
-    /// shared by blank cells, ANSI-painted rows, selection and cursor.
-    func applyGlassOpacity(_ opacity: Float) {
+    /// Keeps glyphs fully opaque while making only SwiftTerm's *default cell
+    /// background* translucent. SwiftTerm maps that default through
+    /// `nativeBackgroundColor` (including alpha); its backing CALayer must be
+    /// cleared separately or it paints a black slab underneath every cell.
+    func applyTextPreservingGlass(background: NSColor) {
+        nativeBackgroundColor = background
         wantsLayer = true
         layer?.isOpaque = false
         layer?.backgroundColor = NSColor.clear.cgColor
-        layer?.opacity = min(max(opacity, 0.35), 0.82)
+        layer?.opacity = 1
         alphaValue = 1
     }
 

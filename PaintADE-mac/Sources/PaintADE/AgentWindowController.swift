@@ -177,14 +177,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
         terminal.font = Theme.mono(13)
-        terminal.nativeBackgroundColor = Theme.terminalInk
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
-        // SwiftTerm's terminal Color model drops alpha for individual cell
-        // backgrounds. Its backing layer is the one stable compositing point;
-        // 0.50 keeps technical text readable while letting the canvas become
-        // a visible part of the terminal material.
-        terminal.applyGlassOpacity(0.50)
+        // The background cells are translucent, but foreground glyphs remain
+        // fully white. This gives us material depth without dimming code.
+        terminal.applyTextPreservingGlass(background: Theme.terminalInk.withAlphaComponent(0.46))
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             self?.recorder.append(slice)
