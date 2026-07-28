@@ -181,6 +181,24 @@ enum SelfTest {
                   url: URL(string: "https://example.com")!,
                   summary: "s", taskID: nil
               ).contains("Bezug:"))
+        check("bound research release keeps the browser run for its delivery task",
+              ResearchRelease.deliveryRunID(
+                  browserRunID: "run-browser",
+                  referencedTaskRunID: "run-task",
+                  activeRunID: "run-active"
+              ) == "run-browser")
+        check("legacy research release inherits the referenced task run",
+              ResearchRelease.deliveryRunID(
+                  browserRunID: nil,
+                  referencedTaskRunID: "run-task",
+                  activeRunID: "run-active"
+              ) == "run-task")
+        check("unbound user research may join only the active run",
+              ResearchRelease.deliveryRunID(
+                  browserRunID: nil,
+                  referencedTaskRunID: nil,
+                  activeRunID: "run-active"
+              ) == "run-active")
 
         print("\nAudit log:")
         let auditEvent = AuditEvent(

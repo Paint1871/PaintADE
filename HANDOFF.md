@@ -315,3 +315,22 @@ Before this loop: A 54, B 41, C 61, D 76, E 58, F 84, G 72. The reviewer confirm
 - A browser card already bound to a task now displays that task id read-only in the release panel. Both the panel path and `releaseResearch` reject a task/run mismatch, so a release cannot detach an artifact from its originating task/run.
 - Background worker spawns also preserve `lastFocused`, so a worker that never received visual focus cannot become the target of a later pronoun command or automatic lead selection.
 - Verification after this follow-up: `swift build`, `swift run PaintADE --selftest`, and the fresh `PaintADE.app` selftest ✓ **402 passed, 0 failed**.
+
+### Follow-up run-affinity repair (local, uncommitted while this note was written)
+
+- **Fixed a verified release-path bug:** a browser card retained its `runID`, but the task created when the user released its summary was delivered without that `runID`. The release event itself was therefore in the run while the worker task was not, allowing the result to disappear from the run timeline/completion evidence. `ResearchRelease.deliveryRunID` now derives one value in this strict order: browser-card run → referenced-task run (legacy cards) → current active user run. That same value is passed both to `deliverTask` and `recordRelease`.
+- **Acceptance checks:** bound cards beat a conflicting task/active run; legacy cards inherit their referenced task run; an unbound user card can join only the active run. This is pure and deterministic, so it is covered by SelfTest rather than an untestable UI assertion.
+- **Verification:** debug build + SelfTest ✓ **405 passed, 0 failed**; release build + freshly assembled `PaintADE.app` SelfTest ✓ **405 passed, 0 failed**; `git diff --check` ✓.
+
+### Independent reviewer snapshot after receipt/focus hardening
+
+Scores: **A 71 · B 72 · C 70 · D 90 · E 58 · F 85 · G 80** — the >=95 target is still far away; these are intentionally strict and include missing real-provider/multi-display proof.
+
+Confirmed improvements: the 90-second native Gemini receipt deadline is settled by `ack`/terminal report/block/cancel; bridge wording no longer claims delivery; background workers preserve `lastFocused`; browser release panel enforces its task/run binding.
+
+Remaining priorities:
+
+1. Add deterministic coverage for the receipt timeout/cancellation state itself, then perform an actual logged-in `agy --prompt-interactive` worker acknowledgement test against a temporary workspace (the installed CLI confirms this session-local launch flag exists).
+2. Prove the native multi-display/deactivation spawn flow manually — pure frame/focus tests cannot emulate Spaces/AppKit ownership.
+3. Gemini/Antigravity currently discovers PaintADE MCP from the user's pre-existing `~/.gemini/config/mcp_config.json`; do not alter it blindly. Find a documented session/project-scoped provider mechanism or present it as an explicit opt-in setup, not a hidden global dependency.
+4. Perform a fresh visual/interactions acceptance pass for canvas, Dock, Spotlight, browser, and Settings before claiming UX polish.

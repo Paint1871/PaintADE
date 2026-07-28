@@ -6,6 +6,18 @@ import Foundation
 /// plus the user's summary text. No DOM scraping, no JS evaluation, no
 /// cookies — this enum is the whole feature, and it is deliberately boring.
 enum ResearchRelease {
+    /// A released browser artifact must stay in the same run as the card
+    /// that produced it.  Falling back to the referenced task keeps legacy
+    /// cards (which predate `browser_cards.run_id`) connected; only an
+    /// unbound user browser may join the currently active run.
+    static func deliveryRunID(
+        browserRunID: String?,
+        referencedTaskRunID: String?,
+        activeRunID: String?
+    ) -> String? {
+        browserRunID ?? referencedTaskRunID ?? activeRunID
+    }
+
     static func payload(
         researchID: String,
         pageTitle: String,

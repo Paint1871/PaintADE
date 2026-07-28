@@ -715,7 +715,17 @@ final class WindowManager {
             summary: summary,
             taskID: referencedTask?.id
         )
-        guard let delivered = deliverTask(to: target, text: payload, sourceName: "Research") else {
+        let releaseRunID = ResearchRelease.deliveryRunID(
+            browserRunID: browser.runID,
+            referencedTaskRunID: referencedTask?.runID,
+            activeRunID: runCenter.activeRun()?.id
+        )
+        guard let delivered = deliverTask(
+            to: target,
+            text: payload,
+            sourceName: "Research",
+            runID: releaseRunID
+        ) else {
             speech.respond("Freigabe fehlgeschlagen.")
             return
         }
@@ -727,7 +737,7 @@ final class WindowManager {
         // rows. Content itself travels only in the user's summary text.
         runCenter.recordRelease(
             researchID: browser.id,
-            runID: referencedTask?.runID ?? runCenter.activeRun()?.id,
+            runID: releaseRunID,
             taskID: referencedTask?.id ?? delivered.id,
             targetAgentID: target.agentID,
             pageTitle: browser.pageTitle,
