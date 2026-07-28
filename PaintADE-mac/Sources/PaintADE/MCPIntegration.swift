@@ -217,6 +217,21 @@ enum WorkspaceMCPConfiguration {
         }
     }
 
+    /// A user may deliberately own a workspace PaintADE server. It is a
+    /// usable MCP path, but PaintADE does not lease, rewrite, or clean it.
+    static func hasUserManagedPaintADEServer(workspace: String?) -> Bool {
+        guard let workspace, !workspace.isEmpty else { return false }
+        let config = URL(fileURLWithPath: workspace, isDirectory: true)
+            .appendingPathComponent(".agents/mcp_config.json")
+        guard !isSymbolicLink(config),
+              let data = try? Data(contentsOf: config),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let servers = root["mcpServers"] as? [String: Any],
+              let server = servers["paintade"] as? [String: Any],
+              server["command"] as? String != nil else { return false }
+        return true
+    }
+
     /// `Data.write(.atomic)` chooses the replacement file's mode. Explicitly
     /// restoring/verifying it prevents an existing 0600 configuration (which
     /// may contain provider environment secrets) from being widened by a

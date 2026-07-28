@@ -1119,6 +1119,18 @@ enum SelfTest {
               WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: symlinkWorkspace.path) == nil &&
               (try? Data(contentsOf: symlinkTarget)) == symlinkTargetData)
 
+        let userManagedWorkspace = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-selftest-mcp-user-managed-\(UUID().uuidString)", isDirectory: true)
+        let userManagedConfig = userManagedWorkspace.appendingPathComponent(".agents/mcp_config.json")
+        defer { try? FileManager.default.removeItem(at: userManagedWorkspace) }
+        try? FileManager.default.createDirectory(at: userManagedConfig.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let userManagedData = Data("{\"mcpServers\":{\"paintade\":{\"command\":\"/opt/user/paintade-mcp\"}}}".utf8)
+        try? userManagedData.write(to: userManagedConfig)
+        check("a valid user-managed PaintADE MCP server remains usable but unowned",
+              WorkspaceMCPConfiguration.hasUserManagedPaintADEServer(workspace: userManagedWorkspace.path) &&
+              WorkspaceMCPConfiguration.acquire(helper: mcpHelper, workspace: userManagedWorkspace.path) == nil &&
+              (try? Data(contentsOf: userManagedConfig)) == userManagedData)
+
         let crashWorkspace = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-selftest-mcp-crash-\(UUID().uuidString)", isDirectory: true)
         let crashConfig = crashWorkspace.appendingPathComponent(".agents/mcp_config.json")

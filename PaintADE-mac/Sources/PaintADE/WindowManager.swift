@@ -471,6 +471,13 @@ final class WindowManager {
         controller.onInitialTaskReceiptTimedOut = { [weak self] _, taskID in
             self?.failInitialTaskWithoutReceipt(taskID)
         }
+        controller.onWorkspaceMCPUnavailable = { [weak self] controller, taskID in
+            self?.failInitialTaskWithoutReceipt(
+                taskID,
+                reason: "PaintADE MCP ist im Workspace nicht verfügbar; Aufgabe wurde nicht an \(controller.name) übergeben."
+            )
+            self?.speech.respond("\(controller.name): PaintADE MCP ist im Workspace nicht verfügbar. Die Aufgabe wurde nicht gesendet.")
+        }
         // Provider cards authenticate with their own per-card capability —
         // never with the user token, never self-asserted. Plain shells get
         // no identity vars and act as the user via session.json.
@@ -1616,9 +1623,12 @@ final class WindowManager {
         }
     }
 
-    private func failInitialTaskWithoutReceipt(_ taskID: String) {
+    private func failInitialTaskWithoutReceipt(
+        _ taskID: String,
+        reason: String = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
+    ) {
         _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
-            task.result = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
+            task.result = reason
         }
     }
 

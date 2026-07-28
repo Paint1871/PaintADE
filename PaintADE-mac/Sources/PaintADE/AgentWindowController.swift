@@ -74,6 +74,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
     private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
+    private var didPrepareWorkspaceMCP = false
+    private var workspaceMCPAvailable = true
+    private var didReportMissingWorkspaceMCP = false
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -101,6 +104,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Native launch prompts bypass the queued-input path. They still need a
     /// real bridge receipt before the app can claim delivery.
     var onInitialTaskReceiptTimedOut: ((AgentWindowController, String) -> Void)?
+    /// A native Gemini launch task needs MCP for its mandatory receipt. This
+    /// reports a configuration failure immediately instead of waiting 90s.
+    var onWorkspaceMCPUnavailable: ((AgentWindowController, String) -> Void)?
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
@@ -355,9 +361,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        if provider.id == "gemini", let helper = PaintADEMCPSession.helperURL() {
-            workspaceMCPLease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace)
-        }
+        let hasWorkspaceMCP = prepareWorkspaceMCP()
         let mcpCommand = PaintADEMCPSession.command(
             base: launchConfiguration.command,
             providerID: provider.id
@@ -365,7 +369,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let command = ProviderCommandBuilder.launchCommand(
             base: mcpCommand,
             providerID: provider.id,
-            initialPrompt: initialProviderPrompt
+            // Without a task-capable MCP channel, never give a worker the
+            // briefing it cannot acknowledge. It may still open manually,
+            // but the assigned work fails visibly through the callback.
+            initialPrompt: hasWorkspaceMCP ? initialProviderPrompt : nil
         )
         expectsProviderLaunch = command?.isEmpty == false
         terminal.setLaunchCommand(command)
@@ -375,6 +382,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             currentDirectory: directory
         )
         scheduleInitialTaskReceiptTimeout()
+        if initialTaskReceipt.taskID != nil, !hasWorkspaceMCP {
+            didReportMissingWorkspaceMCP = true
+            setWindowTitle(missingCLI: didReportMissingProviderCLI)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let taskID = self.initialTaskReceipt.taskID else { return }
+                self.initialTaskReceipt.cancel()
+                self.initialTaskReceiptTimeout?.cancel()
+                self.initialTaskReceiptTimeout = nil
+                self.onWorkspaceMCPUnavailable?(self, taskID)
+            }
+        }
         if expectsProviderLaunch {
             // Only interpret the shell response directly after our own launch
             // command. A later user command must not relabel the whole window.
@@ -516,6 +534,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         workspaceMCPLease = nil
     }
 
+    private func prepareWorkspaceMCP() -> Bool {
+        guard provider.id == "gemini" else { return true }
+        if didPrepareWorkspaceMCP { return workspaceMCPAvailable }
+        didPrepareWorkspaceMCP = true
+        if let helper = PaintADEMCPSession.helperURL(),
+           let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
+            workspaceMCPLease = lease
+            workspaceMCPAvailable = true
+        } else {
+            workspaceMCPAvailable = WorkspaceMCPConfiguration.hasUserManagedPaintADEServer(workspace: workspace)
+        }
+        return workspaceMCPAvailable
+    }
+
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
@@ -553,8 +585,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 .foregroundColor: Accent.cyan.color.withAlphaComponent(0.85),
             ]))
         }
-        if missingCLI {
-            result.append(NSAttributedString(string: "  CLI FEHLT", attributes: [
+        if missingCLI || didReportMissingWorkspaceMCP {
+            result.append(NSAttributedString(string: didReportMissingWorkspaceMCP ? "  MCP FEHLT" : "  CLI FEHLT", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
                 .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
             ]))
