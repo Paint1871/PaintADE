@@ -282,7 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         runOverviewPanel.onPause = { [weak self] in
             guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
-            _ = self.windowManager.runCenter.pauseRun(run.id)
+            _ = self.windowManager.pauseRun(run.id)
         }
         runOverviewPanel.onResume = { [weak self] in
             guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
@@ -1070,6 +1070,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if case .agent(let identity) = authority,
                identity.agentID == fresh.orchestratorAgentID {
                 windowManager.settleRunWakeup(runID: fresh.id, agentID: identity.agentID)
+                // The lead has just authenticated and read its own live run
+                // state via the dedicated MCP tool. This is the analogous
+                // readiness proof to a worker's successful `next_task`;
+                // generic bridge calls never promote launch readiness.
+                windowManager.markAgentReadyFromMCP(agentID: identity.agentID)
             }
             return bridgeResponse(request, message: "Run \(fresh.displayLabel): \(fresh.status.title).", data: runData(fresh))
 
@@ -1287,7 +1292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let run = resolveRunArg(request, authority: authority) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
             }
-            guard runCenter.pauseRun(run.id) != nil else {
+            guard windowManager.pauseRun(run.id) != nil else {
                 return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht pausiert werden (nicht aktiv).", data: nil)
             }
             return bridgeResponse(request, message: "Run pausiert — laufende Worker arbeiten bis zu ihrem Report weiter.", data: nil)

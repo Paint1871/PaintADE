@@ -197,6 +197,17 @@ struct TaskActivity: Equatable {
 }
 
 extension TaskActivity {
+    /// The only durable worker-side evidence that may promote a card from
+    /// `created` to MCP-ready.  A task merely addressed to an agent, an
+    /// arbitrary bridge request, or a claim without its timestamp is not
+    /// enough — the calling card must have claimed this exact inbox row.
+    ///
+    /// Keep this fact model-level so the bridge and UI cannot gradually grow
+    /// separate definitions of "worker is ready".
+    func isVerifiedInboxClaim(by agentID: String) -> Bool {
+        targetAgentID == agentID && claimedByAgentID == agentID && claimedAt != nil
+    }
+
     /// A native run row should surface a concrete non-success reason rather
     /// than force the user back into a terminal just to learn why work
     /// stopped. Successful work stays in the separate agent-message lane.

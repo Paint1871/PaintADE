@@ -132,6 +132,17 @@ enum SelfTest {
               contract.contains("Researcher") && !contract.contains("Marshall · "))
         check("empty team briefing still names worker spawning",
               OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("Tool für neue Worker"))
+        let leadCandidates = [
+            AutomaticLeadSelection.Candidate(agentID: "old-ready", isFocused: false, isUsable: true, state: .ready),
+            AutomaticLeadSelection.Candidate(agentID: "new-focused", isFocused: true, isUsable: true, state: .created),
+            AutomaticLeadSelection.Candidate(agentID: "failed", isFocused: false, isUsable: false, state: .failed),
+        ]
+        check("automatic lead honors explicit focused card over an unrelated ready worker",
+              AutomaticLeadSelection.preferredAgentID(in: leadCandidates) == "new-focused")
+        check("automatic lead falls back to ready only without focused intent",
+              AutomaticLeadSelection.preferredAgentID(in: leadCandidates.map {
+                  .init(agentID: $0.agentID, isFocused: false, isUsable: $0.isUsable, state: $0.state)
+              }) == "old-ready")
 
         print("\nWorker MCP inbox:")
         var workerTask = TaskActivity(
@@ -153,6 +164,45 @@ enum SelfTest {
         )
         check("MCP wake-up keeps human task content server-side",
               !MCPTaskWakeup.prompt.contains(humanTask.text))
+        let openCodeControl = OpenCodeTUIControl(port: 47_863, password: "test-password")
+        check("OpenCode launch owns a loopback-only, session-local control endpoint",
+              openCodeControl.launchArguments == "--hostname 127.0.0.1 --port 47863" &&
+              openCodeControl.environment["OPENCODE_SERVER_PASSWORD"] == "test-password")
+        let connectedMCP = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": "connected"]])
+        let startingMCP = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": "starting"]])
+        check("OpenCode run wake-up waits for the named PaintADE MCP connection, not only HTTP health",
+              OpenCodeTUIControl.isPaintADEMCPConnected(connectedMCP) &&
+              !OpenCodeTUIControl.isPaintADEMCPConnected(startingMCP) &&
+              !OpenCodeTUIControl.isPaintADEMCPConnected(nil))
+        check("OpenCode provider launch carries the control endpoint without task content",
+              ProviderCommandBuilder.launchCommand(
+                  base: "opencode --auto",
+                  providerID: "opencode",
+                  openCodeControl: openCodeControl
+              ) == "opencode --auto --hostname 127.0.0.1 --port 47863")
+        var runWakeupReceipt = RunWakeupReceipt()
+        check("one outstanding run receipt permits exactly one OpenCode wake-up until it settles",
+              runWakeupReceipt.arm(runID: "run-a") &&
+              !runWakeupReceipt.arm(runID: "run-a") &&
+              !runWakeupReceipt.arm(runID: "run-b") &&
+              runWakeupReceipt.settle(runID: "run-a") &&
+              runWakeupReceipt.arm(runID: "run-a"))
+        let wakeupState = OpenCodeWakeupState()
+        let firstWakeup = wakeupState.begin()
+        wakeupState.invalidate() // user pauses while OpenCode still polls /mcp
+        let resumedWakeup = wakeupState.begin()
+        check("pausing invalidates an in-flight OpenCode poll before resume starts a fresh generation",
+              !wakeupState.isCurrent(firstWakeup) && wakeupState.isCurrent(resumedWakeup))
+        var verifiedClaim = workerTask
+        verifiedClaim.targetAgentID = "worker-uuid"
+        verifiedClaim.claimedByAgentID = "worker-uuid"
+        verifiedClaim.claimedAt = Date(timeIntervalSince1970: 2)
+        check("only a timestamped claim by the task target proves worker MCP readiness",
+              verifiedClaim.isVerifiedInboxClaim(by: "worker-uuid") &&
+              !verifiedClaim.isVerifiedInboxClaim(by: "other-agent"))
+        verifiedClaim.claimedAt = nil
+        check("an addressed task or tokenless claim never promotes worker readiness",
+              !verifiedClaim.isVerifiedInboxClaim(by: "worker-uuid"))
 
         print("\nResearch release:")
         let releasePayload = ResearchRelease.payload(
@@ -1261,6 +1311,15 @@ enum SelfTest {
               ProviderCommandBuilder.launchCommand(base: "agy --dangerously-skip-permissions", providerID: "gemini") == "agy --dangerously-skip-permissions")
         check("non-Gemini providers keep their normal launch command",
               ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude") == "claude")
+        check("OpenCode and Gemini bootstrap the first MCP inbox pull at launch",
+              {
+                  let openCode = ProviderCommandBuilder.launchCommand(base: "opencode --auto", providerID: "opencode", initialMCPWakeup: true) ?? ""
+                  let gemini = ProviderCommandBuilder.launchCommand(base: "agy", providerID: "gemini", initialMCPWakeup: true) ?? ""
+                  return openCode.contains("--prompt") && openCode.contains(MCPTaskWakeup.prompt) &&
+                      gemini.contains("--prompt-interactive") && gemini.contains(MCPTaskWakeup.prompt) &&
+                      !openCode.contains("Task-ID-123") && !gemini.contains("Aufgabe geheim") &&
+                      ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialMCPWakeup: true) == "claude"
+              }())
         var receipt = InitialTaskReceipt()
         check("initial task receipt arms exactly one task",
               receipt.arm(taskID: "task-a") && !receipt.arm(taskID: "task-b") && receipt.taskID == "task-a")
@@ -1401,6 +1460,8 @@ enum SelfTest {
         _ = viewport.magnify(by: -0.99)
         check("canvas zoom supports a distant overview", viewport.zoom == CanvasViewport.minimumZoom)
         check("canvas overview reaches a compact card scale", CanvasViewport.minimumZoom <= 0.16)
+        check("canvas switches from overview to live detail only at the final zoom step",
+              CanvasViewport.overviewTransitionZoom > 0.98 && CanvasViewport.overviewTransitionZoom < CanvasViewport.defaultZoom)
         viewport.reset()
         check("canvas reset restores default navigation", viewport.offset == .zero && viewport.zoom == CanvasViewport.defaultZoom)
         let transform = CanvasTransform(

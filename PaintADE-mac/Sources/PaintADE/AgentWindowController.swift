@@ -160,9 +160,33 @@ enum MCPRunWakeup {
 /// interactive UI. This avoids a CLI treating a launch argument as terminal
 /// echo while opening an empty conversation.
 enum ProviderCommandBuilder {
-    static func launchCommand(base: String?, providerID: String) -> String? {
+    /// Providers with a verified interactive startup-prompt option receive
+    /// the static MCP inbox wake-up as part of their first invocation. It
+    /// contains neither task content nor IDs, but avoids a fragile second PTY
+    /// write while a freshly-spawned TUI is still painting.
+    ///
+    /// This is deliberately not used for an already-running card or a run
+    /// wake-up: those retain their explicit, receipt-gated control path.
+    static func launchCommand(base: String?, providerID: String, initialMCPWakeup: Bool = false, openCodeControl: OpenCodeTUIControl? = nil) -> String? {
         guard let base, !base.isEmpty else { return nil }
-        return base
+        let controlledBase: String
+        if providerID == "opencode", let openCodeControl {
+            controlledBase = "\(base) \(openCodeControl.launchArguments)"
+        } else {
+            controlledBase = base
+        }
+        guard initialMCPWakeup else { return controlledBase }
+        let prompt = PaintADEMCPSession.shellQuote(MCPTaskWakeup.prompt)
+        switch providerID {
+        // Verified locally with `opencode --help`.
+        case "opencode":
+            return "\(controlledBase) --prompt \(prompt)"
+        // Verified locally with `agy --help`.
+        case "gemini":
+            return "\(controlledBase) --prompt-interactive \(prompt)"
+        default:
+            return controlledBase
+        }
     }
 }
 
@@ -231,6 +255,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// opened cards, never a running provider process.
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
+    /// OpenCode's documented local TUI API replaces PTY key emulation for
+    /// run wake-ups. Other providers retain their existing receipt-gated
+    /// terminal route until they expose an equivalently verified control API.
+    private let openCodeControl: OpenCodeTUIControl?
     private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
     private var runWakeupReceipt = RunWakeupReceipt()
@@ -257,6 +285,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// still calls `close()` directly.
     var onCloseRequest: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
+    /// Terminal output changes the visual card. WindowManager uses this only
+    /// to coalesce a current overview snapshot; it never changes task state.
+    var onVisualContentChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
@@ -264,6 +295,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// honestly; keeping it in an eternal queued state looks like delivery.
     var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
+    var onRunWakeupControlFailed: ((AgentWindowController, String) -> Void)?
     /// Native launch prompts bypass the queued-input path. They still need a
     /// real bridge receipt before the app can claim delivery.
     var onInitialTaskReceiptTimedOut: ((AgentWindowController, String) -> Void)?
@@ -310,6 +342,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         self.workspace = workspace
         self.permissionMode = permissionMode
         self.launchConfiguration = provider.launchConfiguration(for: permissionMode)
+        self.openCodeControl = provider.id == "opencode" ? OpenCodeTUIControl() : nil
         super.init()
         build()
     }
@@ -415,8 +448,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         )
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
-            self?.recorder.append(slice)
-            self?.inspectProviderLaunchOutput(slice)
+            guard let self else { return }
+            self.recorder.append(slice)
+            self.inspectProviderLaunchOutput(slice)
+            self.onVisualContentChanged?(self)
         }
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
@@ -553,12 +588,22 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             base: launchConfiguration.command,
             providerID: provider.id
         )
-        let command = ProviderCommandBuilder.launchCommand(base: mcpCommand, providerID: provider.id)
+        let command = ProviderCommandBuilder.launchCommand(
+            base: mcpCommand,
+            providerID: provider.id,
+            initialMCPWakeup: initialTaskReceipt.taskID != nil,
+            openCodeControl: openCodeControl
+        )
         expectsProviderLaunch = command?.isEmpty == false
         terminal.setLaunchCommand(command)
         terminal.startProcess(
             executable: shell,
-            environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
+            environment: PaintADETooling.terminalEnvironment(
+                agentName: name,
+                agentID: agentID,
+                agentToken: provider.isPlainShell ? nil : agentToken,
+                extra: openCodeControl?.environment ?? [:]
+            ),
             currentDirectory: directory
         )
         terminal.captureRootProcessIdentity()
@@ -625,7 +670,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// the assignment itself is never pasted into the provider terminal.
     func queueInitialTaskWakeup(taskID: String) {
         guard initialTaskReceipt.arm(taskID: taskID) else { return }
-        wakeForMCPTask(taskID: taskID)
+        // OpenCode and Gemini receive the same task-free request through a
+        // verified startup option in `launch()`. Sending it again via the
+        // PTY races their first TUI paint and can make a worker miss inbox.
+        if provider.id != "opencode", provider.id != "gemini" {
+            wakeForMCPTask(taskID: taskID)
+        }
     }
 
     /// Notify an already-ready provider that it should pull its own work. The
@@ -662,6 +712,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard runWakeupReceipt.settle(runID: runID) else { return }
         runWakeupReceiptTimeout?.cancel()
         runWakeupReceiptTimeout = nil
+    }
+
+    /// A paused/cancelled run must not receive a delayed OpenCode prompt from
+    /// a readiness poll that began before the user changed its state. This
+    /// invalidates only the exact outstanding receipt; a later explicit
+    /// resume can arm a fresh wake-up.
+    func cancelRunWakeupReceipt(runID: String) {
+        guard runWakeupReceipt.runID == runID else { return }
+        runWakeupReceipt.cancel()
+        runWakeupReceiptTimeout?.cancel()
+        runWakeupReceiptTimeout = nil
+        openCodeControl?.cancelPendingRunWakeup()
     }
 
     /// Write text into this agent's terminal exactly as given (no newline added).
@@ -714,10 +776,27 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// becomes available.
     func wakeForRun(_ runID: String, text: String = MCPRunWakeup.prompt) {
         guard !runID.isEmpty else { return }
-        guard runWakeupReceipt.runID == nil || runWakeupReceipt.runID == runID else { return }
-        if runWakeupReceipt.runID == nil {
-            guard runWakeupReceipt.arm(runID: runID) else { return }
-            scheduleRunWakeupReceiptTimeout()
+        // A run may be paused and resumed while OpenCode is still waiting for
+        // its MCP server. The outstanding receipt is the single-flight token:
+        // never append/submit a second copy of the same mission merely
+        // because the UI issued a second wake-up request. Once the original
+        // receipt settles, a later deliberate resume can arm a new notice.
+        guard runWakeupReceipt.runID == nil else { return }
+        guard runWakeupReceipt.arm(runID: runID) else { return }
+        scheduleRunWakeupReceiptTimeout()
+        if let openCodeControl {
+            openCodeControl.submitRunWakeup(text) { [weak self] submitted in
+                guard let self, self.runWakeupReceipt.runID == runID else { return }
+                guard submitted else {
+                    self.runWakeupReceipt.cancel()
+                    self.runWakeupReceiptTimeout?.cancel()
+                    self.runWakeupReceiptTimeout = nil
+                    self.openCodeControl?.cancelPendingRunWakeup()
+                    self.onRunWakeupControlFailed?(self, runID)
+                    return
+                }
+            }
+            return
         }
         guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
             pendingInputs.append(PendingInput(taskID: nil, runID: runID, text: TerminalInput.submitting(text)))

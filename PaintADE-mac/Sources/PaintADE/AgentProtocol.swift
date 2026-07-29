@@ -53,3 +53,28 @@ struct AgentLaunchResult: Equatable {
     /// Present when the spawn included a first task.
     let taskID: String?
 }
+
+/// User focus is intent, not merely a visual decoration. When a mission is
+/// started right after the user opened or focused a card, that card must be
+/// the candidate lead even while its provider is still booting. Falling back
+/// to an unrelated older `ready` card makes a mission run in the wrong CLI.
+/// The normal run-wakeup receipt still fails closed if the chosen card never
+/// actually becomes MCP-responsive.
+enum AutomaticLeadSelection {
+    struct Candidate: Equatable {
+        let agentID: String
+        let isFocused: Bool
+        let isUsable: Bool
+        let state: AgentLaunchState
+    }
+
+    static func preferredAgentID(in candidates: [Candidate]) -> String? {
+        if let focused = candidates.first(where: { $0.isFocused && $0.isUsable }) {
+            return focused.agentID
+        }
+        if let ready = candidates.first(where: { $0.isUsable && $0.state == .ready }) {
+            return ready.agentID
+        }
+        return candidates.first(where: { $0.isUsable })?.agentID
+    }
+}

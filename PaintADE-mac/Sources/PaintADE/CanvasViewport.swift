@@ -5,6 +5,11 @@ import AppKit
 /// canvas objects and the background grid follows the same world transform.
 struct CanvasViewport: Equatable {
     static let defaultZoom: CGFloat = 1
+    /// Live NSWindows stay at their native terminal geometry. The overview
+    /// proxy takes over just below 1×, so zooming back in changes smoothly
+    /// from a 98.5%-sized snapshot to the 100% interactive card instead of
+    /// jumping from a distant miniature at 92%.
+    static let overviewTransitionZoom: CGFloat = 0.985
     /// A real overview needs cards to become genuinely small; 0.28 still
     /// left a full terminal visually dominant on a large display.
     static let minimumZoom: CGFloat = 0.16
