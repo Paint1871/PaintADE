@@ -348,6 +348,108 @@ enum SelfTest {
         }())
         check("terminal glass keeps its text plane translucent while glyphs stay separate",
               Theme.terminalTextPlaneAlpha > 0 && Theme.terminalTextPlaneAlpha < 0.46)
+        var terminated = [Int]()
+        AppTerminationCleanup.closeAll([1, 2, 3]) { terminated.append($0) }
+        check("app termination closes a stable snapshot even when callbacks mutate state",
+              terminated == [1, 2, 3])
+        check("app termination preserves terminal task facts and interrupts every open delivery",
+              TaskActivityState.allCases.map(AppTerminationCleanup.recoveredTaskState(for:)) ==
+                [.interrupted, .interrupted, .done, .interrupted, .interrupted, .cancelled, .interrupted])
+        check("provider cleanup finds nested MCP descendants and never signals the shell twice", {
+            let tree = ProcessTreeTermination.descendantPIDs(of: 10, processes: [
+                (pid: 11, parentPID: 10), (pid: 12, parentPID: 11),
+                (pid: 13, parentPID: 10), (pid: 99, parentPID: 42),
+            ])
+            return Set(tree) == Set([11, 12, 13]) && !tree.contains(10)
+        }())
+        check("provider cleanup rejects malformed process table rows", {
+            ProcessTreeTermination.parseProcessTable("12 10\nmalformed\n13 nope\n0 10\n14 12")
+                .map { "\($0.pid):\($0.parentPID)" } == ["12:10", "14:12"]
+        }())
+        check("provider cleanup terminates a real shell child before its parent", {
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", "sleep 30 & wait"]
+            shell.standardOutput = Pipe()
+            shell.standardError = Pipe()
+            do { try shell.run() } catch { return false }
+            let root = shell.processIdentifier
+            defer {
+                ProcessTreeTermination.terminateDescendants(of: root)
+                if shell.isRunning { shell.terminate() }
+            }
+            let deadline = Date().addingTimeInterval(1)
+            var foundChild = false
+            while Date() < deadline {
+                let children = ProcessTreeTermination.descendantPIDs(
+                    of: root,
+                    processes: ProcessTreeTermination.parseProcessTable(ProcessTreeTermination.processTable() ?? "")
+                )
+                if !children.isEmpty { foundChild = true; break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            guard foundChild else { return false }
+            ProcessTreeTermination.terminateDescendants(of: root)
+            while Date() < deadline.addingTimeInterval(1), shell.isRunning {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            return !shell.isRunning
+        }())
+        check("provider cleanup escalates when a real child ignores SIGTERM", {
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", "/bin/sh -c 'trap \"\" TERM; while :; do :; done' & wait"]
+            shell.standardOutput = Pipe()
+            shell.standardError = Pipe()
+            do { try shell.run() } catch { return false }
+            let root = shell.processIdentifier
+            defer {
+                ProcessTreeTermination.terminateDescendants(of: root)
+                if shell.isRunning { shell.terminate() }
+            }
+            let discoverDeadline = Date().addingTimeInterval(1)
+            var foundChild = false
+            while Date() < discoverDeadline {
+                let children = ProcessTreeTermination.descendantPIDs(
+                    of: root,
+                    processes: ProcessTreeTermination.parseProcessTable(ProcessTreeTermination.processTable() ?? "")
+                )
+                if !children.isEmpty { foundChild = true; break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            guard foundChild else { return false }
+            ProcessTreeTermination.terminateDescendants(of: root)
+            let shutdownDeadline = Date().addingTimeInterval(1)
+            while Date() < shutdownDeadline, shell.isRunning {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            return !shell.isRunning
+        }())
+        check("provider cleanup refuses a mismatched root identity", {
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", "sleep 30 & wait"]
+            shell.standardOutput = Pipe()
+            shell.standardError = Pipe()
+            do { try shell.run() } catch { return false }
+            let root = shell.processIdentifier
+            defer {
+                ProcessTreeTermination.terminateDescendants(of: root)
+                if shell.isRunning { shell.terminate() }
+            }
+            guard ProcessTreeTermination.startTime(for: root) != nil else { return false }
+            ProcessTreeTermination.terminateDescendants(of: root, expectedRootStart: "not-this-process")
+            Thread.sleep(forTimeInterval: 0.08)
+            return shell.isRunning
+        }())
+        check("provider cleanup never authorizes an unpinned or mismatched shell PID", {
+            !ProcessTreeTermination.isCurrent(pid: ProcessInfo.processInfo.processIdentifier, expectedStart: nil) &&
+            !ProcessTreeTermination.isCurrent(pid: ProcessInfo.processInfo.processIdentifier, expectedStart: "not-this-process") &&
+            ProcessTreeTermination.isCurrent(
+                pid: ProcessInfo.processInfo.processIdentifier,
+                expectedStart: ProcessTreeTermination.startTime(for: ProcessInfo.processInfo.processIdentifier)
+            )
+        }())
 
         print("\nAuto-arrange policy:")
         check("unknown auto-arrange policy stays manual",

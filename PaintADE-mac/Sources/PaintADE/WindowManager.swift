@@ -26,6 +26,21 @@ enum SpawnWorkspace {
     }
 }
 
+/// Pure termination fan-out. Keeping the snapshot behavior outside AppKit
+/// makes it regression-testable: card close callbacks are allowed to mutate
+/// the live window collection while an app shutdown is in progress.
+enum AppTerminationCleanup {
+    static func closeAll<T>(_ items: [T], close: (T) -> Void) {
+        for item in items { close(item) }
+    }
+
+    /// A stopped app cannot receive another worker report.  Preserve already
+    /// terminal facts, but mark every still-open delivery as recoverable.
+    static func recoveredTaskState(for state: TaskActivityState) -> TaskActivityState {
+        state.isTerminal ? state : .interrupted
+    }
+}
+
 /// Keeps the last real PaintADE workspace frame through the short interval in
 /// which AppKit reports no screen while a full-screen Space changes. There is
 /// deliberately no `NSScreen.main` fallback: that fallback sends a late card
@@ -554,6 +569,30 @@ final class WindowManager {
         onActivityChanged?()
         auditEvent?(AuditEvent(action: "agent.closed", source: "user", target: name, outcome: "ok"))
         speech.speak("\(name) beendet")
+    }
+
+    /// NSApplication termination must tear down child processes without
+    /// applying the *user closed a card* semantics. In particular, do not
+    /// remove persisted cards, clear the orchestrator, block a run or speak a
+    /// misleading "ended" notification. A normal app quit is recoverable on
+    /// next launch; force quit remains inherently best-effort.
+    func shutdownForAppTermination() {
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        // Save the current projection before closing auxiliary NSWindows. The
+        // controller collection intentionally remains intact until process
+        // exit, so this persists the real Canvas rather than an empty one.
+        saveNow()
+        let snapshot = windows
+        AppTerminationCleanup.closeAll(snapshot) { controller in
+            agentCapabilities.revoke(agentID: controller.agentID)
+            interruptOpenTasks(of: controller, recomputeRunStatus: false)
+            controller.terminateForAppShutdown()
+        }
+        // A quit is not a user-close event, but it is still a useful,
+        // content-free support trail. "requested" is deliberate: SIGTERM is
+        // asynchronous and the OS may still need to reap the provider tree.
+        auditEvent?(AuditEvent(action: "app.shutdown.cleanup", source: "app", target: "cards:\(snapshot.count)", outcome: "requested"))
     }
 
     func bringAllToFront() {
@@ -1594,12 +1633,15 @@ final class WindowManager {
     /// becomes interrupted (assigned, acknowledged, blocked and failed are
     /// all still "open" in the sense that nobody will ever report on them).
     /// The name fallback covers legacy v4 rows (targetAgentID nil).
-    private func interruptOpenTasks(of agent: AgentWindowController) {
+    private func interruptOpenTasks(
+        of agent: AgentWindowController,
+        recomputeRunStatus: Bool = true
+    ) {
         var changed = false
         var runTaskIDs: [(String, String)] = [] // (runID, taskID)
         for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
             && !taskActivities[index].state.isTerminal {
-            taskActivities[index].state = .interrupted
+            taskActivities[index].state = AppTerminationCleanup.recoveredTaskState(for: taskActivities[index].state)
             taskActivities[index].updatedAt = Date()
             if let runID = taskActivities[index].runID {
                 runTaskIDs.append((runID, taskActivities[index].id))
@@ -1611,7 +1653,9 @@ final class WindowManager {
             onActivityChanged?()
             for (runID, taskID) in runTaskIDs {
                 runCenter.recordEvent(.taskInterrupted, runID: runID, actor: .app, taskID: taskID, agentID: agent.agentID, outcome: "interrupted")
-                runCenter.recomputeDerivedStatus(runID: runID)
+                if recomputeRunStatus {
+                    runCenter.recomputeDerivedStatus(runID: runID)
+                }
             }
         }
     }

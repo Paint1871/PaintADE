@@ -8,6 +8,9 @@ import SwiftTerm
 final class AgentTerminalView: LocalProcessTerminalView {
     private var launchCommand: String?
     private var readiness = ProviderLaunchReadiness()
+    /// Captured immediately after forkpty. This pins process-tree cleanup to
+    /// the exact shell instance, not merely a PID that macOS may later reuse.
+    private var rootProcessStart: String?
 
     /// SwiftTerm draws over a photo-backed desktop. Opt out of AppKit's opaque
     /// compositing path so its intentionally translucent background can reveal
@@ -37,6 +40,33 @@ final class AgentTerminalView: LocalProcessTerminalView {
     func setLaunchCommand(_ command: String?) {
         launchCommand = command
         readiness.configure(command: command)
+    }
+
+    func captureRootProcessIdentity() {
+        // `forkpty` returns before `ps` necessarily observes the child. A
+        // short bounded retry avoids downgrading normal shutdown to an
+        // unpinned PID while keeping card launch responsive.
+        for _ in 0..<5 {
+            if let start = ProcessTreeTermination.startTime(for: process.shellPid) {
+                rootProcessStart = start
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    /// Stop a provider session as a tree, not just its interactive shell.
+    /// `LocalProcessTerminalView.terminate()` owns PTY cleanup and sends the
+    /// final signal to the shell; we first end the currently attached
+    /// provider/MCP descendants while they are still discoverable by PPID.
+    func terminateProcessTree() {
+        // `LocalProcess.terminate()` blindly signals its numeric shellPid.
+        // Do not invoke it unless that PID still proves to be the exact
+        // forkpty shell we launched; an exited/recycled PID must never cause
+        // PaintADE to signal a different user's process.
+        guard ProcessTreeTermination.isCurrent(pid: process.shellPid, expectedStart: rootProcessStart) else { return }
+        ProcessTreeTermination.terminateDescendants(of: process.shellPid, expectedRootStart: rootProcessStart)
+        terminate()
     }
 
     override func dataReceived(slice: ArraySlice<UInt8>) {

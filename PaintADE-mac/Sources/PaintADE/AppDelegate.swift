@@ -336,6 +336,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        // Explicitly end provider PTYs before AppKit tears down the process.
+        // This avoids leaving independent CLI/MCP children alive after the
+        // canvas application has exited.
+        runTickTimer?.invalidate()
+        runTickTimer = nil
+        bridgeServer?.stop()
+        bridgeServer = nil
+        windowManager.shutdownForAppTermination()
+    }
+
     /// Local agent CLIs can ask the already-running desktop to create cards or
     /// deliver a task via `open 'paintade://…'`. This is intentionally a
     /// scheme handler rather than a network API: nothing listens on a port and

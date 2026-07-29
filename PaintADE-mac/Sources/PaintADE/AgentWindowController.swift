@@ -1,6 +1,137 @@
 import AppKit
 import SwiftTerm
 
+/// SwiftTerm's `terminate()` sends SIGTERM to its shell PID only. Provider
+/// CLIs and their stdio MCP children commonly remain descendants of that
+/// shell, so stopping the shell alone can leave a live CLI outside PaintADE.
+/// Resolve the direct process tree immediately before the PTY is closed and
+/// signal children first. The root shell is still terminated by SwiftTerm.
+enum ProcessTreeTermination {
+    private struct ProcessIdentity {
+        let pid: Int32
+        let parentPID: Int32
+        let startedAt: String
+    }
+
+    static func descendantPIDs(of root: Int32, processes: [(pid: Int32, parentPID: Int32)]) -> [Int32] {
+        guard root > 0 else { return [] }
+        var children: [Int32: [Int32]] = [:]
+        for process in processes where process.pid > 0 && process.pid != root {
+            children[process.parentPID, default: []].append(process.pid)
+        }
+        var result: [Int32] = []
+        var pending = [root]
+        var seen = Set<Int32>([root])
+        while let parent = pending.popLast() {
+            for child in children[parent, default: []] where seen.insert(child).inserted {
+                result.append(child)
+                pending.append(child)
+            }
+        }
+        return result
+    }
+
+    static func startTime(for pid: Int32) -> String? {
+        guard pid > 0, let output = processTable(arguments: ["-p", "\(pid)", "-o", "lstart="]) else { return nil }
+        let start = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return start.isEmpty ? nil : start
+    }
+
+    static func isCurrent(pid: Int32, expectedStart: String?) -> Bool {
+        guard let expectedStart, !expectedStart.isEmpty else { return false }
+        return startTime(for: pid) == expectedStart
+    }
+
+    static func terminateDescendants(of root: Int32, expectedRootStart: String? = nil) {
+        guard root > 0, let output = processIdentityTable() else { return }
+        let snapshot = parseProcessIdentities(output)
+        if let expectedRootStart,
+           snapshot.first(where: { $0.pid == root })?.startedAt != expectedRootStart {
+            // The shell PID no longer identifies the process PaintADE
+            // launched. Never traverse a recycled PID's descendants.
+            return
+        }
+        let processByPID = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.pid, $0) })
+        // Child-first lets an MCP helper finish/exit before its provider. A
+        // PID alone is never trusted: verify the start timestamp captured in
+        // the snapshot directly before every signal, so PID reuse cannot
+        // target an unrelated process.
+        let descendants = descendantPIDs(
+            of: root,
+            processes: snapshot.map { (pid: $0.pid, parentPID: $0.parentPID) }
+        ).reversed().compactMap { processByPID[$0] }
+        for identity in descendants where isCurrent(identity) {
+            _ = kill(identity.pid, SIGTERM)
+        }
+
+        // Interactive CLIs occasionally ignore SIGTERM. Give cooperative
+        // tools a short bounded window, then kill only still-identical
+        // descendants. This runs before SwiftTerm tears down the PTY, so a
+        // stuck worker cannot outlive its PaintADE card.
+        let deadline = Date().addingTimeInterval(0.35)
+        var survivors = descendants.filter(isCurrent)
+        while !survivors.isEmpty && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            survivors = survivors.filter(isCurrent)
+        }
+        for identity in survivors where isCurrent(identity) {
+            _ = kill(identity.pid, SIGKILL)
+        }
+    }
+
+    static func parseProcessTable(_ output: String) -> [(pid: Int32, parentPID: Int32)] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count == 2,
+                  let pid = Int32(fields[0]), let parent = Int32(fields[1]),
+                  pid > 0, parent >= 0 else { return nil }
+            return (pid, parent)
+        }
+    }
+
+    static func processTable() -> String? {
+        processTable(arguments: ["-axo", "pid=,ppid="])
+    }
+
+    private static func processIdentityTable() -> String? {
+        processTable(arguments: ["-axo", "pid=,ppid=,lstart="])
+    }
+
+    private static func processTable(arguments: [String]) -> String? {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = arguments
+        process.environment = ["LC_ALL": "C"]
+        process.standardOutput = output
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseProcessIdentities(_ output: String) -> [ProcessIdentity] {
+        output.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3,
+                  let pid = Int32(fields[0]), let parent = Int32(fields[1]),
+                  pid > 0, parent >= 0 else { return nil }
+            let startedAt = String(fields[2]).trimmingCharacters(in: .whitespaces)
+            guard !startedAt.isEmpty else { return nil }
+            return ProcessIdentity(pid: pid, parentPID: parent, startedAt: startedAt)
+        }
+    }
+
+    private static func isCurrent(_ identity: ProcessIdentity) -> Bool {
+        isCurrent(pid: identity.pid, expectedStart: identity.startedAt)
+    }
+}
+
 /// PTY-backed interactive CLIs treat carriage return as the physical Return
 /// key. A line-feed can appear in the editor without committing its prompt.
 enum TerminalInput {
@@ -394,6 +525,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             environment: PaintADETooling.terminalEnvironment(agentName: name, agentID: agentID, agentToken: provider.isPlainShell ? nil : agentToken),
             currentDirectory: directory
         )
+        terminal.captureRootProcessIdentity()
         scheduleInitialTaskReceiptTimeout()
         if initialTaskReceipt.taskID != nil, !hasWorkspaceMCP {
             didReportMissingWorkspaceMCP = true
@@ -426,13 +558,28 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func close() {
         guard !isClosed else { return }
         isClosed = true
+        stopRuntimeResources()
+        window.close()
+        onClose?(self)
+    }
+
+    /// App termination is deliberately not a user closing a card.  The card
+    /// still owns a live PTY and a workspace MCP lease, both of which must be
+    /// torn down, but WindowManager must keep the persisted card/run identity
+    /// so the next launch can offer an honest recovery flow.
+    func terminateForAppShutdown() {
+        guard !isClosed else { return }
+        isClosed = true
+        stopRuntimeResources()
+        window.close()
+    }
+
+    private func stopRuntimeResources() {
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
         initialTaskReceipt.cancel()
         releaseWorkspaceMCPConfiguration()
-        terminal.terminate()
-        window.close()
-        onClose?(self)
+        terminal.terminateProcessTree()
     }
 
     /// Must be set before `show`. Only the verified Gemini/Antigravity launch
