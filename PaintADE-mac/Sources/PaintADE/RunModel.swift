@@ -214,6 +214,7 @@ enum RunEventKind: String, CaseIterable, Equatable {
     case decisionWithdrawn = "decision-withdrawn"
     case limitHit = "limit-hit"
     case nudgeSent = "nudge-sent"
+    case nudgeUndelivered = "nudge-undelivered"
     case orchestratorUnresponsive = "orchestrator-unresponsive"
     case runPaused = "run-paused"
     case runResumed = "run-resumed"

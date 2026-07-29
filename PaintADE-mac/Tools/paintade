@@ -22,7 +22,13 @@ set -eu
 # never be group/world-readable; mirrors the app's 0700/0600 posture.
 umask 077
 
-BRIDGE_DIR="${PAINTADE_BRIDGE_DIR:-$HOME/Library/Application Support/PaintADE/bridge}"
+if [ -n "${PAINTADE_BRIDGE_DIR:-}" ]; then
+  BRIDGE_DIR="$PAINTADE_BRIDGE_DIR"
+elif [ -n "${PAINTADE_APP_SUPPORT_DIR:-}" ]; then
+  BRIDGE_DIR="$PAINTADE_APP_SUPPORT_DIR/bridge"
+else
+  BRIDGE_DIR="$HOME/Library/Application Support/PaintADE/bridge"
+fi
 JSON_MODE=0
 EXPECT_VALUE=""
 NEXT_VALUE=""

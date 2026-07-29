@@ -71,6 +71,10 @@ enum PaintADETooling {
             ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         values["PATH"] = helperDirectory.map { $0.path + ":" + inheritedPath } ?? inheritedPath
         values["PAINTADE_DESKTOP_PROTOCOL"] = "1"
+        // Always hand the provider the exact live bridge directory.  This is
+        // normally the standard Application Support path, but an explicit
+        // isolated E2E root must never accidentally talk to the user's app.
+        values["PAINTADE_BRIDGE_DIR"] = BridgeSession.directory.path
         if let agentToken, !agentToken.isEmpty {
             values["PAINTADE_TOKEN"] = agentToken
             values["PAINTADE_AGENT_TOKEN"] = agentToken

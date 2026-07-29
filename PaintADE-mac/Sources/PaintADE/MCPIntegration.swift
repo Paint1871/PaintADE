@@ -43,8 +43,7 @@ enum PaintADEMCPSession {
     }
 
     private static func configurationFile(for helper: URL) -> URL? {
-        let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PaintADE/mcp", isDirectory: true)
+        let directory = PaintADEPaths.mcpDirectory
         let file = directory.appendingPathComponent("claude-session.json")
         let root: [String: Any] = [
             "mcpServers": ["paintade": ["command": helper.path, "args": []]],

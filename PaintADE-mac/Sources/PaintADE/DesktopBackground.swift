@@ -277,8 +277,7 @@ final class DesktopBackgroundView: NSView {
     // MARK: Wallpaper management
 
     static var backgroundsDirectory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("PaintADE/backgrounds", isDirectory: true)
+        PaintADEPaths.backgroundsDirectory
     }
 
     var hasWallpaper: Bool { currentImageURL != nil }

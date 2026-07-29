@@ -166,6 +166,11 @@ final class WindowManager {
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
     private var browserWorldFrames: [ObjectIdentifier: NSRect] = [:]
+    /// Scaled overview representations. Their source NSWindows stay alive
+    /// but hidden, so PTYs/WebViews never receive a geometry resize merely
+    /// because the user navigated the canvas.
+    private var agentOverviewProxies: [ObjectIdentifier: CanvasOverviewProxy] = [:]
+    private var browserOverviewProxies: [ObjectIdentifier: CanvasOverviewProxy] = [:]
     private var isApplyingCanvasProjection = false
 
     private let layoutMargin: CGFloat = 24
@@ -222,8 +227,8 @@ final class WindowManager {
             )
         }
         runCenter.typeToOrchestrator = { [weak self] text in
-            guard let orchestrator = self?.windows.first(where: { $0.isOrchestrator }) else { return }
-            orchestrator.sendInput(TerminalInput.submitting(text))
+            guard let orchestrator = self?.windows.first(where: { $0.isOrchestrator }) else { return false }
+            return orchestrator.sendInput(TerminalInput.submitting(text))
         }
         runCenter.speakLine = { [weak self] line in self?.speech.respond(line) }
         runCenter.pendingConfirmationActive = { [weak self] in self?.voicePendingConfirmation?() ?? false }
@@ -417,6 +422,7 @@ final class WindowManager {
         }
         let shouldActivate = CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
         controller.show(frame: displayFrame(for: world), activate: shouldActivate)
+        if usesCanvasOverview { applyWorldFrames() }
         if autoArrangeMode == .automatic { arrangeWindows() }
         saveNow()
         // Background delegation must not rewrite the target behind pronouns
@@ -508,6 +514,21 @@ final class WindowManager {
             }
             self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
         }
+        controller.onRunWakeupTimedOut = { [weak self] controller, runID in
+            guard let self else { return }
+            let reason = "Orchestrator \(controller.name) wurde nicht eingabebereit; MCP-Run-Wakeup nicht zugestellt."
+            guard self.runCenter.run(id: runID)?.orchestratorAgentID == controller.agentID else { return }
+            controller.settleRunWakeupReceipt(runID: runID)
+            guard self.runCenter.failRun(runID, reason: reason, actor: .app) != nil else { return }
+            self.speech.respond("\(controller.name): Der Run wurde nicht zugestellt und beendet.")
+        }
+        controller.onRunWakeupReceiptTimedOut = { [weak self] controller, runID in
+            guard let self,
+                  self.runCenter.run(id: runID)?.orchestratorAgentID == controller.agentID else { return }
+            let reason = "Orchestrator \(controller.name) hat den MCP-Run-Wakeup nicht bestätigt; Run nicht gestartet."
+            guard self.runCenter.failRun(runID, reason: reason, actor: .app) != nil else { return }
+            self.speech.respond("\(controller.name): Der Run wurde nicht per MCP bestätigt und beendet.")
+        }
         controller.onInitialTaskReceiptTimedOut = { [weak self] _, taskID in
             self?.failInitialTaskWithoutReceipt(taskID)
         }
@@ -551,6 +572,7 @@ final class WindowManager {
         let name = controller.name
         windows.removeAll { $0 === controller }
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
+        agentOverviewProxies.removeValue(forKey: ObjectIdentifier(controller))?.hide()
         agentRegistry.removeValue(forKey: controller.agentID)
         // The card's capability dies with the card: a surviving PTY (if any)
         // can no longer authenticate as this agent.
@@ -562,8 +584,16 @@ final class WindowManager {
         // B3: losing the orchestrator mid-run blocks the run — nothing may
         // silently continue on a revoked identity; nudges/timers stop.
         if let active = runCenter.activeRun(), active.orchestratorAgentID == controller.agentID {
-            _ = runCenter.blockRun(active.id, reason: "Orchestrator-Karte geschlossen", actor: .app)
-            auditEvent?(AuditEvent(action: "run.coordinator-lost", source: "app", target: active.id, outcome: "blocked"))
+            let reason = "Orchestrator-Karte geschlossen"
+            let ended: Run?
+            if active.status == .planning {
+                ended = runCenter.failRun(active.id, reason: reason, actor: .app)
+            } else {
+                ended = runCenter.blockRun(active.id, reason: reason, actor: .app)
+            }
+            if ended != nil {
+                auditEvent?(AuditEvent(action: "run.coordinator-lost", source: "app", target: active.id, outcome: active.status == .planning ? "failed" : "blocked"))
+            }
         }
         if autoArrangeMode == .automatic { arrangeWindows() }
         interruptOpenTasks(of: controller)
@@ -598,6 +628,11 @@ final class WindowManager {
     }
 
     func bringAllToFront() {
+        if usesCanvasOverview {
+            for proxy in agentOverviewProxies.values { proxy.orderFront() }
+            for proxy in browserOverviewProxies.values { proxy.orderFront() }
+            return
+        }
         for window in canvasWindows { window.orderFront(nil) }
     }
 
@@ -612,6 +647,11 @@ final class WindowManager {
         return CanvasTransform(viewport: canvasViewport, center: NSPoint(x: visible.midX, y: visible.midY))
     }
 
+    /// Below this point a live NSWindow would become too small and force its
+    /// terminal/WebView to relayout. The overview instead shows a scaled
+    /// snapshot and restores the untouched live card on focus.
+    private var usesCanvasOverview: Bool { canvasViewport.zoom < 0.92 }
+
     private func worldFrame(for window: NSWindow) -> NSRect {
         canvasTransform?.unproject(window.frame) ?? window.frame
     }
@@ -625,6 +665,59 @@ final class WindowManager {
         return NSRect(x: projected.minX, y: projected.minY,
                       width: max(canvasMinimumWindowSize.width, projected.width),
                       height: max(canvasMinimumWindowSize.height, projected.height))
+    }
+
+    private func displayOverviewFrame(for worldFrame: NSRect) -> NSRect {
+        canvasTransform?.projectOverview(worldFrame) ?? worldFrame
+    }
+
+    private func overviewProxy(for controller: AgentWindowController) -> CanvasOverviewProxy {
+        let key = ObjectIdentifier(controller)
+        if let existing = agentOverviewProxies[key] { return existing }
+        let proxy = CanvasOverviewProxy { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            self.focusOverviewCard(controller)
+        }
+        agentOverviewProxies[key] = proxy
+        return proxy
+    }
+
+    private func overviewProxy(for browser: BrowserWindowController) -> CanvasOverviewProxy {
+        let key = ObjectIdentifier(browser)
+        if let existing = browserOverviewProxies[key] { return existing }
+        let proxy = CanvasOverviewProxy { [weak self, weak browser] in
+            guard let self, let browser else { return }
+            self.focusOverviewCard(browser)
+        }
+        browserOverviewProxies[key] = proxy
+        return proxy
+    }
+
+    private func focusOverviewCard(_ controller: AgentWindowController) {
+        focusCanvasDetail(worldFrame: agentWorldFrames[ObjectIdentifier(controller)])
+        _ = focus(name: controller.name)
+    }
+
+    private func focusOverviewCard(_ browser: BrowserWindowController) {
+        focusCanvasDetail(worldFrame: browserWorldFrames[ObjectIdentifier(browser)])
+        browser.window.makeKeyAndOrderFront(nil)
+        activateApp()
+    }
+
+    /// Clicking a miniature is an intentional transition back into a real
+    /// interactive card. Centre that card at 1× before giving it key focus;
+    /// no text is ever typed as part of this navigation transition.
+    private func focusCanvasDetail(worldFrame: NSRect?) {
+        guard let worldFrame, let visible = workspaceVisibleFrame() else { return }
+        canvasViewport.zoom = CanvasViewport.defaultZoom
+        canvasViewport.offset = NSPoint(
+            x: visible.midX - worldFrame.midX,
+            y: visible.midY - worldFrame.midY
+        )
+        applyWorldFrames(animated: true)
+        saveCanvasViewport()
+        saveNow()
+        onCanvasViewportChanged?(canvasViewport)
     }
 
     private func worldFrame(from stored: StoredWindow, legacyFrame: NSRect) -> NSRect {
@@ -651,12 +744,38 @@ final class WindowManager {
         for controller in windows {
             controller.setCanvasZoom(canvasViewport.zoom)
             if let world = agentWorldFrames[ObjectIdentifier(controller)] {
-                controller.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+                if usesCanvasOverview {
+                    let proxy = overviewProxy(for: controller)
+                    let frame = displayOverviewFrame(for: world)
+                    if proxy.isVisible { proxy.update(frame: frame) }
+                    else {
+                        if proxy.show(snapshotFrom: controller.window, frame: frame) {
+                            controller.window.orderOut(nil)
+                        }
+                    }
+                } else {
+                    agentOverviewProxies[ObjectIdentifier(controller)]?.hide()
+                    controller.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+                    controller.window.orderFront(nil)
+                }
             }
         }
         for browser in browserWindows {
             if let world = browserWorldFrames[ObjectIdentifier(browser)] {
-                browser.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+                if usesCanvasOverview {
+                    let proxy = overviewProxy(for: browser)
+                    let frame = displayOverviewFrame(for: world)
+                    if proxy.isVisible { proxy.update(frame: frame) }
+                    else {
+                        if proxy.show(snapshotFrom: browser.window, frame: frame) {
+                            browser.window.orderOut(nil)
+                        }
+                    }
+                } else {
+                    browserOverviewProxies[ObjectIdentifier(browser)]?.hide()
+                    browser.window.setFrame(displayFrame(for: world), display: true, animate: animated)
+                    browser.window.orderFront(nil)
+                }
             }
         }
     }
@@ -681,6 +800,7 @@ final class WindowManager {
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
             self?.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
+            self?.browserOverviewProxies.removeValue(forKey: ObjectIdentifier(browser))?.hide()
             self?.saveNow()
             self?.onActivityChanged?()
         }
@@ -853,9 +973,9 @@ final class WindowManager {
         onCanvasViewportChanged?(canvasViewport)
     }
 
-    /// Pinch on empty desktop space scales the native terminal cards around
-    /// the visible workspace center. This is the compatible bridge until the
-    /// later embedded-card canvas replaces separate NSWindows entirely.
+    /// Pinch on empty desktop space navigates the team atlas around the
+    /// visible workspace center. Detail cards retain their native size and
+    /// typography; only their spatial projection changes.
     func magnifyCanvas(by magnification: CGFloat) {
         let factor = canvasViewport.magnify(by: magnification)
         guard factor != 1 else { return }
@@ -919,23 +1039,23 @@ final class WindowManager {
         return visibleFrames.map { canvasTransform.unproject($0) }
     }
 
-    /// New cards open close to the current visual center at the CURRENT zoom.
-    /// This is intentionally separate from auto-layout: a new card must not
-    /// zoom the whole workspace back to a full-screen desktop arrangement.
+    /// New cards open close to the current visual center without inheriting a
+    /// visual scale. This is intentionally separate from auto-layout: a new
+    /// card must not reset the camera or distort its readable detail surface.
     private func spawnCanvasFrame(size: NSSize, index: Int) -> NSRect {
         guard let visible = workspaceVisibleFrame() else {
             return NSRect(origin: .zero, size: size)
         }
-        let zoomedSize = NSSize(
-            width: max(canvasMinimumWindowSize.width, size.width * canvasViewport.zoom),
-            height: max(canvasMinimumWindowSize.height, size.height * canvasViewport.zoom)
+        let detailSize = NSSize(
+            width: max(canvasMinimumWindowSize.width, size.width),
+            height: max(canvasMinimumWindowSize.height, size.height)
         )
-        let step = CGFloat(index % 5) * 18 * canvasViewport.zoom
+        let step = CGFloat(index % 5) * 18
         return NSRect(
-            x: visible.midX - zoomedSize.width / 2 + step,
-            y: visible.midY - zoomedSize.height / 2 - step,
-            width: zoomedSize.width,
-            height: zoomedSize.height
+            x: visible.midX - detailSize.width / 2 + step,
+            y: visible.midY - detailSize.height / 2 - step,
+            width: detailSize.width,
+            height: detailSize.height
         )
     }
 
@@ -1245,6 +1365,9 @@ final class WindowManager {
     @discardableResult
     func focus(name: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
+        if usesCanvasOverview {
+            focusCanvasDetail(worldFrame: agentWorldFrames[ObjectIdentifier(controller)])
+        }
         controller.window.makeKeyAndOrderFront(nil)
         activateApp()
         lastFocused = controller.name
@@ -1545,9 +1668,19 @@ final class WindowManager {
             security: security
         )
         if let controller = windows.first(where: { $0.agentID == orchestrator.id }) {
-            controller.sendInput(TerminalInput.submitting(MCPRunWakeup.prompt))
+            controller.wakeForRun(run.id)
         }
         return run
+    }
+
+    /// An authenticated MCP `run status` from the elected lead is the
+    /// delivery receipt for the compact terminal wake-up. Calls from users,
+    /// workers and other runs deliberately have no effect.
+    func settleRunWakeup(runID: String, agentID: String) {
+        guard let run = runCenter.run(id: runID),
+              run.orchestratorAgentID == agentID,
+              let controller = windows.first(where: { $0.agentID == agentID }) else { return }
+        controller.settleRunWakeupReceipt(runID: runID)
     }
 
     private func automaticLeadCandidate() -> AgentWindowController? {
@@ -1555,11 +1688,21 @@ final class WindowManager {
             !controller.provider.isPlainShell && !controller.isProviderMissing &&
                 (self.agentRegistry[controller.agentID]?.state ?? .created) != .failed
         }
+        let ready: (AgentWindowController) -> Bool = { controller in
+            usable(controller) && self.agentRegistry[controller.agentID]?.state == .ready
+        }
+        // A visible-but-still-booting card is not a useful automatic lead
+        // when another provider is already awaiting input.  Keep focus as a
+        // tiebreaker among ready cards, then fall back only when no CLI has
+        // become ready yet.
+        if let focused = lastFocused.flatMap({ controller(named: $0) }), ready(focused) {
+            return focused
+        }
+        if let readyCard = windows.first(where: ready) { return readyCard }
         if let focused = lastFocused.flatMap({ controller(named: $0) }), usable(focused) {
             return focused
         }
-        return windows.first { usable($0) && (agentRegistry[$0.agentID]?.state == .ready) }
-            ?? windows.first(where: usable)
+        return windows.first(where: usable)
     }
 
     /// User-driven resume. Suspended runs require a live orchestrator card
@@ -1579,7 +1722,7 @@ final class WindowManager {
             let interruptedIDs = relaunched
                 ? runCenter.runTasks(run.id).filter { $0.state == .interrupted }.map { $0.id }
                 : []
-            controller.sendInput(TerminalInput.submitting(RunBriefing.recoveryNotice(run: run, relaunched: relaunched, interruptedTaskIDs: interruptedIDs)))
+            controller.wakeForRun(run.id, text: RunBriefing.recoveryNotice(run: run, relaunched: relaunched, interruptedTaskIDs: interruptedIDs))
         }
         return run
     }

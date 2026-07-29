@@ -41,6 +41,13 @@ final class AgentTerminalView: LocalProcessTerminalView {
     var onInputReadinessChanged: ((Bool) -> Void)?
     private var providerHasLaunched = false
     private var automaticInputPermit = ProviderInputPermit()
+    private var promptEvidence = ProviderPromptEvidence()
+    /// OpenCode paints static shortcut chrome while a model/tool call is
+    /// running. Its DEC cursor visibility is a stronger terminal-level fact
+    /// than those words, so later automatic input requires the visible editor
+    /// cursor as well as a fresh structured prompt signature.
+    private var terminalCursorIsVisible = true
+    private var requiresVisibleCursorForAutomaticInput = false
     private var promptEpoch = 0
     private var settledPromptWork: DispatchWorkItem?
     /// A recurring TUI footer can look like a prompt while the provider is
@@ -52,6 +59,18 @@ final class AgentTerminalView: LocalProcessTerminalView {
     func setLaunchCommand(_ command: String?) {
         launchCommand = command
         readiness.configure(command: command)
+        promptEvidence.reset()
+        requiresVisibleCursorForAutomaticInput = command?.lowercased().contains("opencode") == true
+    }
+
+    override func showCursor(source: Terminal) {
+        super.showCursor(source: source)
+        terminalCursorIsVisible = true
+    }
+
+    override func hideCursor(source: Terminal) {
+        super.hideCursor(source: source)
+        terminalCursorIsVisible = false
     }
 
     func captureRootProcessIdentity() {
@@ -118,6 +137,7 @@ final class AgentTerminalView: LocalProcessTerminalView {
     func sendAutomaticInput(_ text: String) -> Bool {
         guard automaticInputPermit.consume() else { return false }
         promptEpoch += 1
+        promptEvidence.reset()
         settledPromptWork?.cancel()
         settledPromptWork = nil
         notifyInputReadiness(false)
@@ -128,12 +148,22 @@ final class AgentTerminalView: LocalProcessTerminalView {
     private func observeProviderOutput(_ output: String) {
         promptEpoch += 1
         let epoch = promptEpoch
+        // A previous prompt's visible chrome is not proof that the editor
+        // stays usable after new provider output. OpenCode keeps its footer
+        // on screen while thinking; reset old evidence before processing a
+        // chunk that invalidates a scheduled or live permit.
+        let invalidatedCandidate = settledPromptWork != nil
         settledPromptWork?.cancel()
         settledPromptWork = nil
-        if automaticInputPermit.observeOutput() {
+        let invalidatedPermit = automaticInputPermit.observeOutput()
+        if invalidatedCandidate || invalidatedPermit {
+            promptEvidence.reset()
+        }
+        if invalidatedPermit {
             notifyInputReadiness(false)
         }
-        guard ProviderLaunchReadiness.hasInteractivePrompt(output) else { return }
+        guard promptEvidence.observe(output),
+              !requiresVisibleCursorForAutomaticInput || terminalCursorIsVisible else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.providerHasLaunched, self.promptEpoch == epoch,
                   self.automaticInputPermit.observePrompt() else { return }

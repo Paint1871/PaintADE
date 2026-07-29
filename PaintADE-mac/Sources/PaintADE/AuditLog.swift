@@ -61,8 +61,7 @@ final class AuditRecorder {
 
     init(fileURL: URL? = nil) {
         self.fileURL = fileURL ?? {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
+            let dir = PaintADEPaths.root
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir.appendingPathComponent("audit.jsonl")
         }()

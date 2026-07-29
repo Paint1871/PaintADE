@@ -19,6 +19,12 @@ enum SelfTest {
             }
         }
 
+        print("Storage isolation:")
+        let isolatedRoot = PaintADEPaths.resolvedRoot(environment: ["PAINTADE_APP_SUPPORT_DIR": "/tmp/paintade-e2e-root"])
+        check("explicit app support root isolates PaintADE-owned storage",
+              isolatedRoot.path == "/tmp/paintade-e2e-root" &&
+              PaintADEPaths.resolvedRoot(environment: ["PAINTADE_APP_SUPPORT_DIR": "relative/path"]).lastPathComponent == "PaintADE")
+
         print("IntentParser:")
         check("open codex named Chase (DE)",
               IntentParser.parse("Öffne einen Codex Agent namens Chase") == .open(providerID: "codex", name: "Chase"))
@@ -461,9 +467,34 @@ enum SelfTest {
               providerReadiness.receivedOutput("Antigravity CLI 1.1.8\r\n") == .none)
         check("provider becomes ready only at an interactive prompt",
               providerReadiness.receivedOutput("? for shortcuts\r\n> ") == .ready)
+        check("Gemini footer remains detectable with its model label suffix",
+              ProviderLaunchReadiness.hasInteractivePrompt("? for shortcuts                         Gemini 3.6 Flash · high"))
+        check("OpenCode's real Ask anything plus footer chrome is an interactive prompt",
+              ProviderLaunchReadiness.hasInteractivePrompt("Ask anything...\ntab agents\nctrl+p commands"))
+        check("OpenCode shortcut words embedded in model prose never unlock input",
+              !ProviderLaunchReadiness.hasInteractivePrompt("Dokumentation: Ask anything...; tab agents öffnet die Agentenliste."))
+        check("OpenCode placeholder prose alone never unlocks input",
+              !ProviderLaunchReadiness.hasInteractivePrompt("The placeholder says Ask anything... in this documentation."))
+        check("model prose cannot impersonate a Gemini shortcuts footer",
+              !ProviderLaunchReadiness.hasInteractivePrompt("The model says ? for shortcuts, then continues its answer."))
+        check("OpenCode prompt evidence survives split terminal chunks",
+              {
+                  var evidence = ProviderPromptEvidence()
+                  let first = evidence.observe("Ask anything...\n")
+                  let second = evidence.observe("tab agents\nctrl+p commands")
+                  evidence.reset()
+                  return !first && second && !evidence.observe("unrelated output")
+              }())
         check("only a fresh provider prompt may unlock another automatic task",
               ProviderLaunchReadiness.hasInteractivePrompt("? for shortcuts\r\n> ") &&
               !ProviderLaunchReadiness.hasInteractivePrompt("Thinking… calling tool\r\n"))
+        check("invalidating OpenCode output erases old split prompt evidence",
+              {
+                  var evidence = ProviderPromptEvidence()
+                  _ = evidence.observe("Ask anything...\ntab agents\nctrl+p commands")
+                  evidence.reset() // AgentTerminalView does this before busy output.
+                  return !evidence.observe("Thinking… calling tool")
+              }())
         check("prompt detector ignores Markdown quote prose",
               !ProviderLaunchReadiness.hasInteractivePrompt("The report says > 95 percent.\r\n"))
         var inputPermit = ProviderInputPermit()
@@ -1242,6 +1273,13 @@ enum SelfTest {
               !receipt.settle(taskID: "task-timeout") && receipt.taskID == nil)
         check("cancelled receipt cannot later expire into a false delivery failure",
               receipt.arm(taskID: "task-cancel") && { receipt.cancel(); return !receipt.expire(taskID: "task-cancel") }())
+        var runReceipt = RunWakeupReceipt()
+        check("run wake-up receipt accepts only its exact run",
+              runReceipt.arm(runID: "run-a") && !runReceipt.settle(runID: "run-b") &&
+              runReceipt.settle(runID: "run-a") && runReceipt.runID == nil)
+        check("expired run wake-up receipt cannot later be forged as delivered",
+              runReceipt.arm(runID: "run-timeout") && runReceipt.expire(runID: "run-timeout") &&
+              !runReceipt.settle(runID: "run-timeout"))
 
         let mcpWorkspace = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-selftest-mcp-\(UUID().uuidString)", isDirectory: true)
@@ -1370,8 +1408,15 @@ enum SelfTest {
             center: NSPoint(x: 720, y: 450)
         )
         let worldCard = NSRect(x: 180, y: 230, width: 700, height: 440)
-        let roundTrip = transform.unproject(transform.project(worldCard))
+        let projectedCard = transform.project(worldCard)
+        let roundTrip = transform.unproject(projectedCard)
         check("canvas world frame projects reversibly", abs(roundTrip.minX - worldCard.minX) < 0.001 && abs(roundTrip.minY - worldCard.minY) < 0.001 && abs(roundTrip.width - worldCard.width) < 0.001 && abs(roundTrip.height - worldCard.height) < 0.001)
+        check("canvas zoom preserves readable native card dimensions",
+              abs(projectedCard.width - worldCard.width) < 0.001 && abs(projectedCard.height - worldCard.height) < 0.001)
+        let overviewCard = transform.projectOverview(worldCard)
+        check("canvas overview card recedes proportionally without changing live geometry",
+              abs(overviewCard.width - worldCard.width * 0.62) < 0.001 &&
+              abs(overviewCard.height - worldCard.height * 0.62) < 0.001)
         let requestedVisibleLayout = WindowLayout.frames(
             count: 3,
             canvas: NSRect(x: 24, y: 64, width: 1_392, height: 746)
@@ -2297,6 +2342,28 @@ enum SelfTest {
                   let noRewind = rc.run(id: run.id)?.lastNotifiedSeq == 5
                   try? FileManager.default.removeItem(at: url)
                   return advanced && noRewind
+              }())
+        check("successful nudge consumes its own audit event rather than re-nudging it",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-nudge-cursor-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var moment = Date(timeIntervalSince1970: 5_100_000_000)
+                  var liveTasks = [TaskActivity(id: "t", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: moment, updatedAt: moment)]
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { moment }, tasksProvider: { liveTasks }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: moment))
+                  liveTasks[0].runID = run.id
+                  rc.recomputeDerivedStatus(runID: run.id)
+                  rc.orchestratorProbe = { .init(activity: .idle, silence: 30, lastLine: nil, agentID: "o") }
+                  var writes = 0
+                  rc.typeToOrchestrator = { _ in writes += 1; return true }
+                  rc.recordEvent(.taskDone, runID: run.id, actor: .agent, taskID: "t", outcome: "done")
+                  rc.tick()
+                  let leadCursorUntouched = rc.run(id: run.id)?.lastNotifiedSeq == 0
+                  moment = moment.addingTimeInterval(100)
+                  rc.tick()
+                  let passed = writes == 1 && leadCursorUntouched
+                  try? FileManager.default.removeItem(at: url)
+                  return passed
               }())
         check("kinds filter applies BEFORE the limit (SQL-side)",
               {

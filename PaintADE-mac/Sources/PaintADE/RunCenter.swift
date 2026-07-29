@@ -35,7 +35,10 @@ final class RunCenter {
     /// Reactivity wiring (set by WindowManager): the nudge pump is the ONLY
     /// uninvited typing, behind the pure NudgeGate.
     var orchestratorProbe: (() -> OrchestratorProbe?)?
-    var typeToOrchestrator: ((String) -> Void)?
+    /// Returns true only when the nudge was physically accepted by a live
+    /// PTY permit. Queued text is not a sent event and must not advance the
+    /// run cursor.
+    var typeToOrchestrator: ((String) -> Bool)?
     var speakLine: ((String) -> Void)?
     var pendingConfirmationActive: (() -> Bool)?
 
@@ -564,6 +567,7 @@ final class RunCenter {
         let maxSeq = store.maxRunEventSeq(runID: run.id)
         guard maxSeq > nudgeGate.lastNudgedSeq else { return }
         let newCount = store.loadRunEvents(runID: run.id, since: nudgeGate.lastNudgedSeq, limit: 200, kinds: nil).count
+        let gateBeforeAttempt = nudgeGate
         if nudgeGate.mayNudge(
             newsSeq: maxSeq,
             activity: probe.activity,
@@ -572,12 +576,25 @@ final class RunCenter {
             pendingConfirmation: pendingConfirmationActive?() ?? false,
             now: now()
         ) {
-            typeToOrchestrator?("[PaintADE · \(run.displayLabel)] \(newCount) neue Ereignisse seit deinem letzten Check. Prüfe `paintade run events \(run.id) --new` und reagiere genau einmal: nächste Teilaufgabe starten · Ergebnis integrieren · blockierten Worker befragen · Retry vorschlagen · oder `paintade run ask` (Nutzerentscheidung).")
-            if var updated = self.run(id: run.id) {
-                updated.lastNotifiedSeq = maxSeq
-                replace(updated)
+            let typed = typeToOrchestrator?("[PaintADE · \(run.displayLabel)] \(newCount) neue Ereignisse seit deinem letzten Check. Prüfe `paintade run events \(run.id) --new` und reagiere genau einmal: nächste Teilaufgabe starten · Ergebnis integrieren · blockierten Worker befragen · Retry vorschlagen · oder `paintade run ask` (Nutzerentscheidung).") ?? false
+            guard typed else {
+                // `mayNudge` deliberately mutates cooldown/epoch state. A
+                // rejected PTY write must roll that back, otherwise a queued
+                // nudge is falsely recorded as delivered and its events are
+                // never retried.
+                nudgeGate = gateBeforeAttempt
+                recordEvent(.nudgeUndelivered, runID: run.id, actor: .app, outcome: "not-written", detail: "new:\(newCount)")
+                return
             }
             recordEvent(.nudgeSent, runID: run.id, actor: .app, outcome: "sent", detail: "new:\(newCount)")
+            // The notification event is audit truth, not new work for the
+            // lead. Advance only the app's nudge gate after writing it so
+            // the next timer cannot wake the orchestrator merely because we
+            // woke it before. `Run.lastNotifiedSeq` belongs exclusively to
+            // the authenticated lead's `--new` pull cursor: advancing it
+            // here would make the nudge hide the worker events it names.
+            let consumedSeq = store.maxRunEventSeq(runID: run.id)
+            nudgeGate.lastNudgedSeq = consumedSeq
         }
         if nudgeGate.exhausted, !unresponsiveAnnounced {
             unresponsiveAnnounced = true

@@ -193,6 +193,29 @@ struct InitialTaskReceipt: Equatable {
     }
 }
 
+/// A run is not considered delivered when its terminal nudge was merely
+/// written. The elected lead must authenticate and read its own run through
+/// MCP; this tiny receipt gate records exactly that outstanding proof.
+struct RunWakeupReceipt: Equatable {
+    private(set) var runID: String?
+
+    mutating func arm(runID: String) -> Bool {
+        guard !runID.isEmpty, self.runID == nil else { return false }
+        self.runID = runID
+        return true
+    }
+
+    mutating func settle(runID: String) -> Bool {
+        guard self.runID == runID else { return false }
+        self.runID = nil
+        return true
+    }
+
+    mutating func expire(runID: String) -> Bool { settle(runID: runID) }
+
+    mutating func cancel() { runID = nil }
+}
+
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     /// Stable identity for agent-to-agent addressing, independent of the
@@ -210,6 +233,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private let launchConfiguration: ProviderLaunchConfiguration
     private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
+    private var runWakeupReceipt = RunWakeupReceipt()
+    private var runWakeupReceiptTimeout: DispatchWorkItem?
     private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
     private var didPrepareWorkspaceMCP = false
     private var workspaceMCPAvailable = true
@@ -238,9 +263,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// A task that never reaches an interactive provider prompt must fail
     /// honestly; keeping it in an eternal queued state looks like delivery.
     var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
+    var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
     /// Native launch prompts bypass the queued-input path. They still need a
     /// real bridge receipt before the app can claim delivery.
     var onInitialTaskReceiptTimedOut: ((AgentWindowController, String) -> Void)?
+    /// Only a matching authenticated `paintade_get_run` may settle this.
+    var onRunWakeupReceiptTimedOut: ((AgentWindowController, String) -> Void)?
     /// A native Gemini launch task needs MCP for its mandatory receipt. This
     /// reports a configuration failure immediately instead of waiting 90s.
     var onWorkspaceMCPUnavailable: ((AgentWindowController, String) -> Void)?
@@ -393,7 +421,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.onLaunchSent = { [weak self] in
             guard let self else { return }
             guard !self.didReportMissingProviderCLI else {
-                self.pendingInputs.removeAll()
+                self.abandonPendingInputs()
                 return
             }
             self.isReadyForInput = true
@@ -484,11 +512,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch(activate: activate)
     }
 
-    /// Native terminal windows cannot be layer-scaled like regular Canvas
-    /// views. At overview zoom levels, compact their chrome and glyph size so
-    /// a tiny card no longer reads like a full-size terminal.
+    /// Canvas navigation deliberately does not scale terminal typography or
+    /// chrome. A card is a stable detail surface; zoom changes its location
+    /// in the team atlas, not the editor's cursor, line wrapping or text.
     func setCanvasZoom(_ zoom: CGFloat) {
-        let scale = min(1, max(0.35, zoom))
+        _ = zoom
+        let scale: CGFloat = 1
         guard abs(scale - displayedCanvasScale) > 0.001 else { return }
         displayedCanvasScale = scale
         titleBarHeightConstraint.constant = max(20, 30 * scale)
@@ -585,6 +614,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         initialTaskReceiptTimeout?.cancel()
         initialTaskReceiptTimeout = nil
         initialTaskReceipt.cancel()
+        runWakeupReceiptTimeout?.cancel()
+        runWakeupReceiptTimeout = nil
+        runWakeupReceipt.cancel()
         releaseWorkspaceMCPConfiguration()
         terminal.terminateProcessTree()
     }
@@ -624,6 +656,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         initialTaskReceiptTimeout = nil
     }
 
+    /// Called only after BridgeServer authenticated the matching lead and it
+    /// read the run state via MCP. A terminal write alone never settles this.
+    func settleRunWakeupReceipt(runID: String) {
+        guard runWakeupReceipt.settle(runID: runID) else { return }
+        runWakeupReceiptTimeout?.cancel()
+        runWakeupReceiptTimeout = nil
+    }
+
     /// Write text into this agent's terminal exactly as given (no newline added).
     /// If the provider CLI has not been launched yet, the input is queued and
     /// flushed once the launch command has been sent — this keeps an early
@@ -632,6 +672,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// withdraw the payload before it is ever typed.
     private struct PendingInput {
         let taskID: String?
+        /// A run wake-up is not a task delivery.  It still needs a durable,
+        /// visible outcome if no provider prompt ever accepts it.
+        let runID: String?
         let text: String
     }
     private var isReadyForInput = false
@@ -643,21 +686,47 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var pendingInputTimeout: DispatchWorkItem?
     private let pendingInputTimeoutInterval: TimeInterval = 30
 
-    func sendInput(_ text: String, taskID: String? = nil) {
+    @discardableResult
+    func sendInput(_ text: String, taskID: String? = nil) -> Bool {
         // FIFO: at most one automatic message per observed provider prompt.
         // A task arriving while the TUI is thinking stays in its MCP inbox;
         // it must never be pasted into a busy editor or tool call.
         guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
-            pendingInputs.append(PendingInput(taskID: taskID, text: text))
+            pendingInputs.append(PendingInput(taskID: taskID, runID: nil, text: text))
             schedulePendingInputTimeout()
-            return
+            return false
         }
         isProviderInputSafe = false
         guard terminal.sendAutomaticInput(text) else {
             // The terminal rejected a stale readiness callback. Preserve the
             // entire message for the next real provider prompt; dropping it
             // here would turn a race into a silent task loss.
-            pendingInputs.append(PendingInput(taskID: taskID, text: text))
+            pendingInputs.append(PendingInput(taskID: taskID, runID: nil, text: text))
+            schedulePendingInputTimeout()
+            return false
+        }
+        return true
+    }
+
+    /// A run must never sit in "planning" merely because its compact MCP
+    /// wake-up could not be typed into a provider TUI.  This tagged path lets
+    /// WindowManager block precisely that run if the input permit never
+    /// becomes available.
+    func wakeForRun(_ runID: String, text: String = MCPRunWakeup.prompt) {
+        guard !runID.isEmpty else { return }
+        guard runWakeupReceipt.runID == nil || runWakeupReceipt.runID == runID else { return }
+        if runWakeupReceipt.runID == nil {
+            guard runWakeupReceipt.arm(runID: runID) else { return }
+            scheduleRunWakeupReceiptTimeout()
+        }
+        guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
+            pendingInputs.append(PendingInput(taskID: nil, runID: runID, text: TerminalInput.submitting(text)))
+            schedulePendingInputTimeout()
+            return
+        }
+        isProviderInputSafe = false
+        guard terminal.sendAutomaticInput(TerminalInput.submitting(text)) else {
+            pendingInputs.append(PendingInput(taskID: nil, runID: runID, text: TerminalInput.submitting(text)))
             schedulePendingInputTimeout()
             return
         }
@@ -718,12 +787,44 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             guard let self else { return }
             self.pendingInputTimeout = nil
             let timedOutIDs = self.pendingInputs.compactMap(\.taskID)
+            let timedOutRunIDs = Array(Set(self.pendingInputs.compactMap(\.runID)))
             self.pendingInputs.removeAll()
-            guard !timedOutIDs.isEmpty else { return }
-            self.onPendingInputTimedOut?(self, timedOutIDs)
+            if !timedOutIDs.isEmpty {
+                self.onPendingInputTimedOut?(self, timedOutIDs)
+            }
+            for runID in timedOutRunIDs {
+                self.onRunWakeupTimedOut?(self, runID)
+            }
         }
         pendingInputTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputTimeoutInterval, execute: timeout)
+    }
+
+    private func scheduleRunWakeupReceiptTimeout() {
+        guard let runID = runWakeupReceipt.runID, runWakeupReceiptTimeout == nil else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.runWakeupReceipt.expire(runID: runID) else { return }
+            self.runWakeupReceiptTimeout = nil
+            self.onRunWakeupReceiptTimedOut?(self, runID)
+        }
+        runWakeupReceiptTimeout = timeout
+        // This is deliberately longer than the input-permit timeout: a lead
+        // may need to finish model startup after accepting the compact nudge.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
+    }
+
+    /// A missing provider command must settle every typed delivery visibly.
+    /// Do not clear a mixed task/run queue and leave a run in planning.
+    private func abandonPendingInputs() {
+        let taskIDs = pendingInputs.compactMap(\.taskID)
+        let runIDs = Array(Set(pendingInputs.compactMap(\.runID)))
+        pendingInputs.removeAll()
+        if !taskIDs.isEmpty {
+            onPendingInputTimedOut?(self, taskIDs)
+        }
+        for runID in runIDs {
+            onRunWakeupTimedOut?(self, runID)
+        }
     }
 
     private func scheduleInitialTaskReceiptTimeout() {
@@ -825,7 +926,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         initialTaskReceiptTimeout = nil
         initialTaskReceipt.cancel()
         releaseWorkspaceMCPConfiguration()
-        pendingInputs.removeAll()
+        abandonPendingInputs()
         setWindowTitle(missingCLI: true)
         onLaunchStateChanged?(.failed)
         onProviderUnavailable?(self)

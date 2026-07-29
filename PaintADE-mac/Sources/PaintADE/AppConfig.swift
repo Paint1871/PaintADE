@@ -173,8 +173,7 @@ struct AppConfig {
     }
 
     static func configURL() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("PaintADE", isDirectory: true)
+        let dir = PaintADEPaths.root
         // Owner-only: config.json holds the Groq API key. Runs before the
         // SessionStore/BridgeServer chmods, so the invariant does not depend
         // on initialization order.

@@ -1026,9 +1026,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard runCenter.activeRun() == nil else {
                 return bridgeResponse(request, ok: false, error: .conflict, message: "Es läuft bereits ein Run.", data: nil)
             }
-            guard windowManager.agentRecords().contains(where: { $0.isOrchestrator && $0.state != .failed }) else {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "Bitte zuerst einen Orchestrator wählen.", data: nil)
-            }
+            // `WindowManager.startRun` elects a usable live provider when
+            // no role has been selected yet.  Duplicating an "already an
+            // orchestrator" guard here made that product path unreachable
+            // for the bridge/voice/command-bar flow and forced a manual UI
+            // toggle before every first mission.
             // A dangerous goal goes through the SAME single confirmation slot
             // as tasks — the run only exists after the user confirms.
             if taskRequiresGate(goal) {
@@ -1061,6 +1063,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             runCenter.recomputeDerivedStatus(runID: run.id)
             let fresh = runCenter.run(id: run.id) ?? run
+            // A compact terminal wake-up is delivered only when the elected
+            // lead authenticates and actually reads its run through MCP.
+            // User or worker status calls remain read-only and cannot forge
+            // this receipt.
+            if case .agent(let identity) = authority,
+               identity.agentID == fresh.orchestratorAgentID {
+                windowManager.settleRunWakeup(runID: fresh.id, agentID: identity.agentID)
+            }
             return bridgeResponse(request, message: "Run \(fresh.displayLabel): \(fresh.status.title).", data: runData(fresh))
 
         case "events":

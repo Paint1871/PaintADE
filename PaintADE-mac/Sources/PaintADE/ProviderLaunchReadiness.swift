@@ -89,17 +89,55 @@ struct ProviderLaunchReadiness: Equatable {
     /// task delivery.  A provider is allowed exactly one automatic input per
     /// observed prompt; arbitrary banner/prose output must never unlock it.
     static func hasInteractivePrompt(_ output: String) -> Bool {
-        let lower = output.lowercased()
+        let lower = visibleText(output).lowercased()
+        // Footer labels count only when they occupy a recent terminal line;
+        // a model repeating the same phrase in prose must not unlock input.
+        let recentLines = lower
+            .split(whereSeparator: { $0.isNewline })
+            .suffix(8)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
         // Prompt/footer forms emitted by the supported interactive CLIs. A
         // bare `>` must be at the end of a line so prose/Markdown cannot
         // unlock queued work accidentally.
-        if lower.contains("? for shortcuts") || lower.contains("ctrl+x:shortcuts") || lower.contains("shift+tab:mode") {
+        if recentLines.contains(where: {
+            $0.hasPrefix("? for shortcuts") ||
+            $0.hasPrefix("shift+tab:mode") ||
+            $0.hasSuffix("ctrl+x:shortcuts")
+        }) {
             return true
         }
+        // OpenCode 1.18's OpenTUI input field has no line-leading prompt.
+        // Its placeholder and footer are rendered independently, so require
+        // BOTH stable pieces of chrome. A model merely discussing the phrase
+        // "ask anything" must never unlock programmatic terminal input.
+        let openCodeInput = recentLines.contains(where: {
+            $0 == "ask anything..." || $0 == "ask anything…"
+        }) && recentLines.contains(where: {
+            $0.hasPrefix("tab agents") || ($0.hasPrefix("ctrl+p") && $0.contains("commands"))
+        })
+        if openCodeInput { return true }
         return lower.range(
             of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
             options: .regularExpression
         ) != nil
+    }
+}
+
+/// Bounded prompt evidence across PTY chunks.  Modern TUIs frequently paint
+/// an input placeholder and its footer in separate writes; checking each
+/// fragment in isolation loses that fact.  Consumers reset after every
+/// automatic write, so prior chrome can never authorize a later write.
+struct ProviderPromptEvidence: Equatable {
+    private var buffer = ""
+    private static let maximumLength = 4_096
+
+    mutating func observe(_ output: String) -> Bool {
+        buffer = String((buffer + output).suffix(Self.maximumLength))
+        return ProviderLaunchReadiness.hasInteractivePrompt(buffer)
+    }
+
+    mutating func reset() {
+        buffer = ""
     }
 }
 

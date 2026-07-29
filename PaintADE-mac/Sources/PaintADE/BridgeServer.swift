@@ -221,9 +221,7 @@ enum BridgeSession {
     }()
 
     static var directory: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        return appSupport.appendingPathComponent("PaintADE", isDirectory: true)
-            .appendingPathComponent("bridge", isDirectory: true)
+        PaintADEPaths.bridgeDirectory
     }
 }
 

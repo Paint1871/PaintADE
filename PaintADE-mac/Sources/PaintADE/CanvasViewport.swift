@@ -32,15 +32,34 @@ struct CanvasViewport: Equatable {
     }
 }
 
-/// Reversible mapping between canonical Canvas coordinates and the native
-/// window frames AppKit presents on a particular display. Keeping this pure
-/// lets `WindowManager` persist card positions independently of whatever
-/// screen, pan or zoom is active at the time of a relaunch.
+/// Reversible mapping between canonical Canvas coordinates and native detail
+/// cards. The live detail projection keeps its physical dimensions stable;
+/// a separate scaled projection is used only by the overview snapshot layer.
+/// This keeps a terminal's live editor from rewrapping while still letting
+/// cards recede proportionally in the infinite canvas.
 struct CanvasTransform: Equatable {
     let viewport: CanvasViewport
     let center: NSPoint
 
     func project(_ worldFrame: NSRect) -> NSRect {
+        let zoom = viewport.zoom
+        let worldCenter = NSPoint(x: worldFrame.midX, y: worldFrame.midY)
+        let displayCenter = NSPoint(
+            x: center.x + (worldCenter.x - center.x) * zoom + viewport.offset.x,
+            y: center.y + (worldCenter.y - center.y) * zoom + viewport.offset.y
+        )
+        return NSRect(
+            x: displayCenter.x - worldFrame.width / 2,
+            y: displayCenter.y - worldFrame.height / 2,
+            width: worldFrame.width,
+            height: worldFrame.height
+        )
+    }
+
+    /// Canvas overview geometry. Never assign this to a live PTY window: a
+    /// snapshot proxy renders it instead, preserving the captured terminal
+    /// layout as one scaled image.
+    func projectOverview(_ worldFrame: NSRect) -> NSRect {
         let zoom = viewport.zoom
         return NSRect(
             x: center.x + (worldFrame.minX - center.x) * zoom + viewport.offset.x,
@@ -52,11 +71,16 @@ struct CanvasTransform: Equatable {
 
     func unproject(_ screenFrame: NSRect) -> NSRect {
         let zoom = viewport.zoom
+        let displayCenter = NSPoint(x: screenFrame.midX, y: screenFrame.midY)
+        let worldCenter = NSPoint(
+            x: center.x + (displayCenter.x - center.x - viewport.offset.x) / zoom,
+            y: center.y + (displayCenter.y - center.y - viewport.offset.y) / zoom
+        )
         return NSRect(
-            x: center.x + (screenFrame.minX - center.x - viewport.offset.x) / zoom,
-            y: center.y + (screenFrame.minY - center.y - viewport.offset.y) / zoom,
-            width: screenFrame.width / zoom,
-            height: screenFrame.height / zoom
+            x: worldCenter.x - screenFrame.width / 2,
+            y: worldCenter.y - screenFrame.height / 2,
+            width: screenFrame.width,
+            height: screenFrame.height
         )
     }
 }
