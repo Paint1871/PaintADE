@@ -198,6 +198,7 @@ enum RunEventKind: String, CaseIterable, Equatable {
     case runStarted = "run-started"
     case planPublished = "plan-published"
     case taskCreated = "task-created"
+    case taskClaimed = "task-claimed"
     case taskAck = "task-ack"
     case taskDone = "task-done"
     case taskBlocked = "task-blocked"

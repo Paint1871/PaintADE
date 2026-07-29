@@ -136,6 +136,11 @@ final class WindowManager {
     private var windows: [AgentWindowController] = []
     private var browserWindows: [BrowserWindowController] = []
     private var nameIndex = 0
+    /// Every assigned task needs an explicit worker acknowledgement. Timers
+    /// live at the manager level because subsequent tasks (not just the
+    /// launch task) use the same MCP inbox contract.
+    private var taskReceiptTimeouts: [String: DispatchWorkItem] = [:]
+    private let taskReceiptTimeoutInterval: TimeInterval = 90
     private let store = SessionStore()
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
@@ -323,7 +328,11 @@ final class WindowManager {
 
     @discardableResult
     func openWindow(for provider: Provider, requestedName: String? = nil) -> String {
-        spawnAgent(provider: provider, requestedName: requestedName).name
+        // UI opens have no first task and therefore cannot fail the MCP
+        // preflight. Keep a stable fallback for defensive completeness.
+        spawnAgent(provider: provider, requestedName: requestedName)?.name
+            ?? requestedName
+            ?? provider.label
     }
 
     /// The protocol-level spawn used by the bridge: returns the REAL id, the
@@ -342,7 +351,7 @@ final class WindowManager {
         required: Bool = true,
         planEntryID: String? = nil,
         actor: RunActor = .user
-    ) -> AgentLaunchResult {
+    ) -> AgentLaunchResult? {
         let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
             base = requestedName.trimmingCharacters(in: .whitespaces)
@@ -362,6 +371,14 @@ final class WindowManager {
             currentProjectWorkspace: effectiveWorkspace
         )
         let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: workspace)
+        let hasInitialTask = task?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        // First delivery must meet the same verified-capability requirement
+        // as later assignments.  In particular, Gemini's workspace lease is
+        // acquired here, before a card, task row, or task ID exists.
+        guard !hasInitialTask || controller.canReceiveMCPTaskDelivery() else {
+            controller.discardBeforeShowing()
+            return nil
+        }
         registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
 
@@ -376,12 +393,12 @@ final class WindowManager {
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
 
-        // Antigravity/Gemini has a verified native first-message channel.
-        // Build the task before launch and pass it through that channel so a
-        // worker can never receive its first assignment in zsh.
+        // Create the first assignment before launch so it has a stable ID,
+        // but queue its briefing for the provider-ready gate. No provider may
+        // receive task text as a shell argument: Gemini's interactive launch
+        // flag can open an empty TUI while merely echoing the argument.
         var initialTask: TaskActivity?
-        if provider.id == "gemini",
-           let task,
+        if let task,
            !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             initialTask = makeAssignedTask(
                 for: controller,
@@ -395,11 +412,7 @@ final class WindowManager {
                 planEntryID: planEntryID
             )
             if let initialTask {
-                let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
-                controller.setInitialProviderPrompt(
-                    WorkerBriefing.terminalPayload(for: initialTask, runLabel: runLabel),
-                    taskID: initialTask.id
-                )
+                controller.queueInitialTaskWakeup(taskID: initialTask.id)
             }
         }
         let shouldActivate = CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
@@ -412,23 +425,9 @@ final class WindowManager {
         onActivityChanged?()
         speech.speak("\(name) gestartet")
 
-        var taskID = initialTask.map { task in
+        let taskID = initialTask.map { task in
             recordAssignedTask(task, to: controller, actor: actor)
             return task.id
-        }
-        if taskID == nil, let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            taskID = deliverTask(
-                to: controller,
-                text: task,
-                sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
-                sourceAgentID: sourceAgentID,
-                expectedOutput: expectedOutput,
-                runID: runID,
-                depth: spawnDepth,
-                required: required,
-                planEntryID: planEntryID,
-                actor: actor
-            )?.id
         }
         let result = AgentLaunchResult(
             agentID: controller.agentID,
@@ -503,7 +502,10 @@ final class WindowManager {
             self?.failOpenTasks(of: c, reason: "CLI fehlt")
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
         }
-        controller.onPendingInputTimedOut = { [weak self] _, taskIDs in
+        controller.onPendingInputTimedOut = { [weak self] controller, taskIDs in
+            for taskID in taskIDs {
+                controller.settleInitialTaskReceipt(taskID: taskID)
+            }
             self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
         }
         controller.onInitialTaskReceiptTimedOut = { [weak self] _, taskID in
@@ -1267,8 +1269,8 @@ final class WindowManager {
     /// The shared delivery path for voice, URL and bridge hand-offs. Creates
     /// the task record (stable id, exact source/target agent ids when known),
     /// submits the text to the terminal, and persists everything. The record
-    /// stores the RAW assignment; agent-to-agent deliveries additionally get
-    /// the worker briefing block typed into the terminal (see WorkerBriefing).
+    /// stores the RAW assignment server-side. The target receives only a
+    /// content-free MCP wake-up and pulls its own task with `next_task`.
     @discardableResult
     func deliverTask(
         to controller: AgentWindowController,
@@ -1282,6 +1284,10 @@ final class WindowManager {
         planEntryID: String? = nil,
         actor: RunActor = .user
     ) -> TaskActivity? {
+        // Every task delivery is a structured MCP capability, never a
+        // best-effort terminal paste. A user may still open an unsupported
+        // provider card, but it cannot be handed work through this protocol.
+        if !controller.canReceiveMCPTaskDelivery() { return nil }
         guard let activity = makeAssignedTask(
             for: controller,
             text: text,
@@ -1293,18 +1299,14 @@ final class WindowManager {
             required: required,
             planEntryID: planEntryID
         ) else { return nil }
-        let runLabel = runID.flatMap { runCenter.run(id: $0)?.displayLabel }
-        controller.sendInput(
-            TerminalInput.submitting(WorkerBriefing.terminalPayload(for: activity, runLabel: runLabel)),
-            taskID: activity.id
-        )
+        controller.wakeForMCPTask(taskID: activity.id)
         recordAssignedTask(activity, to: controller, actor: actor)
         return activity
     }
 
-    /// Build an assignment before delivery. Gemini's initial message needs a
-    /// real task ID before the provider process is launched, so it can travel
-    /// through `--prompt-interactive` rather than a raw terminal paste.
+    /// Build an assignment before delivery. A first task needs a real stable
+    /// ID before provider startup so its queued briefing can be acknowledged
+    /// through the MCP receipt protocol after the provider becomes ready.
     private func makeAssignedTask(
         for controller: AgentWindowController,
         text: String,
@@ -1366,6 +1368,7 @@ final class WindowManager {
             )
         }
         store.saveTaskActivities(taskActivities)
+        armTaskReceipt(for: activity)
         onActivityChanged?()
         // Run trail: creation is recorded here (creation never passes through
         // transitionTask); status recompute may promote planning → running.
@@ -1392,11 +1395,46 @@ final class WindowManager {
 
     func tasks() -> [TaskActivity] { taskActivities }
 
+    /// The authenticated worker's MCP inbox. It may retrieve only its own
+    /// oldest assigned task; the call does not mutate task state — `ack` is
+    /// still the explicit, durable receipt proof.
+    func claimNextAssignedTask(forAgentID agentID: String) -> (task: TaskActivity, didClaim: Bool)? {
+        guard let index = taskActivities.indices
+            .filter({ taskActivities[$0].targetAgentID == agentID && taskActivities[$0].state == .assigned })
+            .sorted(by: { taskActivities[$0].createdAt == taskActivities[$1].createdAt ? taskActivities[$0].id < taskActivities[$1].id : taskActivities[$0].createdAt < taskActivities[$1].createdAt })
+            .first else { return nil }
+        if taskActivities[index].claimedByAgentID == agentID { return (taskActivities[index], false) }
+        guard taskActivities[index].claimedByAgentID == nil else { return nil }
+        taskActivities[index].claimedByAgentID = agentID
+        taskActivities[index].claimedAt = Date()
+        taskActivities[index].updatedAt = Date()
+        store.saveTaskActivities(taskActivities)
+        onActivityChanged?()
+        return (taskActivities[index], true)
+    }
+
+    func isClaimed(_ task: TaskActivity, by agentID: String) -> Bool {
+        task.targetAgentID == agentID && task.claimedByAgentID == agentID && task.claimedAt != nil
+    }
+
+    func nextAssignedTask(forAgentID agentID: String) -> TaskActivity? {
+        taskActivities
+            .filter { $0.targetAgentID == agentID && $0.state == .assigned }
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            .first
+    }
+
     /// Agent confirms receipt (`paintade ack`). assigned → acknowledged.
     @discardableResult
     func acknowledgeTask(id: String, actorName: String? = nil) -> TaskActivity? {
         let task = transitionTask(id: id, to: .acknowledged, actorName: actorName)
-        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        if let task {
+            settleTaskReceipt(task.id)
+            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
+        }
         return task
     }
 
@@ -1414,7 +1452,10 @@ final class WindowManager {
             task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: outcome)
             task.nextStep = nextStep
         }
-        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        if let task {
+            settleTaskReceipt(task.id)
+            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
+        }
         return task
     }
 
@@ -1427,7 +1468,10 @@ final class WindowManager {
             task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: .blocked)
             task.nextStep = nextStep
         }
-        if let task { controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id) }
+        if let task {
+            settleTaskReceipt(task.id)
+            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
+        }
         return task
     }
 
@@ -1437,9 +1481,15 @@ final class WindowManager {
     func retryTask(id: String, actorName: String? = nil, actor: RunActor = .user) -> TaskActivity? {
         guard let existing = task(id: id) else { return nil }
         guard let controller = controllerForTask(existing) else { return nil }
+        // Provider configuration is session state, not a permanent promise.
+        // A retry after an MCP config was removed must fail here, before the
+        // task is re-opened and before a new receipt deadline is armed.
+        guard controller.canReceiveMCPTaskDelivery() else { return nil }
         guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName, actor: actor) else { return nil }
         var retry = updated
         retry.retryCount += 1
+        retry.claimedByAgentID = nil
+        retry.claimedAt = nil
         retry.result = nil
         retry.resultOrigin = nil
         retry.nextStep = nil
@@ -1449,8 +1499,8 @@ final class WindowManager {
         // the earlier attempt did not land.
         // Retries re-send the FULL briefing (task id, run line, protocol,
         // retry hint) — not just the bare text.
-        let runLabel = retry.runID.flatMap { runCenter.run(id: $0)?.displayLabel }
-        controller.sendInput(TerminalInput.submitting(WorkerBriefing.terminalPayload(for: retry, runLabel: runLabel)), taskID: retry.id)
+        controller.wakeForMCPTask(taskID: retry.id)
+        armTaskReceipt(for: retry)
         return retry
     }
 
@@ -1463,6 +1513,7 @@ final class WindowManager {
             task.resultOrigin = actor == .user ? .userCancellation : .appCancellation
         } }) else { return nil }
         controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
+        settleTaskReceipt(cancelled.id)
         controllerForTask(cancelled)?.settleInitialTaskReceipt(taskID: cancelled.id)
         return cancelled
     }
@@ -1494,16 +1545,7 @@ final class WindowManager {
             security: security
         )
         if let controller = windows.first(where: { $0.agentID == orchestrator.id }) {
-            let moment = Date()
-            var readiness: [String: ProviderReadinessDetail] = [:]
-            for agent in windows {
-                readiness[agent.agentID] = ProviderReadiness.classify(
-                    launchState: agentRegistry[agent.agentID]?.state ?? .created,
-                    activity: agent.recorder.activity(now: moment),
-                    lastLine: agent.recorder.lastLine
-                )
-            }
-            controller.sendInput(TerminalInput.submitting(RunBriefing.prompt(run: run, agents: agentRecords(), readiness: readiness)))
+            controller.sendInput(TerminalInput.submitting(MCPRunWakeup.prompt))
         }
         return run
     }
@@ -1691,6 +1733,7 @@ final class WindowManager {
     /// than leaving a misleading assigned task behind.
     private func failQueuedTasks(_ taskIDs: [String], reason: String) {
         for taskID in Set(taskIDs) {
+            settleTaskReceipt(taskID)
             _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
                 task.result = reason
                 task.resultOrigin = .appDeliveryFailure
@@ -1702,10 +1745,30 @@ final class WindowManager {
         _ taskID: String,
         reason: String = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
     ) {
+        settleTaskReceipt(taskID)
         _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
             task.result = reason
             task.resultOrigin = .appDeliveryFailure
         }
+    }
+
+    private func armTaskReceipt(for task: TaskActivity) {
+        settleTaskReceipt(task.id)
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.taskReceiptTimeouts.removeValue(forKey: task.id)
+            guard let current = self.task(id: task.id), current.state == .assigned else { return }
+            self.failInitialTaskWithoutReceipt(
+                task.id,
+                reason: "Keine MCP-Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe wurde nicht als zugestellt bestätigt."
+            )
+        }
+        taskReceiptTimeouts[task.id] = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + taskReceiptTimeoutInterval, execute: timeout)
+    }
+
+    private func settleTaskReceipt(_ taskID: String) {
+        taskReceiptTimeouts.removeValue(forKey: taskID)?.cancel()
     }
 
     private func targetsAgent(_ task: TaskActivity, _ agent: AgentWindowController) -> Bool {

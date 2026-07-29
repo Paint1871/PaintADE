@@ -33,7 +33,7 @@ enum BridgeProtocol {
     }
 
     enum Command: String, CaseIterable {
-        case agent, task, agents, tasks, status
+        case agent, task, agents, tasks, status, nextTask = "next_task"
         case report, block, ack, retry, cancel
         case browser, focus
         /// Orchestrator-run control; the subverb travels in args["verb"].

@@ -35,6 +35,18 @@ final class AgentTerminalView: LocalProcessTerminalView {
     var onLaunchSent: (() -> Void)?
     /// Raw PTY output, mirrored for the TerminalRecorder (status answers).
     var onOutput: ((ArraySlice<UInt8>) -> Void)?
+    /// Changes whenever the provider's visible terminal state crosses a
+    /// conservative input boundary.  This is separate from launch readiness:
+    /// a CLI can be launched yet busy rendering/tool-calling.
+    var onInputReadinessChanged: ((Bool) -> Void)?
+    private var providerHasLaunched = false
+    private var automaticInputPermit = ProviderInputPermit()
+    private var promptEpoch = 0
+    private var settledPromptWork: DispatchWorkItem?
+    /// A recurring TUI footer can look like a prompt while the provider is
+    /// still rendering.  Require a short quiet window before it becomes a
+    /// usable input permit.
+    private let promptQuietPeriod: TimeInterval = 0.75
 
     /// nil = plain shell (no CLI to launch).
     func setLaunchCommand(_ command: String?) {
@@ -75,8 +87,14 @@ final class AgentTerminalView: LocalProcessTerminalView {
         super.dataReceived(slice: slice)
         switch readiness.receivedOutput(output) {
         case .none:
+            if providerHasLaunched {
+                observeProviderOutput(output)
+            }
             break
         case .ready:
+            providerHasLaunched = true
+            _ = automaticInputPermit.observePrompt()
+            notifyInputReadiness(true)
             notifyReady()
         case .sendProviderCommand:
             // Let the shell finish painting its prompt before inserting the
@@ -87,6 +105,48 @@ final class AgentTerminalView: LocalProcessTerminalView {
                 self.process.send(data: ArraySlice(Array((command + "\n").utf8)))
                 self.readiness.providerCommandDidSend()
             }
+        }
+    }
+
+    /// Send a programmatic task nudge only when the owning controller has
+    /// observed a fresh provider prompt.  Consume that permit before writing
+    /// so two assignments can never land in the same editor.
+    /// Returns true only when a currently live prompt permit was consumed.
+    /// A stale UI readiness callback must be harmless: it is not permission
+    /// to write into the PTY after newer provider output made the editor busy.
+    @discardableResult
+    func sendAutomaticInput(_ text: String) -> Bool {
+        guard automaticInputPermit.consume() else { return false }
+        promptEpoch += 1
+        settledPromptWork?.cancel()
+        settledPromptWork = nil
+        notifyInputReadiness(false)
+        process.send(data: ArraySlice(Array(text.utf8)))
+        return true
+    }
+
+    private func observeProviderOutput(_ output: String) {
+        promptEpoch += 1
+        let epoch = promptEpoch
+        settledPromptWork?.cancel()
+        settledPromptWork = nil
+        if automaticInputPermit.observeOutput() {
+            notifyInputReadiness(false)
+        }
+        guard ProviderLaunchReadiness.hasInteractivePrompt(output) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.providerHasLaunched, self.promptEpoch == epoch,
+                  self.automaticInputPermit.observePrompt() else { return }
+            self.settledPromptWork = nil
+            self.notifyInputReadiness(true)
+        }
+        settledPromptWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + promptQuietPeriod, execute: work)
+    }
+
+    private func notifyInputReadiness(_ ready: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onInputReadinessChanged?(ready)
         }
     }
 

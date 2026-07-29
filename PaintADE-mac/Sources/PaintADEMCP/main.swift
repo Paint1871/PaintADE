@@ -48,6 +48,7 @@ enum PaintADEMCP {
             command = "tasks"
             if let agent = string(input, "agent") { arguments += ["agent", agent] }
             if let state = string(input, "state") { arguments += ["state", state] }
+        case "paintade_next_task": command = "next-task"
         case "paintade_get_status": guard let value = string(input, "id") else { toolResult(id, "id is required", true); return }; command = "status"; arguments = [value]
         case "paintade_spawn_worker":
             guard let provider = string(input, "provider"), let worker = string(input, "name"), let task = string(input, "task"), let expected = string(input, "expected_output") else { toolResult(id, "provider, name, task and expected_output are required", true); return }
@@ -66,6 +67,7 @@ enum PaintADEMCP {
             command = "report"; arguments = [taskID, status, result]
             if let next = string(input, "next_step") { arguments += ["--next", next] }
         case "paintade_block_task": guard let taskID = string(input, "task_id"), let reason = string(input, "reason") else { toolResult(id, "task_id and reason are required", true); return }; command = "block"; arguments = [taskID, reason]
+        case "paintade_get_run": command = "run"; arguments = ["status"]
         case "paintade_run_events": command = "run"; arguments = ["events", "--new"]
         case "paintade_open_browser":
             guard let taskID = string(input, "task_id") else { toolResult(id, "task_id is required so the browser artifact stays bound to work", true); return }
@@ -118,11 +120,13 @@ enum PaintADEMCP {
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
         tool("paintade_list_tasks", "List reliable task states.", ["agent": optionalText, "state": optionalText]),
         tool("paintade_get_status", "Get a task or agent by ID.", ["id": text], ["id"]),
-        tool("paintade_spawn_worker", "Atomically create a worker and assign its first task.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
-        tool("paintade_assign_task", "Assign a task to an existing worker.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
-        tool("paintade_ack_task", "Confirm that this worker has actually received its assigned task. Call immediately after the task is visible, before work starts.", ["task_id": text], ["task_id"]),
+        tool("paintade_spawn_worker", "Create a worker and place its first structured task in that worker's MCP inbox. The worker must pull and acknowledge it; spawning is not delivery.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
+        tool("paintade_assign_task", "Place a structured task in an existing worker's MCP inbox. It is not delivered until the worker pulls and acknowledges it.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
+        tool("paintade_next_task", "Pull your own oldest assigned task from the PaintADE MCP inbox. Then call paintade_ack_task with its id before starting work."),
+        tool("paintade_ack_task", "Confirm that this worker has actually received a task returned by paintade_next_task. Call immediately after the task is visible, before work starts.", ["task_id": text], ["task_id"]),
         tool("paintade_report_task", "Report a genuine worker result.", ["task_id": text, "status": ["type": "string", "enum": ["done", "failed"]], "result": text, "next_step": optionalText], ["task_id", "status", "result"]),
         tool("paintade_block_task", "Report a concrete blocker.", ["task_id": text, "reason": text], ["task_id", "reason"]),
+        tool("paintade_get_run", "Read the calling orchestrator's live PaintADE mission: goal, team, limits, status and evidence requirements. Use this after a mission wake-up instead of relying on terminal text."),
         tool("paintade_run_events", "Read new orchestration events."),
         tool("paintade_open_browser", "Open a PaintADE browser card bound to the calling task.", ["url": optionalText, "task_id": text], ["task_id"]),
     ]
@@ -132,10 +136,13 @@ enum PaintADEMCP {
     /// advertised contract so a future tools-list edit cannot silently remove
     /// the receipt route again.
     static func runSelfTest() -> Bool {
-        guard let ack = tools.first(where: { ($0["name"] as? String) == "paintade_ack_task" }),
+        guard let inbox = tools.first(where: { ($0["name"] as? String) == "paintade_next_task" }),
+              let ack = tools.first(where: { ($0["name"] as? String) == "paintade_ack_task" }),
+              tools.contains(where: { ($0["name"] as? String) == "paintade_get_run" }),
               let schema = ack["inputSchema"] as? [String: Any],
               let required = schema["required"] as? [String],
-              required == ["task_id"] else {
+              required == ["task_id"],
+              (inbox["inputSchema"] as? [String: Any])?["required"] as? [String] == [] else {
             print("FAIL  MCP receipt tool contract")
             return false
         }

@@ -140,26 +140,33 @@ enum TerminalInput {
     }
 }
 
-/// Gemini/Antigravity accepts the first user message as a launch argument.
-/// Use that path for a newly spawned worker: it is atomic with process start
-/// and cannot be consumed by zsh or by a half-started TUI.
-enum ProviderCommandBuilder {
-    static func launchCommand(base: String?, providerID: String, initialPrompt: String?) -> String? {
-        guard let base, !base.isEmpty else { return nil }
-        guard providerID == "gemini",
-              let initialPrompt,
-              !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return base
-        }
-        return "\(base) --prompt-interactive \(shellQuote(initialPrompt))"
-    }
+/// A wake-up is deliberately task-content-free. The worker retrieves its
+/// structured assignment through its own authenticated MCP connection; this
+/// terminal nudge only asks an already-ready provider to check that inbox.
+enum MCPTaskWakeup {
+    static let prompt = "PaintADE: Es wartet Arbeit in deiner MCP-Inbox. Rufe jetzt das Tool paintade_next_task auf, bestätige die zurückgegebene Task-ID mit paintade_ack_task und arbeite erst danach."
+}
 
-    static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+/// Run-start follows the same rule as worker delivery: terminal text is only
+/// a small, content-free nudge.  The orchestrator reads the live goal, team,
+/// limits and task truth through its authenticated MCP tool instead of
+/// receiving a stale, multi-line contract pasted into its editor.
+enum MCPRunWakeup {
+    static let prompt = "PaintADE: Eine neue Mission ist bereit. Rufe jetzt das Tool paintade_get_run auf und koordiniere ausschließlich über die zurückgegebenen PaintADE-Tools."
+}
+
+/// Keep provider launch commands free of task text. The task itself is sent
+/// only after `ProviderLaunchReadiness` observed output from the provider's
+/// interactive UI. This avoids a CLI treating a launch argument as terminal
+/// echo while opening an empty conversation.
+enum ProviderCommandBuilder {
+    static func launchCommand(base: String?, providerID: String) -> String? {
+        guard let base, !base.isEmpty else { return nil }
+        return base
     }
 }
 
-/// Small, deterministic receipt gate for a worker's native launch prompt.
+/// Small, deterministic receipt gate for a worker's first queued assignment.
 /// The UI owns only scheduling; this type owns the state transition so a
 /// stale timer or a late `ack` can never settle a different task.
 struct InitialTaskReceipt: Equatable {
@@ -201,7 +208,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// opened cards, never a running provider process.
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
-    private var initialProviderPrompt: String?
     private var initialTaskReceipt = InitialTaskReceipt()
     private var initialTaskReceiptTimeout: DispatchWorkItem?
     private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
@@ -392,7 +398,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
             self.isReadyForInput = true
             self.onLaunchStateChanged?(.ready)
-            self.flushPendingInputs()
+            // The terminal owns the input permit.  `onInputReadinessChanged`
+            // may already have queued a true value, or may run immediately
+            // after this callback; never mint a second permit here.
+            self.flushNextPendingInputIfSafe()
+        }
+        terminal.onInputReadinessChanged = { [weak self] isSafe in
+            guard let self else { return }
+            self.isProviderInputSafe = isSafe
+            if isSafe { self.flushNextPendingInputIfSafe() }
         }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
@@ -510,14 +524,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             base: launchConfiguration.command,
             providerID: provider.id
         )
-        let command = ProviderCommandBuilder.launchCommand(
-            base: mcpCommand,
-            providerID: provider.id,
-            // Without a task-capable MCP channel, never give a worker the
-            // briefing it cannot acknowledge. It may still open manually,
-            // but the assigned work fails visibly through the callback.
-            initialPrompt: hasWorkspaceMCP ? initialProviderPrompt : nil
-        )
+        let command = ProviderCommandBuilder.launchCommand(base: mcpCommand, providerID: provider.id)
         expectsProviderLaunch = command?.isEmpty == false
         terminal.setLaunchCommand(command)
         terminal.startProcess(
@@ -582,16 +589,35 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.terminateProcessTree()
     }
 
-    /// Must be set before `show`. Only the verified Gemini/Antigravity launch
-    /// path consumes it; other providers keep the readiness-gated queue.
-    func setInitialProviderPrompt(_ prompt: String, taskID: String) {
-        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    /// Must be set before `show`. Only a task-free MCP wake-up stays queued;
+    /// the assignment itself is never pasted into the provider terminal.
+    func queueInitialTaskWakeup(taskID: String) {
         guard initialTaskReceipt.arm(taskID: taskID) else { return }
-        initialProviderPrompt = prompt
+        wakeForMCPTask(taskID: taskID)
+    }
+
+    /// Notify an already-ready provider that it should pull its own work. The
+    /// task payload remains server-side until `paintade_next_task` returns it
+    /// to this card's capability-scoped MCP process.
+    func wakeForMCPTask(taskID: String) {
+        sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
+    }
+
+    /// May be queried by the delivery choke point after the card was shown.
+    /// Gemini acquires its workspace lease here; other providers use their
+    /// explicit session/global discovery path. No user configuration is
+    /// changed by this query.
+    func canReceiveMCPTaskDelivery() -> Bool { prepareWorkspaceMCP() }
+
+    /// A failed delivery preflight happens before this controller owns a
+    /// window or PTY. Release a temporary Gemini workspace lease so it cannot
+    /// leave a configuration mutation behind.
+    func discardBeforeShowing() {
+        releaseWorkspaceMCPConfiguration()
     }
 
     /// `ack`, `done`, `failed`, `blocked` or cancellation is evidence that
-    /// the worker actually saw the launch-time task.
+    /// the worker actually saw the initial task.
     func settleInitialTaskReceipt(taskID: String) {
         guard initialTaskReceipt.settle(taskID: taskID) else { return }
         initialTaskReceiptTimeout?.cancel()
@@ -609,19 +635,32 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let text: String
     }
     private var isReadyForInput = false
+    /// A launch-ready CLI is not automatically safe to type into forever.
+    /// This permit is consumed by each automatic nudge and re-opened only by
+    /// a later, observed provider prompt.
+    private var isProviderInputSafe = false
     private var pendingInputs: [PendingInput] = []
     private var pendingInputTimeout: DispatchWorkItem?
     private let pendingInputTimeoutInterval: TimeInterval = 30
 
     func sendInput(_ text: String, taskID: String? = nil) {
-        // FIFO: while a pre-launch backlog is awaiting its deferred flush,
-        // new input queues behind it instead of cutting ahead.
-        guard isReadyForInput, pendingInputs.isEmpty else {
+        // FIFO: at most one automatic message per observed provider prompt.
+        // A task arriving while the TUI is thinking stays in its MCP inbox;
+        // it must never be pasted into a busy editor or tool call.
+        guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
             pendingInputs.append(PendingInput(taskID: taskID, text: text))
             schedulePendingInputTimeout()
             return
         }
-        terminal.process.send(data: ArraySlice(Array(text.utf8)))
+        isProviderInputSafe = false
+        guard terminal.sendAutomaticInput(text) else {
+            // The terminal rejected a stale readiness callback. Preserve the
+            // entire message for the next real provider prompt; dropping it
+            // here would turn a race into a silent task loss.
+            pendingInputs.append(PendingInput(taskID: taskID, text: text))
+            schedulePendingInputTimeout()
+            return
+        }
     }
 
     /// Withdraws a still-queued payload (task cancelled during provider boot).
@@ -652,13 +691,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         onToggleOrchestrator?(self)
     }
 
-    private func flushPendingInputs() {
-        pendingInputTimeout?.cancel()
-        pendingInputTimeout = nil
-        let queued = pendingInputs
-        pendingInputs = []
-        for pending in queued {
-            terminal.process.send(data: ArraySlice(Array(pending.text.utf8)))
+    private func flushNextPendingInputIfSafe() {
+        guard isReadyForInput, isProviderInputSafe,
+              !pendingInputs.isEmpty else { return }
+        let pending = pendingInputs[0]
+        isProviderInputSafe = false
+        guard terminal.sendAutomaticInput(pending.text) else {
+            // The queue head remains intact until a fresh, live input permit
+            // exists. This is the final no-loss backstop for stale callbacks.
+            schedulePendingInputTimeout()
+            return
+        }
+        pendingInputs.removeFirst()
+        // `sendAutomaticInput` synchronously consumes the terminal permit;
+        // mirror it locally so another queued task cannot slip through until
+        // the provider paints a fresh prompt.
+        if pendingInputs.isEmpty {
+            pendingInputTimeout?.cancel()
+            pendingInputTimeout = nil
         }
     }
 
@@ -695,7 +745,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func prepareWorkspaceMCP() -> Bool {
-        guard provider.id == "gemini" else { return true }
+        if provider.id != "gemini" {
+            return PaintADEMCPSession.supportsTaskDelivery(providerID: provider.id)
+        }
         if didPrepareWorkspaceMCP { return workspaceMCPAvailable }
         didPrepareWorkspaceMCP = true
         let helper = PaintADEMCPSession.helperURL()

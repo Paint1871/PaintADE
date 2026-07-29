@@ -28,40 +28,6 @@ enum OrchestratorBriefing {
     }
 }
 
-/// The short briefing block automatically prepended to agent-to-agent task
-/// delivery. A worker spawned or tasked by another agent sees: the task id,
-/// its parent, the expected output, and the exact report path. Human-given
-/// tasks (voice/typed/URL) stay untouched — no protocol noise in prose.
-enum WorkerBriefing {
-    /// The briefing block typed with a delivery. Human tasks OUTSIDE a run
-    /// (sourceAgentID nil, runLabel nil) stay EXACTLY the bare text — pinned
-    /// by self-test. Run tasks carry the run line even when user-started, so
-    /// the worker knows which run/task to report against.
-    static func terminalPayload(for task: TaskActivity, runLabel: String? = nil) -> String {
-        guard task.sourceAgentID != nil || runLabel != nil else { return task.text }
-        var lines: [String] = [
-            "[PaintADE-Aufgabe · Task-ID \(task.id)]",
-        ]
-        if let runLabel {
-            lines.append("Run: \(runLabel) — Reports zählen für diesen Run; `paintade run events` zeigt dir der Orchestrator.")
-        }
-        if let source = task.sourceName {
-            lines.append("Von: \(source)")
-        }
-        if let expected = task.expectedOutput, !expected.isEmpty {
-            lines.append("Erwartetes Ergebnis: \(expected)")
-        }
-        lines.append("Aufgabe:")
-        lines.append(task.text)
-        lines.append("")
-        lines.append("Bestätige den Eingang sofort: nutze in PaintADE-MCP `paintade_ack_task` mit Task-ID \(task.id) (oder nur falls MCP nicht verfügbar ist: `paintade ack \(task.id)`). Melde danach das echte Ergebnis über das PaintADE-Report-Tool mit dieser Task-ID. Bei einer Blockade nutze das Blockade-Tool. Erfinde kein Ergebnis.")
-        if task.retryCount > 0 {
-            lines.append("Hinweis: Dies ist Retry \(task.retryCount) — ein früherer Versuch ist blockiert oder fehlgeschlagen.")
-        }
-        return lines.joined(separator: "\n")
-    }
-}
-
 /// Makes the bundled `paintade` client available to every PTY shell and every
 /// provider process launched from it. The source-tree fallback also keeps
 /// `swift run` useful for development without touching the user's PATH.

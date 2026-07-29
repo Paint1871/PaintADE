@@ -30,6 +30,18 @@ enum PaintADEMCPSession {
         }
     }
 
+    /// Only these providers currently have a concrete PaintADE MCP loading
+    /// path. Grok/Qwen/plain shells are deliberately not guessed into worker
+    /// delivery: a task for them must fail visibly rather than wait forever.
+    static func supportsTaskDelivery(providerID: String) -> Bool {
+        guard helperURL() != nil else { return false }
+        switch providerID {
+        case "claude", "codex": return true
+        case "opencode": return OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(helper: helperURL())
+        default: return false
+        }
+    }
+
     private static func configurationFile(for helper: URL) -> URL? {
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/PaintADE/mcp", isDirectory: true)
@@ -51,6 +63,32 @@ enum PaintADEMCPSession {
 
     static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+}
+
+/// OpenCode loads its local MCP declarations from the user's config. PaintADE
+/// never edits that file during card launch; this small read-only check merely
+/// prevents us from claiming MCP worker delivery when the configured helper
+/// is absent or points at a different bundle.
+enum OpenCodeMCPConfiguration {
+    static func hasCompatiblePaintADEServer(helper: URL?) -> Bool {
+        guard let helper else { return false }
+        let environment = ProcessInfo.processInfo.environment
+        let configRoot = environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config", isDirectory: true)
+        let candidates = [
+            configRoot.appendingPathComponent("opencode/opencode.jsonc"),
+            configRoot.appendingPathComponent("opencode/opencode.json"),
+        ]
+        for candidate in candidates {
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path)) == nil,
+                  let data = try? Data(contentsOf: candidate),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            // JSONC comments make a strict JSON decode inappropriate here;
+            // require both the server key and the exact current helper path.
+            if text.contains("\"paintade\"") && text.contains(helper.path) { return true }
+        }
+        return false
     }
 }
 

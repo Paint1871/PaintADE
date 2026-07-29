@@ -127,7 +127,7 @@ enum SelfTest {
         check("empty team briefing still names worker spawning",
               OrchestratorBriefing.prompt(agents: [], orchestratorName: "Solo").contains("Tool für neue Worker"))
 
-        print("\nWorker briefing:")
+        print("\nWorker MCP inbox:")
         var workerTask = TaskActivity(
             id: "task-xyz-123", targetName: "Researcher", sourceName: "Marshall",
             text: "Recherchiere Primärquellen zur Kölner Stadtgeschichte",
@@ -136,27 +136,17 @@ enum SelfTest {
         )
         workerTask.sourceAgentID = "orchestrator-uuid"
         workerTask.expectedOutput = "Drei geprüfte Quellen mit Links"
-        let workerPayload = WorkerBriefing.terminalPayload(for: workerTask)
-        check("worker briefing carries task id, parent and expected output",
-              workerPayload.contains("[PaintADE-Aufgabe · Task-ID task-xyz-123]") &&
-              workerPayload.contains("Von: Marshall") &&
-              workerPayload.contains("Erwartetes Ergebnis: Drei geprüfte Quellen mit Links") &&
-              workerPayload.contains("Recherchiere Primärquellen zur Kölner Stadtgeschichte"))
-        check("worker briefing directs the agent to structured reporting",
-              workerPayload.contains("PaintADE-Report-Tool") && workerPayload.contains("Blockade-Tool"))
-        check("worker briefing requires an early delivery receipt",
-              workerPayload.contains("paintade ack task-xyz-123"))
+        check("worker wake-up directs task retrieval through the MCP inbox",
+              MCPTaskWakeup.prompt.contains("paintade_next_task") && MCPTaskWakeup.prompt.contains("paintade_ack_task"))
+        check("worker wake-up never contains user task content or task id",
+              !MCPTaskWakeup.prompt.contains(workerTask.text) && !MCPTaskWakeup.prompt.contains(workerTask.id))
         let humanTask = TaskActivity(
             id: "task-human", targetName: "Chase", sourceName: nil,
             text: "Bitte kurz aufräumen", state: .assigned,
             createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1)
         )
-        check("human-given tasks stay free of protocol noise",
-              WorkerBriefing.terminalPayload(for: humanTask) == "Bitte kurz aufräumen")
-        var retriedTask = workerTask
-        retriedTask.retryCount = 2
-        check("retries flag the earlier failed attempt",
-              WorkerBriefing.terminalPayload(for: retriedTask).contains("Retry 2"))
+        check("MCP wake-up keeps human task content server-side",
+              !MCPTaskWakeup.prompt.contains(humanTask.text))
 
         print("\nResearch release:")
         let releasePayload = ResearchRelease.payload(
@@ -471,6 +461,25 @@ enum SelfTest {
               providerReadiness.receivedOutput("Antigravity CLI 1.1.8\r\n") == .none)
         check("provider becomes ready only at an interactive prompt",
               providerReadiness.receivedOutput("? for shortcuts\r\n> ") == .ready)
+        check("only a fresh provider prompt may unlock another automatic task",
+              ProviderLaunchReadiness.hasInteractivePrompt("? for shortcuts\r\n> ") &&
+              !ProviderLaunchReadiness.hasInteractivePrompt("Thinking… calling tool\r\n"))
+        check("prompt detector ignores Markdown quote prose",
+              !ProviderLaunchReadiness.hasInteractivePrompt("The report says > 95 percent.\r\n"))
+        var inputPermit = ProviderInputPermit()
+        check("one observed prompt grants exactly one automatic input",
+              inputPermit.observePrompt() && inputPermit.consume() && !inputPermit.consume())
+        check("provider output closes the permit until a later prompt settles",
+              inputPermit.observePrompt() && inputPermit.observeOutput() && !inputPermit.isAvailable && inputPermit.observePrompt())
+        var stalePermit = ProviderInputPermit()
+        _ = stalePermit.observePrompt() // callback true is queued
+        _ = stalePermit.observeOutput() // newer busy output arrives first
+        check("a stale ready callback cannot consume after newer busy output",
+              !stalePermit.consume())
+        var duplicateFooterPermit = ProviderInputPermit()
+        check("duplicate prompt/footer observations never mint a second permit",
+              duplicateFooterPermit.observePrompt() && !duplicateFooterPermit.observePrompt() &&
+              duplicateFooterPermit.consume() && !duplicateFooterPermit.consume())
         var shellReadiness = ProviderLaunchReadiness()
         shellReadiness.configure(command: nil)
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
@@ -796,7 +805,7 @@ enum SelfTest {
         check("browser research source round-trips", loadedBrowsers.first?.sourceName == "Lead")
         check("browser canvas world frame round-trips", loadedBrowsers.first?.worldX == 210 && loadedBrowsers.first?.worldY == -40 && loadedBrowsers.first?.worldWidth == 760 && loadedBrowsers.first?.worldHeight == 520)
         check("browser task/run artifact context round-trips", loadedBrowsers.first?.taskID == "task-1" && loadedBrowsers.first?.runID == "run-1")
-        let taskSample = TaskActivity(
+        var taskSample = TaskActivity(
             id: "task-1",
             targetName: "Researcher",
             sourceName: "Lead",
@@ -805,10 +814,13 @@ enum SelfTest {
             createdAt: Date(timeIntervalSince1970: 1_700_000_000),
             updatedAt: Date(timeIntervalSince1970: 1_700_000_010)
         )
+        taskSample.claimedByAgentID = "worker-claimant"
+        taskSample.claimedAt = Date(timeIntervalSince1970: 1_700_000_011)
         store.saveTaskActivities([taskSample])
         let loadedTasks = store.loadTaskActivities()
         check("task activity round-trips", loadedTasks.first?.targetName == "Researcher" && loadedTasks.first?.text == "Find primary sources")
         check("task activity preserves source and state", loadedTasks.first?.sourceName == "Lead" && loadedTasks.first?.state == .assigned)
+        check("task inbox claim persists across SQLite reopen", loadedTasks.first?.claimedByAgentID == "worker-claimant" && loadedTasks.first?.claimedAt == Date(timeIntervalSince1970: 1_700_000_011))
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
         check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
@@ -1043,6 +1055,9 @@ enum SelfTest {
         let badCommand = BridgeProtocol.Request(id: "req-2", token: tokenA, agentID: nil, cmd: "explode", args: [:], wantsJSON: false)
         check("validation rejects unknown commands with a valid token",
               BridgeProtocol.validate(badCommand, expectedToken: tokenA) == .unknownCommand)
+        let inboxRequest = BridgeProtocol.Request(id: "req-inbox", token: tokenA, agentID: "worker-1", cmd: "next_task", args: [:], wantsJSON: true)
+        check("worker MCP inbox command is an authenticated bridge verb",
+              BridgeProtocol.validate(inboxRequest, expectedToken: tokenA) == nil)
         check("validation accepts a well-formed authenticated request",
               BridgeProtocol.validate(sampleRequest, expectedToken: tokenA) == nil)
         let sampleResponse = BridgeProtocol.Response(
@@ -1211,15 +1226,10 @@ enum SelfTest {
               TerminalInput.submitting("über die Weltwirtschaft recherchieren") == "über die Weltwirtschaft recherchieren\r")
         check("agent task does not duplicate carriage return",
               TerminalInput.submitting("fertig\r") == "fertig\r")
-        let geminiWorkerLaunch = ProviderCommandBuilder.launchCommand(
-            base: "agy --dangerously-skip-permissions",
-            providerID: "gemini",
-            initialPrompt: "[PaintADE-Aufgabe · Task-ID t-1]\nAufgabe: teste 'sicher'"
-        )
-        check("Gemini worker receives its first task through the native launch prompt",
-              geminiWorkerLaunch == "agy --dangerously-skip-permissions --prompt-interactive '[PaintADE-Aufgabe · Task-ID t-1]\nAufgabe: teste '\"'\"'sicher'\"'\"''")
+        check("Gemini launch command keeps the task out of the shell command",
+              ProviderCommandBuilder.launchCommand(base: "agy --dangerously-skip-permissions", providerID: "gemini") == "agy --dangerously-skip-permissions")
         check("non-Gemini providers keep their normal launch command",
-              ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialPrompt: "x") == "claude")
+              ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude") == "claude")
         var receipt = InitialTaskReceipt()
         check("initial task receipt arms exactly one task",
               receipt.arm(taskID: "task-a") && !receipt.arm(taskID: "task-b") && receipt.taskID == "task-a")
@@ -1564,30 +1574,20 @@ enum SelfTest {
               ProviderReadinessDetail.awaitingInput.label == "wartet auf Eingabe" &&
               ProviderReadinessDetail.cliMissing.label == "CLI fehlt")
 
-        print("\nOrchestrator runs: briefings:")
+        print("\nOrchestrator runs: MCP wake-ups:")
         let briefingRun = Run(id: "run-brief", displayIndex: 7, goal: "BRIEFING-ZIELMARKER", plan: [], status: .planning, pausedFrom: nil, orchestratorAgentID: "orch-1", orchestratorName: "Lead", createdAt: Date(timeIntervalSince1970: 1), startedAt: nil, endedAt: nil, updatedAt: Date(timeIntervalSince1970: 1), accumulatedRuntime: 0, runtimeCheckpoint: nil, lastNotifiedSeq: 0, synthesis: nil, failureReason: nil, limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: Date(timeIntervalSince1970: 1)))
-        let briefing = RunBriefing.prompt(run: briefingRun, agents: [
-            AgentRecord(id: "orch-1", name: "Lead", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: true, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
-            AgentRecord(id: "w-1", name: "Researcher", providerID: "claude", state: .ready, failureReason: nil, isOrchestrator: false, workspace: nil, createdAt: Date(timeIntervalSince1970: 1), readyAt: nil),
-        ])
-        check("run briefing carries goal, run id, team and the tool contract",
-              briefing.contains("BRIEFING-ZIELMARKER") &&
-              briefing.contains("run-brief") &&
-              briefing.contains("Researcher") && !briefing.contains("- Lead ·") &&
-              briefing.contains("PaintADE-Tools") && briefing.count < 1_500)
+        check("run wake-up contains no goal, team, or task metadata",
+              MCPRunWakeup.prompt.contains("paintade_get_run") &&
+              !MCPRunWakeup.prompt.contains("BRIEFING-ZIELMARKER") &&
+              !MCPRunWakeup.prompt.contains("run-brief") &&
+              !MCPRunWakeup.prompt.contains("Researcher"))
         check("recovery notice lists interrupted tasks without a second protocol manual",
               {
                   let notice = RunBriefing.recoveryNotice(run: briefingRun, relaunched: true, interruptedTaskIDs: ["t-x", "t-y"])
                   return notice.contains("t-x, t-y") && notice.contains("PaintADE-Tools")
               }())
-        check("worker briefing carries the run line for run tasks only",
-              {
-                  var runTask = TaskActivity(id: "t-run", targetName: "W", sourceName: nil, text: "Aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
-                  runTask.runID = "run-brief"
-                  let humanTask = TaskActivity(id: "t-human", targetName: "W", sourceName: nil, text: "menschliche aufgabe", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1))
-                  return WorkerBriefing.terminalPayload(for: runTask, runLabel: "R7").contains("Run: R7") &&
-                      WorkerBriefing.terminalPayload(for: humanTask, runLabel: nil) == "menschliche aufgabe"
-              }())
+        check("MCP wake-up contains no task/run metadata",
+              !MCPTaskWakeup.prompt.contains("Run:") && !MCPTaskWakeup.prompt.contains("Erwartetes Ergebnis:"))
 
         check("run limits clamp into [1, hardMax] and never exceed it",
               {
@@ -1755,7 +1755,7 @@ enum SelfTest {
                   }
                   sqlite3_finalize(stmt)
                   sqlite3_close(versionDB)
-                  return version == 8 && reopenedV6.loadTaskActivities().count == 1
+                  return version == 9 && reopenedV6.loadTaskActivities().count == 1
               }())
 
         // Run round-trip incl. plan/limits/security/synthesis JSON columns.

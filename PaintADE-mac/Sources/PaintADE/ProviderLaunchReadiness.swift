@@ -85,7 +85,10 @@ struct ProviderLaunchReadiness: Equatable {
         )
     }
 
-    private static func hasInteractivePrompt(_ output: String) -> Bool {
+    /// Deliberately conservative prompt detector shared by launch and later
+    /// task delivery.  A provider is allowed exactly one automatic input per
+    /// observed prompt; arbitrary banner/prose output must never unlock it.
+    static func hasInteractivePrompt(_ output: String) -> Bool {
         let lower = output.lowercased()
         // Prompt/footer forms emitted by the supported interactive CLIs. A
         // bare `>` must be at the end of a line so prose/Markdown cannot
@@ -97,6 +100,31 @@ struct ProviderLaunchReadiness: Equatable {
             of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
             options: .regularExpression
         ) != nil
+    }
+}
+
+/// One explicit, consumable permit for programmatic terminal input.  It
+/// keeps the UI callback order irrelevant: a prompt may notify readiness more
+/// than once, but only one queued message can consume that prompt.
+struct ProviderInputPermit: Equatable {
+    private(set) var isAvailable = false
+
+    mutating func observePrompt() -> Bool {
+        guard !isAvailable else { return false }
+        isAvailable = true
+        return true
+    }
+
+    mutating func observeOutput() -> Bool {
+        guard isAvailable else { return false }
+        isAvailable = false
+        return true
+    }
+
+    mutating func consume() -> Bool {
+        guard isAvailable else { return false }
+        isAvailable = false
+        return true
     }
 }
 

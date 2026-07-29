@@ -161,7 +161,9 @@ final class SessionStore {
                 result      TEXT,
                 result_origin TEXT,
                 next_step   TEXT,
-                retry_count INTEGER NOT NULL DEFAULT 0
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                claimed_by_agent_id TEXT,
+                claimed_at REAL
             );
             """, nil, nil, nil)
 
@@ -376,6 +378,18 @@ final class SessionStore {
             } else {
                 log("could not add task_activity.result_origin — will retry on next launch")
             }
+        }
+
+        if version < 9 {
+            var ok = true
+            for (column, type) in [("claimed_by_agent_id", "TEXT"), ("claimed_at", "REAL")] where !columnExists("task_activity", column) {
+                if sqlite3_exec(db, "ALTER TABLE task_activity ADD COLUMN \(column) \(type);", nil, nil, nil) != SQLITE_OK {
+                    ok = false
+                    log("could not add task_activity.\(column) — will retry on next launch")
+                    break
+                }
+            }
+            if ok { sqlite3_exec(db, "PRAGMA user_version = 9;", nil, nil, nil) }
         }
     }
 
@@ -606,7 +620,7 @@ final class SessionStore {
         let sql = """
             SELECT id, target_name, source_name, text, state, created_at, updated_at,
                    target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
-                   run_id, plan_entry_id, depth, required
+                   run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at
             FROM task_activity ORDER BY created_at DESC;
             """
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -639,6 +653,10 @@ final class SessionStore {
                 // Legacy rows read 1 (the DEFAULT) = required; 0 would only
                 // ever come from an explicit --optional flag.
                 activity.required = sqlite3_column_int(stmt, 17) != 0
+                activity.claimedByAgentID = optionalText(stmt, index: 18)
+                if sqlite3_column_type(stmt, 19) != SQLITE_NULL {
+                    activity.claimedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 19))
+                }
                 result.append(activity)
             }
         } else {
@@ -660,8 +678,8 @@ final class SessionStore {
             INSERT INTO task_activity
                 (id, target_name, source_name, text, state, created_at, updated_at,
                  target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
-                 run_id, plan_entry_id, depth, required)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                 run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for activity in activities {
@@ -684,6 +702,9 @@ final class SessionStore {
                 bindOptionalText(stmt, index: 16, value: activity.planEntryID)
                 sqlite3_bind_int(stmt, 17, Int32(activity.depth))
                 sqlite3_bind_int(stmt, 18, activity.required ? 1 : 0)
+                bindOptionalText(stmt, index: 19, value: activity.claimedByAgentID)
+                if let claimedAt = activity.claimedAt { sqlite3_bind_double(stmt, 20, claimedAt.timeIntervalSince1970) }
+                else { sqlite3_bind_null(stmt, 20) }
                 if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
             }
         } else {

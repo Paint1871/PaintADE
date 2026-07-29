@@ -183,6 +183,10 @@ struct TaskActivity: Equatable {
     var resultOrigin: TaskResultOrigin? = nil
     var nextStep: String? = nil
     var retryCount: Int = 0
+    /// Durable proof that the target worker actively pulled this assignment
+    /// from its own MCP inbox. A task is never considered received without it.
+    var claimedByAgentID: String? = nil
+    var claimedAt: Date? = nil
 
     // Run membership (additive, defaulted — non-run tasks stay runID nil,
     // depth 0, required true; every existing call site compiles unchanged).

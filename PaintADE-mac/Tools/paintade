@@ -43,6 +43,7 @@ Agents & tasks:
   paintade agents                     List open agents (ids, states)
   paintade tasks [agent <id|name>] [state s]
                                       List tasks
+  paintade next-task                  Pull the calling worker's next assigned task
   paintade status <task-id|agent-id|name>
                                       One task or agent in detail
 
@@ -417,6 +418,10 @@ case "$command" in
       esac
     done
     bridge_call tasks "$(args_object "agent=$agent_filter" "state=$state_filter")"
+    ;;
+  next-task)
+    [ "$#" -eq 0 ] || { echo "paintade next-task nimmt keine Argumente." >&2; exit 2; }
+    bridge_call next_task "{}"
     ;;
   status)
     [ "$#" -ge 1 ] || { usage >&2; exit 2; }
