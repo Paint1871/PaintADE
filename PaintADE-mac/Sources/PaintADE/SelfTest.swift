@@ -1040,6 +1040,33 @@ enum SelfTest {
         check("self-transitions are rejected",
               !TaskTransitions.allows(from: .assigned, to: .assigned) &&
               !TaskTransitions.allows(from: .done, to: .done))
+        // Exhaustive 7×7 task transition matrix — freezes the ENTIRE table.
+        // Any accidental edit to TaskTransitions that flips a single cell fails
+        // this check by name. Complements the semantic tests above (which pin
+        // the *meaning*); this pins *completeness*.
+        let expectedTaskAllowed: [TaskActivityState: Set<TaskActivityState>] = [
+            .assigned:     [.acknowledged, .done, .blocked, .failed, .cancelled, .interrupted],
+            .acknowledged: [.done, .blocked, .failed, .cancelled, .interrupted],
+            .blocked:      [.assigned, .cancelled, .interrupted],
+            .failed:       [.assigned, .cancelled, .interrupted],
+            .interrupted:  [.assigned, .cancelled],
+            .done:         [],
+            .cancelled:    [],
+        ]
+        var taskMatrixMismatches: [String] = []
+        for from in TaskActivityState.allCases {
+            let allowed = expectedTaskAllowed[from] ?? []
+            for to in TaskActivityState.allCases {
+                let actual = TaskTransitions.allows(from: from, to: to)
+                let expected = from != to && allowed.contains(to)
+                if actual != expected {
+                    taskMatrixMismatches.append("\(from.rawValue)→\(to.rawValue): expected \(expected), got \(actual)")
+                }
+            }
+        }
+        check("exhaustive 7×7 task transition matrix matches the pinned table",
+              taskMatrixMismatches.isEmpty && expectedTaskAllowed.count == TaskActivityState.allCases.count)
+
         check("legacy 'completed' rows map onto done",
               TaskActivityState(stored: "completed") == .done &&
               TaskActivityState(stored: "assigned") == .assigned &&
