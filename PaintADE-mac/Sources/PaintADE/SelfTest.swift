@@ -1487,6 +1487,37 @@ enum SelfTest {
             abs(expected.minX - actual.minX) < 0.001 && abs(expected.minY - actual.minY) < 0.001 &&
             abs(expected.width - actual.width) < 0.001 && abs(expected.height - actual.height) < 0.001
         })
+
+        print("\nCanvas freeze (navigation pin):")
+        // The canvas navigation (pan/pinch) is frozen behind a feature flag so
+        // the desktop behaves as a plain arrangement surface until it is
+        // explicitly re-enabled. The default MUST stay OFF — pin it so a future
+        // change can't silently un-freeze the camera.
+        let frozenConfig = AppConfig(
+            groqApiKey: nil,
+            ttsEngine: "system",
+            piperBinary: nil,
+            piperModel: nil,
+            confirmMode: "dangerous",
+            llmRouting: true,
+            intentModel: "llama-3.3-70b-versatile",
+            intentModelFallback: "openai/gpt-oss-120b",
+            awarenessRouting: false,
+            proactiveNotify: false,
+            taskRewrite: true,
+            rewriteModel: "qwen/qwen3.6-27b",
+            rewriteModelFallback: "openai/gpt-oss-20b",
+            backgroundImage: nil,
+            backgroundScrim: 0.18,
+            canvasOffsetX: 120,
+            canvasOffsetY: -80,
+            canvasZoom: 0.42,
+            orchestratorName: nil,
+            autoArrangeMode: .defaultMode,
+            agentPermissionMode: .defaultMode,
+            runLimits: .defaults
+        )
+        check("canvas navigation is frozen by default", frozenConfig.canvasNavigationEnabled == false)
         var workspaceFrame = WorkspaceFrameResolver()
         let externalDisplay = NSRect(x: 1_920, y: 24, width: 1_440, height: 876)
         check("workspace resolver stores the active non-primary display", workspaceFrame.resolve(externalDisplay) == externalDisplay)

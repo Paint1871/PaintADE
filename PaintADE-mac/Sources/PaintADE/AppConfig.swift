@@ -64,6 +64,14 @@ struct AppConfig {
     /// load (config lowers limits, never raises them). No bridge verb
     /// writes AppConfig. A running run snapshots its limits at start.
     var runLimits: RunLimits
+    /// Feature flag for the shared canvas navigation (pan/pinch zoom).
+    /// Default `false` = FROZEN: the desktop behaves as a plain arrangement
+    /// surface — the camera stays at identity (offset zero, zoom 1×), world
+    /// frames project 1:1 to screen space, and pan/pinch gestures are no-ops.
+    /// The full CanvasViewport/CanvasTransform/overview machinery is kept in
+    /// the codebase so the flag can be flipped back on later without rebuild-
+    /// ing any of it. Set to `true` in config.json to re-enable navigation.
+    var canvasNavigationEnabled: Bool = false
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -104,7 +112,8 @@ struct AppConfig {
             orchestratorName: nil,
             autoArrangeMode: .defaultMode,
             agentPermissionMode: .defaultMode,
-            runLimits: .defaults
+            runLimits: .defaults,
+            canvasNavigationEnabled: false
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -163,6 +172,7 @@ struct AppConfig {
             if let v = json["runMaxDepth"] as? Int { limits.maxDepth = v }
             if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
             config.runLimits = RunLimits.clamped(limits)
+            config.canvasNavigationEnabled = (json["canvasNavigationEnabled"] as? Bool) ?? false
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

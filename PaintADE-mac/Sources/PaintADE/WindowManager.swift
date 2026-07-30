@@ -144,6 +144,12 @@ final class WindowManager {
     private let store = SessionStore()
     let speech: SpeechFeedback
     private var saveWorkItem: DispatchWorkItem?
+    /// Feature flag: when false (default) the shared canvas camera is pinned
+    /// to identity — pan/pinch gestures become no-ops and world frames project
+    /// 1:1 to screen space, so the desktop behaves as a plain arrangement
+    /// surface. The full CanvasViewport/CanvasTransform machinery is kept for
+    /// a future re-enable; only the live navigation is disabled.
+    private let canvasNavigationEnabled: Bool
     private var canvasViewport: CanvasViewport
     private var orchestratorName: String?
     private var autoArrangeMode: AutoArrangeMode
@@ -185,10 +191,17 @@ final class WindowManager {
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
-        canvasViewport = CanvasViewport(
-            offset: NSPoint(x: config.canvasOffsetX, y: config.canvasOffsetY),
-            zoom: CGFloat(config.canvasZoom)
-        )
+        canvasNavigationEnabled = config.canvasNavigationEnabled
+        // When canvas navigation is frozen, force an identity camera (offset
+        // zero, zoom 1×) regardless of any persisted pan/zoom, so native
+        // windows map 1:1 to screen space. Re-enabling the flag restores the
+        // saved navigation state on the next launch.
+        canvasViewport = canvasNavigationEnabled
+            ? CanvasViewport(
+                offset: NSPoint(x: config.canvasOffsetX, y: config.canvasOffsetY),
+                zoom: CGFloat(config.canvasZoom)
+            )
+            : CanvasViewport()
         orchestratorName = config.orchestratorName
         autoArrangeMode = config.autoArrangeMode
         agentPermissionMode = config.agentPermissionMode
@@ -1054,7 +1067,7 @@ final class WindowManager {
 
     /// Scroll on empty desktop space translates all agent cards together.
     func panCanvas(by delta: NSPoint) {
-        guard delta != .zero else { return }
+        guard canvasNavigationEnabled, delta != .zero else { return }
         canvasViewport.pan(by: delta)
         applyWorldFrames()
         saveCanvasViewport()
@@ -1067,6 +1080,7 @@ final class WindowManager {
     /// visible workspace center. Detail cards retain their native size and
     /// typography; only their spatial projection changes.
     func magnifyCanvas(by magnification: CGFloat) {
+        guard canvasNavigationEnabled else { return }
         let factor = canvasViewport.magnify(by: magnification)
         guard factor != 1 else { return }
         applyWorldFrames()
