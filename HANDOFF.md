@@ -284,7 +284,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 
 Ignored (see `.gitignore`): SwiftPM build artifacts (`.build/`, `.swiftpm/`), `.DS_Store`, local env, app state DBs, IDE files.
 
-## Quality loop — 2026-07-28 (commit `1d0892f`, local `main`, not pushed)
+## Quality loop — 2026-07-28 (commit `1d0892f`, pushed)
 
 ### Changed
 
@@ -316,7 +316,7 @@ Before this loop: A 54, B 41, C 61, D 76, E 58, F 84, G 72. The reviewer confirm
 - Background worker spawns also preserve `lastFocused`, so a worker that never received visual focus cannot become the target of a later pronoun command or automatic lead selection.
 - Verification after this follow-up: `swift build`, `swift run PaintADE --selftest`, and the fresh `PaintADE.app` selftest ✓ **402 passed, 0 failed**.
 
-### Follow-up run-affinity repair (local, uncommitted while this note was written)
+### Follow-up run-affinity repair (committed in 91dfd30, pushed)
 
 - **Fixed a verified release-path bug:** a browser card retained its `runID`, but the task created when the user released its summary was delivered without that `runID`. The release event itself was therefore in the run while the worker task was not, allowing the result to disappear from the run timeline/completion evidence. `ResearchRelease.deliveryRunID` now derives one value in this strict order: browser-card run → referenced-task run (legacy cards) → current active user run. That same value is passed both to `deliverTask` and `recordRelease`.
 - **Acceptance checks:** bound cards beat a conflicting task/active run; legacy cards inherit their referenced task run; an unbound user card can join only the active run. This is pure and deterministic, so it is covered by SelfTest rather than an untestable UI assertion.
@@ -335,33 +335,33 @@ Remaining priorities:
 3. Gemini/Antigravity currently discovers PaintADE MCP from the user's pre-existing `~/.gemini/config/mcp_config.json`; do not alter it blindly. Find a documented session/project-scoped provider mechanism or present it as an explicit opt-in setup, not a hidden global dependency.
 4. Perform a fresh visual/interactions acceptance pass for canvas, Dock, Spotlight, browser, and Settings before claiming UX polish.
 
-### Follow-up receipt state-machine coverage (local, uncommitted while this note was written)
+### Follow-up receipt state-machine coverage (committed in 91dfd30, pushed)
 
 - The native-launch receipt deadline now delegates its identity-sensitive state to `InitialTaskReceipt`, a small pure state machine. Only one launch task can be armed; a foreign/late acknowledgement cannot settle it; the exact deadline consumes it once; cancellation clears it before a stale timer can create a false delivery failure.
 - This did not make a claim about a real provider. It makes the existing fail-closed behavior deterministic and regression-tested while the logged-in provider E2E remains a separate manual gate.
 - Verification: debug build + SelfTest ✓ **410 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **410 passed, 0 failed**; `git diff --check` ✓.
 
-### Workspace-local Gemini MCP lease (local, uncommitted while this note was written)
+### Workspace-local Gemini MCP lease (committed in 91dfd30, pushed)
 
 - Verified current Antigravity documentation: `agy` discovers workspace MCP definitions at `<workspace>/.agents/mcp_config.json`; it does **not** need a global `~/.gemini` edit. PaintADE now creates a minimal `paintade` stdio definition only while a Gemini card for that workspace is open. It includes the existing per-card token requirement and inherits the token from the PTY environment.
 - The lease is reference-counted across cards in one workspace. On the last close it restores a pre-existing config byte-for-byte, or removes only the exact temporary file it created. If another process edits the config meanwhile, PaintADE intentionally leaves it untouched. Existing user-owned `paintade` entries are never overwritten or claimed.
 - This removes the app's operational dependency on the previously present global `~/.gemini/config/mcp_config.json`; that file was never modified by this loop.
 - Verification: debug build + SelfTest ✓ **414 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **414 passed, 0 failed**; `git diff --check` ✓.
 
-### Workspace MCP security follow-up (local, uncommitted while this note was written)
+### Workspace MCP security follow-up (committed in 91dfd30, pushed)
 
 - Hardened the workspace lease after independent review: temporary and restored configs retain an existing file's exact POSIX mode (and use 0600 while PaintADE owns the lease); a symbolic-link `.agents` directory or config is refused without touching its target; malformed `mcpServers` is refused rather than silently replaced; and a concurrent user edit always wins at cleanup.
 - Crash/force-quit recovery is now explicit. A 0600 lease record stores only the old bytes/mode plus the non-secret owner PID and managed-byte fingerprint. On a later launch, PaintADE rolls back only when that PID is gone **and** the config exactly still matches its own record. Unknown/edited/user-owned files are left intact. The recovery record is removed on ordinary close or after a safe stale recovery.
 - Verification: Debug SelfTest ✓ **419 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **419 passed, 0 failed**; includes restrictive-mode, symlink, malformed-config, concurrent-edit, and stale-lease checks. `git diff --check` ✓.
 
-### Workspace MCP availability follow-up (local, uncommitted while this note was written)
+### Workspace MCP availability follow-up (committed in 91dfd30, pushed)
 
 - A Gemini worker's initial task now requires a usable workspace MCP channel before PaintADE passes the native `--prompt-interactive` briefing. If the lease cannot be created and there is no valid user-owned workspace server, the briefing is withheld, the task immediately becomes `failed` with an MCP-specific reason, speech explains the condition, and the card shows `MCP FEHLT` — no 90-second false wait and no raw shell fallthrough.
 - A valid pre-existing user `paintade` entry remains usable and fully unowned by PaintADE; malformed/symlinked configurations fail closed. This is the remaining honest boundary: it is not inferred from any global `~/.gemini` configuration.
 - Latest independent review before the follow-up scored **A 71 · B 79 · C 75 · D 93 · E 58 · F 82 · G 84**. The work above specifically closes its workspace-MCP lease rights, crash recovery, and invisible-failure findings; another independent score is still required after this final follow-up. Real logged-in Gemini and multi-Space/visual acceptance tests remain manual blockers for a higher claim.
 - Verification: Debug SelfTest ✓ **420 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **420 passed, 0 failed**; `git diff --check` ✓.
 
-### Reviewer follow-up: compatible MCP only (local, uncommitted while this note was written)
+### Reviewer follow-up: compatible MCP only (committed in 91dfd30, pushed)
 
 - Independent review correctly found that an arbitrary `mcpServers.paintade.command` was too weak to prove worker receipt capability. PaintADE now accepts a retained user-managed workspace entry only when its command resolves to the **current bundled** `paintade-mcp` helper and neither `.agents` nor its config is a symlink. Any other external/missing command stays fail-closed: no initial task prompt is injected and the task reports the MCP availability failure immediately.
 - New tests pin both paths: a compatible user entry remains untouched/usable; `/definitely/missing` cannot unlock task delivery. Latest verification: Debug SelfTest ✓ **421 passed, 0 failed**; release build + fresh `PaintADE.app` SelfTest ✓ **421 passed, 0 failed**; `git diff --check` ✓.
@@ -372,7 +372,7 @@ Remaining priorities:
 2. Manually test PaintADE on a second display/Space while another app is foreground: spawn worker, browser card and close card; verify no focus/Space jump, no external browser/Finder, and no wrong-workspace file action.
 3. Perform a fresh visual acceptance pass (canvas, Dock, Spotlight, browser, settings). Current reviewer scores remain below goal: A 71, B 82, C 78, D 93, E 58, F 89, G 86 prior to the compatible-command follow-up; do not claim ≥95 yet.
 
-### Workspace overlay anchoring follow-up (local, uncommitted while this note was written)
+### Workspace overlay anchoring follow-up (committed in 91dfd30, pushed)
 
 - **Observed product failure:** the running fresh bundle could show an empty canvas with no visible Dock. The likely path was not a missing Dock view but a short AppKit `nil` screen during a full-screen/Space transition: Commandbar, Spotlight and both overview panels still used `NSScreen.main` as a fallback, which can place them on the primary display instead of PaintADE's workspace display.
 - **Changed:** Commandbar, Command Center (Spotlight), activity overview and run overview now each retain the last valid `workspaceScreen.visibleFrame` through `WorkspaceFrameResolver`. They never fall back to `NSScreen.main`. A first presentation with no valid workspace frame does not order the panel front; after the frame returns it anchors to the correct workspace. `ensureWorkspace` no longer forcibly orders the Commandbar if it could not anchor it.
@@ -384,7 +384,7 @@ Remaining priorities:
 1. Review the overlay anchoring patch independently, then manually exercise the freshly built app across a Space/display transition. The Dock and Spotlight must remain on the PaintADE canvas; if `workspaceScreen` is initially unavailable, they may wait but must never appear on another display.
 2. Resume the real logged-in Gemini worker/MCP receipt test in a temporary workspace. The task remains unverified until the real provider acknowledges and reports through its workspace-local MCP.
 
-### MCP inbox delivery redesign (local, uncommitted while this note was written)
+### MCP inbox delivery redesign (committed in 91dfd30, pushed)
 
 - **Root cause replaced, not papered over:** the old Gemini `--prompt-interactive` path could visibly echo a full worker briefing while opening an empty TUI. All providers now keep the task payload out of the launch command and out of terminal pastes. A card receives only a short, content-free wake-up after the provider-ready gate.
 - **Structured worker inbox:** the bundled MCP server now exposes `paintade_next_task`; its capability-scoped worker can pull only its own oldest `assigned` task. The app returns the full structured task (id, task, expected output, source and run binding), records a content-free audit/run claim event, and the worker must then use `paintade_ack_task`. A spawn/assignment response explicitly says that delivery confirmation is still pending.
@@ -399,7 +399,7 @@ Remaining priorities:
 - P1: later wake-ups can still be written into a busy provider TUI. Replace the direct per-task PTY nudge with an idempotent pending-work indicator plus a provider-safe idle/notification strategy; task content must remain only in MCP.
 - P2: apply the capability gate before creating an initial task, re-check it on retry, and strengthen Claude/Codex/OpenCode configuration validation. The current OpenCode probe is deliberately read-only but only checks the expected key/path text.
 
-### Claim follow-up review (still local and uncommitted)
+### Claim follow-up review (committed in 91dfd30, pushed)
 
 - Claim persistence is now schema v9 and survives reopen; `next_task` is idempotent for the target worker; Ack/Report/Block require the persisted target-worker claim; retry clears it. Debug and fresh bundle checks are green at **441/441**, MCP helper green.
 - Independent score improved to **A 78 · B 74**, still below the Phase-1 gate. P1 remaining: perform the provider capability gate *before* creating an initial task, and replace the latched PTY wake-up with a reliable busy/idle-safe pending-work mechanism. P2: couple the claim fact and run/audit event for crash recovery; add behavioral claim integration tests, not only persistence coverage.
@@ -415,28 +415,28 @@ Remaining priorities:
 - The reviewer rechecked the final anchoring path and confirmed all three reported defects are closed: visible Spotlight/activity/run panels now re-anchor immediately and again after 220 ms on screen changes; deferred first presentations retain a cancellable `wantsPresentation` intent; and the artifact panel receives only the resolver-protected workspace frame (no invented 1280×800 origin).
 - No remaining `NSScreen.main` fallback was found in the Commandbar, Spotlight, Activity overview, Run overview, or their artifact presentation path. Final verification for this follow-up: Debug and freshly assembled Release bundle SelfTests ✓ **421 passed, 0 failed**.
 
-### Runtime canvas recovery follow-up (local, uncommitted while this note was written)
+### Runtime canvas recovery follow-up (committed in 91dfd30, pushed)
 
 - **New live evidence:** a read-only Computer Use screenshot of the still-running bundle showed the cloud canvas with no Dock or cards at all. The earlier transient-nil repair was therefore insufficient: `backgroundWindow.screen` can remain nil on some full-screen Space paths.
 - **Changed:** the app now resolves the workspace display from the largest real overlap of `backgroundWindow.frame` and the connected display frames whenever `backgroundWindow.screen` is nil. It returns `nil` for no overlap **and** for an exact tie instead of relying on `NSScreen.screens` order or guessing the primary display. The existing deferred overlay re-anchor then resumes the requested Dock/palette when a concrete workspace is available.
 - **Tests/review:** added normal external-display, no-overlap, and exact 50/50 split tests. Debug SelfTest ✓ **424 passed, 0 failed**; Release build + fresh bundle SelfTest ✓ **424 passed, 0 failed**. Independent review confirmed the no-primary-fallback normal path and the equality case are closed with no remaining P1/P2 findings in this fix.
 - **Manual gate:** the screenshot belongs to the already-running pre-fix process. Restarting the newly assembled bundle is required before visually confirming the Dock/card recovery; do not claim that visual confirmation until that is done.
 
-### Rounded terminal/browser card elevation follow-up (local, uncommitted while this note was written)
+### Rounded terminal/browser card elevation follow-up (committed in 91dfd30, pushed)
 
 - **Observed design cause:** the terminal/browser cards had correctly rounded glass content, but the borderless `NSWindow` system shadow still used the rectangular window backing. That is the source of the square outer corners visible around the rounded cards.
 - **Changed:** agent and browser cards disable that system shadow and use a shared rounded shadow sibling behind the clipped glass card. The card now has a 14pt transparent exterior inside its own borderless window, giving the custom 10pt/3pt soft shadow room to fade entirely within the backing. The terminal/WebView stay above it and remain clipped by the existing rounded `GlassSurface` mask.
 - **Verification/review:** Debug SelfTest ✓ **424 passed, 0 failed**; freshly assembled Release bundle SelfTest ✓ **424 passed, 0 failed**; `git diff --check` ✓. Independent review first caught the rectangular-backing clipping issue, then confirmed the final inset/radius/offset values leave a 1pt margin even on the strongest side and reported no remaining concrete regression.
 - **Manual gate:** this visual change also needs a restart of the freshly built bundle for on-screen acceptance; it has not been claimed from the old running process.
 
-### MCP worker receipt tool (local, uncommitted while this note was written)
+### MCP worker receipt tool (committed in 91dfd30, pushed)
 
 - **Fixed a contract gap:** workers using the PaintADE MCP server previously had no `ack` tool, although their task contract required an early receipt. The helper now advertises `paintade_ack_task(task_id)`, which invokes the existing `paintade ack <id> --json` client path. It therefore reaches the same per-card capability token, Bridge authentication, target-agent/orchestrator ACL and task transition as the CLI; no new authority was added.
 - **Worker contract:** MCP is named as the preferred receipt path; the CLI command remains only as an explicit fallback when MCP is unavailable. README now records the tool family.
 - **Verification:** Debug build and PaintADE SelfTest ✓ **424 passed, 0 failed**; MCP helper contract SelfTest ✓; fresh Release bundle + its MCP resource helper SelfTest ✓; an actual JSON-RPC `tools/list` request against the bundled helper returns `paintade_ack_task` exactly once.
 - **Reviewer result:** the production P1 is closed and no ACL escalation was found. The remaining P2 is test depth only: the helper contract/list exposure is deterministic, while an isolated real `Tools/paintade` → temporary bridge integration remains to be implemented; existing App SelfTests separately cover the bridge ACL and task transition.
 
-### Native Agentenmeldungen statt Terminal-Ausschnitten (local, uncommitted while this note was written)
+### Native Agentenmeldungen statt Terminal-Ausschnitten (committed in 91dfd30, pushed)
 
 - **Changed:** Die Run-Übersicht zeigt für bestätigte Agentenmeldungen weiterhin einen kompakten Ausschnitt, öffnet auf ausdrücklichen Klick aber eine rein native, strukturierte Detailansicht mit dem vollständigen Resultat und dem erwarteten Ergebnis. Dieser Klick fokussiert keinen Terminal-Worker, tippt nichts, ändert keinen Task und öffnet keinen Browser.
 - **Ehrlichkeit/Persistenz:** `task_activity` ist jetzt Schema **v8** und speichert `result_origin`. Ziel-Agent, Orchestrator, Nutzer, App-Zustellfehler und Abbruch sind getrennt. Nur echte Agentenmeldungen sind in `recentAgentResponses` sichtbar; App-Fehler, Abbrüche und alte Reihen ohne Herkunft bleiben als Taskzustand sichtbar, werden aber nie als Ergebnis ausgegeben. Die Liste ist nach `updatedAt` und danach stabil nach ID sortiert; Retry löscht Resultat, Herkunft und Next-Step.
@@ -445,7 +445,7 @@ Remaining priorities:
 - **Unabhängiges Review:** Erstes Review fand einen P1 (App-Fehler als Bericht) sowie Sortierungs-/Testlücken; beide wurden behoben. Finaler Re-Review: **keine P1/P2-Findings**. Strenge Snapshot-Scores vor dieser letzten Fehlerkorrektur: A 78 · B 76 · C 77 · D 93 · E 68 · F 89 · G 87. Diese Werte sind weiterhin weit vom >=95-Ziel entfernt und dürfen nicht als Abschluss gelesen werden.
 - **Offene Risiken / nächster präziser Schritt:** Auf einem frisch gestarteten Bundle manuell einen langen echten Agentenreport (Markdown, Codeblock, lange Namen) aus der Run-Übersicht öffnen und dabei Multi-Space/Display prüfen. Danach folgt als größter Produktlückenschluss die echte Provider-/MCP-Run-E2E (Lead → Worker → ack/report → Synthese) in einem temporären Workspace; bis dahin keine Erfolgsbehauptung für die reale Providerzustellung.
 
-### Native Task-Statusdetails für problematische Zustände (local, uncommitted while this note was written)
+### Native Task-Statusdetails für problematische Zustände (committed in 91dfd30, pushed)
 
 - **Changed:** Failed-, blocked-, cancelled- und interrupted-Tasks mit einem konkreten Grund öffnen aus der Run-Übersicht jetzt eine read-only native Statusansicht. Der Grund ist schon in der Zeile sichtbar; das Trail-Label behält dabei explizit `Fehler/Blockiert/Abgebrochen/Unterbrochen · Details` statt den Zustand hinter einem generischen Button zu verstecken.
 - **Warum:** Der vorangegangene native Report-Weg machte Erfolgsmeldungen gut lesbar, während ein Zustellfehler weiterhin nur über Terminal-Ausgabe nachvollziehbar war. Diese Ansicht nennt bewusst nur den Task-Status und führt keine Erfolgsaussage ein; sie fokussiert keinen Agenten, schreibt keine Eingabe, öffnet keinen Browser und mutiert keinen Zustand.
@@ -453,7 +453,7 @@ Remaining priorities:
 - **Unabhängiges Review:** Erstes Review fand die verdeckte Statusbezeichnung und die unvollständige Zustandsmatrix (P2); beides wurde behoben. Finaler Re-Review: **keine P1/P2-Findings**. Der strenge Review-Snapshot bleibt A 78 · B 77 · C 77 · D 93 · E 69 · F 89 · G 87; weiterhin weit unter dem >=95-Ziel.
 - **Nächster präziser Schritt:** Frisches Bundle manuell mit langem Report und einem absichtlich fehlgeschlagenen/gebremsten Worker auf dem realen Workspace prüfen; danach echte Gemini-MCP-Run-E2E in einem temporären Workspace (Lead → Worker → ack/report → Synthese). Multi-Space- und Display-Gate nicht aus Tests ableiten.
 
-### Run-Übersicht priorisiert handlungsrelevante Arbeit (local, uncommitted while this note was written)
+### Run-Übersicht priorisiert handlungsrelevante Arbeit (committed in 91dfd30, pushed)
 
 - **Changed:** Die begrenzte Aufgabenliste der Run-Übersicht hängt nicht länger an der SQLite-/Erstellreihenfolge. `TaskActivity.runOverviewRows` zeigt zuerst blocked/failed/**interrupted** Aufgaben, danach assigned/acknowledged und zuletzt erledigte/abgebrochene Reihen; innerhalb jeder Gruppe gewinnt die neueste Transition, bei Gleichstand die stabile ID.
 - **Warum:** Ein neuer Blocker oder eine nach Neustart wiederzustellende unterbrochene Pflichtaufgabe konnte sonst hinter älteren Assignments bzw. acht Live-Tasks verschwinden. Das wäre mit der Recovery- und Completion-Semantik unvereinbar.
@@ -461,7 +461,7 @@ Remaining priorities:
 - **Unabhängiges Review:** Der Reviewer fand initial den versteckten Interrupted-Fall (P2); nach der Prioritätskorrektur final **keine P1/P2-Findings**. Strenger Snapshot weiterhin A 78 · B 77 · C 77 · D 93 · E 69 · F 90 · G 87 — noch kein Abschluss.
 - **Nächster präziser Schritt:** Die echten manuellen Gates bleiben: frisches Bundle in einem temporären Workspace mit real angemeldetem Gemini Lead/Worker testen (MCP-Tool-Discovery, ack, done/failed/block, Synthese) und Multi-Space/zweiten Display testen. Diese Provider-/AppKit-Belege lassen sich nicht ehrlich aus Headless-Selftests ableiten.
 
-### MCP- und Bridge-Liveness für verwaiste Provider (lokal, uncommitted while this note was written)
+### MCP- und Bridge-Liveness für verwaiste Provider (committed in 91dfd30, pushed)
 
 - **Beobachteter Stabilitätsfehler:** Provider-/MCP-Kinder können nach dem Schließen einer Karte oder der App noch weiterleben. Mit dem alten Agent-Token hätten sie eine neue Anfrage in die Inbox gelegt und bis zum Transport-Timeout auf eine nicht mehr laufende App gewartet. Das ist kein Berechtigungs-Bypass, aber eine irreführende, langsame Fehlerform.
 - **Geändert:** Jede Provider-PTY erhält jetzt zusätzlich zum scoped Agent-Token eine **nicht geheime** Prozessidentität der gestarteten PaintADE-Sitzung (`pid` + `ps lstart`, fest in `LC_ALL=C`). Der `paintade`-Client prüft diese Identität vor jedem Agenten-Bridge-Request. Stimmen Prozess oder Startzeit nicht, endet der Aufruf vor dem Erstellen einer Inbox-Datei. Der User-Pfad nutzt dieselbe `pid + start`-Prüfung aus `session.json`; ein wiederverwendeter PID kann deshalb nicht mehr als alte Session gelten. Die User-Capability wird im Agent-Pfad weiterhin nie gelesen.
@@ -470,7 +470,7 @@ Remaining priorities:
 - **Unabhängiges Final-Review:** keine P1/P2. Snapshot: **A 89 · B 87 · C 88 · D 94 · E 81 · F 93 · G 92**. Theoretische Restgrenze: `lstart` ist sekundengenau; PID-Reuse innerhalb derselben Sekunde wäre nicht unterscheidbar, wird aber zusätzlich durch die per-Launch Capability-Rotation begrenzt.
 - **Nächster präziser Schritt:** Das frisch gebaute Bundle manuell in einem temporären Workspace mit einem real angemeldeten Lead und Worker testen: MCP-Discovery, Spawn, Ack, Report, Synthese sowie App-/Space-Wechsel während des Spawns. Danach die sichtbaren UX-/Canvas-Gates bewerten; sie sind mit E 81 weiterhin der größte Abstand zum Ziel.
 
-### Transparenter Terminal-Inhalt bei voller Textlesbarkeit (lokal, uncommitted while this note was written)
+### Transparenter Terminal-Inhalt bei voller Textlesbarkeit (committed in 91dfd30, pushed)
 
 - **Geändert:** Die SwiftTerm-Zellfläche nutzt nun den zentralen Token `Theme.terminalTextPlaneAlpha = 0.36` statt einer fest codierten 0.46-Deckkraft. Der einzelne Ink-Layer wird damit sichtbar durchlässiger; `nativeForegroundColor` bleibt ein separater, voll deckender Text-Layer. Wallpaper und Glass können also durchscheinen, ohne dass Code oder Provider-Text ausgewaschen wird.
 - **Accessibility:** Bei aktivem „Transparenz reduzieren“ ist die umgebende GlassCard weiterhin vollständig opak (`Theme.bg`); der neue Token erzeugt dort keine irreführende Hintergrundtransparenz.
@@ -478,7 +478,7 @@ Remaining priorities:
 - **Unabhängiges Review:** keine P1/P2. Snapshot: **A 90 · B 88 · C 88 · D 94 · E 83 · F 93 · G 93**. Sichtbare Akzeptanz (helles Wallpaper, Terminaltext, Browser, Dock) bleibt dennoch ein manueller Frisch-Bundle-Gate; sie wird nicht aus einem Headless-Test behauptet.
 - **Nächster präziser Schritt:** Frisches Bundle in einem temporären Workspace mit realem Provider-Lead/Worker testen, danach denselben Workspace während Spawn und Browser-Öffnung über Space/zweites Display bewegen. Parallel eine manuelle visuelle Prüfung der neuen Transparenz auf hellem und dunklem Wallpaper durchführen.
 
-### Statusansicht zeigt den empfohlenen nächsten Schritt (lokal, uncommitted while this note was written)
+### Statusansicht zeigt den empfohlenen nächsten Schritt (committed in 91dfd30, pushed)
 
 - **Geändert:** Eine native Task-Statusansicht zeigt neben dem ehrlichen Grund nun auch `next_step` als „Empfohlener nächster Schritt“, wenn ein Worker oder der Run diesen konkret gemeldet hat. Damit endet der Nutzer nicht bei „Fehler/Blockiert“, sondern sieht die vorgeschlagene Auflösung direkt in der Canvas-UI.
 - **Sicherheits-/Interaktionsgrenze:** Die Empfehlung ist reiner Text. Sie startet keinen Retry, fokussiert kein Terminal, sendet keine Eingabe und mutiert keinen Task. Erfolgreiche, leere oder Whitespace-Status erhalten bewusst keine Empfehlung.
@@ -501,7 +501,7 @@ Remaining priorities:
 - **Unabhängiges Final-Review:** keine P1/P2. Scores: **A 91 · B 91 · C 92 · D 94 · E 84 · F 94 · G 94**. Restgrenzen: `lstart` ist sekundengenau; bei selten nicht lesbarer Startzeit wird fail-closed nicht signalisiert. Reale Quit+angemeldeter Provider+MCP-Abnahme bleibt manuell offen und darf nicht aus den SelfTests abgeleitet werden.
 - **Nächster präziser Schritt:** Frischen Bundle-Run in einem temporären Workspace mit einem real angemeldeten Gemini- oder OpenCode-Lead/Worker durchführen: MCP-Tool-Discovery, Spawn, Ack, Report, Synthese, danach Quit während eines aktiven Workers. Prüfen, dass kein Provider/MCP-Kind übrigbleibt und der Relaunch die unterbrochene Arbeit ehrlich zeigt.
 
-### MCP-Inbox-Zustellung und kurzer Run-Start (lokal, uncommitted, 2026-07-29)
+### MCP-Inbox-Zustellung und kurzer Run-Start (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Grundlegender Wechsel:** Worker-Aufgaben liegen nun serverseitig in einer capability-gebundenen MCP-Inbox. Die Provider-PTY erhält nie Aufgabentext, Task-ID oder Ergebnisvertrag als Launchargument bzw. als langen eingefügten Terminalblock. Ein Worker zieht seine eigene älteste Aufgabe über `paintade_next_task`, claimt sie dauerhaft und bestätigt sie danach mit `paintade_ack_task`.
 - **Fail-closed Zustellung:** Nicht verifizierte Provider-MCP-Pfade werden vor dem Worker-Spawn abgewiesen. Das gilt auch für den Gemini-Ersttask: die Workspace-MCP-Lease wird vor Registrierung, Fenster, Task-Zeile und Task-ID vorbereitet; scheitert sie, entsteht kein scheinbar zugestellter Worker. Retry prüft die aktuelle MCP-Fähigkeit erneut.
@@ -512,7 +512,7 @@ Remaining priorities:
 - **Unabhängiger Review:** Nach dem zweiten Review sind die zwei P1s geschlossen (doppelter Erstprompt-Flush; Gemini-Preflight nach statt vor Spawn). Ein nachfolgend gefundener stale-callback-Write ist ebenfalls geschlossen und re-reviewt: ohne live Permit kein PTY-Write, bei Ablehnung bleibt der Queue-Kopf erhalten. Offen bleiben P2s: Ein stiller, tatsächlich noch beschäftigter TUI-Zustand ist aus PTY-Text nicht beweisbar; Claim-Persistenz und Audit/Run-Event sind nicht transaktional gekoppelt, User/Lead-Intervention für geclaimte Tasks braucht eine explizitere Produktregel und der echte Provider-E2E-Flow ist noch nicht belegt.
 - **Nächster präziser Schritt:** Erst einen echten angemeldeten Lead→Worker→`next_task`→Ack→Report→Synthese-Run im frischen Bundle und temporären Workspace durchführen. Parallel die P2s als eigene, getestete kleine Pakete schließen; keine Behauptung, dass reale Providerzustellung bereits perfekt ist.
 
-### Isolierte Provider-E2E und ehrlicher Run-Wakeup (lokal, uncommitted, 2026-07-29)
+### Isolierte Provider-E2E und ehrlicher Run-Wakeup (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Testisolation:** `PaintADEPaths` erlaubt ausschließlich für explizite Testläufe `PAINTADE_APP_SUPPORT_DIR`. Damit liegen SQLite, Bridge, Audit, Config und Wallpaper eines E2E-Laufs in einem eigenen 0700-Root; der normale Pfad bleibt unverändert `~/Library/Application Support/PaintADE`. Die Provider-PTY erbt den zugehörigen Bridge-Pfad, der POSIX-Client priorisiert ihn. Keine User-Config oder Tokens werden für den Test verändert.
 - **Reale positive OpenCode-Evidenz:** In einem frisch gestarteten Bundle mit isoliertem Root wurde ein echter angemeldeter OpenCode-Worker via MCP-Inbox gestartet. Er führte nachweisbar `next_task` → `ack` → `report done` aus und lieferte `MCP-E2E-OK`; der Task war anschließend persistent `done`. Das belegt die Worker-Seite, aber **nicht** die vollständige Lead→mehrere Worker→Synthese-Strecke.
@@ -521,7 +521,7 @@ Remaining priorities:
 - **Realer negativer E2E-Befund (wichtig):** Nach einer erfolgreich abgeschlossenen OpenCode-Testaufgabe wurde ein neuer Run mit diesem ready Lead gestartet. OpenCode nahm den zweiten kurzen Run-Nudge im TUI nicht an. Nach 30 s war der Run korrekt terminal `failed` mit `Orchestrator lead-receipt wurde nicht eingabebereit; MCP-Run-Wakeup nicht zugestellt.` Dies ist eine absichtlich sichtbare Fehlerform, **kein Erfolg**. Der nächste Fehler ist daher die robuste erneute Prompt-Injektion/Provider-Control-Schnittstelle für einen bereits laufenden OpenCode-Lead — nicht die Task-Inbox selbst.
 - **Review-Follow-up:** Der erste Re-Review fand zwei weitere P1s, die danach behoben wurden: `nudge-sent` aktualisiert nun ausschließlich den internen `NudgeGate`-Cursor auf die post-write Sequenz (kein Nudge nur wegen des eigenen Audit-Events), **nie** den Lead-`--new`-Cursor; OpenCode-Chrome muss aus strukturierten aktuellen Zeilen stammen und zusätzlich einen sichtbaren DEC-Terminalcursor haben. Kombinierte Modellprosa wie „Ask anything … tab agents …“ reicht nicht mehr. Die reine Testabnahme nach diesem Follow-up ist Debug **458 passed, 0 failed**; Release/Bundletest und finaler Re-Review stehen erneut aus.
 
-### Canvas-Übersicht ohne Terminal-Reflow (lokal, uncommitted, 2026-07-29)
+### Canvas-Übersicht ohne Terminal-Reflow (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Korrigierte Produktentscheidung:** Der Canvas bleibt ein echter Zoom-Canvas: Beim Herauszoomen wandern Karten räumlich zurück und werden kleiner. Das frühere „Fenster immer gleich groß" war nur ein fehlgeleiteter Versuch, SwiftTerm-Umbruch zu vermeiden und ist nicht die gewünschte UX.
 - **Technik:** Eine native `NSWindow` mit PTY kann nicht geometrisch skaliert werden, ohne Zeilen, Cursor, Schrift und TUI neu zu layouten. Deshalb gibt es zwei klar getrennte Ebenen: Bei normaler Nähe bleibt die echte, interaktive Terminal-/Browserkarte sichtbar. Unter 92 % ersetzt `CanvasOverviewProxy` sie durch ein skaliertes, klickbares Snapshot der Karte; das echte Fenster bleibt unverändert und läuft unsichtbar weiter. Das Snapshot wird wie ein Bild skaliert — also ohne Umbruch oder Textverschiebung.
@@ -533,14 +533,14 @@ Remaining priorities:
 - Die Snapshot-Übersicht ist technisch gebaut und testbar, aber **visuell nicht abgenommen**: Beim Herauszoomen wirken Karten laut Nutzer transparent; beim Zurückzoomen wirkt der Übergang ebenfalls unstimmig. Der aktuelle hybride Wechsel zwischen Live-NSWindow und Snapshot-Proxy darf daher nicht als fertige Canvas-Lösung behandelt werden.
 - **Wichtig:** Vor weiteren Design-Änderungen erst im laufenden Bundle reproduzieren: Zoom-out, Zoom-in, Karte fokussieren, Karten während des Zooms öffnen/schließen. Danach eine einzige klare Darstellungsstrategie wählen und visuell abnehmen — keine weiteren unsichtbaren Architekturwechsel ohne Screenshot-/Interaktionsvergleich.
 
-### Canvas-Übersichts-Nachbesserung (lokal, uncommitted, 2026-07-29)
+### Canvas-Übersichts-Nachbesserung (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Beobachtete Ursache:** Die erste Snapshot-Übersicht zeigte eine Live-GlassCard in einem zweiten, ebenfalls transparenten Borderless-Fenster. Dadurch übernahm die Miniatur Alpha aus dem Terminal und wirkte beim Herauszoomen zu durchsichtig. Die Schwelle bei 92 % erzeugte beim Hereinzoomen zusätzlich einen sichtbaren Größen-/Materialsprung; Snapshot-Inhalte froren nach dem ersten Bild ein.
 - **Geändert:** Die Übersicht verwendet jetzt dieselbe `Theme.makeGlass`-/`Theme.makeCardShadow`-Geometrie (18 pt, gleicher Außeninset) wie eine Live-Karte, statt einer nahezu opaken Ink-Platte samt Fremdrand. Der Wechsel zurück zur nativen Detailkarte erfolgt erst bei `98.5 %`, sodass die Größenabweichung höchstens 1.5 % beträgt. Sichtbare Agenten-Snapshots werden aus Terminalausgabe und Browser-Snapshots aus Navigation coalesced nach 120 ms aufgefrischt; Close räumt diese Workitems auf.
 - **Grenze / keine falsche Abnahme:** Der Hintergrund eines Snapshot enthält weiterhin die Alpha der eingefrorenen Live-Karte und liegt über einer gleichartigen GlassCard. Das kann je nach Wallpaper noch minimal anders/doppelt glasig wirken. Reine Titel-, Fokus- oder native Ladezustandsänderungen invalidieren das Snapshot noch nicht explizit; ein misslungener späterer Refresh lässt das letzte Bild sichtbar, versteckt aber nie die Live-Karte. Diese Punkte sind **P2**, keine behauptete Fertigstellung.
 - **Tests:** Debug-SelfTest ✓ **462 passed, 0 failed**; Release-Bundle-SelfTest ✓ **462 passed, 0 failed**; gebündelter MCP-Helper ✓; `git diff --check` ✓. Unabhängiger Re-Review: keine P1, **C 63/100**. Pflicht vor Commit/Design-Abnahme: frisches Bundle bei 1.00 ↔ 0.984 ↔ 0.50 ↔ 1.00 auf hellem und dunklem Wallpaper prüfen, jeweils mit Agenten- und Browserkarte; Screenshot/Video vergleichen. Die gerade laufende Nutzer-Session wurde dafür nicht beendet oder verändert.
 
-### Atomare Worker-Erstzustellung: Review-Follow-up (lokal, uncommitted, 2026-07-29)
+### Atomare Worker-Erstzustellung: Review-Follow-up (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Fehlerhypothese und Fix:** Ein OpenCode-/Gemini-Worker kann seinen statischen MCP-Startup-Hinweis schneller ausführen als ein nachträglich persistierter Task sichtbar wird. `spawnAgent` erzeugt den Task jetzt vollständig vor Registry-/Canvas-Registrierung, persistiert Task, Audit, Receipt und Run-Ereignis vor `show()`/PTY-Start und startet erst dann den Provider. Scheitert die Task-Erzeugung (z. B. ein inzwischen unzulässiger Run), wird die ganze Spawn-Anfrage fail-closed abgebrochen — keine sichtbare tasklose Worker-Karte und keine Erfolgsmeldung.
 - **Provider-Weg:** OpenCode erhält beim Erstspawn ausschließlich `--prompt <statischer MCP-Hinweis>`, Gemini `--prompt-interactive <statischer MCP-Hinweis>`; der Hinweis enthält weder Tasktext noch ID. Beide installierten Flags wurden lokal per `--help` verifiziert. `opencode mcp list` meldet den gebündelten `paintade-mcp`-Helper als **connected**. Ein zweiter PTY-Nudge wird für diese beiden Provider nicht erzeugt.
@@ -550,7 +550,7 @@ Remaining priorities:
 - **Readiness-Wahrheit:** Ausschließlich ein erfolgreich persistierter, capability-authentifizierter `next_task`-Claim der eigenen Inbox setzt die zugehörige Agent-Karte auf `ready`; generische/fehlerhafte Bridge-Aufrufe tun das nicht. Das ist belastbarer als auf späteres TUI-Prompt-Chrome zu warten.
 - **Ehrlich offen:** Die Worker-Startstrecke ist damit real belegt, aber nicht die vollständige Lead→mehrere Worker→Synthese→browsergebundenes Artefakt-E2E. String-Tests beweisen weiterhin nicht Gemini-Discovery; der reale Gemini-Pfad steht separat aus. Canvas bleibt unabhängig visuell offen (C 63/100).
 
-### Worker-Readiness an echte MCP-Inbox-Claims gebunden (lokal, uncommitted, 2026-07-29)
+### Worker-Readiness an echte MCP-Inbox-Claims gebunden (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Fehlerhypothese:** Ein Worker konnte seine MCP-Task nachweisbar abschließen, während die Karten-/Status-API weiterhin `created` meldete. Das macht die sichtbare Bereitschaft schwächer als die tatsächliche Protokollspur und ist für Run-Entscheidungen nicht akzeptabel.
 - **Geändert:** `ready` wird nicht mehr über einen generischen Bridge-Aufruf abgeleitet. Ausschließlich ein erfolgreich persistierter, auf die eigene Agent-ID gebundener `next_task`-Claim (auch dessen idempotente Wiederholung) markiert die Karte als MCP-bereit. Ein fehlgeschlagener/fremder/generischer Bridge-Aufruf kann diesen Zustand nicht setzen; terminalseitiges `failed` bleibt final.
@@ -559,7 +559,7 @@ Remaining priorities:
 - **Unabhängiges Review:** Kein P1. Die Scope-Prüfung bestätigt den Worker-Pfad; zwei P2s (sichtbarer Status und fehlende Policy-Regression) wurden durch den frischen selben-Session-E2E inklusive `status == ready` bzw. die neue Policy-Matrix adressiert. Der Review bewertet die Phase weiterhin nur **A 74 / B 79**, weil Multi-Worker/Lead, Browser-Artefakte, Block/Retry/Relaunch und Gemini nicht belegt sind.
 - **Noch offen:** Dieser Test beweist einen einzelnen realen OpenCode-Worker, nicht den vollständigen Lead→mehrere Worker→ehrliche Synthese→Browser-Artefakt-Run. Gemini-/OpenCode-Lead-Discovery, Block/Retry und Relaunch müssen weiter als eigene reale E2E-Gates gelten.
 
-### OpenCode-Lead-Wakeup wartet auf echte MCP-Bereitschaft (lokal, uncommitted, 2026-07-29)
+### OpenCode-Lead-Wakeup wartet auf echte MCP-Bereitschaft (committed in 91dfd30, pushed; 2026-07-29)
 
 - **Fehlerursache:** OpenCode beantwortet `/global/health`, bevor seine MCP-Server fertig geladen sind. Der alte Run-Wakeup konnte deshalb eine TUI-Nachricht absenden, während `paintade_get_run` im Modell noch nicht verfügbar war. Der sichtbare Effekt war ein 90-Sekunden-Timeout ohne `bridge.run`-Beleg.
 - **Geändert:** Jede OpenCode-Karte erhält weiter einen nur lokalen, pro Karte zufälligen Loopback-Port und ein nur im Prozessspeicher gehaltenes Passwort. `OpenCodeTUIControl` wartet jetzt vor genau einem `append-prompt`/`submit-prompt` zusätzlich auf `GET /mcp` mit `paintade.status == connected`. Erst dann wird der inhaltsfreie MCP-Wakeup zugestellt. Ist diese Bedingung nach 25 Sekunden nicht erfüllt, wird der Run ehrlich über den bestehenden Control-Fehlerpfad beendet; es gibt keinen PTY-Enter-Fallback und keinen Retry nach einem bereits akzeptierten Append.
