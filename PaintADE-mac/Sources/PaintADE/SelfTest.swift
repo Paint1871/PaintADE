@@ -1633,6 +1633,35 @@ enum SelfTest {
               !RunTransitions.allows(from: .paused, to: .completed))
         check("self-transitions are rejected",
               RunStatus.allCases.allSatisfy { !RunTransitions.allows(from: $0, to: $0) })
+        // Exhaustive 9×9 transition matrix — freezes the ENTIRE table against
+        // an independent expected-map. Any accidental edit to RunTransitions
+        // that flips a single allowed/forbidden cell fails this check by name.
+        let expectedAllowed: [RunStatus: Set<RunStatus>] = [
+            .planning:  [.running, .paused, .failed, .cancelled, .suspended],
+            .running:   [.waiting, .blocked, .paused, .completed, .failed, .cancelled, .suspended],
+            .waiting:   [.running, .blocked, .paused, .failed, .cancelled, .suspended],
+            .blocked:   [.running, .waiting, .paused, .failed, .cancelled, .suspended],
+            .paused:    [.running, .waiting, .blocked, .cancelled, .failed],
+            .suspended: [.running, .waiting, .blocked, .paused, .cancelled, .failed],
+            .completed: [],
+            .failed:    [],
+            .cancelled: [],
+        ]
+        var matrixMismatches: [String] = []
+        for from in RunStatus.allCases {
+            let allowed = expectedAllowed[from] ?? []
+            for to in RunStatus.allCases {
+                let actual = RunTransitions.allows(from: from, to: to)
+                let expected = from != to && allowed.contains(to)
+                if actual != expected {
+                    matrixMismatches.append("\(from.rawValue)→\(to.rawValue): expected \(expected), got \(actual)")
+                }
+            }
+        }
+        check("exhaustive 9×9 run transition matrix matches the pinned table",
+              matrixMismatches.isEmpty && expectedAllowed.count == RunStatus.allCases.count)
+
+
 
         // NudgeGate — the pure idle gate guarding the ONLY uninvited typing.
         var gate = NudgeGate()
