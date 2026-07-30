@@ -2579,6 +2579,55 @@ enum SelfTest {
                   try? FileManager.default.removeItem(at: url)
                   return passed
               }())
+        check("answering a decision arms a priority nudge through the production path (saveDecision)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-decision-arm-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var moment = Date(timeIntervalSince1970: 5_200_000_000)
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { moment }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: moment))
+                  // Promote planning → running (a plan entry) so the nudge pump runs.
+                  _ = rc.setPlan(run.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
+                  rc.orchestratorProbe = { .init(activity: .idle, silence: 30, lastLine: nil, agentID: "o") }
+                  var writes = 0
+                  rc.typeToOrchestrator = { _ in writes += 1; return true }
+                  rc.saveDecision(RunDecision(id: "d", runID: run.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: moment, answeredAt: nil), actor: .agent)
+                  rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-1", outcome: "ack")
+                  rc.tick()
+                  let firstWrite = writes
+                  moment = moment.addingTimeInterval(30)
+                  rc.tick()
+                  let noSecondWrite = writes == firstWrite
+                  moment = moment.addingTimeInterval(10)
+                  rc.saveDecision(RunDecision(id: "d", runID: run.id, question: "?", options: nil, state: .answered, answer: "ja", askedByAgentID: "o", askedAt: moment, answeredAt: moment), actor: .user)
+                  rc.recordEvent(.taskDone, runID: run.id, actor: .agent, taskID: "t-1", outcome: "done")
+                  rc.tick()
+                  let priorityFiredWithinCooldown = writes == firstWrite + 1
+                  try? FileManager.default.removeItem(at: url)
+                  return firstWrite == 1 && noSecondWrite && priorityFiredWithinCooldown
+              }())
+        check("an open (unanswered) decision does NOT arm a priority nudge",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-decision-noarm-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var moment = Date(timeIntervalSince1970: 5_300_000_000)
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { moment }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: moment))
+                  _ = rc.setPlan(run.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
+                  rc.orchestratorProbe = { .init(activity: .idle, silence: 30, lastLine: nil, agentID: "o") }
+                  var writes = 0
+                  rc.typeToOrchestrator = { _ in writes += 1; return true }
+                  rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-1", outcome: "ack")
+                  rc.tick()
+                  let firstWrite = writes
+                  moment = moment.addingTimeInterval(20)
+                  rc.saveDecision(RunDecision(id: "d", runID: run.id, question: "?", options: nil, state: .open, answer: nil, askedByAgentID: "o", askedAt: moment, answeredAt: nil), actor: .agent)
+                  rc.recordEvent(.taskDone, runID: run.id, actor: .agent, taskID: "t-1", outcome: "done")
+                  rc.tick() // still inside the 90s cooldown from firstWrite
+                  let noPriorityForOpen = writes == firstWrite
+                  try? FileManager.default.removeItem(at: url)
+                  return firstWrite == 1 && noPriorityForOpen
+              }())
         check("kinds filter applies BEFORE the limit (SQL-side)",
               {
                   let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-kinds-\(UUID().uuidString).db")
