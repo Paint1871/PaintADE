@@ -204,6 +204,57 @@ enum SelfTest {
         check("an addressed task or tokenless claim never promotes worker readiness",
               !verifiedClaim.isVerifiedInboxClaim(by: "worker-uuid"))
 
+        // Edge-case pins for the provider control surface — these guard the
+        // critical path the handoff names as the biggest remaining gap. Every
+        // malformed/unexpected provider response must fail CLOSED (no wake-up
+        // is ever sent on garbage), and the single-flight generation/receipt
+        // gates must stay correct under non-obvious sequences.
+        let secondWakeupState = OpenCodeWakeupState()
+        let gen1 = secondWakeupState.begin()
+        let gen2 = secondWakeupState.begin() // a second begin without invalidate
+        check("a second OpenCode wakeup begin supersedes the first generation",
+              secondWakeupState.isCurrent(gen2) && !secondWakeupState.isCurrent(gen1))
+        let gen3 = secondWakeupState.begin()
+        secondWakeupState.invalidate()
+        check("invalidate supersedes every prior generation",
+              !secondWakeupState.isCurrent(gen1) && !secondWakeupState.isCurrent(gen2) && !secondWakeupState.isCurrent(gen3))
+
+        var rcpt = RunWakeupReceipt()
+        check("settling a non-armed receipt fails (no spurious settle)",
+              !rcpt.settle(runID: "run-x") && !rcpt.expire(runID: "run-x"))
+        check("arming an empty run id fails",
+              !rcpt.arm(runID: ""))
+        check("cancel clears an armed receipt so a different run can arm",
+              rcpt.arm(runID: "run-y") && rcpt.runID == "run-y" &&
+              { rcpt.cancel(); return rcpt.runID == nil }() &&
+              rcpt.arm(runID: "run-z") && rcpt.runID == "run-z")
+        check("settle with a foreign run id does not clear the armed receipt",
+              {
+                  var r = RunWakeupReceipt()
+                  _ = r.arm(runID: "run-a")
+                  let foreign = !r.settle(runID: "run-b")
+                  let stillArmed = r.runID == "run-a"
+                  return foreign && stillArmed
+              }())
+
+        let malformedJSON = "{broken".data(using: .utf8)!
+        let missingPaintade = try! JSONSerialization.data(withJSONObject: ["other": ["status": "connected"]])
+        let missingStatus = try! JSONSerialization.data(withJSONObject: ["paintade": ["foo": "bar"]])
+        let statusNotString = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": 42]])
+        let extraKeysOK = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": "connected"], "other": [:]])
+        let connectedUpper = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": "CONNECTED"]])
+        let connectedMixed = try! JSONSerialization.data(withJSONObject: ["paintade": ["status": "Connected"]])
+        check("OpenCode MCP readiness is fail-closed for malformed JSON, missing keys and wrong types",
+              !OpenCodeTUIControl.isPaintADEMCPConnected(malformedJSON) &&
+              !OpenCodeTUIControl.isPaintADEMCPConnected(missingPaintade) &&
+              !OpenCodeTUIControl.isPaintADEMCPConnected(missingStatus) &&
+              !OpenCodeTUIControl.isPaintADEMCPConnected(statusNotString))
+        check("OpenCode MCP readiness tolerates extra sibling keys (only paintade.status matters)",
+              OpenCodeTUIControl.isPaintADEMCPConnected(extraKeysOK))
+        check("OpenCode MCP readiness accepts connected case-insensitively (CONNECTED/Connected)",
+              OpenCodeTUIControl.isPaintADEMCPConnected(connectedUpper) &&
+              OpenCodeTUIControl.isPaintADEMCPConnected(connectedMixed))
+
         print("\nResearch release:")
         let releasePayload = ResearchRelease.payload(
             researchID: "research-77",
@@ -1641,6 +1692,77 @@ enum SelfTest {
                   let armedSpent = !g.priorityArmed
                   let cooldownBack = !g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t0.addingTimeInterval(20))
                   return tooSoon && priority && armedSpent && cooldownBack
+              }())
+        check("no terminal output yet means no nudge (nil silence is fail-closed)",
+              {
+                  var g = NudgeGate()
+                  return !g.mayNudge(newsSeq: 1, activity: .idle, silence: nil, lastLine: nil, pendingConfirmation: false, now: t0)
+              }())
+        check("global hourly cap blocks the 13th nudge even with epoch resets",
+              {
+                  var g = NudgeGate()
+                  var time = t0
+                  var sent = 0
+                  // Each epoch allows 3 nudges then exhausts; the 4th attempt
+                  // fails and is reset by reactionSeen. 4 epochs → 12 nudges in
+                  // ~27 min (well within 1 h). The hour-cap-only block is i=17:
+                  // the epoch is freshly reset, cooldown satisfied, and ONLY
+                  // recentNudgeTimes.count < 12 (maxPerHourGlobal) blocks it.
+                  for i in 1...17 {
+                      time = time.addingTimeInterval(95) // > 90s per-run interval
+                      if g.exhausted { g.reactionSeen(now: time) }
+                      if g.mayNudge(newsSeq: Int64(i), activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time) {
+                          sent += 1
+                      }
+                  }
+                  return sent == 12
+              }())
+        check("hour cap block sets the exhausted flag (same escalation path as epoch)",
+              {
+                  var g = NudgeGate()
+                  var time = t0
+                  for i in 1...16 {
+                      time = time.addingTimeInterval(95)
+                      if g.exhausted { g.reactionSeen(now: time) }
+                      _ = g.mayNudge(newsSeq: Int64(i), activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  }
+                  // 12 nudges sent; the 13th attempt (epoch freshly reset) hits
+                  // the hour cap — exhausted must be set so human escalation fires.
+                  _ = g.mayNudge(newsSeq: 17, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  return g.exhausted
+              }())
+        check("priority nudge pierces epoch exhaustion (not only the hour cap)",
+              {
+                  var g = NudgeGate()
+                  let t = Date(timeIntervalSince1970: 5_000_000_000)
+                  // Burn through one epoch (3 nudges) → epoch-exhausted (NOT hour-cap).
+                  _ = g.mayNudge(newsSeq: 1, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t)
+                  _ = g.mayNudge(newsSeq: 2, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(100))
+                  let third = g.mayNudge(newsSeq: 3, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(200))
+                  let epochExhausted = !g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(300))
+                  // Arm priority — it must pierce the EPOCH exhaustion specifically.
+                  g.priorityArmed = true
+                  let pierced = g.mayNudge(newsSeq: 4, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: t.addingTimeInterval(310))
+                  return third && epochExhausted && pierced
+              }())
+        check("priority nudge blocked by the hour cap stays armed (deferred, not lost)",
+              {
+                  var g = NudgeGate()
+                  var time = t0
+                  for i in 1...16 {
+                      time = time.addingTimeInterval(95)
+                      if g.exhausted { g.reactionSeen(now: time) }
+                      _ = g.mayNudge(newsSeq: Int64(i), activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  }
+                  // 12 nudges sent; hour cap now full. Arm priority — it must be
+                  // refused but stay armed (the hour cap guards, not the epoch).
+                  g.priorityArmed = true
+                  let blocked = !g.mayNudge(newsSeq: 17, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: time)
+                  let stillArmed = g.priorityArmed
+                  // advance past the hour window → the deferred priority nudge fires
+                  let later = time.addingTimeInterval(3601)
+                  let fires = g.mayNudge(newsSeq: 17, activity: .idle, silence: 30, lastLine: nil, pendingConfirmation: false, now: later)
+                  return blocked && stillArmed && fires
               }())
 
         print("\nCanvas edges & cluster layout:")
