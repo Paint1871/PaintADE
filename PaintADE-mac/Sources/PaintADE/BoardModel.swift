@@ -288,15 +288,17 @@ enum BoardFormatting {
         return id
     }
 
-    /// Short one-shot envelope (multi-line TUIs often drop long pastes).
-    /// Single Return at the end so Qwen/Grok actually receive input.
+    /// Compact envelope: machine command first (models execute), prose below.
     static func assignmentEnvelope(assignmentId: String, taskText: String) -> String {
-        let task = taskText
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let clipped = task.count > 400 ? String(task.prefix(400)) + "…" : task
-        return """
-        [PaintADE \(assignmentId)] TASK: \(clipped) — wenn fertig: paintade result done \(assignmentId) "<kurz>"
+        """
+        [PaintADE \(assignmentId)]
+        REPORT (exact — freitext is invisible to collect):
+          paintade result done \(assignmentId) "<summary>"
+          paintade result blocked \(assignmentId) "<reason>"
+          paintade result failed \(assignmentId) "<reason>"
+
+        TASK:
+        \(taskText)
         """
     }
 

@@ -163,12 +163,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if self.windowManager.boardCenter.refreshStale(staleAfter: staleAfter) {
                     self.windowManager.notifyBoardActivityChanged()
                 }
-                // Keep Done/Block/Fail strip in sync even if a callback was missed.
-                self.windowManager.refreshAllBoardChrome()
-                // Retry any board envelopes still stuck in boot queue.
-                for record in self.windowManager.agentRecords() {
-                    self.windowManager.boardControllerByAgentID(record.id)?.forceFlushBoardPending()
-                }
             }
         }
 
