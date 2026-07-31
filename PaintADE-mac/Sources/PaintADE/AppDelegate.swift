@@ -702,6 +702,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .nextTask:
             // Inbox pull is the delivery receipt: claim + acknowledge in one
             // step. Task payload stays private to this capability-scoped card.
+            // Trail (audit + run-event) follows TaskClaimTrail only — never
+            // freelanced from didClaim booleans.
             guard case .agent(let identity) = authority else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Die MCP-Inbox ist nur für einen PaintADE-Worker verfügbar.", data: nil)
             }
@@ -709,29 +711,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, message: "Keine offene Aufgabe in deiner MCP-Inbox.", data: ["task": NSNull()])
             }
             let task = claim.task
-            if claim.didClaim { audit.record(AuditEvent(
-                action: "task.inbox-read",
-                source: identity.name,
-                target: task.id,
-                outcome: "acknowledged",
-                detail: "mcp"
-            )) }
-            if claim.didClaim, let runID = task.runID {
-                windowManager.runCenter.recordEvent(
-                    .taskClaimed,
-                    runID: runID,
-                    actor: authority.runActor,
-                    taskID: task.id,
-                    agentID: identity.agentID,
-                    outcome: "claimed",
-                    detail: "mcp"
-                )
+            if let effects = TaskClaimTrail.sideEffects(
+                action: claim.action,
+                task: task,
+                agentID: identity.agentID,
+                agentName: identity.name
+            ) {
+                if effects.shouldRecordAudit {
+                    audit.record(AuditEvent(
+                        action: effects.auditAction,
+                        source: effects.agentName,
+                        target: effects.taskID,
+                        outcome: effects.auditOutcome,
+                        detail: effects.auditDetail
+                    ))
+                }
+                if effects.shouldRecordRunEvent, let runID = effects.runID {
+                    // Kind is fixed by TaskClaimTrail (task-claimed); pin via raw.
+                    precondition(effects.runEventKindRaw == RunEventKind.taskClaimed.rawValue)
+                    windowManager.runCenter.recordEvent(
+                        .taskClaimed,
+                        runID: runID,
+                        actor: authority.runActor,
+                        taskID: effects.taskID,
+                        agentID: effects.agentID,
+                        outcome: effects.runEventOutcome,
+                        detail: effects.auditDetail
+                    )
+                }
+                // Mark only after emit succeeds so a crash before this leaves
+                // mark nil and reentry can heal trail once.
+                windowManager.markClaimTrailRecorded(taskID: effects.taskID)
             }
-            let message = claim.didClaim
+            let message = claim.action == .recordFirstPull
                 ? "Aufgabe aus MCP-Inbox übernommen — bitte erledigen und mit report/block melden."
                 : "Offene Aufgabe (bereits übernommen) — bitte erledigen und mit report/block melden."
             var data = taskData(task, fullText: true)
             data["deliveryProof"] = ProviderDelivery.proofWorkerClaimed
+            data["claimTrail"] = claim.action == .recordFirstPull ? "recordFirstPull" : "none"
             return bridgeResponse(request, message: message, data: data)
 
         case .status:

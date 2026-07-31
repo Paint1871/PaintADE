@@ -390,6 +390,17 @@ final class SessionStore {
             }
             if ok { sqlite3_exec(db, "PRAGMA user_version = 9;", nil, nil, nil) }
         }
+
+        if version < 10 {
+            // Durable mark that claim trail (audit + run-event) was emitted.
+            let ok = columnExists("task_activity", "claim_trail_recorded_at") ||
+                sqlite3_exec(db, "ALTER TABLE task_activity ADD COLUMN claim_trail_recorded_at REAL;", nil, nil, nil) == SQLITE_OK
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 10;", nil, nil, nil)
+            } else {
+                log("could not add task_activity.claim_trail_recorded_at — will retry on next launch")
+            }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -619,7 +630,7 @@ final class SessionStore {
         let sql = """
             SELECT id, target_name, source_name, text, state, created_at, updated_at,
                    target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
-                   run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at
+                   run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at, claim_trail_recorded_at
             FROM task_activity ORDER BY created_at DESC;
             """
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -656,6 +667,9 @@ final class SessionStore {
                 if sqlite3_column_type(stmt, 19) != SQLITE_NULL {
                     activity.claimedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 19))
                 }
+                if sqlite3_column_type(stmt, 20) != SQLITE_NULL {
+                    activity.claimTrailRecordedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 20))
+                }
                 result.append(activity)
             }
         } else {
@@ -677,8 +691,8 @@ final class SessionStore {
             INSERT INTO task_activity
                 (id, target_name, source_name, text, state, created_at, updated_at,
                  target_agent_id, source_agent_id, expected_output, result, result_origin, next_step, retry_count,
-                 run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                 run_id, plan_entry_id, depth, required, claimed_by_agent_id, claimed_at, claim_trail_recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
         if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             for activity in activities {
@@ -704,6 +718,8 @@ final class SessionStore {
                 bindOptionalText(stmt, index: 19, value: activity.claimedByAgentID)
                 if let claimedAt = activity.claimedAt { sqlite3_bind_double(stmt, 20, claimedAt.timeIntervalSince1970) }
                 else { sqlite3_bind_null(stmt, 20) }
+                if let trailAt = activity.claimTrailRecordedAt { sqlite3_bind_double(stmt, 21, trailAt.timeIntervalSince1970) }
+                else { sqlite3_bind_null(stmt, 21) }
                 if sqlite3_step(stmt) != SQLITE_DONE { ok = false; break }
             }
         } else {

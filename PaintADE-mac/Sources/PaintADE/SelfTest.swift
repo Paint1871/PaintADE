@@ -1127,11 +1127,14 @@ enum SelfTest {
         )
         taskSample.claimedByAgentID = "worker-claimant"
         taskSample.claimedAt = Date(timeIntervalSince1970: 1_700_000_011)
+        taskSample.claimTrailRecordedAt = Date(timeIntervalSince1970: 1_700_000_012)
         store.saveTaskActivities([taskSample])
         let loadedTasks = store.loadTaskActivities()
         check("task activity round-trips", loadedTasks.first?.targetName == "Researcher" && loadedTasks.first?.text == "Find primary sources")
         check("task activity preserves source and state", loadedTasks.first?.sourceName == "Lead" && loadedTasks.first?.state == .assigned)
         check("task inbox claim persists across SQLite reopen", loadedTasks.first?.claimedByAgentID == "worker-claimant" && loadedTasks.first?.claimedAt == Date(timeIntervalSince1970: 1_700_000_011))
+        check("claim trail mark persists across SQLite reopen",
+              loadedTasks.first?.claimTrailRecordedAt == Date(timeIntervalSince1970: 1_700_000_012))
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
         check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
@@ -1540,6 +1543,136 @@ enum SelfTest {
               TaskInboxPull.select(forAgentID: "agent-worker", tasks: [midCrash]) == .finishReceipt(taskID: "t-old"))
         check("inbox pull: foreign agent sees empty for another worker's rows",
               TaskInboxPull.select(forAgentID: "agent-other", tasks: [tOlder, openWork]) == .empty)
+        // Claim trail choke-point: durable claim is truth; trail action is pure.
+        let unclaimedAssigned = TaskActivity(id: "t-trail-a", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-worker")
+        check("claim trail: unclaimed assigned is noClaim",
+              TaskClaimTrail.consistency(unclaimedAssigned) == .noClaim)
+        var midCrashClaim = unclaimedAssigned
+        midCrashClaim.claimedByAgentID = "agent-worker"
+        midCrashClaim.claimedAt = Date(timeIntervalSince1970: 3)
+        check("claim trail: verified claim still assigned needs finishReceipt",
+              TaskClaimTrail.consistency(midCrashClaim) == .needsFinishReceipt)
+        var completeClaim = midCrashClaim
+        completeClaim.state = TaskActivityState.acknowledged
+        check("claim trail: verified claim + acknowledged is durableReceiptComplete",
+              TaskClaimTrail.consistency(completeClaim) == .durableReceiptComplete)
+        var doneAfterClaim = midCrashClaim
+        doneAfterClaim.state = TaskActivityState.done
+        check("claim trail: verified claim + terminal is durableReceiptComplete",
+              TaskClaimTrail.consistency(doneAfterClaim) == .durableReceiptComplete)
+        check("claim trail: reentry heals trail when durable complete but mark missing",
+              TaskClaimTrail.action(for: .reentry(taskID: "t-open"), taskAfter: completeClaim, agentID: "agent-worker") == .recordFirstPull)
+        var completeWithMark = completeClaim
+        completeWithMark.claimTrailRecordedAt = Date(timeIntervalSince1970: 99)
+        check("claim trail: reentry with trail mark records nothing (no double trail)",
+              TaskClaimTrail.action(for: .reentry(taskID: "t-open"), taskAfter: completeWithMark, agentID: "agent-worker") == .none)
+        check("claim trail: first claim with verified fields records first pull",
+              TaskClaimTrail.action(for: .claim(taskID: "t-trail-a"), taskAfter: completeClaim, agentID: "agent-worker") == .recordFirstPull)
+        check("claim trail: claim with verified fields still assigned records first pull",
+              TaskClaimTrail.action(for: .claim(taskID: "t-trail-a"), taskAfter: midCrashClaim, agentID: "agent-worker") == .recordFirstPull)
+        check("claim trail: claim without verified fields records nothing",
+              TaskClaimTrail.action(for: .claim(taskID: "t-trail-a"), taskAfter: unclaimedAssigned, agentID: "agent-worker") == .none)
+        check("claim trail: finishReceipt after complete receipt records first pull (recovery)",
+              TaskClaimTrail.action(for: .finishReceipt(taskID: "t-trail-a"), taskAfter: completeClaim, agentID: "agent-worker") == .recordFirstPull)
+        check("claim trail: finishReceipt with mark already set is none",
+              TaskClaimTrail.action(for: .finishReceipt(taskID: "t-trail-a"), taskAfter: completeWithMark, agentID: "agent-worker") == .none)
+        check("claim trail: finishReceipt still mid-crash records nothing",
+              TaskClaimTrail.action(for: .finishReceipt(taskID: "t-trail-a"), taskAfter: midCrashClaim, agentID: "agent-worker") == .none)
+        var completeWithRun = completeClaim
+        completeWithRun.runID = "run-1"
+        let effectsRun = TaskClaimTrail.sideEffects(
+            action: .recordFirstPull,
+            task: completeWithRun,
+            agentID: "agent-worker",
+            agentName: "Researcher"
+        )
+        let effectsNoRun = TaskClaimTrail.sideEffects(
+            action: .recordFirstPull,
+            task: completeClaim,
+            agentID: "agent-worker",
+            agentName: "Researcher"
+        )
+        let effectsAssigned = TaskClaimTrail.sideEffects(
+            action: .recordFirstPull,
+            task: midCrashClaim,
+            agentID: "agent-worker",
+            agentName: "Researcher"
+        )
+        check("claim trail: sideEffects audit always; run event only with runID; payload pure",
+              effectsRun?.shouldRecordAudit == true &&
+              effectsRun?.shouldRecordRunEvent == true &&
+              effectsRun?.runID == "run-1" &&
+              effectsRun?.auditAction == "task.inbox-read" &&
+              effectsRun?.auditOutcome == "acknowledged" &&
+              effectsRun?.runEventOutcome == "claimed" &&
+              effectsNoRun?.shouldRecordRunEvent == false &&
+              effectsAssigned?.auditOutcome == "claimed" &&
+              TaskClaimTrail.sideEffects(action: .none, task: completeClaim, agentID: "agent-worker", agentName: "R") == nil)
+        check("claim trail: PullResult.didClaim matches recordFirstPull",
+              TaskClaimTrail.PullResult(task: completeClaim, action: .recordFirstPull).didClaim &&
+              !TaskClaimTrail.PullResult(task: completeClaim, action: .none).didClaim)
+        // Bridge dump contract: sideEffects fields are the only emit strings.
+        check("claim trail: bridge dump uses only sideEffects payload strings",
+              {
+                  guard let e = effectsRun else { return false }
+                  // Simulate AppDelegate dump — no freelanced action names.
+                  return e.auditAction == TaskClaimTrail.auditActionInboxRead
+                      && e.runEventKindRaw == TaskClaimTrail.runEventKindTaskClaimed
+                      && e.runEventKindRaw == RunEventKind.taskClaimed.rawValue
+                      && (e.auditOutcome == "acknowledged" || e.auditOutcome == "claimed")
+                      && e.runEventOutcome == "claimed"
+                      && e.auditDetail == "mcp"
+              }())
+        check("claim trail: AppDelegate next_task source uses sideEffects + markClaimTrailRecorded",
+              {
+                  let url = URL(fileURLWithPath: #filePath)
+                      .deletingLastPathComponent()
+                      .appendingPathComponent("AppDelegate.swift")
+                  guard let src = try? String(contentsOf: url, encoding: .utf8) else { return false }
+                  return src.contains("case .nextTask:")
+                      && src.contains("TaskClaimTrail.sideEffects")
+                      && src.contains("markClaimTrailRecorded")
+                      && src.contains("effects.auditAction")
+                      && src.contains("effects.runEventKindRaw")
+              }())
+        check("claim trail: claimNextAssignedTask returns PullResult with trail action",
+              {
+                  let url = URL(fileURLWithPath: #filePath)
+                      .deletingLastPathComponent()
+                      .appendingPathComponent("WindowManager.swift")
+                  guard let src = try? String(contentsOf: url, encoding: .utf8) else { return false }
+                  return src.contains("func claimNextAssignedTask")
+                      && src.contains("TaskClaimTrail.PullResult")
+                      && src.contains("TaskClaimTrail.action(for:")
+              }())
+        // Retry clears claim generation including trail mark via pure choke-point.
+        let afterRetryClear = TaskClaimTrail.clearedForRetry(completeWithMark)
+        check("claim trail: clearedForRetry drops claim fields and trail mark",
+              afterRetryClear.claimedByAgentID == nil &&
+              afterRetryClear.claimedAt == nil &&
+              afterRetryClear.claimTrailRecordedAt == nil)
+        var afterRetryClaimed = afterRetryClear
+        afterRetryClaimed.state = .assigned
+        afterRetryClaimed.claimedByAgentID = "agent-worker"
+        afterRetryClaimed.claimedAt = Date(timeIntervalSince1970: 200)
+        check("claim trail: after clearedForRetry, new claim records first pull again",
+              TaskClaimTrail.action(for: .claim(taskID: "t-trail-a"), taskAfter: afterRetryClaimed, agentID: "agent-worker") == .recordFirstPull)
+        check("claim trail: stale mark without clear would block re-trail (documents retry must clear)",
+              TaskClaimTrail.action(for: .claim(taskID: "t-trail-a"), taskAfter: {
+                  var stale = afterRetryClaimed
+                  stale.claimTrailRecordedAt = Date(timeIntervalSince1970: 99)
+                  return stale
+              }(), agentID: "agent-worker") == .none)
+        // Source pin: production retryTask must call clearedForRetry (not freestyle).
+        check("claim trail: WindowManager.retryTask source uses clearedForRetry",
+              {
+                  let url = URL(fileURLWithPath: #filePath)
+                      .deletingLastPathComponent()
+                      .appendingPathComponent("WindowManager.swift")
+                  guard let src = try? String(contentsOf: url, encoding: .utf8) else { return false }
+                  return src.contains("TaskClaimTrail.clearedForRetry")
+                      && src.contains("func retryTask")
+              }())
         check("audit names come from the resolved principal",
               CallerAuthority.agent(AgentIdentity(agentID: "a", name: "Researcher", isOrchestrator: false)).auditName == "Researcher" &&
               CallerAuthority.user.auditName == "user" &&
@@ -2320,7 +2453,7 @@ enum SelfTest {
                       v6Store.loadWindows().first?.id == "win-1"
               }())
         let reopenedV6 = SessionStore(databaseURL: v5URL)
-        check("double-open is idempotent and bumps to version 8",
+        check("double-open is idempotent and bumps to version 10",
               {
                   var versionDB: OpaquePointer?
                   sqlite3_open(v5URL.path, &versionDB)
@@ -2331,7 +2464,7 @@ enum SelfTest {
                   }
                   sqlite3_finalize(stmt)
                   sqlite3_close(versionDB)
-                  return version == 9 && reopenedV6.loadTaskActivities().count == 1
+                  return version == 10 && reopenedV6.loadTaskActivities().count == 1
               }())
 
         // Run round-trip incl. plan/limits/security/synthesis JSON columns.

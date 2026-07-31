@@ -193,6 +193,10 @@ struct TaskActivity: Equatable {
     /// from its own MCP inbox. A task is never considered received without it.
     var claimedByAgentID: String? = nil
     var claimedAt: Date? = nil
+    /// When set, audit/run trail for the first pull was successfully emitted.
+    /// Missing mark + verified claim allows reentry/finishReceipt to heal trail
+    /// once; present mark prevents double trail.
+    var claimTrailRecordedAt: Date? = nil
 
     // Run membership (additive, defaulted — non-run tasks stay runID nil,
     // depth 0, required true; every existing call site compiles unchanged).
@@ -245,6 +249,147 @@ enum TaskInboxPull {
     private static func taskOrder(_ lhs: TaskActivity, _ rhs: TaskActivity) -> Bool {
         if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
         return lhs.id < rhs.id
+    }
+}
+
+/// Pure claim/trail coupling for inbox pull.
+///
+/// Durable claim fields on `TaskActivity` are the source of truth for receipt.
+/// Audit (`task.inbox-read`) and run (`task-claimed`) are observability — they
+/// must be driven from a single trail action returned with the pull, never
+/// reconstructed ad-hoc in bridge handlers. Full cross-file atomicity with
+/// `audit.jsonl` is out of scope; this choke-point prevents silent divergence
+/// in the happy path and documents recovery for mid-crash rows.
+enum TaskClaimTrail {
+    /// What the bridge must emit after a successful pull mutation.
+    enum Action: Equatable {
+        /// Reentry / empty — no new trail facts.
+        case none
+        /// First successful claim (or finishReceipt recovery): emit audit and,
+        /// when the task is in a run, the run-event.
+        case recordFirstPull
+    }
+
+    /// Result of `claimNextAssignedTask` — task fact + trail action together.
+    struct PullResult: Equatable {
+        let task: TaskActivity
+        let action: Action
+        /// Back-compat: true when this pull newly established claim fields or
+        /// finished a mid-crash claim (trail should fire).
+        var didClaim: Bool { action == .recordFirstPull }
+    }
+
+    /// Durable receipt consistency from task row alone (no audit log).
+    enum Consistency: Equatable {
+        /// No verified claim for the target worker.
+        case noClaim
+        /// Claim fields present, state still `assigned` — finishReceipt required.
+        case needsFinishReceipt
+        /// Verified claim and state is no longer bare `assigned` (acknowledged
+        /// or already terminal after claim). Trail may lag; durable fact wins.
+        case durableReceiptComplete
+    }
+
+    static func consistency(_ task: TaskActivity) -> Consistency {
+        guard let target = task.targetAgentID, task.isVerifiedInboxClaim(by: target) else {
+            return .noClaim
+        }
+        if task.state == .assigned {
+            return .needsFinishReceipt
+        }
+        return .durableReceiptComplete
+    }
+
+    /// Trail action from pure pull selection + post-mutation snapshot.
+    ///
+    /// Durable `claimTrailRecordedAt` is the trail mark: once set, no re-emit.
+    /// Missing mark + verified claim heals on reentry/finishReceipt/claim.
+    ///
+    /// - empty → none
+    /// - claim with verified fields (even if still assigned) → recordFirstPull if mark nil
+    /// - finishReceipt after durable complete → recordFirstPull if mark nil
+    /// - reentry with durable complete → recordFirstPull if mark nil (post-ack crash heal)
+    /// - any selection with mark set → none
+    static func action(
+        for selection: TaskInboxPull.Outcome,
+        taskAfter: TaskActivity?,
+        agentID: String
+    ) -> Action {
+        guard let taskAfter else { return .none }
+        guard taskAfter.isVerifiedInboxClaim(by: agentID) else { return .none }
+        if taskAfter.claimTrailRecordedAt != nil { return .none }
+        switch selection {
+        case .empty:
+            return .none
+        case .claim:
+            // First claim: emit when claim fields landed (ack may still fail).
+            return .recordFirstPull
+        case .finishReceipt:
+            return consistency(taskAfter) == .durableReceiptComplete ? .recordFirstPull : .none
+        case .reentry:
+            // Heal: durable receipt complete but trail mark never written.
+            return consistency(taskAfter) == .durableReceiptComplete ? .recordFirstPull : .none
+        }
+    }
+
+    /// Pure description of bridge side effects for a `recordFirstPull`.
+    /// AppDelegate must only dump these fields — no freelanced strings.
+    struct SideEffects: Equatable {
+        let taskID: String
+        let agentID: String
+        let agentName: String
+        let runID: String?
+        let auditAction: String
+        let auditOutcome: String
+        let runEventOutcome: String
+        /// Must match `RunEventKind.taskClaimed.rawValue` ("task-claimed").
+        let runEventKindRaw: String
+        let auditDetail: String
+        var shouldRecordAudit: Bool { true }
+        var shouldRecordRunEvent: Bool { runID != nil }
+    }
+
+    /// Canonical strings for first-pull trail (bridge dump only).
+    static let auditActionInboxRead = "task.inbox-read"
+    static let runEventKindTaskClaimed = "task-claimed"
+
+    static func sideEffects(
+        action: Action,
+        task: TaskActivity,
+        agentID: String,
+        agentName: String
+    ) -> SideEffects? {
+        guard action == .recordFirstPull else { return nil }
+        // Outcome reflects durable state: still-assigned mid-claim vs ack/terminal.
+        let auditOutcome: String
+        switch task.state {
+        case .assigned:
+            auditOutcome = "claimed"
+        case .acknowledged, .done, .blocked, .failed, .cancelled, .interrupted:
+            auditOutcome = "acknowledged"
+        }
+        return SideEffects(
+            taskID: task.id,
+            agentID: agentID,
+            agentName: agentName,
+            runID: task.runID,
+            auditAction: auditActionInboxRead,
+            auditOutcome: auditOutcome,
+            runEventOutcome: "claimed",
+            runEventKindRaw: runEventKindTaskClaimed,
+            auditDetail: "mcp"
+        )
+    }
+
+    /// Claim-generation reset for retry. Clears claim fields **and** the trail
+    /// mark so the next pull emits a fresh first-pull trail. WindowManager
+    /// `retryTask` must use this — never freestyle clear claim only.
+    static func clearedForRetry(_ task: TaskActivity) -> TaskActivity {
+        var next = task
+        next.claimedByAgentID = nil
+        next.claimedAt = nil
+        next.claimTrailRecordedAt = nil
+        return next
     }
 }
 

@@ -1734,23 +1734,33 @@ final class WindowManager {
     ///
     /// A first pull claims the row, moves it to `acknowledged`, and settles
     /// the delivery receipt. A separate `ack` is not required.
-    func claimNextAssignedTask(forAgentID agentID: String) -> (task: TaskActivity, didClaim: Bool)? {
+    ///
+    /// Trail action (`TaskClaimTrail`) is part of the return value so audit
+    /// and run-events are not freelanced in the bridge.
+    func claimNextAssignedTask(forAgentID agentID: String) -> TaskClaimTrail.PullResult? {
         // Selection is pure (`TaskInboxPull`); mutation stays here.
-        switch TaskInboxPull.select(forAgentID: agentID, tasks: taskActivities) {
+        let selection = TaskInboxPull.select(forAgentID: agentID, tasks: taskActivities)
+        switch selection {
         case .reentry(let taskID):
             guard let task = taskActivities.first(where: { $0.id == taskID }) else { return nil }
             markAgentReadyFromMCP(agentID: agentID)
-            return (task, false)
+            let action = TaskClaimTrail.action(for: selection, taskAfter: task, agentID: agentID)
+            return TaskClaimTrail.PullResult(task: task, action: action)
 
         case .finishReceipt(let taskID):
             let workerName = agentRegistry[agentID]?.name
             markAgentReadyFromMCP(agentID: agentID)
             // Rare: claimed but still assigned (crash mid-transition). Finish
-            // the receipt without inventing a second claim event.
+            // the receipt; trail action may catch up observability.
+            let after: TaskActivity?
             if let opened = acknowledgeTask(id: taskID, actorName: workerName) {
-                return (opened, false)
+                after = opened
+            } else {
+                after = taskActivities.first(where: { $0.id == taskID })
             }
-            return taskActivities.first(where: { $0.id == taskID }).map { ($0, false) }
+            guard let task = after else { return nil }
+            let action = TaskClaimTrail.action(for: selection, taskAfter: task, agentID: agentID)
+            return TaskClaimTrail.PullResult(task: task, action: action)
 
         case .claim(let taskID):
             guard let index = taskActivities.firstIndex(where: { $0.id == taskID }) else { return nil }
@@ -1763,10 +1773,14 @@ final class WindowManager {
             guard taskActivities[index].isVerifiedInboxClaim(by: agentID) else { return nil }
             markAgentReadyFromMCP(agentID: agentID)
             // Claim is the receipt: auto-ack so workers go pull → work → report.
-            guard let opened = acknowledgeTask(id: taskID, actorName: workerName) else {
-                return (taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index], true)
+            let after: TaskActivity
+            if let opened = acknowledgeTask(id: taskID, actorName: workerName) {
+                after = opened
+            } else {
+                after = taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index]
             }
-            return (opened, true)
+            let action = TaskClaimTrail.action(for: selection, taskAfter: after, agentID: agentID)
+            return TaskClaimTrail.PullResult(task: after, action: action)
 
         case .empty:
             return nil
@@ -1775,6 +1789,16 @@ final class WindowManager {
 
     func isClaimed(_ task: TaskActivity, by agentID: String) -> Bool {
         task.isVerifiedInboxClaim(by: agentID)
+    }
+
+    /// Durable trail mark after audit/run emit. Must run only after the
+    /// bridge successfully recorded trail side effects.
+    func markClaimTrailRecorded(taskID: String, at date: Date = Date()) {
+        guard let index = taskActivities.firstIndex(where: { $0.id == taskID }) else { return }
+        if taskActivities[index].claimTrailRecordedAt != nil { return }
+        taskActivities[index].claimTrailRecordedAt = date
+        taskActivities[index].updatedAt = date
+        store.saveTaskActivities(taskActivities)
     }
 
     /// Bridge/UI helper: whether the named card currently has a verified MCP
@@ -1853,10 +1877,8 @@ final class WindowManager {
         // task is re-opened and before a new receipt deadline is armed.
         guard controller.canReceiveMCPTaskDelivery() else { return nil }
         guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName, actor: actor) else { return nil }
-        var retry = updated
+        var retry = TaskClaimTrail.clearedForRetry(updated)
         retry.retryCount += 1
-        retry.claimedByAgentID = nil
-        retry.claimedAt = nil
         retry.result = nil
         retry.resultOrigin = nil
         retry.nextStep = nil

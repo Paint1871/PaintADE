@@ -656,3 +656,41 @@ Arithmetic (round 2): 100 −2 (bridge wiring unpinned) −1 (legacy delivery na
 - **Out of scope:** Full multi-worker live synthesis; canvas visual polish.
 - **Definition of 95:** Pure reconstruction/order pins; no success path leaves verified claim without acknowledged (or documented recovery); Critic ≥95.
 - **Dependencies:** none. **Status:** queued after channel-honesty close.
+
+## Gauntlet — 2026-07-31 (track: Claim fact vs audit/run-event coupling, CLOSED)
+
+### Track card
+- **Problem:** Inbox pull mutated claim in WindowManager; AppDelegate freelanced audit/run events. Crash mid-pull could leave claimed without trail; finishReceipt did not re-signal trail; retry left trail mark set.
+- **In scope:** Pure `TaskClaimTrail` (consistency, action, sideEffects payload, clearedForRetry); `claimNextAssignedTask` → PullResult; durable `claimTrailRecordedAt` (schema v10); AppDelegate emit-only-via-sideEffects + mark after emit; SelfTest matrix + source pins.
+- **Out of scope:** Full SQLite↔jsonl atomicity; live multi-worker E2E; canvas.
+- **Definition of 95:** needsFinishReceipt / recordFirstPull / reentry heal when mark nil / mark blocks double / retry clears mark; Critic ≥95.
+- **Dependencies:** none.
+
+### Changed
+- `TaskClaimTrail`: Action, PullResult, Consistency, action(for:), sideEffects (full audit + runEventKindRaw), clearedForRetry.
+- `claimNextAssignedTask` returns PullResult; trail never freelanced from didClaim bool alone.
+- Durable `claimTrailRecordedAt` + SessionStore schema v10; mark after successful emit; reentry heals when mark missing.
+- `retryTask` uses `clearedForRetry` (claim + trail mark).
+- SelfTest: pure matrix, SQLite mark round-trip, AppDelegate/WM source pins; schema version pin → 10.
+
+### Verification
+- Baseline: selftest ✓ **532 passed, 0 failed**
+- Closing: `swift build` ✓; selftest ✓ **554 passed, 0 failed**
+- `git diff --check` ✓
+
+### Critic (track score)
+**Rounds:** 91 → 88 (retry mark High) → 94 → 93 → **95/100** final.
+Arithmetic (final): 100 −2 (dual kind residual) −2 (weak contains pins residual) −1 (post-emit mark OOS atomicity) = 95.
+Open Critical/High: **none**. Close authorized by Critic.
+
+### Status
+- [x] track CLOSED at **95/100** — Critic authorized close
+- Selftest **554 passed, 0 failed**
+
+### Continuation decision (next track card — not yet scored)
+### Active track (queued): Subsequent PTY nudge vs silent busy TUI
+- **Problem:** Claude/Codex/Gemini subsequent wake = PTY + permit; silent busy TUI can still accept keystrokes or false non-receipt (HANDOFF residual).
+- **In scope:** Honesty/queue/undelivered audit; pure permit pins; never paste task text; no perfect silent-busy oracle required.
+- **Out of scope:** Perfect silence detection; full multi-worker live synthesis.
+- **Definition of 95:** Permit/stale-callback matrix green; undelivered nudge audited; OpenCode stays control-only; Critic ≥95.
+- **Dependencies:** none. **Status:** queued after claim-trail close.
