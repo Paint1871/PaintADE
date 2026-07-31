@@ -243,6 +243,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var runWakeupReceipt = RunWakeupReceipt()
     private var runWakeupReceiptTimeout: DispatchWorkItem?
     private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
+    private var qwenMCPLease: QwenProjectMCPConfiguration.Lease?
     private var didPrepareWorkspaceMCP = false
     private var workspaceMCPAvailable = true
     private var didReportMissingWorkspaceMCP = false
@@ -1180,9 +1181,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func releaseWorkspaceMCPConfiguration() {
         WorkspaceMCPConfiguration.release(workspaceMCPLease)
         workspaceMCPLease = nil
+        QwenProjectMCPConfiguration.release(qwenMCPLease)
+        qwenMCPLease = nil
     }
 
     private func prepareWorkspaceMCP() -> Bool {
+        let helper = PaintADEMCPSession.helperURL()
+
+        // Qwen Code: project-scope `.qwen/settings.json` mcpServers (not Claude inject flags).
+        if provider.id == "qwen" {
+            if qwenMCPLease != nil { return true }
+            if let helper,
+               let lease = QwenProjectMCPConfiguration.acquire(helper: helper, workspace: workspace) {
+                qwenMCPLease = lease
+                workspaceMCPAvailable = true
+                didPrepareWorkspaceMCP = true
+                if didReportMissingWorkspaceMCP {
+                    didReportMissingWorkspaceMCP = false
+                    setWindowTitle(missingCLI: didReportMissingProviderCLI)
+                }
+                return true
+            }
+            workspaceMCPAvailable = QwenProjectMCPConfiguration.hasCompatiblePaintADEServer(
+                helper: helper, workspace: workspace
+            )
+            didPrepareWorkspaceMCP = true
+            return workspaceMCPAvailable
+        }
+
         // Non-orchestrable providers fail closed immediately.
         guard ProviderDelivery.isOrchestrable(provider.id) else { return false }
 
@@ -1192,7 +1218,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         // Gemini adapter: workspace lease (or compatible user-managed entry).
         if workspaceMCPLease != nil { return true }
-        let helper = PaintADEMCPSession.helperURL()
         if let helper,
            let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
             workspaceMCPLease = lease

@@ -348,3 +348,156 @@ enum WorkspaceMCPConfiguration {
         return errno == EPERM
     }
 }
+
+// MARK: - Qwen Code project MCP (`.qwen/settings.json`)
+
+/// Qwen Code loads MCP from project-scope `.qwen/settings.json` (`mcpServers`).
+/// Without this entry, Rocky has **zero** `paintade_*` tools — board result
+/// and collect cannot work through MCP. PaintADE leases a `paintade` server
+/// for the card workspace (same spirit as Gemini's `.agents` lease): never
+/// clobber a user-managed paintade entry; restore on last card close.
+enum QwenProjectMCPConfiguration {
+    struct Lease: Equatable { fileprivate let key: String }
+
+    private struct Session {
+        var count: Int
+        let configurationURL: URL
+        let originalData: Data?
+        let managedData: Data
+        let createdQwenDirectory: Bool
+    }
+
+    private static let lock = NSLock()
+    private static var sessions: [String: Session] = [:]
+
+    @discardableResult
+    static func acquire(helper: URL, workspace: String?) -> Lease? {
+        guard let workspace, !workspace.isEmpty else { return nil }
+        let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+        let qwenDirectory = workspaceURL.appendingPathComponent(".qwen", isDirectory: true)
+        let configurationURL = qwenDirectory.appendingPathComponent("settings.json")
+        let key = configurationURL.standardizedFileURL.path
+
+        lock.lock()
+        defer { lock.unlock() }
+        if var session = sessions[key] {
+            session.count += 1
+            sessions[key] = session
+            return Lease(key: key)
+        }
+
+        let files = FileManager.default
+        let originalData: Data?
+        if files.fileExists(atPath: configurationURL.path) {
+            guard let data = try? Data(contentsOf: configurationURL) else { return nil }
+            originalData = data
+        } else {
+            originalData = nil
+        }
+
+        var root: [String: Any] = [:]
+        if let originalData {
+            guard let object = try? JSONSerialization.jsonObject(with: originalData) as? [String: Any] else {
+                return nil
+            }
+            root = object
+        }
+        var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
+        // Existing paintade entry: only accept if it already points at our helper.
+        if let existing = servers["paintade"] as? [String: Any],
+           let command = existing["command"] as? String {
+            let ok = URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL
+            if ok {
+                // Already configured — treat as active lease without rewriting.
+                sessions[key] = Session(
+                    count: 1,
+                    configurationURL: configurationURL,
+                    originalData: originalData,
+                    managedData: originalData ?? Data(),
+                    createdQwenDirectory: false
+                )
+                return Lease(key: key)
+            }
+            // Foreign paintade entry — do not overwrite.
+            return nil
+        }
+
+        servers["paintade"] = [
+            "command": helper.path,
+            "args": [] as [String],
+            // Skip interactive approval for card-spawned workers.
+            "trust": true,
+            "description": "PaintADE board tools (spawn/assign/result/collect)",
+        ]
+        root["mcpServers"] = servers
+        if root["$version"] == nil { root["$version"] = 4 }
+
+        guard JSONSerialization.isValidJSONObject(root),
+              let managedData = try? JSONSerialization.data(
+                withJSONObject: root, options: [.sortedKeys, .prettyPrinted]
+              ) else {
+            return nil
+        }
+
+        let createdQwenDirectory = !files.fileExists(atPath: qwenDirectory.path)
+        do {
+            try files.createDirectory(at: qwenDirectory, withIntermediateDirectories: true)
+            try managedData.write(to: configurationURL, options: .atomic)
+            chmod(configurationURL.path, 0o600)
+        } catch {
+            NSLog("[MCP] could not write Qwen project MCP settings: \(error.localizedDescription)")
+            return nil
+        }
+
+        sessions[key] = Session(
+            count: 1,
+            configurationURL: configurationURL,
+            originalData: originalData,
+            managedData: managedData,
+            createdQwenDirectory: createdQwenDirectory
+        )
+        NSLog("[MCP] Qwen project paintade MCP leased at \(configurationURL.path)")
+        return Lease(key: key)
+    }
+
+    static func release(_ lease: Lease?) {
+        guard let lease else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard var session = sessions[lease.key] else { return }
+        session.count -= 1
+        guard session.count <= 0 else {
+            sessions[lease.key] = session
+            return
+        }
+        sessions.removeValue(forKey: lease.key)
+        let files = FileManager.default
+        // If the user edited settings after us, leave their file alone.
+        guard (try? Data(contentsOf: session.configurationURL)) == session.managedData else {
+            return
+        }
+        if let original = session.originalData {
+            try? original.write(to: session.configurationURL, options: .atomic)
+            chmod(session.configurationURL.path, 0o600)
+        } else {
+            try? files.removeItem(at: session.configurationURL)
+            let dir = session.configurationURL.deletingLastPathComponent()
+            if session.createdQwenDirectory,
+               (try? files.contentsOfDirectory(atPath: dir.path).isEmpty) == true {
+                try? files.removeItem(at: dir)
+            }
+        }
+    }
+
+    static func hasCompatiblePaintADEServer(helper: URL?, workspace: String?) -> Bool {
+        guard let helper, let workspace, !workspace.isEmpty else { return false }
+        let config = URL(fileURLWithPath: workspace, isDirectory: true)
+            .appendingPathComponent(".qwen/settings.json")
+        guard let data = try? Data(contentsOf: config),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let servers = root["mcpServers"] as? [String: Any],
+              let server = servers["paintade"] as? [String: Any],
+              let command = server["command"] as? String else { return false }
+        return URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL
+    }
+}
