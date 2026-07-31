@@ -271,7 +271,7 @@ enum SelfTest {
               !PaintADEMCPSession.supportsTaskDelivery(providerID: "grok") &&
               !PaintADEMCPSession.supportsTaskDelivery(providerID: "qwen") &&
               !PaintADEMCPSession.supportsTaskDelivery(providerID: "terminal"))
-        check("Claude and Codex always claim session-local MCP delivery when the helper exists",
+        check("Claude and Codex are inject-ready preflight when the helper exists (not worker-proven)",
               PaintADEMCPSession.helperURL() == nil || (
                   PaintADEMCPSession.supportsTaskDelivery(providerID: "claude") &&
                   PaintADEMCPSession.supportsTaskDelivery(providerID: "codex")
@@ -302,6 +302,55 @@ enum SelfTest {
               !ProviderDelivery.canCreateTaskPreflight(providerID: "qwen"))
         check("preflight allows gemini when helper exists (lease is card-level)",
               PaintADEMCPSession.helperURL() == nil || ProviderDelivery.canCreateTaskPreflight(providerID: "gemini"))
+        // Channel honesty: inject-ready ≠ worker MCP proven; capability ≠ deliveryProof.
+        let claudeInject = ProviderDelivery.assess(providerID: "claude", helperPresent: true)
+        let claudeNoHelper = ProviderDelivery.assess(providerID: "claude", helperPresent: false)
+        let codexInject = ProviderDelivery.assess(providerID: "codex", helperPresent: true)
+        let codexNoHelper = ProviderDelivery.assess(providerID: "codex", helperPresent: false)
+        let openCodeReady = ProviderDelivery.assess(providerID: "opencode", helperPresent: true, openCodeConfigCompatible: true)
+        let openCodeNoCfg = ProviderDelivery.assess(providerID: "opencode", helperPresent: true, openCodeConfigCompatible: false)
+        let grokAssess = ProviderDelivery.assess(providerID: "grok", helperPresent: true)
+        let qwenAssess = ProviderDelivery.assess(providerID: "qwen", helperPresent: true)
+        check("channel honesty: Claude/Codex helper → injectReady capability only (not deliveryProof)",
+              claudeInject.tier == .injectReady && claudeInject.mayCreateInboxTask &&
+              claudeInject.capabilityTag == ProviderDelivery.capabilityInjectReady &&
+              codexInject.tier == .injectReady &&
+              codexInject.capabilityTag == ProviderDelivery.capabilityInjectReady &&
+              claudeInject.capabilityTag != ProviderDelivery.proofInboxPendingPull &&
+              claudeInject.capabilityTag != ProviderDelivery.proofWorkerClaimed)
+        check("channel honesty: Claude/Codex without helper are unavailable",
+              claudeNoHelper.tier == .unavailable && !claudeNoHelper.mayCreateInboxTask &&
+              claudeNoHelper.capabilityTag == ProviderDelivery.capabilityUnavailable &&
+              codexNoHelper.tier == .unavailable && !codexNoHelper.mayCreateInboxTask)
+        check("channel honesty: OpenCode needs helper AND compatible user config",
+              openCodeReady.tier == .injectReady && openCodeReady.mayCreateInboxTask &&
+              openCodeReady.capabilityTag == ProviderDelivery.capabilityInjectReady &&
+              openCodeNoCfg.tier == .unavailable && !openCodeNoCfg.mayCreateInboxTask &&
+              openCodeNoCfg.capabilityTag == ProviderDelivery.capabilityUnavailable)
+        check("channel honesty: grok/qwen stay unavailable even with helper present",
+              grokAssess.tier == .unavailable && !grokAssess.mayCreateInboxTask &&
+              qwenAssess.tier == .unavailable && !qwenAssess.mayCreateInboxTask)
+        check("channel honesty: spawn/assign copy never claims MCP live or zugestellt",
+              !ProviderDelivery.spawnWithInboxMessage(agentName: "Chase").contains("zugestellt") &&
+              ProviderDelivery.spawnWithInboxMessage(agentName: "Chase").contains("kein MCP-Live-Beweis") &&
+              ProviderDelivery.assignInboxMessage(agentName: "Chase").contains("Worker-Pull") &&
+              ProviderDelivery.assignInboxMessage(agentName: "Chase").contains("kein MCP-Live-Beweis") &&
+              !ProviderDelivery.assignInboxMessage(agentName: "Chase").contains("zugestellt"))
+        check("channel honesty: inject-ready reason states Worker-Pull unproven",
+              claudeInject.shortReason.contains("Worker-Pull") &&
+              !claudeInject.shortReason.lowercased().contains("live-beweis erbracht"))
+        // deliveryProof ladder is about task facts, not preflight capability.
+        let pendingTask = TaskActivity(id: "t-pending", targetName: "W", sourceName: nil, text: "x", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-w")
+        var claimedTask = pendingTask
+        claimedTask.claimedByAgentID = "agent-w"
+        claimedTask.claimedAt = Date(timeIntervalSince1970: 2)
+        claimedTask.state = .acknowledged
+        check("channel honesty: deliveryProof pending pull on unclaimed assigned row",
+              ProviderDelivery.deliveryProof(for: pendingTask) == ProviderDelivery.proofInboxPendingPull)
+        check("channel honesty: deliveryProof worker_claimed after verified claim",
+              ProviderDelivery.deliveryProof(for: claimedTask) == ProviderDelivery.proofWorkerClaimed)
+        check("channel honesty: retry refuse copy avoids 'verifiziert' for inject loss",
+              !ProviderDelivery.retryChannelRefuseMessage(agentName: "W", providerID: "claude").contains("verifiziert"))
         // OpenCode later task nudges must share the run-wakeup control path
         // (PTY keystrokes race a busy TUI). The pure contract is: same control
         // type owns both submitRunWakeup and submitWakeup entry points.

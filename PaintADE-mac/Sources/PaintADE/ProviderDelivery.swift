@@ -31,6 +31,36 @@ struct ProviderDeliveryProfile: Equatable {
     let unavailableReason: String
 }
 
+/// How far preflight may honestly claim a structured MCP path.
+///
+/// This is **not** worker readiness. Worker MCP is proven only by a verified
+/// `next_task` claim on a live card (`AgentLaunchState.ready` after claim).
+enum ProviderMCPChannelTier: String, Equatable {
+    /// Not orchestrable, or no inject/config path is preparable.
+    case unavailable
+    /// Session inject / user config / workspace path is ready enough to
+    /// **lay an inbox row**. Does not prove the provider's MCP tools work.
+    case injectReady
+}
+
+/// Pure channel assessment — SelfTest injects filesystem facts so tiers stay
+/// deterministic without AppKit or a real provider process.
+///
+/// **Not** a delivery state. `capabilityTag` describes inject readiness only;
+/// `deliveryProof` for laid/claimed rows is set by bridge handlers after a
+/// real task fact exists (`proofInboxPendingPull` / `proofWorkerClaimed`).
+struct ProviderChannelAssessment: Equatable {
+    let providerID: String
+    let tier: ProviderMCPChannelTier
+    /// May invent a task id / spawn with initial work.
+    var mayCreateInboxTask: Bool { tier == .injectReady }
+    /// Machine-stable capability tag (`inject_ready` | `unavailable`). Never
+    /// `inbox_pending_pull` or `worker_claimed` — those require task facts.
+    let capabilityTag: String
+    /// Short German reason (no period; callers append context).
+    let shortReason: String
+}
+
 /// Single façade for structured task delivery.
 ///
 /// Core path (identical for every orchestrable provider):
@@ -43,6 +73,15 @@ enum ProviderDelivery {
     /// Exact set advertised by the MCP helper's `paintade_spawn_worker` enum.
     static let orchestrableProviderIDs: [String] = ["claude", "codex", "gemini", "opencode"]
 
+    /// Capability tags (preflight only — no task row required).
+    static let capabilityInjectReady = "inject_ready"
+    static let capabilityUnavailable = "unavailable"
+    /// Bridge `deliveryProof` after an inbox row exists but the worker has
+    /// not pulled yet. Distinct from capability tags and from live MCP.
+    static let proofInboxPendingPull = "inbox_pending_pull"
+    /// Set only after a verified `next_task` claim (worker receipt).
+    static let proofWorkerClaimed = "worker_claimed"
+
     static func profile(for providerID: String) -> ProviderDeliveryProfile {
         switch providerID {
         case "claude":
@@ -51,7 +90,7 @@ enum ProviderDelivery {
                 isOrchestrable: true,
                 initialWakeup: .ptyAfterReady,
                 subsequentWakeup: .pty,
-                unavailableReason: "Claude hat keinen verifizierten PaintADE-MCP-Kanal (Helper fehlt)."
+                unavailableReason: "Claude: PaintADE-Helper fehlt — Session-MCP kann nicht injiziert werden."
             )
         case "codex":
             return ProviderDeliveryProfile(
@@ -59,7 +98,7 @@ enum ProviderDelivery {
                 isOrchestrable: true,
                 initialWakeup: .ptyAfterReady,
                 subsequentWakeup: .pty,
-                unavailableReason: "Codex hat keinen verifizierten PaintADE-MCP-Kanal (Helper fehlt)."
+                unavailableReason: "Codex: PaintADE-Helper fehlt — Session-MCP kann nicht injiziert werden."
             )
         case "opencode":
             return ProviderDeliveryProfile(
@@ -83,7 +122,7 @@ enum ProviderDelivery {
                 isOrchestrable: false,
                 initialWakeup: .unsupported,
                 subsequentWakeup: .unsupported,
-                unavailableReason: "Dieser Provider ist nicht orchestrierbar (kein verifizierter PaintADE-MCP-Kanal)."
+                unavailableReason: "Dieser Provider ist nicht orchestrierbar (kein PaintADE-MCP-Inject-Pfad)."
             )
         }
     }
@@ -92,25 +131,105 @@ enum ProviderDelivery {
         profile(for: providerID).isOrchestrable
     }
 
-    /// Pre-card check used by the bridge before inventing a task id.
-    /// Gemini's lease needs a workspace and is finished when the card
-    /// prepares; here we only refuse providers that can never deliver.
-    static func canCreateTaskPreflight(providerID: String) -> Bool {
+    /// Pure assessment from known facts. Production code gathers FS facts and
+    /// calls this; SelfTest pins the matrix without a real helper binary.
+    static func assess(
+        providerID: String,
+        helperPresent: Bool,
+        openCodeConfigCompatible: Bool = false,
+        geminiWorkspacePresent: Bool = false
+    ) -> ProviderChannelAssessment {
         let p = profile(for: providerID)
-        guard p.isOrchestrable else { return false }
-        guard PaintADEMCPSession.helperURL() != nil else { return false }
+        guard p.isOrchestrable else {
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .unavailable,
+                capabilityTag: capabilityUnavailable,
+                shortReason: p.unavailableReason
+            )
+        }
+        guard helperPresent else {
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .unavailable,
+                capabilityTag: capabilityUnavailable,
+                shortReason: p.unavailableReason
+            )
+        }
         switch providerID {
         case "claude", "codex":
-            return true
+            // Helper present ⇒ session inject flags/config can be composed.
+            // That is inject-ready only — not worker MCP proof.
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .injectReady,
+                capabilityTag: capabilityInjectReady,
+                shortReason: "Session-MCP injizierbar (Helper vorhanden); Worker-Pull unbewiesen"
+            )
         case "opencode":
-            return OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(helper: PaintADEMCPSession.helperURL())
+            if openCodeConfigCompatible {
+                return ProviderChannelAssessment(
+                    providerID: providerID,
+                    tier: .injectReady,
+                    capabilityTag: capabilityInjectReady,
+                    shortReason: "OpenCode-User-Config listet PaintADE-Helper; Worker-Pull unbewiesen"
+                )
+            }
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .unavailable,
+                capabilityTag: capabilityUnavailable,
+                shortReason: p.unavailableReason
+            )
         case "gemini":
-            // Workspace lease is acquired on the card. Preflight only checks
-            // the helper exists; card prepare remains the hard gate.
-            return true
+            // Preflight allows spawn setup when a workspace path exists so the
+            // card can take a lease; card prepare is still the hard gate.
+            if geminiWorkspacePresent {
+                return ProviderChannelAssessment(
+                    providerID: providerID,
+                    tier: .injectReady,
+                    capabilityTag: capabilityInjectReady,
+                    shortReason: "Gemini-Workspace kann MCP-Lease erhalten; Worker-Pull unbewiesen"
+                )
+            }
+            // Helper alone: still allow preflight task creation (legacy spawn
+            // path prepares lease on the card with current workspace).
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .injectReady,
+                capabilityTag: capabilityInjectReady,
+                shortReason: "Gemini: Helper vorhanden; Workspace-Lease und Worker-Pull unbewiesen"
+            )
         default:
-            return false
+            return ProviderChannelAssessment(
+                providerID: providerID,
+                tier: .unavailable,
+                capabilityTag: capabilityUnavailable,
+                shortReason: p.unavailableReason
+            )
         }
+    }
+
+    /// Live preflight from real helper / OpenCode config facts.
+    static func assessLive(providerID: String, workspace: String? = nil) -> ProviderChannelAssessment {
+        let helper = PaintADEMCPSession.helperURL()
+        let helperPresent = helper != nil
+        let openCodeOK = OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(helper: helper)
+        let geminiWS = workspace.map { !$0.isEmpty } ?? true
+        return assess(
+            providerID: providerID,
+            helperPresent: helperPresent,
+            openCodeConfigCompatible: openCodeOK,
+            geminiWorkspacePresent: geminiWS
+        )
+    }
+
+    /// Pre-card check used by the bridge before inventing a task id.
+    /// Gemini's lease needs a workspace and is finished when the card
+    /// prepares; here we only refuse providers that can never receive an
+    /// inbox row. **Success means inject-ready, not worker MCP proven.**
+    static func canCreateTaskPreflight(providerID: String) -> Bool {
+        assessLive(providerID: providerID).mayCreateInboxTask
     }
 
     /// Live channel check for an open card (or a card about to show).
@@ -130,6 +249,45 @@ enum ProviderDelivery {
                 || workspace != nil // lease may still be acquirable
         default:
             return false
+        }
+    }
+
+    /// Spawn success when an initial task id was created. Never claims MCP live.
+    static func spawnWithInboxMessage(agentName: String) -> String {
+        "\(agentName) gestartet; Aufgabe in der MCP-Inbox (Worker-Pull steht aus — kein MCP-Live-Beweis)."
+    }
+
+    /// Assign / retry success when a row was laid. Never claims delivery done.
+    static func assignInboxMessage(agentName: String) -> String {
+        "Aufgabe an \(agentName) in die MCP-Inbox gelegt; Worker-Pull steht aus (kein MCP-Live-Beweis)."
+    }
+
+    /// Fail closed when preflight/card cannot prepare inject path.
+    static func refuseInboxMessage(providerLabel: String, providerID: String) -> String {
+        let assessment = assessLive(providerID: providerID)
+        return "\(providerLabel): \(assessment.shortReason). Es wurde kein Worker und keine Aufgabe angelegt."
+    }
+
+    /// Retry refused because the open card's inject/channel prepare failed.
+    static func retryChannelRefuseMessage(agentName: String, providerID: String) -> String {
+        let assessment = assessLive(providerID: providerID)
+        return "Retry abgelehnt: \(agentName) — \(assessment.shortReason)."
+    }
+
+    /// Machine deliveryProof for a task snapshot (claim fact → proof ladder).
+    static func deliveryProof(for task: TaskActivity) -> String {
+        if let target = task.targetAgentID, task.isVerifiedInboxClaim(by: target) {
+            return proofWorkerClaimed
+        }
+        switch task.state {
+        case .assigned, .acknowledged:
+            return proofInboxPendingPull
+        case .done, .blocked, .failed, .cancelled, .interrupted:
+            // Terminal rows keep claim proof if present, else pending was cleared.
+            if let target = task.targetAgentID, task.claimedByAgentID == target, task.claimedAt != nil {
+                return proofWorkerClaimed
+            }
+            return proofInboxPendingPull
         }
     }
 

@@ -512,16 +512,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if rawExpect != nil, expect == nil {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
             }
-            // One matrix for every provider. Gemini still gets a second hard
-            // gate on the card (workspace lease); preflight only refuses
-            // providers that can never receive structured MCP tasks.
+            // One matrix for every provider. Preflight = inject-ready only
+            // (may lay an inbox row). Worker MCP is proven later by next_task.
+            // Gemini still gets a second hard gate on the card (workspace lease).
             if task != nil, !ProviderDelivery.canCreateTaskPreflight(providerID: provider.id) {
                 return bridgeResponse(
                     request,
                     ok: false,
                     error: .unavailable,
-                    message: ProviderDelivery.unavailableMessage(providerID: provider.id, label: provider.label)
-                        + " Es wurde kein Worker und keine Aufgabe angelegt.",
+                    message: ProviderDelivery.refuseInboxMessage(providerLabel: provider.label, providerID: provider.id),
                     data: nil
                 )
             }
@@ -582,10 +581,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt; sie entsteht erst bei Bestätigung.", data: agentLaunchData(result))
             }
             guard let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, spawnDepth: spawnDepth, runID: runID, required: taskRequired, actor: authority.runActor) else {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "\(provider.label) konnte keinen verifizierten PaintADE-MCP-Kanal vorbereiten; es wurde kein Worker und keine Aufgabe angelegt.", data: nil)
+                // Prefer channel-honesty refuse when inject preflight is false;
+                // otherwise a generic spawn failure (run membership, etc.).
+                let message: String
+                if task != nil, !ProviderDelivery.canCreateTaskPreflight(providerID: provider.id) {
+                    message = ProviderDelivery.refuseInboxMessage(providerLabel: provider.label, providerID: provider.id)
+                } else if task != nil {
+                    message = "\(provider.label) konnte den Worker mit Aufgabe nicht starten (MCP-Kanal, Run-Zugehörigkeit oder Vorbereitung fehlgeschlagen)."
+                } else {
+                    message = "Worker konnte nicht gestartet werden."
+                }
+                return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
             }
             let message = result.taskID != nil
-                ? "\(result.name) gestartet, Aufgabe wird zugestellt; Bestätigung des Workers steht aus."
+                ? ProviderDelivery.spawnWithInboxMessage(agentName: result.name)
                 : "\(result.name) gestartet."
             return bridgeResponse(request, message: message, data: agentLaunchData(result))
 
@@ -636,7 +645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let message: String
                 switch delivery.failure {
                 case .mcpUnavailable:
-                    message = "\(target.name) hat keinen verifizierten PaintADE-MCP-Kanal; die Aufgabe wurde nicht angelegt."
+                    message = "\(target.name): \(ProviderDelivery.assessLive(providerID: target.providerID).shortReason); die Aufgabe wurde nicht angelegt."
                 case .providerMissing:
                     message = "Aufgabe konnte nicht übergeben werden (\(target.name): CLI fehlt)."
                 case .runIneligible:
@@ -646,7 +655,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
             }
-            return bridgeResponse(request, message: "Aufgabe an \(target.name) in die MCP-Inbox gelegt; Bestätigung des Workers steht aus.", data: taskData(task, fullText: false))
+            var data = taskData(task, fullText: false)
+            data["deliveryProof"] = ProviderDelivery.deliveryProof(for: task)
+            return bridgeResponse(request, message: ProviderDelivery.assignInboxMessage(agentName: target.name), data: data)
 
         case .agents:
             let records = windowManager.agentRecords()
@@ -717,7 +728,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let message = claim.didClaim
                 ? "Aufgabe aus MCP-Inbox übernommen — bitte erledigen und mit report/block melden."
                 : "Offene Aufgabe (bereits übernommen) — bitte erledigen und mit report/block melden."
-            return bridgeResponse(request, message: message, data: taskData(task, fullText: true))
+            var data = taskData(task, fullText: true)
+            data["deliveryProof"] = ProviderDelivery.proofWorkerClaimed
+            return bridgeResponse(request, message: message, data: data)
 
         case .status:
             guard let reference = cleanArg(request.args["id"], max: 80) ?? cleanArg(request.args["ref"], max: 80) else {
@@ -871,11 +884,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let existing = windowManager.task(id: id),
                    windowManager.agentRecord(idOrName: existing.targetAgentID ?? existing.targetName) != nil,
                    !windowManager.agentCanReceiveMCPTask(idOrName: existing.targetAgentID ?? existing.targetName) {
-                    return bridgeResponse(request, ok: false, error: .unavailable, message: "Retry abgelehnt: \(existing.targetName) hat keinen verifizierten PaintADE-MCP-Kanal.", data: nil)
+                    let providerID = windowManager.agentRecord(idOrName: existing.targetAgentID ?? existing.targetName)?.providerID ?? "unknown"
+                    return bridgeResponse(request, ok: false, error: .unavailable, message: ProviderDelivery.retryChannelRefuseMessage(agentName: existing.targetName, providerID: providerID), data: nil)
                 }
                 return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status, Agent geschlossen oder CLI fehlt).", data: nil)
             }
-            return bridgeResponse(request, message: "Aufgabe erneut in die MCP-Inbox von \(task.targetName) gelegt (Retry \(task.retryCount)); Bestätigung steht aus.", data: taskData(task, fullText: false))
+            var retryData = taskData(task, fullText: false)
+            retryData["deliveryProof"] = ProviderDelivery.proofInboxPendingPull
+            return bridgeResponse(request, message: ProviderDelivery.assignInboxMessage(agentName: task.targetName) + " (Retry \(task.retryCount)).", data: retryData)
 
         case .cancel:
             guard let id = cleanArg(request.args["id"], max: 80) else {
@@ -1652,7 +1668,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "provider": result.providerID,
             "state": result.state.rawValue,
         ]
-        if let taskID = result.taskID { data["taskID"] = taskID }
+        if let taskID = result.taskID {
+            data["taskID"] = taskID
+            // Inbox laid only — never advertise worker MCP as proven here.
+            data["deliveryProof"] = ProviderDelivery.proofInboxPendingPull
+        }
         return data
     }
 
@@ -1689,6 +1709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let planEntryID = task.planEntryID { data["planEntryID"] = planEntryID }
         if task.depth > 0 { data["depth"] = task.depth }
         data["required"] = task.required
+        // Honesty ladder: pending pull vs worker claim — never inject-only.
+        data["deliveryProof"] = ProviderDelivery.deliveryProof(for: task)
         return data
     }
 

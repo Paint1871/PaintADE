@@ -621,3 +621,41 @@ Top residuals (out of track / Low): claim↔audit non-transactional; live multi-
 - **Out of scope:** Full Gemini/OpenCode multi-worker live E2E as Do95; rewriting provider CLIs; silent-busy oracle.
 - **Definition of 95:** SelfTest pins helper-only ≠ worker ready; spawn/assign copy distinguishes inbox laid vs MCP proven; grok/qwen remain non-orchestrable; Critic ≥95.
 - **Dependencies:** none. **Status:** queued after Claim-gate close — open a new Gauntlet round to score and build.
+
+## Gauntlet — 2026-07-31 (track: Claude/Codex MCP channel honesty, CLOSED)
+
+### Track card
+- **Problem:** Preflight treated Claude/Codex helper-present as MCP delivery proven; spawn said “wird zugestellt.”
+- **In scope:** `ProviderChannelAssessment` capability tiers; `deliveryProof` ladder from task facts; honest bridge copy; SelfTest pins.
+- **Out of scope:** Live Claude/Codex E2E; silent-busy; claim↔audit coupling.
+- **Definition of 95:** injectReady ≠ worker proven; spawn/assign never “zugestellt”; capabilityTag vs deliveryProof split; Critic ≥95.
+- **Dependencies:** none.
+
+### Changed
+- `ProviderMCPChannelTier` + pure `assess` with `capabilityTag` (`inject_ready` | `unavailable`) — never delivery state.
+- `deliveryProof(for:)`: unclaimed → `inbox_pending_pull`; verified claim → `worker_claimed`; wired in `taskData`, spawn launch data, `next_task`, assign/retry.
+- Spawn/assign/retry German copy: Inbox + Worker-Pull, “kein MCP-Live-Beweis”; refuse/retry use assess shortReason (no “verifiziert”).
+- Spawn nil: channel refuse only when preflight false.
+- SelfTest: Claude/Codex ±helper, OpenCode config, grok/qwen, copy pins, proof ladder.
+
+### Verification
+- Baseline: selftest ✓ **520 passed, 0 failed**
+- Closing: `swift build` ✓; selftest ✓ **529 passed, 0 failed**
+- `git diff --check` ✓
+
+### Critic (track score)
+**Round 1:** 88/100 — capability conflated with deliveryProof; worker_claimed dead; matrix incomplete.
+**Round 2 (final):** **96/100** — no Critical, no in-scope High.
+Arithmetic: 100 −2 (bridge wiring unpinned) −1 (legacy delivery names) −1 (terminal unclaimed label) = 96.
+
+### Status
+- [x] track CLOSED at **96/100** — Critic authorized close
+- Selftest **529 passed, 0 failed**
+
+### Continuation decision (next track card — not yet scored)
+### Active track (queued): Claim fact vs audit/run-event coupling
+- **Problem:** Claim fields and audit/run events are not one choke-point; crash mid-pull can leave acknowledged+claimed without matching trail events (HANDOFF residual).
+- **In scope:** Single `recordInboxPull` path or pure reconstruction rules + SelfTest; no live E2E required.
+- **Out of scope:** Full multi-worker live synthesis; canvas visual polish.
+- **Definition of 95:** Pure reconstruction/order pins; no success path leaves verified claim without acknowledged (or documented recovery); Critic ≥95.
+- **Dependencies:** none. **Status:** queued after channel-honesty close.
