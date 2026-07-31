@@ -5,7 +5,7 @@ import AppKit
 /// checklists and source rows instead of another TUI transcript.
 final class ArtifactDocumentPanel {
     private let panel: NSPanel
-    private let glass: NSView
+    private let glass: GlassSurface
     private var outsideClickMonitor: Any?
 
     init() {
@@ -20,7 +20,7 @@ final class ArtifactDocumentPanel {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
         glass = Theme.makeGlass(cornerRadius: 14, tintAlpha: Theme.glassAlphaPopup)
         panel.contentView = glass
@@ -69,7 +69,7 @@ final class ArtifactDocumentPanel {
     }
 
     private func rebuild(title: String, subtitle: String, synthesis: RunSynthesis, releases: [ResearchReleaseRecord]) {
-        glass.subviews.forEach { $0.removeFromSuperview() }
+        glass.clearContent()
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
@@ -129,7 +129,7 @@ final class ArtifactDocumentPanel {
     }
 
     private func rebuildReport(title: String, subtitle: String, expectedOutput: String?, result: String) {
-        glass.subviews.forEach { $0.removeFromSuperview() }
+        glass.clearContent()
         let root = documentRoot(title: title, subtitle: subtitle)
         let content = NSStackView()
         content.orientation = .vertical
@@ -144,7 +144,7 @@ final class ArtifactDocumentPanel {
     }
 
     private func rebuildStatus(title: String, subtitle: String, state: String, detail: String, recommendedNextStep: String?) {
-        glass.subviews.forEach { $0.removeFromSuperview() }
+        glass.clearContent()
         let root = documentRoot(title: title, subtitle: subtitle)
         let content = NSStackView()
         content.orientation = .vertical

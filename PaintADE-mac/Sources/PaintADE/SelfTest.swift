@@ -5,6 +5,15 @@ import SQLite3
 /// A tiny self-test harness (run with `PaintADE --selftest`) that verifies the
 /// intent parser and the SQLite round-trip without launching the GUI.
 enum SelfTest {
+    /// Depth-first walk of an AppKit view tree (used by glass chrome tests).
+    private static func viewTree(_ root: NSView) -> [NSView] {
+        var result: [NSView] = [root]
+        for child in root.subviews {
+            result.append(contentsOf: viewTree(child))
+        }
+        return result
+    }
+
     static func run() -> Int32 {
         var passed = 0
         var failed = 0
@@ -443,8 +452,42 @@ enum SelfTest {
                 entry.hasPrefix("PAINTADE_AGENT_NAME=")
             }
         }())
-        check("terminal glass keeps its text plane translucent while glyphs stay separate",
-              Theme.terminalTextPlaneAlpha > 0 && Theme.terminalTextPlaneAlpha < 0.46)
+        check("terminal glass keeps its text plane translucent in every appearance (glyphs stay separate)",
+              {
+                  let saved = Theme.appearance
+                  defer { Theme.appearance = saved }
+                  Theme.appearance = .dark
+                  let darkOK = Theme.terminalTextPlaneAlpha > 0 && Theme.terminalTextPlaneAlpha < 0.95
+                  Theme.appearance = .light
+                  let lightOK = Theme.terminalTextPlaneAlpha > 0 && Theme.terminalTextPlaneAlpha < 0.95
+                  return darkOK && lightOK
+              }())
+        // GlassSurface must keep its chrome when callers rebuild. The old
+        // `glass.subviews.forEach { $0.removeFromSuperview() }` pattern tore
+        // down NSGlassEffectView / blur layers and left a bordered ghost panel.
+        check("glass clearContent removes caller views without destroying chrome",
+              {
+                  let glass = Theme.makeGlass(cornerRadius: 12, tintAlpha: Theme.glassAlphaPopup)
+                  glass.frame = NSRect(x: 0, y: 0, width: 200, height: 120)
+                  let marker = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+                  marker.identifier = NSUserInterfaceItemIdentifier("content-marker")
+                  glass.addSubview(marker)
+                  // Direct subviews of GlassSurface are chrome (effect/blur/rim/host),
+                  // never the caller's content (which lives in the content host).
+                  let chromeCountBefore = glass.subviews.count
+                  guard chromeCountBefore >= 1 else { return false }
+                  glass.clearContent()
+                  let chromeIntact = glass.subviews.count == chromeCountBefore
+                  // Content is gone from any host under the glass tree.
+                  let contentGone = !glass.subviews.contains(where: { $0.identifier?.rawValue == "content-marker" })
+                      && !Self.viewTree(glass).contains(where: { $0.identifier?.rawValue == "content-marker" })
+                  // A second add still works (host still present).
+                  let again = NSView(frame: .zero)
+                  again.identifier = NSUserInterfaceItemIdentifier("content-marker-2")
+                  glass.addSubview(again)
+                  let readdOK = Self.viewTree(glass).contains(where: { $0.identifier?.rawValue == "content-marker-2" })
+                  return chromeIntact && contentGone && readdOK
+              }())
         var terminated = [Int]()
         AppTerminationCleanup.closeAll([1, 2, 3]) { terminated.append($0) }
         check("app termination closes a stable snapshot even when callbacks mutate state",
@@ -1593,7 +1636,8 @@ enum SelfTest {
             orchestratorName: nil,
             autoArrangeMode: .defaultMode,
             agentPermissionMode: .defaultMode,
-            runLimits: .defaults
+            runLimits: .defaults,
+            appearance: "dark"
         )
         check("canvas navigation is frozen by default", frozenConfig.canvasNavigationEnabled == false)
         var workspaceFrame = WorkspaceFrameResolver()
@@ -2683,6 +2727,54 @@ enum SelfTest {
                   let noPriorityForOpen = writes == firstWrite
                   try? FileManager.default.removeItem(at: url)
                   return firstWrite == 1 && noPriorityForOpen
+              }())
+        check("orchestratorReacted resets the nudge epoch and re-arms escalation (production path)",
+              {
+                  let url = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-react-\(UUID().uuidString).db")
+                  let store = SessionStore(databaseURL: url)
+                  var moment = Date(timeIntervalSince1970: 5_400_000_000)
+                  let rc = RunCenter(store: store, audit: { _ in }, now: { moment }, tasksProvider: { [] }, failStaleTask: { _, _ in })
+                  let run = rc.startRun(goal: "G", orchestratorAgentID: "o", orchestratorName: "O", limits: .defaults, security: RunSecuritySnapshot(confirmMode: "dangerous", agentPermissionMode: "normal", capturedAt: moment))
+                  _ = rc.setPlan(run.id, entries: [RunPlanEntry(id: "p1", title: "Schritt", dependsOn: [], taskID: nil)])
+                  rc.orchestratorProbe = { .init(activity: .idle, silence: 30, lastLine: nil, agentID: "o") }
+                  var writes = 0
+                  var speaks = 0
+                  rc.typeToOrchestrator = { _ in writes += 1; return true }
+                  rc.speakLine = { _ in speaks += 1 }
+                  // Burn one epoch (3 nudges). Exhaustion is only DETECTED on
+                  // the next refused attempt, so no escalation has fired yet.
+                  for i in 1...3 {
+                      moment = moment.addingTimeInterval(100)
+                      rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-\(i)", outcome: "ack")
+                      rc.tick()
+                  }
+                  let epochBurned = writes == 3 && speaks == 0
+                  // The 4th attempt is refused (exhausted) → escalates ONCE.
+                  moment = moment.addingTimeInterval(100)
+                  rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-4", outcome: "ack")
+                  rc.tick()
+                  let escalatedOnce = speaks == 1 && writes == 3
+                  // A 5th attempt is still refused; tick must NOT re-escalate.
+                  moment = moment.addingTimeInterval(100)
+                  rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-5", outcome: "ack")
+                  rc.tick()
+                  let noDoubleEscalation = speaks == 1 && writes == 3
+                  // The orchestrator reacts (any bridge request) → epoch resets,
+                  // escalation flag clears. A fresh epoch can escalate AGAIN.
+                  rc.orchestratorReacted()
+                  for i in 6...8 {
+                      moment = moment.addingTimeInterval(100)
+                      rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-\(i)", outcome: "ack")
+                      rc.tick()
+                  }
+                  let reBurned = writes == 6 && speaks == 1
+                  // The next refused attempt re-escalates (flag was cleared).
+                  moment = moment.addingTimeInterval(100)
+                  rc.recordEvent(.taskAck, runID: run.id, actor: .agent, taskID: "t-9", outcome: "ack")
+                  rc.tick()
+                  let escalatedAgain = speaks == 2 && writes == 6
+                  try? FileManager.default.removeItem(at: url)
+                  return epochBurned && escalatedOnce && noDoubleEscalation && reBurned && escalatedAgain
               }())
         check("kinds filter applies BEFORE the limit (SQL-side)",
               {

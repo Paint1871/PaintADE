@@ -72,6 +72,8 @@ struct AppConfig {
     /// the codebase so the flag can be flipped back on later without rebuild-
     /// ing any of it. Set to `true` in config.json to re-enable navigation.
     var canvasNavigationEnabled: Bool = false
+    /// Visual appearance: "dark" or "light".
+    var appearance: String
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -113,7 +115,8 @@ struct AppConfig {
             autoArrangeMode: .defaultMode,
             agentPermissionMode: .defaultMode,
             runLimits: .defaults,
-            canvasNavigationEnabled: false
+            canvasNavigationEnabled: false,
+            appearance: "dark"
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -173,6 +176,9 @@ struct AppConfig {
             if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
             config.runLimits = RunLimits.clamped(limits)
             config.canvasNavigationEnabled = (json["canvasNavigationEnabled"] as? Bool) ?? false
+            if let a = json["appearance"] as? String, a == "dark" || a == "light" {
+                config.appearance = a
+            }
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).

@@ -11,7 +11,7 @@ private final class RunRowButton: NSButton {
 /// the canvas, deliberately not a project-management board.
 final class RunOverviewPanel {
     private let panel: NSPanel
-    private let glass: NSView
+    private let glass: GlassSurface
     private let artifactPanel = ArtifactDocumentPanel()
     private var currentRun: Run?
     private var currentReleases: [ResearchReleaseRecord] = []
@@ -43,7 +43,7 @@ final class RunOverviewPanel {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
@@ -104,7 +104,7 @@ final class RunOverviewPanel {
 
     @discardableResult
     private func rebuild() -> Bool {
-        glass.subviews.forEach { $0.removeFromSuperview() }
+        glass.clearContent()
         currentRun = nil
         currentReleases = []
         let root = NSStackView()

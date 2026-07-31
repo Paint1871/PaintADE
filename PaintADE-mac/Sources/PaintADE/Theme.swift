@@ -3,27 +3,103 @@ import AppKit
 // MARK: - Theme
 
 enum Theme {
-    static let bg      = NSColor(srgbRed: 0.039, green: 0.047, blue: 0.059, alpha: 1) // #0a0c0f
-    static let card    = NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1) // #111318
-    static let well    = NSColor(srgbRed: 0.031, green: 0.039, blue: 0.051, alpha: 1) // #080a0d
-    static let terminalInk = NSColor(srgbRed: 0.035, green: 0.078, blue: 0.114, alpha: 1) // #09141d
-    static let text    = NSColor(srgbRed: 0.875, green: 0.890, blue: 0.914, alpha: 1) // #dfe3e9
-    static let textDim = NSColor(srgbRed: 0.541, green: 0.576, blue: 0.639, alpha: 1) // #8a93a3
-    static let cursor  = NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1) // #6fb3c7
-    static let border  = NSColor(white: 1, alpha: 0.08)
+    // Mode-independent accents.
     static let controlFocus = NSColor(srgbRed: 0.68, green: 0.80, blue: 0.90, alpha: 1)
     static let floatingGlow = NSColor(srgbRed: 0.48, green: 0.67, blue: 0.80, alpha: 1)
 
-    // MARK: Liquid glass treatment (Tahoe-style)
-    static let rimBody = NSColor(white: 1, alpha: 0.12)   // inner 1px rim, sides/bottom
-    static let rimTop  = NSColor(white: 1, alpha: 0.34)   // inner top specular band
-    static let glassAlphaCard = 0.055                     // agent window scrim
-    static let glassAlphaBar = 0.075                      // command bar (text field over wallpaper)
-    static let glassAlphaPopup = 0.28                     // compact command palette over terminal text
-    /// Default-cell ink for SwiftTerm. Glyphs are painted independently and
-    /// stay fully opaque, so this may be substantially lighter than a normal
-    /// terminal background without sacrificing code/text legibility.
-    static let terminalTextPlaneAlpha: CGFloat = 0.36
+    /// Switchable appearance. `dark` = translucent anthracite glass with light
+    /// ink; `light` = milky glass with dark ink (fleet look). Persisted in
+    /// config.json; read lazily so the very first painted surface is correct.
+    enum Appearance: String {
+        case dark, light
+        static let changed = Notification.Name("PaintADE.Appearance.changed")
+    }
+
+    static var appearance: Appearance =
+        Appearance(rawValue: AppConfig.load().appearance) ?? .dark
+
+    private struct Palette {
+        let text: NSColor
+        let textDim: NSColor
+        let card: NSColor
+        let bg: NSColor
+        let well: NSColor
+        let terminalInk: NSColor
+        let cursor: NSColor
+        let border: NSColor
+        let rimBody: NSColor
+        let rimTop: NSColor
+        let glassAlphaCard: CGFloat
+        let glassAlphaBar: CGFloat
+        let glassAlphaPopup: CGFloat
+        let terminalTextPlaneAlpha: CGFloat
+    }
+
+    private static let darkPalette = Palette(
+        text: NSColor(srgbRed: 0.875, green: 0.890, blue: 0.914, alpha: 1),       // #dfe3e9
+        textDim: NSColor(srgbRed: 0.541, green: 0.576, blue: 0.639, alpha: 1),   // #8a93a3
+        card: NSColor(srgbRed: 0.067, green: 0.075, blue: 0.094, alpha: 1),       // #111318
+        bg: NSColor(srgbRed: 0.039, green: 0.047, blue: 0.059, alpha: 1),         // #0a0c0f
+        well: NSColor(srgbRed: 0.031, green: 0.039, blue: 0.051, alpha: 1),       // #080a0d
+        terminalInk: NSColor(srgbRed: 0.035, green: 0.078, blue: 0.114, alpha: 1),// #09141d
+        cursor: NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1),     // #6fb3c7
+        border: NSColor(white: 1, alpha: 0.06),
+        rimBody: NSColor(white: 1, alpha: 0.08),
+        rimTop: NSColor(white: 1, alpha: 0.22),
+        glassAlphaCard: 0.08,
+        glassAlphaBar: 0.10,
+        glassAlphaPopup: 0.30,
+        terminalTextPlaneAlpha: 0.30
+    )
+
+    private static let lightPalette = Palette(
+        text: NSColor(srgbRed: 0.106, green: 0.122, blue: 0.137, alpha: 1),       // #1b1f23
+        textDim: NSColor(srgbRed: 0.345, green: 0.380, blue: 0.439, alpha: 1),    // #586170
+        card: NSColor(srgbRed: 0.933, green: 0.945, blue: 0.957, alpha: 1),       // #eef1f4
+        bg: NSColor(srgbRed: 0.906, green: 0.922, blue: 0.937, alpha: 1),         // #e7ebef
+        well: NSColor(srgbRed: 0.867, green: 0.886, blue: 0.906, alpha: 1),       // #dde2e7
+        terminalInk: NSColor(srgbRed: 0.965, green: 0.973, blue: 0.980, alpha: 1),// #f6f8fa
+        cursor: NSColor(srgbRed: 0.184, green: 0.435, blue: 0.525, alpha: 1),     // #2f6f86
+        border: NSColor(white: 0, alpha: 0.10),
+        rimBody: NSColor(white: 0, alpha: 0.05),
+        rimTop: NSColor(white: 1, alpha: 0.55),
+        glassAlphaCard: 0.60,
+        glassAlphaBar: 0.65,
+        glassAlphaPopup: 0.78,
+        terminalTextPlaneAlpha: 0.85
+    )
+
+    private static var palette: Palette { appearance == .light ? lightPalette : darkPalette }
+
+    static var bg: NSColor { palette.bg }
+    static var card: NSColor { palette.card }
+    static var well: NSColor { palette.well }
+    static var terminalInk: NSColor { palette.terminalInk }
+    static var text: NSColor { palette.text }
+    static var textDim: NSColor { palette.textDim }
+    static var cursor: NSColor { palette.cursor }
+    static var border: NSColor { palette.border }
+    static var rimBody: NSColor { palette.rimBody }
+    static var rimTop: NSColor { palette.rimTop }
+    static var glassAlphaCard: CGFloat { palette.glassAlphaCard }
+    static var glassAlphaBar: CGFloat { palette.glassAlphaBar }
+    static var glassAlphaPopup: CGFloat { palette.glassAlphaPopup }
+    /// Default-cell ink plane alpha for SwiftTerm. Glyphs are painted
+    /// independently and stay fully opaque, so this stays translucent in
+    /// every appearance (the self-test pins it below 0.46).
+    static var terminalTextPlaneAlpha: CGFloat { palette.terminalTextPlaneAlpha }
+
+    /// Switch appearance at runtime: update the active palette, optionally
+    /// persist, and broadcast so live surfaces re-theme without a relaunch.
+    static func setAppearance(_ value: Appearance, persist: Bool = true) {
+        appearance = value
+        if persist {
+            AppConfig.write { $0["appearance"] = value.rawValue }
+        }
+        let post = { NotificationCenter.default.post(name: Appearance.changed, object: nil) }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
+    }
+
     static let gripStroke = NSColor(white: 1, alpha: 0.75)
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
     /// Clear breathing room inside a borderless window. It gives the custom
@@ -43,11 +119,11 @@ enum Theme {
     /// itself renders as glass on 26). Both paths add the signature inner rim
     /// (white 0.30 top → 0.10 body) and a 1px outer hairline.
     ///
-    /// Add further subviews directly on the returned container — on macOS 26
-    /// they are routed into the glass' content view, so the glass encloses
-    /// them. The glass/rim auto-resize with the container, so this works for
-    /// both constraint- and frame-laid-out parents.
-    static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32, clipsToBounds: Bool = true) -> NSView {
+    /// Add further subviews directly on the returned container — they are
+    /// routed into a stable content host (on macOS 26 the glass effect's
+    /// content view). Rebuilds must call `clearContent()` so chrome is never
+    /// torn down. The glass/rim auto-resize with the container.
+    static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32, clipsToBounds: Bool = true) -> GlassSurface {
         GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds)
     }
 
@@ -120,9 +196,17 @@ private final class RoundedCardShadowView: NSView {
 
 final class GlassSurface: NSView {
     private var glassEffectView: NSView?
-    private var contentBox: NSView?
+    /// Stable host for caller content. Never torn down by `clearContent()`.
+    /// On macOS 26 this is the `NSGlassEffectView` content view; elsewhere it
+    /// is a full-bleed sibling above the chrome layers.
+    private let contentHost = NSView(frame: .zero)
+    private let tintAlpha: CGFloat
+    private let reduceTransparency: Bool
+    private var tintLayerView: NSView?
 
     init(cornerRadius: CGFloat, tintAlpha: CGFloat, clipsToBounds: Bool = true) {
+        self.tintAlpha = tintAlpha
+        self.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
@@ -130,16 +214,15 @@ final class GlassSurface: NSView {
         // its ink can never leak into square corners; NSWindow's normal shadow
         // supplies the outside elevation without compromising that clipping.
         layer?.masksToBounds = clipsToBounds
+        contentHost.wantsLayer = false
 
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         if #available(macOS 26.0, *), !reduceTransparency {
-            // True liquid glass: the effect view encloses the content.
+            // True liquid glass: the effect view encloses the content host.
             let glass = NSGlassEffectView()
             glass.cornerRadius = cornerRadius
             glass.tintColor = Theme.card.withAlphaComponent(tintAlpha)
             glass.translatesAutoresizingMaskIntoConstraints = false
-            let box = NSView()
-            glass.contentView = box
+            glass.contentView = contentHost
             super.addSubview(glass)
             NSLayoutConstraint.activate([
                 glass.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -148,7 +231,6 @@ final class GlassSurface: NSView {
                 glass.bottomAnchor.constraint(equalTo: bottomAnchor),
             ])
             glassEffectView = glass
-            contentBox = box
         } else if reduceTransparency {
             // Fully opaque anthracite instead of blur.
             layer?.backgroundColor = Theme.bg.cgColor
@@ -169,6 +251,7 @@ final class GlassSurface: NSView {
             tint.layer?.cornerRadius = cornerRadius
             tint.autoresizingMask = [.width, .height]
             super.addSubview(tint)
+            self.tintLayerView = tint
         }
 
         layer?.borderColor = (reduceTransparency
@@ -176,11 +259,22 @@ final class GlassSurface: NSView {
             : Theme.border).cgColor
         layer?.borderWidth = 1
 
-        // Inner specular rim, above the glass/tint, below caller subviews.
+        // Inner specular rim — visual only, never steals hits from content.
         let rim = RimView()
         rim.rimCornerRadius = cornerRadius
         rim.autoresizingMask = [.width, .height]
         super.addSubview(rim)
+
+        // Non-glass-effect paths: host sits above chrome so content is visible
+        // and clickable. (macOS 26 already embedded it as glass.contentView.)
+        if contentHost.superview == nil {
+            contentHost.frame = bounds
+            contentHost.autoresizingMask = [.width, .height]
+            super.addSubview(contentHost)
+        }
+
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppearanceChange), name: Theme.Appearance.changed, object: nil)
+        applyAppearance()
     }
 
     required init?(coder: NSCoder) {
@@ -188,14 +282,36 @@ final class GlassSurface: NSView {
     }
 
     /// Preserve the legacy contract: callers add subviews directly to the
-    /// container. On macOS 26 they land inside the glass' content view.
+    /// surface. They always land in the stable content host.
     override func addSubview(_ view: NSView) {
-        if let contentBox {
-            contentBox.addSubview(view)
-        } else {
-            super.addSubview(view)
+        contentHost.addSubview(view)
+    }
+
+    /// Remove caller content without destroying glass chrome, rim, or host.
+    /// Prefer this over `subviews.forEach { $0.removeFromSuperview() }`, which
+    /// would tear down `NSGlassEffectView` / blur layers and leave an empty
+    /// bordered ghost panel (especially on macOS 26).
+    func clearContent() {
+        contentHost.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    @objc private func handleAppearanceChange() { applyAppearance() }
+
+    private func applyAppearance() {
+        layer?.borderColor = (reduceTransparency
+            ? NSColor.white.withAlphaComponent(0.15)
+            : Theme.border).cgColor
+        if reduceTransparency {
+            layer?.backgroundColor = Theme.bg.cgColor
+        } else if let tintLayerView {
+            tintLayerView.layer?.backgroundColor = Theme.card.withAlphaComponent(tintAlpha).cgColor
+        }
+        if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+            glass.tintColor = Theme.card.withAlphaComponent(tintAlpha)
         }
     }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 }
 
 /// 1px inner glass rim: bright specular band along the top, faint body
@@ -220,11 +336,20 @@ private final class RimView: NSView {
         mask.lineWidth = 1
         gradient.mask = mask
         layer?.addSublayer(gradient)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppearanceChange), name: Theme.Appearance.changed, object: nil)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
+
+    /// Decorative only — clicks must reach content beneath / inside the glass.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    @objc private func handleAppearanceChange() {
+        gradient.colors = [Theme.rimTop.cgColor, Theme.rimBody.cgColor, Theme.rimBody.cgColor]
+    }
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     override func layout() {
         super.layout()

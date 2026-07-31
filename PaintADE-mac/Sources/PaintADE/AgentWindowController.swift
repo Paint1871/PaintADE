@@ -273,6 +273,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
     private var orchestratorButton: NSButton!
+    private var scrimView: NSView!
+    private var titleDividerView: NSView!
     private var isClosed = false
     private var expectsProviderLaunch = false
     private var didReportMissingProviderCLI = false
@@ -427,6 +429,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.075).cgColor
         titleDivider.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleDivider)
+        titleDividerView = titleDivider
 
         // A faint ink layer. The terminal is composited above it, so code can
         // stay legible without returning to a solid black slab.
@@ -435,6 +438,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.06).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
+        scrimView = scrim
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
@@ -446,6 +450,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.applyTextPreservingGlass(
             background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
         )
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppearanceChange), name: Theme.Appearance.changed, object: nil)
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
             guard let self else { return }
@@ -838,6 +843,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     @objc private func toggleOrchestrator() {
         onToggleOrchestrator?(self)
     }
+
+    @objc private func handleAppearanceChange() { retheme() }
+
+    private func retheme() {
+        if let terminal {
+            terminal.nativeForegroundColor = Theme.text
+            terminal.caretColor = Theme.cursor
+            terminal.applyTextPreservingGlass(
+                background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
+            )
+        }
+        scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.06).cgColor
+        titleDividerView?.layer?.backgroundColor = Theme.border.cgColor
+        orchestratorButton?.contentTintColor = Theme.textDim.withAlphaComponent(0.72)
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
 
     private func flushNextPendingInputIfSafe() {
         guard isReadyForInput, isProviderInputSafe,

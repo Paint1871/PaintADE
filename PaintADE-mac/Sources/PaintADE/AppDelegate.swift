@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
     private lazy var runOverviewPanel = RunOverviewPanel()
+    private lazy var settingsPanel = SettingsPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var bridgeServer: BridgeServer?
@@ -54,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
         activityOverview.screenProvider = workspaceScreen
+        settingsPanel.screenProvider = workspaceScreen
         windowManager.onCanvasViewportChanged = { [weak self] viewport in
             self?.backgroundView?.setCanvasViewport(viewport)
         }
@@ -178,6 +180,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onOpenRunOverview = { [weak self] in
             self?.runOverviewPanel.toggle()
         }
+        commandBar.onOpenSettings = { [weak self] in
+            self?.settingsPanel.toggle()
+        }
         commandBar.onArrangeWindows = { [weak self] in
             self?.windowManager.arrangeWindowsNow()
         }
@@ -221,6 +226,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.backgroundView?.setBackgroundScrim(value)
             self.config = AppConfig.load()
         }
+        settingsPanel.confirmationModeProvider = commandBar.confirmationModeProvider
+        settingsPanel.onSelectConfirmationMode = { [weak self] mode in
+            self?.commandBar.onSelectConfirmationMode?(mode)
+        }
+        settingsPanel.agentPermissionModeProvider = commandBar.agentPermissionModeProvider
+        settingsPanel.onSelectAgentPermissionMode = { [weak self] mode in
+            self?.commandBar.onSelectAgentPermissionMode?(mode)
+        }
+        settingsPanel.backgroundScrimProvider = commandBar.backgroundScrimProvider
+        settingsPanel.onSelectBackgroundScrim = { [weak self] value in
+            self?.commandBar.onSelectBackgroundScrim?(value)
+        }
+        settingsPanel.autoArrangeModeProvider = commandBar.autoArrangeModeProvider
+        settingsPanel.onSelectAutoArrangeMode = { [weak self] mode in
+            self?.commandBar.onSelectAutoArrangeMode?(mode)
+        }
+        settingsPanel.onOpenActivityOverview = { [weak self] in
+            self?.activityOverview.toggle()
+        }
+        settingsPanel.onOpenRunOverview = { [weak self] in
+            self?.runOverviewPanel.toggle()
+        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
         windowManager.onCloseRequest = { [weak self] name in
@@ -255,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         popup.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         popup.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
+        popup.onOpenSettings = { [weak self] in self?.settingsPanel.show() }
         popup.onSwitchProject = { [weak self] id in self?.windowManager.switchProject(to: id) }
         popup.projectsProvider = { [weak self] in
             guard let self else { return [] }
@@ -1676,6 +1704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.reanchorWorkspace()
         activityOverview.reanchorWorkspace()
         runOverviewPanel.reanchorWorkspace()
+        settingsPanel.reanchorWorkspace()
     }
 
     private func scheduleWorkspaceOverlayReanchor() {

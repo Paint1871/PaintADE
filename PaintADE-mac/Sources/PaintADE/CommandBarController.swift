@@ -153,12 +153,24 @@ final class MicStatusView: NSView {
 /// compact transparent field. Center it from the cell itself so the placeholder
 /// and the live field editor share the same baseline.
 private final class CenteredCommandFieldCell: NSTextFieldCell {
+    /// Placeholder drawn by us (not via NSTextField.placeholderAttributedString)
+    /// so we control vertical centering from the very first frame.
+    var centeredPlaceholder: NSAttributedString?
+
     override func titleRect(forBounds rect: NSRect) -> NSRect {
         centeredTextRect(forBounds: rect)
     }
 
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
         centeredTextRect(forBounds: rect)
+    }
+
+    override func drawInterior(withFrame frameRect: NSRect, in controlView: NSView) {
+        super.drawInterior(withFrame: frameRect, in: controlView)
+        // When the field is empty and not being edited, draw our centered placeholder.
+        if stringValue.isEmpty, let ph = centeredPlaceholder {
+            ph.draw(in: centeredTextRect(forBounds: frameRect))
+        }
     }
 
     private func centeredTextRect(forBounds rect: NSRect) -> NSRect {
@@ -180,6 +192,8 @@ final class CommandField: NSTextField {
 
     private var history: [String] = []
     private var historyIndex: Int?
+    private var placeholderText: String = ""
+    private var appearanceObserver: NSObjectProtocol?
 
     init() {
         super.init(frame: .zero)
@@ -200,10 +214,23 @@ final class CommandField: NSTextField {
         target = self
         action = #selector(enterPressed)
         setPlaceholder("Befehl eingeben – oder Control halten")
+
+        appearanceObserver = NotificationCenter.default.addObserver(
+            forName: Theme.Appearance.changed, object: nil, queue: .main
+        ) { [weak self] _ in self?.retheme() }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
+    }
+
+    private func retheme() {
+        textColor = Theme.text
+        setPlaceholder(placeholderText)
     }
 
     /// The command bar is a floating panel. Explicitly key it before handing
@@ -216,14 +243,21 @@ final class CommandField: NSTextField {
     }
 
     func setPlaceholder(_ text: String) {
+        placeholderText = text
         var shown = text.replacingOccurrences(of: "\n", with: " ")
         if shown.count > 90 { shown = String(shown.prefix(90)) + "…" }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Theme.mono(13),
             .foregroundColor: Theme.textDim,
         ]
-        placeholderAttributedString = NSAttributedString(string: shown, attributes: attrs)
+        let attr = NSAttributedString(string: shown, attributes: attrs)
+        // Draw via the cell's drawInterior so vertical centering works from
+        // the first frame (NSTextField.placeholderAttributedString bypasses
+        // the cell's rect overrides on initial display).
+        (cell as? CenteredCommandFieldCell)?.centeredPlaceholder = attr
+        placeholderAttributedString = nil
         toolTip = text.count > 90 ? text : nil
+        needsDisplay = true
     }
 
     @objc private func enterPressed() {
@@ -276,7 +310,13 @@ extension CommandField: NSTextFieldDelegate {
     func controlTextDidBeginEditing(_ notification: Notification) {
         layer?.borderColor = Theme.cursor.withAlphaComponent(0.5).cgColor
         // The caret color lives on the shared field editor, not the field.
-        (currentEditor() as? NSTextView)?.insertionPointColor = Theme.cursor
+        if let editor = currentEditor() as? NSTextView {
+            editor.insertionPointColor = Theme.cursor
+            // Vertically center the field editor's text to match the placeholder.
+            let lineHeight = ceil((font?.ascender ?? 0) - (font?.descender ?? 0))
+            let topInset = max(0, floor((bounds.height - lineHeight) / 2))
+            editor.textContainerInset = NSSize(width: 0, height: topInset)
+        }
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
@@ -399,6 +439,12 @@ final class CommandBarController {
     private let arrangeButton: BarButton
     private let plusButton: BarButton
     private let settingsButton: BarButton
+    private var searchIcon: NSImageView?
+    private var arrangeIcon: NSImageView?
+    private var plusIcon: NSImageView?
+    private var settingsIcon: NSImageView?
+    private var barHairline: NSView?
+    private var appearanceObserver: NSObjectProtocol?
 
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
@@ -413,6 +459,7 @@ final class CommandBarController {
     var onOpenActivityOverview: (() -> Void)?
     var onOpenRunOverview: (() -> Void)?
     var onArrangeWindows: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onSelectAgentPermissionMode: ((AgentPermissionMode) -> Void)?
@@ -471,6 +518,7 @@ final class CommandBarController {
         hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
         hairline.frame = NSRect(x: 38, y: 7, width: 1, height: 20)
         capsule.addSubview(hairline)
+        barHairline = hairline
 
         field = CommandField()
         field.frame = NSRect(x: 46, y: 2, width: 300, height: 30)
@@ -491,6 +539,7 @@ final class CommandBarController {
         searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
+        searchIcon = search
 
         let arrange = NSImageView()
         arrange.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Fenster anordnen")?
@@ -501,6 +550,7 @@ final class CommandBarController {
         arrangeButton = BarButton(content: arrange, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Fenster anordnen")
         arrangeButton.toolTip = "Fenster anordnen"
         capsule.addSubview(arrangeButton)
+        arrangeIcon = arrange
 
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
@@ -510,6 +560,7 @@ final class CommandBarController {
         plus.imageAlignment = .alignCenter
         plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
+        plusIcon = plus
 
         let settings = NSImageView()
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Einstellungen")?
@@ -520,6 +571,7 @@ final class CommandBarController {
         settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
         settingsButton.toolTip = "Einstellungen"
         capsule.addSubview(settingsButton)
+        settingsIcon = settings
 
         updateHitRects()
 
@@ -537,7 +589,24 @@ final class CommandBarController {
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
         arrangeButton.onClick = { [weak self] in self?.onArrangeWindows?() }
         plusButton.onClick = { [weak self] in self?.popProviderMenu() }
-        settingsButton.onClick = { [weak self] in self?.popSettingsMenu() }
+        settingsButton.onClick = { [weak self] in self?.onOpenSettings?() }
+
+        appearanceObserver = NotificationCenter.default.addObserver(
+            forName: Theme.Appearance.changed, object: nil, queue: .main
+        ) { [weak self] _ in self?.retheme() }
+    }
+
+    deinit {
+        if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
+    }
+
+    private func retheme() {
+        let tint = Theme.textDim
+        searchIcon?.contentTintColor = tint
+        arrangeIcon?.contentTintColor = tint
+        plusIcon?.contentTintColor = tint
+        settingsIcon?.contentTintColor = tint
+        barHairline?.layer?.backgroundColor = Theme.border.cgColor
     }
 
     // MARK: Public API
@@ -680,142 +749,6 @@ final class CommandBarController {
         browser.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
         menu.addItem(browser)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: plusButton.bounds.maxY + 6), in: plusButton)
-    }
-
-    private func popSettingsMenu() {
-        let current = confirmationModeProvider?() ?? "dangerous"
-        let menu = NSMenu()
-
-        let heading = NSMenuItem(title: "Sicherheitsmodus", action: nil, keyEquivalent: "")
-        heading.isEnabled = false
-        menu.addItem(heading)
-
-        let modes: [(id: String, title: String)] = [
-            ("dangerous", "Standard — nur Risiken bestätigen"),
-            ("always", "Strikt — alles bestätigen"),
-            ("yolo", "YOLO — alles automatisch bestätigen"),
-        ]
-        for mode in modes {
-            let item = NSMenuItem(title: mode.title, action: #selector(confirmationModePick(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.id
-            item.state = current == mode.id ? .on : .off
-            if mode.id == "yolo" {
-                item.attributedTitle = NSAttributedString(
-                    string: mode.title,
-                    attributes: [.foregroundColor: NSColor.systemRed]
-                )
-            }
-            menu.addItem(item)
-        }
-        menu.addItem(NSMenuItem.separator())
-        let note = NSMenuItem(title: "YOLO überspringt alle Rückfragen.", action: nil, keyEquivalent: "")
-        note.isEnabled = false
-        menu.addItem(note)
-        menu.addItem(NSMenuItem.separator())
-
-        let agentHeading = NSMenuItem(title: "Agenten-Rechte · nur neue Fenster", action: nil, keyEquivalent: "")
-        agentHeading.isEnabled = false
-        menu.addItem(agentHeading)
-        let agentMode = agentPermissionModeProvider?() ?? .defaultMode
-        for mode in AgentPermissionMode.allCases {
-            let item = NSMenuItem(title: mode.menuTitle, action: #selector(agentPermissionModePick(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.state = agentMode == mode ? .on : .off
-            if mode == .yolo {
-                item.attributedTitle = NSAttributedString(
-                    string: mode.menuTitle,
-                    attributes: [.foregroundColor: NSColor.systemRed]
-                )
-            }
-            menu.addItem(item)
-        }
-        let agentNote = NSMenuItem(title: "Sitzungsbezogen: Anbieter-Konfigurationen bleiben unverändert.", action: nil, keyEquivalent: "")
-        agentNote.isEnabled = false
-        menu.addItem(agentNote)
-        menu.addItem(NSMenuItem.separator())
-
-        let canvasHeading = NSMenuItem(title: "Arbeitsfläche", action: nil, keyEquivalent: "")
-        canvasHeading.isEnabled = false
-        menu.addItem(canvasHeading)
-        let currentScrim = backgroundScrimProvider?() ?? 0.18
-        let brightness: [(Double, String)] = [
-            (0.12, "Hell — Wallpaper im Vordergrund"),
-            (0.18, "Ausgewogen — empfohlen"),
-            (0.28, "Gedämpft — mehr Kontrast"),
-            (0.38, "Dunkel — konzentriert"),
-        ]
-        for (value, title) in brightness {
-            let item = NSMenuItem(title: title, action: #selector(backgroundScrimPick(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = value
-            item.state = abs(currentScrim - value) < 0.035 ? .on : .off
-            menu.addItem(item)
-        }
-        let brightnessNote = NSMenuItem(title: "Helligkeit wird direkt auf dein Hintergrundbild angewendet.", action: nil, keyEquivalent: "")
-        brightnessNote.isEnabled = false
-        menu.addItem(brightnessNote)
-        menu.addItem(NSMenuItem.separator())
-
-        let overview = NSMenuItem(title: "Arbeitsübersicht anzeigen", action: #selector(openActivityOverviewFromSettings), keyEquivalent: "")
-        overview.target = self
-        overview.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
-        menu.addItem(overview)
-        let runOverview = NSMenuItem(title: "Run-Übersicht anzeigen", action: #selector(openRunOverviewFromSettings), keyEquivalent: "")
-        runOverview.target = self
-        runOverview.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: nil)
-        menu.addItem(runOverview)
-        menu.addItem(NSMenuItem.separator())
-
-        let layoutHeading = NSMenuItem(title: "Karten-Anordnung", action: nil, keyEquivalent: "")
-        layoutHeading.isEnabled = false
-        menu.addItem(layoutHeading)
-        let layoutMode = autoArrangeModeProvider?() ?? currentAutoArrangeMode
-        for mode in AutoArrangeMode.allCases {
-            let item = NSMenuItem(title: mode.menuTitle, action: #selector(autoArrangeModePick(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = mode.rawValue
-            item.state = layoutMode == mode ? .on : .off
-            menu.addItem(item)
-        }
-        let layoutNote = NSMenuItem(title: "„Fenster automatisch anordnen“ bleibt immer manuell verfügbar.", action: nil, keyEquivalent: "")
-        layoutNote.isEnabled = false
-        menu.addItem(layoutNote)
-        let canvasNote = NSMenuItem(title: "Canvas: Leerer Raum scrollt · Pinch zoomt · ⌘0 zentriert.", action: nil, keyEquivalent: "")
-        canvasNote.isEnabled = false
-        menu.addItem(canvasNote)
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: settingsButton.bounds.maxY + 6), in: settingsButton)
-    }
-
-    @objc private func confirmationModePick(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String else { return }
-        onSelectConfirmationMode?(mode)
-    }
-
-    @objc private func autoArrangeModePick(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = AutoArrangeMode(rawValue: raw) else { return }
-        onSelectAutoArrangeMode?(mode)
-    }
-
-    @objc private func agentPermissionModePick(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let mode = AgentPermissionMode(rawValue: raw) else { return }
-        onSelectAgentPermissionMode?(mode)
-    }
-
-    @objc private func backgroundScrimPick(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? Double else { return }
-        onSelectBackgroundScrim?(value)
-    }
-
-    @objc private func openActivityOverviewFromSettings() {
-        onOpenActivityOverview?()
-    }
-
-    @objc private func openRunOverviewFromSettings() {
-        onOpenRunOverview?()
     }
 
     @objc private func providerMenuPick(_ sender: NSMenuItem) {

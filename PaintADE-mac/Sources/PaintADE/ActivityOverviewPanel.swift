@@ -9,7 +9,7 @@ private final class ActivityRowButton: NSButton {
 /// research cards are enough to understand the team in one glance.
 final class ActivityOverviewPanel {
     private let panel: NSPanel
-    private let glass: NSView
+    private let glass: GlassSurface
     private var isPresented = false
     private var wantsPresentation = false
     private var outsideClickMonitor: Any?
@@ -36,7 +36,7 @@ final class ActivityOverviewPanel {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
@@ -97,7 +97,7 @@ final class ActivityOverviewPanel {
 
     @discardableResult
     private func rebuild() -> Bool {
-        glass.subviews.forEach { $0.removeFromSuperview() }
+        glass.clearContent()
         let overview = overviewProvider?() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
         let root = NSStackView()
         root.orientation = .vertical

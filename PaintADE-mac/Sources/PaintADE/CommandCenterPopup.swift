@@ -197,7 +197,7 @@ final class CommandCenterPopup {
     }
 
     let panel: LauncherPanel
-    private let glass: NSView
+    private let glass: GlassSurface
     private let searchField = SearchField()
     private let rowsContainer = RowsContainerView()
     private var rowViews: [ResultRowView] = []
@@ -224,6 +224,7 @@ final class CommandCenterPopup {
     var onDispatchTyped: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     /// Uses the workspace display instead of jumping to the primary display
     /// when PaintADE is running on a second monitor.
     var screenProvider: (() -> NSScreen?)?
@@ -245,7 +246,7 @@ final class CommandCenterPopup {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
@@ -415,6 +416,16 @@ final class CommandCenterPopup {
             kind: .action, title: "Projekt öffnen…", subtitle: "Bestehender Ordner", hint: "",
             symbol: "folder", accent: .slate,
             action: { [weak self] in self?.onOpenProject?() }
+        ))
+        candidates.append(PopupResult(
+            kind: .action, title: "Einstellungen", subtitle: "Settings · Sicherheit · Layout", hint: "",
+            symbol: "gearshape", accent: .slate,
+            action: { [weak self] in self?.onOpenSettings?() }
+        ))
+        candidates.append(PopupResult(
+            kind: .action, title: "Settings", subtitle: "Security · Layout · Brightness", hint: "",
+            symbol: "gearshape", accent: .slate,
+            action: { [weak self] in self?.onOpenSettings?() }
         ))
 
         let ranked = FuzzyMatcher.rank(query, in: candidates) { $0.title }
