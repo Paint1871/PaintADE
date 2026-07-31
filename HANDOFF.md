@@ -611,7 +611,7 @@ Open Critical/High: **none**
 Top residuals (out of track / Low): claim↔audit non-transactional; live multi-worker E2E Manual; future direct `acknowledgeTask` callers must stay gated.
 
 ### Status
-- [x] track CLOSED at **96/100** — Critic authorized close; commit `4a0215a` pushed to `origin/main`
+- [x] track CLOSED at **96/100** — Critic authorized close; commit `67fc1e4` pushed; commit `4a0215a` pushed to `origin/main`
 - Selftest **520 passed, 0 failed**
 
 ### Continuation decision (next track card — not yet scored)
@@ -622,7 +622,7 @@ Top residuals (out of track / Low): claim↔audit non-transactional; live multi-
 - **Definition of 95:** SelfTest pins helper-only ≠ worker ready; spawn/assign copy distinguishes inbox laid vs MCP proven; grok/qwen remain non-orchestrable; Critic ≥95.
 - **Dependencies:** none. **Status:** queued after Claim-gate close — open a new Gauntlet round to score and build.
 
-## Gauntlet — 2026-07-31 (track: Claude/Codex MCP channel honesty, CLOSED)
+## Gauntlet — 2026-07-31 (track: Claude/Codex MCP channel honesty, CLOSED at `67fc1e4`)
 
 ### Track card
 - **Problem:** Preflight treated Claude/Codex helper-present as MCP delivery proven; spawn said “wird zugestellt.”
