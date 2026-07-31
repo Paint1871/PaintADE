@@ -154,21 +154,31 @@ final class AgentTerminalView: LocalProcessTerminalView {
         notifyInputReadiness(true)
     }
 
-    /// **Board force path:** write bytes to the PTY without the prompt-permit
-    /// gate. Heavy task delivery must keep using `sendAutomaticInput`. Board
-    /// orchestration failed for Qwen/Grok because those TUIs never mint permits.
+    /// Whether the PTY shell is alive (board can force-type even before
+    /// interactive-prompt evidence).
+    var isPTYAlive: Bool { process.shellPid > 0 }
+
+    /// **Board force path:** write bytes straight to the PTY — no prompt permit.
+    /// Returns true only if we actually handed bytes to a live shell.
     @discardableResult
     func forceSendRaw(_ text: String) -> Bool {
-        guard providerHasLaunched else { return false }
+        guard process.shellPid > 0 else {
+            print("[Board] forceSendRaw refused — no shell pid")
+            return false
+        }
         promptEpoch += 1
         promptEvidence.reset()
         settledPromptWork?.cancel()
         settledPromptWork = nil
-        // Invalidate any live permit so we don't double-send later.
         _ = automaticInputPermit.consume()
         notifyInputReadiness(false)
-        process.send(data: ArraySlice(Array(text.utf8)))
-        print("[Board] forceSendRaw \(text.count) bytes")
+        // Mark launched so later force-flushes don't wait forever on prompt evidence.
+        if !providerHasLaunched {
+            providerHasLaunched = true
+        }
+        let bytes = Array(text.utf8)
+        process.send(data: ArraySlice(bytes))
+        print("[Board] forceSendRaw \(bytes.count) bytes pid=\(process.shellPid)")
         return true
     }
 

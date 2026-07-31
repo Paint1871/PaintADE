@@ -139,16 +139,17 @@ extension WindowManager {
         if controller.isProviderMissing {
             throw BoardError.undelivered
         }
-        // Force into PTY (no permit). Only commit working after real write or
-        // while still booting (queued + force-flush retries).
+        // Force into PTY (no permit). Chrome is shown inside sendBoardInput.
         let written = controller.sendBoardInput(
             TerminalInput.submitting(envelope),
             boardAssignmentId: provisionalId,
-            boardLeadWake: false
+            boardLeadWake: false,
+            chromeLabel: trimmed
         )
         let channel = written ? "pty" : "pty-queued"
-        // Ready but force-send failed → refuse (never fake "gesendet").
-        if !written, controller.isInputReadyForBoard {
+        // Only refuse when the PTY is dead — never because of "prompt not ready".
+        if !written, !controller.terminalPTYAlive {
+            controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             throw BoardError.undelivered
         }
         let delivery = BoardDeliveryMeta(ok: true, channel: channel, at: Date())

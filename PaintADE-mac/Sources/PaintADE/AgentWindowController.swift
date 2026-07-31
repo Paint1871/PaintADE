@@ -607,6 +607,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func setChromeHovering(_ hovering: Bool) {
+        // Board strip buttons stay fully visible while an assignment is open.
         let alpha: CGFloat = hovering ? 1.0 : 0.28
         closeButton?.animator().alphaValue = alpha
         // Keep orchestrator slightly more visible when it is active.
@@ -815,6 +816,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var isReadyForInput = false
     /// Board force-send may run once the provider CLI has launched.
     var isInputReadyForBoard: Bool { isReadyForInput && !isProviderMissing }
+    /// Live shell under the card (even without interactive prompt evidence).
+    var terminalPTYAlive: Bool { !isProviderMissing && terminal.isPTYAlive }
     /// A launch-ready CLI is not automatically safe to type into forever.
     /// This permit is consumed by each automatic nudge and re-opened only by
     /// a later, observed provider prompt.
@@ -831,24 +834,37 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         enqueueOrSend(text: text, taskID: taskID, runID: nil, boardAssignmentId: nil, boardLeadWake: false)
     }
 
-    /// Board assign / lead-wake: **force into the PTY** once the provider has
-    /// launched. No prompt-permit dance (that made Qwen "gesendet" but empty).
-    /// - Returns `true` only if bytes were written.
-    /// - Returns `false` only if still booting (queued) or CLI missing.
+    /// Board assign / lead-wake: **always force into the PTY** if the shell is
+    /// alive. No prompt-permit, no "ready" gate (that killed Qwen delivery).
+    /// `chromeLabel` is the short task text for the Done/Block/Fail strip.
     @discardableResult
-    func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> Bool {
+    func sendBoardInput(
+        _ text: String,
+        boardAssignmentId: String? = nil,
+        boardLeadWake: Bool = false,
+        chromeLabel: String? = nil
+    ) -> Bool {
         if isProviderMissing { return false }
-        // Already running: write now. This is the product path for board.
-        if isReadyForInput {
+        let label = chromeLabel ?? text
+        // Show chrome immediately so Done/Block/Fail is never "gone".
+        if let boardAssignmentId {
+            setBoardAssignmentChrome(assignmentId: boardAssignmentId, shortLabel: label, deliveryHint: "sendet…")
+        }
+        // Prefer live PTY write even if interactive-prompt evidence is missing.
+        if terminal.isPTYAlive {
+            isReadyForInput = true
             let ok = terminal.forceSendRaw(text)
             if ok {
                 if boardAssignmentId != nil || boardLeadWake {
                     onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
                 }
+                if let boardAssignmentId {
+                    setBoardAssignmentChrome(assignmentId: boardAssignmentId, shortLabel: label, deliveryHint: "im Terminal")
+                }
+                return true
             }
-            return ok
         }
-        // Still booting — queue board-tagged and force-flush as soon as ready.
+        // Shell not up yet — queue + aggressive force-flush.
         let entry = PendingInput(
             taskID: nil,
             runID: nil,
@@ -860,6 +876,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         pendingInputs.append(entry)
         scheduleBoardPendingTimeout()
         scheduleBoardForceFlushAttempts()
+        if let boardAssignmentId {
+            setBoardAssignmentChrome(assignmentId: boardAssignmentId, shortLabel: label, deliveryHint: "wartet…")
+        }
         return false
     }
 
@@ -876,6 +895,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             pendingInputs.remove(at: i)
             if terminal.forceSendRaw(entry.text) {
                 onBoardDeliveryFlushed?(self, entry.boardAssignmentId, entry.boardLeadWake)
+                if let id = entry.boardAssignmentId {
+                    setBoardAssignmentChrome(assignmentId: id, shortLabel: nil, deliveryHint: "im Terminal")
+                }
             } else {
                 // Put back if process not ready (should be rare after isReadyForInput).
                 pendingInputs.insert(entry, at: i)
@@ -1041,21 +1063,32 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     /// Show/hide Done/Block/Fail strip for an open board assignment.
-    /// `deliveryHint`: e.g. "wartet" when still pty-queued (not yet in terminal).
+    /// Always high-contrast and not hover-gated — this is the escape hatch.
     func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?, deliveryHint: String? = nil) {
         boardAssignmentId = assignmentId
-        let open = assignmentId != nil
+        let open = assignmentId != nil && !(assignmentId ?? "").isEmpty
         boardStrip.isHidden = !open
-        boardStripHeight.constant = open ? 22 : 0
+        boardStripHeight.constant = open ? 28 : 0
+        boardStrip.alphaValue = 1
+        boardDoneButton?.alphaValue = 1
+        boardBlockedButton?.alphaValue = 1
+        boardFailedButton?.alphaValue = 1
+        boardStripLabel?.alphaValue = 1
         if open {
+            boardStrip.layer?.backgroundColor = Accent.cyan.color.withAlphaComponent(0.22).cgColor
             let idShort = String((assignmentId ?? "").suffix(6))
-            let task = shortLabel.map { String($0.prefix(22)) } ?? ""
+            let task = shortLabel.map { String($0.prefix(36)) } ?? ""
             let hint = deliveryHint.map { " · \($0)" } ?? ""
             boardStripLabel.stringValue = task.isEmpty
-                ? "Board \(idShort)\(hint)"
-                : "\(task) · \(idShort)\(hint)"
+                ? "BOARD \(idShort)\(hint)"
+                : "\(task)\(hint) · \(idShort)"
+            boardStripLabel.textColor = Theme.text
+        } else {
+            boardStrip.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
         }
+        window?.contentView?.needsLayout = true
         window?.contentView?.layoutSubtreeIfNeeded()
+        print("[Board] chrome \(open ? "ON" : "OFF") id=\(assignmentId ?? "-") for \(name)")
     }
 
     @objc private func boardStripDone() {
