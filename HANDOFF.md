@@ -611,16 +611,11 @@ Open Critical/High: **none**
 Top residuals (out of track / Low): claim↔audit non-transactional; live multi-worker E2E Manual; future direct `acknowledgeTask` callers must stay gated.
 
 ### Status
-- [x] track CLOSED at **96/100** — Critic authorized close; commit `67fc1e4` pushed; commit `4a0215a` pushed to `origin/main`
+- [x] track CLOSED at **96/100** — Critic authorized close; commit `4a0215a` pushed to `origin/main`
 - Selftest **520 passed, 0 failed**
 
-### Continuation decision (next track card — not yet scored)
-### Active track (queued): Claude/Codex MCP channel honesty
-- **Problem:** Preflight treats Claude/Codex as deliverable whenever the bundled helper exists; OpenCode is fail-closed on config + live `paintade.status == connected`. Spawn can invent inbox work that never gets a live MCP surface while bridge language overclaims readiness.
-- **In scope:** Split “helper present” vs “card MCP-ready” in pure `ProviderDelivery` / status messages; SelfTest pins; refuse or honestly label assign when channel unproven — without inventing live E2E as pass criterion.
-- **Out of scope:** Full Gemini/OpenCode multi-worker live E2E as Do95; rewriting provider CLIs; silent-busy oracle.
-- **Definition of 95:** SelfTest pins helper-only ≠ worker ready; spawn/assign copy distinguishes inbox laid vs MCP proven; grok/qwen remain non-orchestrable; Critic ≥95.
-- **Dependencies:** none. **Status:** queued after Claim-gate close — open a new Gauntlet round to score and build.
+### Continuation
+Next track (then closed below): Claude/Codex MCP channel honesty.
 
 ## Gauntlet — 2026-07-31 (track: Claude/Codex MCP channel honesty, CLOSED at `67fc1e4`)
 
@@ -634,23 +629,25 @@ Top residuals (out of track / Low): claim↔audit non-transactional; live multi-
 ### Changed
 - `ProviderMCPChannelTier` + pure `assess` with `capabilityTag` (`inject_ready` | `unavailable`) — never delivery state.
 - `deliveryProof(for:)`: unclaimed → `inbox_pending_pull`; verified claim → `worker_claimed`; wired in `taskData`, spawn launch data, `next_task`, assign/retry.
-- Spawn/assign/retry German copy: Inbox + Worker-Pull, “kein MCP-Live-Beweis”; refuse/retry use assess shortReason (no “verifiziert”).
+- Spawn/assign/retry German copy: Inbox + Worker-Pull, “kein MCP-Live-Beweis”.
+- **Card-level refuse** (`assignChannelRefuseMessage` / `retryChannelRefuseMessage`) uses failure polarity only — never inject_ready shortReason (Gemini lease-fail honesty).
 - Spawn nil: channel refuse only when preflight false.
-- SelfTest: Claude/Codex ±helper, OpenCode config, grok/qwen, copy pins, proof ladder.
+- SelfTest: Claude/Codex ±helper, OpenCode config, grok/qwen, copy pins, proof ladder, card-fail ≠ inject_ready pins.
 
 ### Verification
 - Baseline: selftest ✓ **520 passed, 0 failed**
-- Closing: `swift build` ✓; selftest ✓ **529 passed, 0 failed**
+- Closing: `swift build` ✓; selftest ✓ **532 passed, 0 failed**
 - `git diff --check` ✓
 
 ### Critic (track score)
 **Round 1:** 88/100 — capability conflated with deliveryProof; worker_claimed dead; matrix incomplete.
-**Round 2 (final):** **96/100** — no Critical, no in-scope High.
-Arithmetic: 100 −2 (bridge wiring unpinned) −1 (legacy delivery names) −1 (terminal unclaimed label) = 96.
+**Round 2:** **96/100** — no Critical, no in-scope High.
+**Skeptic follow-up:** inverted Gemini/Claude card-refuse copy fixed (`assignChannelRefuseMessage` / `cardChannelFailureReason`); claim-gate HANDOFF SHA restored to `4a0215a` only.
+Arithmetic (round 2): 100 −2 (bridge wiring unpinned) −1 (legacy delivery names) −1 (terminal unclaimed label) = 96.
 
 ### Status
-- [x] track CLOSED at **96/100** — Critic authorized close
-- Selftest **529 passed, 0 failed**
+- [x] track CLOSED at **96/100** — Critic authorized close; code `67fc1e4` + skeptic-fix follow-up
+- Selftest **532 passed, 0 failed**
 
 ### Continuation decision (next track card — not yet scored)
 ### Active track (queued): Claim fact vs audit/run-event coupling

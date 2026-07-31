@@ -262,16 +262,43 @@ enum ProviderDelivery {
         "Aufgabe an \(agentName) in die MCP-Inbox gelegt; Worker-Pull steht aus (kein MCP-Live-Beweis)."
     }
 
-    /// Fail closed when preflight/card cannot prepare inject path.
+    /// Fail closed when **preflight** cannot prepare inject path.
+    /// Uses live assessment only when tier is `.unavailable`. If preflight
+    /// somehow still looks inject-ready, fall through to a card-failure
+    /// polarity string so we never refuse with optimistic inject copy.
     static func refuseInboxMessage(providerLabel: String, providerID: String) -> String {
         let assessment = assessLive(providerID: providerID)
-        return "\(providerLabel): \(assessment.shortReason). Es wurde kein Worker und keine Aufgabe angelegt."
+        if assessment.tier == .unavailable {
+            return "\(providerLabel): \(assessment.shortReason). Es wurde kein Worker und keine Aufgabe angelegt."
+        }
+        // Defensive: preflight said inject-ready but spawn still failed.
+        return "\(providerLabel): \(cardChannelFailureReason(providerID: providerID)). Es wurde kein Worker und keine Aufgabe angelegt."
     }
 
-    /// Retry refused because the open card's inject/channel prepare failed.
+    /// Why an **open card** cannot receive MCP inbox work right now.
+    /// Always failure polarity — never `inject_ready` shortReason (Gemini
+    /// preflight is inject-ready with helper even when the lease failed).
+    static func cardChannelFailureReason(providerID: String) -> String {
+        switch providerID {
+        case "gemini":
+            return "Workspace-MCP-Kanal nicht vorbereitet (Lease fehlt oder inkompatibel)"
+        case "opencode":
+            return "OpenCode-MCP-Kanal der Karte nicht nutzbar (Helper/Config)"
+        case "claude", "codex":
+            return "Session-MCP-Kanal der Karte nicht vorbereitet (Helper fehlt oder Inject unmöglich)"
+        default:
+            return "PaintADE-MCP-Kanal der Karte nicht vorbereitet"
+        }
+    }
+
+    /// Assign refused: card open but `canReceiveMCPTaskDelivery` failed.
+    static func assignChannelRefuseMessage(agentName: String, providerID: String) -> String {
+        "\(agentName): \(cardChannelFailureReason(providerID: providerID)); die Aufgabe wurde nicht angelegt."
+    }
+
+    /// Retry refused because the open card's channel prepare failed.
     static func retryChannelRefuseMessage(agentName: String, providerID: String) -> String {
-        let assessment = assessLive(providerID: providerID)
-        return "Retry abgelehnt: \(agentName) — \(assessment.shortReason)."
+        "Retry abgelehnt: \(agentName) — \(cardChannelFailureReason(providerID: providerID))."
     }
 
     /// Machine deliveryProof for a task snapshot (claim fact → proof ladder).

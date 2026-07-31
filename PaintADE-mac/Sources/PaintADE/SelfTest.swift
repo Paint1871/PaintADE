@@ -349,8 +349,45 @@ enum SelfTest {
               ProviderDelivery.deliveryProof(for: pendingTask) == ProviderDelivery.proofInboxPendingPull)
         check("channel honesty: deliveryProof worker_claimed after verified claim",
               ProviderDelivery.deliveryProof(for: claimedTask) == ProviderDelivery.proofWorkerClaimed)
-        check("channel honesty: retry refuse copy avoids 'verifiziert' for inject loss",
-              !ProviderDelivery.retryChannelRefuseMessage(agentName: "W", providerID: "claude").contains("verifiziert"))
+        // Card-level refuse must be failure polarity even when preflight is inject_ready
+        // (Gemini helper present / Claude helper present).
+        let geminiCardFail = ProviderDelivery.cardChannelFailureReason(providerID: "gemini")
+        let claudeCardFail = ProviderDelivery.cardChannelFailureReason(providerID: "claude")
+        let assignGemini = ProviderDelivery.assignChannelRefuseMessage(agentName: "G", providerID: "gemini")
+        let retryClaude = ProviderDelivery.retryChannelRefuseMessage(agentName: "W", providerID: "claude")
+        let injectReadyReason = ProviderDelivery.assess(providerID: "claude", helperPresent: true).shortReason
+        let geminiInjectReason = ProviderDelivery.assess(providerID: "gemini", helperPresent: true, geminiWorkspacePresent: true).shortReason
+        check("channel honesty: card-fail reasons never equal inject_ready shortReason",
+              geminiCardFail != geminiInjectReason &&
+              claudeCardFail != injectReadyReason &&
+              !geminiCardFail.contains("injizierbar") &&
+              !geminiCardFail.contains("kann MCP-Lease erhalten") &&
+              geminiCardFail.contains("nicht vorbereitet"))
+        check("channel honesty: assign refuse uses card-fail polarity (Gemini lease-fail case)",
+              assignGemini.contains("nicht vorbereitet") &&
+              assignGemini.contains("nicht angelegt") &&
+              !assignGemini.contains("kann MCP-Lease erhalten") &&
+              !assignGemini.contains("injizierbar") &&
+              assignGemini == "G: \(geminiCardFail); die Aufgabe wurde nicht angelegt.")
+        check("channel honesty: retry refuse uses card-fail polarity, not inject_ready",
+              retryClaude.contains("nicht vorbereitet") &&
+              !retryClaude.contains("verifiziert") &&
+              !retryClaude.contains("injizierbar") &&
+              !retryClaude.contains(injectReadyReason) &&
+              retryClaude == "Retry abgelehnt: W — \(claudeCardFail).")
+        check("channel honesty: preflight refuse for Claude no-helper stays unavailable tier",
+              {
+                  let msg = ProviderDelivery.refuseInboxMessage(providerLabel: "Claude", providerID: "claude")
+                  // When helper is missing live, message uses unavailable shortReason;
+                  // when helper is present, defensive path still uses card-fail polarity.
+                  let noHelper = ProviderDelivery.assess(providerID: "claude", helperPresent: false)
+                  return noHelper.tier == .unavailable &&
+                      noHelper.capabilityTag == ProviderDelivery.capabilityUnavailable &&
+                      !noHelper.shortReason.contains("injizierbar") &&
+                      (PaintADEMCPSession.helperURL() == nil
+                        ? msg.contains(noHelper.shortReason) || msg.contains("Helper")
+                        : msg.contains("nicht vorbereitet") || msg.contains("Helper"))
+              }())
         // OpenCode later task nudges must share the run-wakeup control path
         // (PTY keystrokes race a busy TUI). The pure contract is: same control
         // type owns both submitRunWakeup and submitWakeup entry points.

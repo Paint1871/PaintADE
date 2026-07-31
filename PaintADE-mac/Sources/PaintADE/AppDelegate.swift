@@ -645,7 +645,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let message: String
                 switch delivery.failure {
                 case .mcpUnavailable:
-                    message = "\(target.name): \(ProviderDelivery.assessLive(providerID: target.providerID).shortReason); die Aufgabe wurde nicht angelegt."
+                    // Card-level channel failure — never inject_ready shortReason
+                    // (Gemini preflight is inject-ready even when lease fails).
+                    message = ProviderDelivery.assignChannelRefuseMessage(agentName: target.name, providerID: target.providerID)
                 case .providerMissing:
                     message = "Aufgabe konnte nicht übergeben werden (\(target.name): CLI fehlt)."
                 case .runIneligible:
