@@ -1735,58 +1735,42 @@ final class WindowManager {
     /// A first pull claims the row, moves it to `acknowledged`, and settles
     /// the delivery receipt. A separate `ack` is not required.
     func claimNextAssignedTask(forAgentID agentID: String) -> (task: TaskActivity, didClaim: Bool)? {
-        // Idempotent: while this worker already holds open work, re-return it.
-        if let openIndex = taskActivities.indices
-            .filter({
-                taskActivities[$0].targetAgentID == agentID
-                    && taskActivities[$0].state == .acknowledged
-                    && taskActivities[$0].isVerifiedInboxClaim(by: agentID)
-            })
-            .sorted(by: {
-                taskActivities[$0].createdAt == taskActivities[$1].createdAt
-                    ? taskActivities[$0].id < taskActivities[$1].id
-                    : taskActivities[$0].createdAt < taskActivities[$1].createdAt
-            })
-            .first {
+        // Selection is pure (`TaskInboxPull`); mutation stays here.
+        switch TaskInboxPull.select(forAgentID: agentID, tasks: taskActivities) {
+        case .reentry(let taskID):
+            guard let task = taskActivities.first(where: { $0.id == taskID }) else { return nil }
             markAgentReadyFromMCP(agentID: agentID)
-            return (taskActivities[openIndex], false)
-        }
+            return (task, false)
 
-        guard let index = taskActivities.indices
-            .filter({ taskActivities[$0].targetAgentID == agentID && taskActivities[$0].state == .assigned })
-            .sorted(by: {
-                taskActivities[$0].createdAt == taskActivities[$1].createdAt
-                    ? taskActivities[$0].id < taskActivities[$1].id
-                    : taskActivities[$0].createdAt < taskActivities[$1].createdAt
-            })
-            .first else { return nil }
-
-        let workerName = agentRegistry[agentID]?.name
-        // Rare: claimed but still assigned (pre-simplification rows, or a
-        // crash mid-transition). Finish the receipt without inventing a
-        // second claim event.
-        if taskActivities[index].isVerifiedInboxClaim(by: agentID) {
+        case .finishReceipt(let taskID):
+            let workerName = agentRegistry[agentID]?.name
             markAgentReadyFromMCP(agentID: agentID)
-            if let opened = acknowledgeTask(id: taskActivities[index].id, actorName: workerName) {
+            // Rare: claimed but still assigned (crash mid-transition). Finish
+            // the receipt without inventing a second claim event.
+            if let opened = acknowledgeTask(id: taskID, actorName: workerName) {
                 return (opened, false)
             }
-            return (taskActivities[index], false)
-        }
-        guard taskActivities[index].claimedByAgentID == nil else { return nil }
+            return taskActivities.first(where: { $0.id == taskID }).map { ($0, false) }
 
-        let taskID = taskActivities[index].id
-        taskActivities[index].claimedByAgentID = agentID
-        taskActivities[index].claimedAt = Date()
-        taskActivities[index].updatedAt = Date()
-        store.saveTaskActivities(taskActivities)
-        guard taskActivities[index].isVerifiedInboxClaim(by: agentID) else { return nil }
-        markAgentReadyFromMCP(agentID: agentID)
+        case .claim(let taskID):
+            guard let index = taskActivities.firstIndex(where: { $0.id == taskID }) else { return nil }
+            guard taskActivities[index].claimedByAgentID == nil else { return nil }
+            let workerName = agentRegistry[agentID]?.name
+            taskActivities[index].claimedByAgentID = agentID
+            taskActivities[index].claimedAt = Date()
+            taskActivities[index].updatedAt = Date()
+            store.saveTaskActivities(taskActivities)
+            guard taskActivities[index].isVerifiedInboxClaim(by: agentID) else { return nil }
+            markAgentReadyFromMCP(agentID: agentID)
+            // Claim is the receipt: auto-ack so workers go pull → work → report.
+            guard let opened = acknowledgeTask(id: taskID, actorName: workerName) else {
+                return (taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index], true)
+            }
+            return (opened, true)
 
-        // Claim is the receipt: auto-ack so workers go pull → work → report.
-        guard let opened = acknowledgeTask(id: taskID, actorName: workerName) else {
-            return (taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index], true)
+        case .empty:
+            return nil
         }
-        return (opened, true)
     }
 
     func isClaimed(_ task: TaskActivity, by agentID: String) -> Bool {

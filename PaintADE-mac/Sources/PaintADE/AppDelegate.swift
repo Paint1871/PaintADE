@@ -753,9 +753,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
 
         case .ack:
-            // Optional alias. Preferred path is next_task (pull = receipt).
-            // Keep ack for CLI habits and older prompts; make it idempotent
-            // once the worker has already pulled the task.
+            // Optional alias after a real pull only. Never create
+            // acknowledged-without-claim zombies (user/orch intervention
+            // uses report/block/cancel, not bare ack on unclaimed rows).
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
@@ -765,11 +765,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
             }
-            if existing.state == .acknowledged, mayAdvanceClaimedTask(existing, as: authority) {
-                return bridgeResponse(request, message: "Aufgabe war bereits übernommen (next_task genügt; ack ist optional).", data: taskData(existing, fullText: false))
+            guard TaskClaimPolicy.mayOptionalAck(existing, as: authority) else {
+                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.optionalAckConflictMessage(as: authority), data: nil)
             }
-            guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task aufrufen — das übernimmt die Aufgabe (ack ist optional).", data: nil)
+            if existing.state == .acknowledged {
+                return bridgeResponse(request, message: TaskClaimPolicy.optionalAckAlreadyMessage(as: authority), data: taskData(existing, fullText: false))
             }
             guard let task = windowManager.acknowledgeTask(id: existing.id, actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: existing.id)
@@ -791,7 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
             }
             guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task — erst nach dem Pull darf gemeldet werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.advanceConflictMessage(as: authority), data: nil)
             }
             // Over-long values are an error, never a silent drop: a failed
             // report that loses its reason would read as success.
@@ -824,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
             }
             guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task — erst nach dem Pull darf blockiert werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.advanceConflictMessage(as: authority), data: nil)
             }
             let rawReason = request.args["reason"]
             let reason = cleanArg(rawReason, max: 12_000)
@@ -1613,9 +1613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         BridgeACL.mayReport(on: task, as: authority)
     }
 
+    /// Claim receipt for workers; user/orchestrator keep documented intervention.
+    /// Pure policy lives in `TaskClaimPolicy` so SelfTest pins the matrix.
     private func mayAdvanceClaimedTask(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        guard case .agent(let identity) = authority else { return false }
-        return windowManager.isClaimed(task, by: identity.agentID)
+        TaskClaimPolicy.mayAdvance(task, as: authority)
     }
 
     private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {

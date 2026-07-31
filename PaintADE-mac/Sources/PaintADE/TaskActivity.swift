@@ -202,6 +202,52 @@ struct TaskActivity: Equatable {
     var planEntryID: String? = nil
 }
 
+/// Pure inbox selection for `next_task` (claim + receipt). WindowManager
+/// mutates state after this decision; SelfTest pins selection without AppKit.
+enum TaskInboxPull {
+    enum Outcome: Equatable {
+        /// Already open work for this worker (acknowledged + verified claim).
+        case reentry(taskID: String)
+        /// Oldest unclaimed `assigned` row — claim then auto-ack.
+        case claim(taskID: String)
+        /// Claim fields present but state still `assigned` (mid-crash recovery).
+        case finishReceipt(taskID: String)
+        case empty
+    }
+
+    static func select(forAgentID agentID: String, tasks: [TaskActivity]) -> Outcome {
+        let open = tasks
+            .filter {
+                $0.targetAgentID == agentID
+                    && $0.state == .acknowledged
+                    && $0.isVerifiedInboxClaim(by: agentID)
+            }
+            .sorted(by: Self.taskOrder)
+        if let first = open.first {
+            return .reentry(taskID: first.id)
+        }
+
+        let assigned = tasks
+            .filter { $0.targetAgentID == agentID && $0.state == .assigned }
+            .sorted(by: Self.taskOrder)
+        guard let next = assigned.first else { return .empty }
+        if next.isVerifiedInboxClaim(by: agentID) {
+            return .finishReceipt(taskID: next.id)
+        }
+        if next.claimedByAgentID == nil {
+            return .claim(taskID: next.id)
+        }
+        // Claimed by a non-matching identity (should not happen for the
+        // target) — fail closed rather than invent a second owner.
+        return .empty
+    }
+
+    private static func taskOrder(_ lhs: TaskActivity, _ rhs: TaskActivity) -> Bool {
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+        return lhs.id < rhs.id
+    }
+}
+
 extension TaskActivity {
     /// The only durable worker-side evidence that may promote a card from
     /// `created` to MCP-ready.  A task merely addressed to an agent, an

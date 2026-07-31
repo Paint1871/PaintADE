@@ -543,8 +543,9 @@ final class RunCenter {
                 _ = failRun(current.id, reason: "Ereignis-Overflow", actor: .app)
                 continue
             }
-            // Stale tasks: no report within the window. ack touches updatedAt
-            // and counts as a life sign.
+            // Stale tasks: no report within the window. A verified inbox pull
+            // (claim + auto-ack) bumps updatedAt and counts as a life sign;
+            // optional bare ack is not the receipt.
             let stall = TimeInterval(current.limits.stallMinutes) * 60
             for task in runTasks(current.id) where task.state == .assigned || task.state == .acknowledged {
                 if moment.timeIntervalSince(task.updatedAt) > stall {

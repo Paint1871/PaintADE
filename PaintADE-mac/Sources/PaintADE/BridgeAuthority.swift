@@ -142,6 +142,84 @@ enum BridgeACL {
     }
 }
 
+/// Second gate after `BridgeACL.mayReport` for ack / report / block.
+///
+/// Pull (`next_task`) is the worker receipt. That must not lock out the
+/// documented user/orchestrator intervention paths:
+/// - **user** — always may advance report/block (manual recovery; no MCP pull)
+/// - **orchestrator** (registry role) — always may advance report/block
+/// - **target worker** — only with a verified inbox claim for this row
+/// - **`.none` / non-claiming sibling** — never (sibling already fails mayReport)
+///
+/// Optional `ack` is narrower: it is only a compatibility alias **after** a
+/// real pull. Allowing user/orch to `ack` an unclaimed row would create
+/// `acknowledged` without claim fields — the worker can neither re-pull nor
+/// report that zombie. Prefer report/block/cancel for intervention.
+///
+/// Pure and free of AppKit so SelfTest can pin the full matrix.
+enum TaskClaimPolicy {
+    static func mayAdvance(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
+        switch authority {
+        case .user:
+            return true
+        case .agent(let identity):
+            if identity.isOrchestrator { return true }
+            return task.isVerifiedInboxClaim(by: identity.agentID)
+        case .none:
+            return false
+        }
+    }
+
+    /// Optional `ack` only when the target worker already holds a verified
+    /// claim (pull = receipt). Never invents claim fields.
+    static func mayOptionalAck(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
+        guard let targetID = task.targetAgentID,
+              task.isVerifiedInboxClaim(by: targetID) else { return false }
+        return mayAdvance(task, as: authority)
+    }
+
+    /// German conflict copy when `mayReport` passed but `mayAdvance` failed.
+    /// That case is almost always a worker who has not pulled yet — never
+    /// tell the user they must call `next_task`.
+    static func advanceConflictMessage(as authority: CallerAuthority) -> String {
+        switch authority {
+        case .agent(let identity) where !identity.isOrchestrator:
+            return "Zuerst paintade_next_task — erst der Pull übernimmt die Aufgabe (ack ist optional)."
+        case .agent:
+            // Orchestrator should not hit this path after mayAdvance; defensive.
+            return "Diese Aufgabe kann im aktuellen Claim-Zustand nicht fortgeschrieben werden."
+        case .user:
+            return "Diese Aufgabe kann im aktuellen Claim-Zustand nicht fortgeschrieben werden."
+        case .none:
+            return "Keine Berechtigung für diese Aufgabe."
+        }
+    }
+
+    /// Conflict when optional ack is refused (no verified pull yet).
+    static func optionalAckConflictMessage(as authority: CallerAuthority) -> String {
+        switch authority {
+        case .agent(let identity) where !identity.isOrchestrator:
+            return "Zuerst paintade_next_task — erst der Pull übernimmt die Aufgabe (ack ist optional)."
+        case .user, .agent:
+            return "Ack ist nur nach Worker-Pull sinnvoll — melde mit report/block oder storniere mit cancel."
+        case .none:
+            return "Keine Berechtigung für diese Aufgabe."
+        }
+    }
+
+    /// Idempotent-ack success copy: worker-facing vs intervention.
+    static func optionalAckAlreadyMessage(as authority: CallerAuthority) -> String {
+        switch authority {
+        case .agent(let identity) where !identity.isOrchestrator:
+            return "Aufgabe war bereits übernommen (next_task genügt; ack ist optional)."
+        case .user, .agent:
+            return "Aufgabe war bereits vom Worker übernommen."
+        case .none:
+            return "Aufgabe war bereits übernommen."
+        }
+    }
+}
+
 /// Run-level authority, pinned per verb. `.none` denies everything (same
 /// inversion as BridgeACL). Decisions can NEVER be answered by an agent —
 /// a worker (or compromised orchestrator PTY) must not approve its own

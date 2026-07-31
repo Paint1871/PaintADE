@@ -1373,6 +1373,87 @@ enum SelfTest {
               BridgeACL.mayRead(foreignTask, as: resolve(orchToken)) &&
               BridgeACL.mayRead(foreignTask, as: .user) &&
               !BridgeACL.mayRead(ownTask, as: .none))
+        // Claim gate (pull = receipt) must not lock out user/orch intervention.
+        let workerAuth = resolve(workerToken)
+        let orchAuth = resolve(orchToken)
+        var claimedOwn = ownTask
+        claimedOwn.claimedByAgentID = "agent-worker"
+        claimedOwn.claimedAt = Date(timeIntervalSince1970: 42)
+        check("claim gate: user may advance unclaimed tasks (manual intervention)",
+              TaskClaimPolicy.mayAdvance(ownTask, as: .user) &&
+              TaskClaimPolicy.mayAdvance(foreignTask, as: .user))
+        check("claim gate: orchestrator may advance without a worker pull",
+              TaskClaimPolicy.mayAdvance(ownTask, as: orchAuth) &&
+              TaskClaimPolicy.mayAdvance(foreignTask, as: orchAuth))
+        check("claim gate: worker needs a verified inbox claim before report/block",
+              !TaskClaimPolicy.mayAdvance(ownTask, as: workerAuth) &&
+              TaskClaimPolicy.mayAdvance(claimedOwn, as: workerAuth))
+        check("claim gate: .none never advances",
+              !TaskClaimPolicy.mayAdvance(ownTask, as: .none) &&
+              !TaskClaimPolicy.mayAdvance(claimedOwn, as: .none))
+        check("claim gate: sibling cannot advance a foreign row even if somehow targeted",
+              !TaskClaimPolicy.mayAdvance(foreignTask, as: workerAuth))
+        check("claim gate: worker claim does not let a different worker advance it",
+              {
+                  let other = CallerAuthority.agent(AgentIdentity(agentID: "agent-other", name: "Other", isOrchestrator: false))
+                  return !TaskClaimPolicy.mayAdvance(claimedOwn, as: other)
+              }())
+        check("claim gate: partial claim (missing claimedAt) is not verified",
+              {
+                  var partial = ownTask
+                  partial.claimedByAgentID = "agent-worker"
+                  partial.claimedAt = nil
+                  return !TaskClaimPolicy.mayAdvance(partial, as: workerAuth)
+                      && !TaskClaimPolicy.mayOptionalAck(partial, as: workerAuth)
+                      && !TaskClaimPolicy.mayOptionalAck(partial, as: .user)
+              }())
+        check("claim gate: wrong claimedBy is not verified for the target worker",
+              {
+                  var wrong = ownTask
+                  wrong.claimedByAgentID = "agent-other"
+                  wrong.claimedAt = Date(timeIntervalSince1970: 1)
+                  return !TaskClaimPolicy.mayAdvance(wrong, as: workerAuth)
+                      && !TaskClaimPolicy.mayOptionalAck(wrong, as: workerAuth)
+              }())
+        check("optional ack refused on unclaimed rows (no zombie acknowledged-without-claim)",
+              !TaskClaimPolicy.mayOptionalAck(ownTask, as: .user) &&
+              !TaskClaimPolicy.mayOptionalAck(ownTask, as: orchAuth) &&
+              !TaskClaimPolicy.mayOptionalAck(ownTask, as: workerAuth) &&
+              TaskClaimPolicy.mayOptionalAck(claimedOwn, as: .user) &&
+              TaskClaimPolicy.mayOptionalAck(claimedOwn, as: orchAuth) &&
+              TaskClaimPolicy.mayOptionalAck(claimedOwn, as: workerAuth))
+        check("user may still report/block unclaimed while optional ack is refused",
+              TaskClaimPolicy.mayAdvance(ownTask, as: .user) &&
+              !TaskClaimPolicy.mayOptionalAck(ownTask, as: .user))
+        check("claim conflict copy never tells the user to call next_task",
+              !TaskClaimPolicy.advanceConflictMessage(as: .user).contains("next_task") &&
+              TaskClaimPolicy.advanceConflictMessage(as: workerAuth).contains("paintade_next_task"))
+        check("optional-ack conflict steers user to report/block/cancel, not next_task",
+              TaskClaimPolicy.optionalAckConflictMessage(as: .user).contains("report/block") &&
+              !TaskClaimPolicy.optionalAckConflictMessage(as: .user).contains("next_task") &&
+              TaskClaimPolicy.optionalAckConflictMessage(as: workerAuth).contains("paintade_next_task"))
+        check("optional-ack already message is worker-tool-free for the user",
+              !TaskClaimPolicy.optionalAckAlreadyMessage(as: .user).contains("next_task"))
+        // Pure inbox selection: pull = receipt (no separate mandatory ack).
+        let tOlder = TaskActivity(id: "t-old", targetName: "Researcher", sourceName: nil, text: "a", state: .assigned, createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1), targetAgentID: "agent-worker")
+        let tNewer = TaskActivity(id: "t-new", targetName: "Researcher", sourceName: nil, text: "b", state: .assigned, createdAt: Date(timeIntervalSince1970: 2), updatedAt: Date(timeIntervalSince1970: 2), targetAgentID: "agent-worker")
+        check("inbox pull: empty inbox selects empty",
+              TaskInboxPull.select(forAgentID: "agent-worker", tasks: []) == .empty)
+        check("inbox pull: oldest unclaimed assigned is selected for claim",
+              TaskInboxPull.select(forAgentID: "agent-worker", tasks: [tNewer, tOlder]) == .claim(taskID: "t-old"))
+        var openWork = TaskActivity(id: "t-open", targetName: "Researcher", sourceName: nil, text: "open", state: .acknowledged, createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0), targetAgentID: "agent-worker")
+        openWork.claimedByAgentID = "agent-worker"
+        openWork.claimedAt = Date(timeIntervalSince1970: 42)
+        check("inbox pull: reentry returns already-open claimed work (no second claim)",
+              TaskInboxPull.select(forAgentID: "agent-worker", tasks: [openWork, tOlder]) == .reentry(taskID: "t-open"))
+        var midCrash = tOlder
+        midCrash.claimedByAgentID = "agent-worker"
+        midCrash.claimedAt = Date(timeIntervalSince1970: 9)
+        midCrash.state = .assigned
+        check("inbox pull: claimed-but-still-assigned finishes receipt without re-claim",
+              TaskInboxPull.select(forAgentID: "agent-worker", tasks: [midCrash]) == .finishReceipt(taskID: "t-old"))
+        check("inbox pull: foreign agent sees empty for another worker's rows",
+              TaskInboxPull.select(forAgentID: "agent-other", tasks: [tOlder, openWork]) == .empty)
         check("audit names come from the resolved principal",
               CallerAuthority.agent(AgentIdentity(agentID: "a", name: "Researcher", isOrchestrator: false)).auditName == "Researcher" &&
               CallerAuthority.user.auditName == "user" &&

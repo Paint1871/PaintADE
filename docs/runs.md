@@ -17,8 +17,30 @@ als `bridge.identity-mismatch` auditiert.
 | run decide (Antwort) | ✅ | **❌ (Anti-Selbstfreigabe)** | ❌ | ❌ | ❌ |
 | run ask / ask-cancel / plan / complete / failed / blocked / cancel | ✅ | ✅ (eigener Run) | ❌ | ❌ | ❌ |
 | run list / status / events / release-list | ✅ alles | ✅ eigener Run | nur eigene Task-Ereignisse | ❌ | ❌ |
-| task ack / report / block / retry / cancel | ✅ | ✅ | nur **eigene** Ziel-Tasks | nur eigene | ❌ |
+| task report / block / retry / cancel | ✅ | ✅ | nur **eigene** Ziel-Tasks (+ Claim-Gate für Worker, siehe unten) | nur eigene | ❌ |
+| task ack (optional) | ✅ nur nach Worker-Pull | ✅ nur nach Worker-Pull | nur eigene + verifizierter Claim | — | ❌ |
 | agent / task (Delegation) | ✅ | ✅ (mit Limits) | ❌ innerhalb eines Runs | — | ❌ |
+
+### Claim-/Pull-Gate (zusätzlich zur Matrix)
+
+`task report` / `block` / optionales `ack` prüfen **zwei** Stufen:
+
+1. **ACL** (`BridgeACL.mayReport`) — wer darf diese Task-Zeile überhaupt anfassen.
+2. **Claim** (`TaskClaimPolicy.mayAdvance`) — ob ein **Worker** die Zeile per
+   `next_task` (Pull = Receipt) übernommen hat.
+
+| Authority | report / block | optionales `ack` |
+| --- | --- | --- |
+| user | immer freigegeben (manuelle Intervention; kein MCP-Pull nötig) | nur wenn Ziel-Worker bereits verifiziert geclaimt hat (sonst report/block/cancel) |
+| Orchestrator (Registry-Rolle) | immer freigegeben (Lead-Intervention) | wie user — kein Ack ohne Worker-Pull (verhindert `acknowledged` ohne Claim) |
+| Worker (Ziel-Agent) | nur mit verifiziertem Inbox-Claim (`claimedByAgentID` + `claimedAt`) | dasselbe |
+| `.none` / fremder Worker | verweigert | verweigert |
+
+Ein Worker ohne Pull erhält einen Conflict („Zuerst paintade_next_task …“),
+**nie** der User bei report/block. Optionales `ack` ohne vorherigen Pull wird
+für alle Authorities verweigert — sonst entstünde `acknowledged` ohne Claim,
+und der Worker könnte weder erneut pullen noch melden. Der Pull selbst setzt
+Claim + `acknowledged`.
 
 `.none` (kein/ungültiges Token) verweigert **alles** — die Umkehr der alten
 „keine Identität = Benutzerrechte"-Regel. Ein Worker, der seine
@@ -41,7 +63,8 @@ Alle Prüfungen laufen im selben Main-Queue-Handler-Tick:
 - Laufzeit (nur ungepausste Sekunden — Pause ist darum benutzer-exklusiv) +
   Ereignis-Overflow (1000/Run) als Runaway-Detektor
 - Stall: Tasks ohne Bericht im Zeitfenster werden **durch den Choke-Point**
-  gefailt (ack zählt als Lebenszeichen)
+  gefailt (verifizierter Inbox-Pull / Claim zählt als Lebenszeichen; optionales
+  `ack` allein ist nicht der Receipt)
 
 ## Vollständigkeits-Gate (G1–G8) — Provenienz, nicht Wahrheit
 

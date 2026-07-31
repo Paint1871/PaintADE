@@ -568,3 +568,48 @@ Remaining priorities:
 - **Tests:** Debug SelfTest ✓ **471 passed, 0 failed**; frisches Release-Bundle SelfTest ✓ **471 passed, 0 failed**; gebündelter MCP-Helper ✓; `git diff --check` ✓. Tests pinnen: HTTP-Health allein reicht nicht, ausschließlich `paintade.status == connected` darf den Wakeup freigeben; eine offene Receipt erlaubt genau einen Wakeup; Pause invalidiert einen Poll und Resume erzeugt eine neue Generation.
 - **Unabhängiger Final-Review:** Die P1 und die anschließende Pause-P2 sind geschlossen; keine neue P1/P2 im fokussierten OpenCode-Control-Diff. Unvermeidbare Restkante: ein HTTP-`append`, das exakt vor dem Pause-Klick schon beim Server angekommen ist, kann als **nicht abgesendeter** Editorinhalt verbleiben; die Generation verhindert danach `submit`, also keinen Run-Start und keine Doppelzustellung.
 - **Ehrlich offen:** Dieser Beleg deckt OpenCode als Lead bis zur strukturierten Delegation ab, aber noch keine vollständige erfolgreiche Multi-Worker-Kette mit Ack/Done/Synthese/Browser-Artefakt.
+
+## Gauntlet — 2026-07-31 (track: Claim-gate ACL vs pull=receipt, CLOSED)
+
+### Track card
+- **Problem:** After pull=`next_task` became the receipt, `mayAdvanceClaimedTask` returned `false` for every non-agent authority. User and orchestrator report/block/ack were fail-closed with a Conflict that told them to call `next_task`, contradicting `docs/runs.md` (user/orch ✅) and SelfTest “user keeps full rights.”
+- **In scope:** Pure `TaskClaimPolicy` (user always report/block, orch always report/block, worker only with verified claim); optional `ack` only after verified target claim (no zombies); pure `TaskInboxPull` selection; SelfTest matrix; `docs/runs.md` claim-gate section.
+- **Out of scope:** Live provider E2E; silent-busy TUI; canvas polish; UI label rename “Bestätigt”; transactional claim↔audit coupling; historical HANDOFF archaeology.
+- **Definition of 95:** SelfTest pins claim matrix + inbox selection + optional-ack zombie refusal; conflict copy never tells the user to call `next_task` for report/block; docs match code; build/selftest green; Critic ≥95 with no Critical/in-scope High.
+- **Dependencies:** none.
+
+### Portfolio (ranked, Critic scan)
+1. Claim-gate ACL vs documented intervention (**this track — CLOSED**)
+2. Behavioral pull=receipt pins (folded via `TaskInboxPull`)
+3. Claude/Codex channel honesty vs OpenCode connected
+4. Claim↔audit coupling
+5. Subsequent PTY nudge / silent busy
+6. Docs ack fossils
+7. UI state labels
+8. ProviderDelivery façade leftovers
+
+### Changed
+- `TaskClaimPolicy.mayAdvance` / `mayOptionalAck` / conflict + already messages in `BridgeAuthority.swift`.
+- `AppDelegate`: report/block use `mayAdvance`; optional `ack` uses `mayOptionalAck` only (no acknowledged-without-claim).
+- `TaskInboxPull.select` pure inbox decision; `WindowManager.claimNextAssignedTask` mutates only after select.
+- SelfTest: user/orch/worker/none claim matrix; partial claim; wrong claimedBy; optional ack refused on unclaimed; pull selection (empty, oldest, reentry, finishReceipt, foreign); user conflict copy free of `next_task`.
+- `docs/runs.md`: claim-gate table + split ack row; stall text uses pull/claim.
+- `RunCenter` stall comment aligned with pull=receipt.
+
+### Verification
+- Baseline: `swift build` ✓; selftest ✓ **502 passed, 0 failed**
+- Closing slice: `swift build` ✓; selftest ✓ **520 passed, 0 failed**
+- `git diff --check` ✓
+
+### Critic (track score)
+**Round 1:** 91/100 — Medium: user/orch bare ack could create acknowledged-without-claim zombie.
+**Round 2 (final):** **96/100** — Medium closed; no Critical; no in-scope High.
+Arithmetic (final): 100 −2 (top matrix skimmer risk, mitigated) −1 (orch message unpinned) −1 (no bridge-path pin for ack wiring) = 96.
+
+Open Critical/High: **none**
+
+Top residuals (out of track / Low): claim↔audit non-transactional; live multi-worker E2E Manual; future direct `acknowledgeTask` callers must stay gated.
+
+### Status
+- [x] track CLOSED at **96/100** — Critic authorized close
+- Next: portfolio pick — **Claude/Codex channel honesty vs OpenCode connected** (candidate 3) or Claim↔audit coupling (4), whichever Lead selects after push.
