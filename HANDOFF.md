@@ -646,7 +646,7 @@ Next track (then closed below): Claude/Codex MCP channel honesty.
 Arithmetic (round 2): 100 −2 (bridge wiring unpinned) −1 (legacy delivery names) −1 (terminal unclaimed label) = 96.
 
 ### Status
-- [x] track CLOSED at **96/100** — Critic authorized close; code `67fc1e4` + skeptic-fix follow-up
+- [x] track CLOSED at **96/100** — Critic authorized close; code `67fc1e4` + skeptic-fix `fd3eac2`
 - Selftest **532 passed, 0 failed**
 
 ### Continuation decision (next track card — not yet scored)
