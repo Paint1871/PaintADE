@@ -12,6 +12,8 @@ The app owns:
 - voice command interpretation
 - spoken confirmations
 - local state and logs
+- **Board orchestration** (product default): file-backed workers + assignments under `boards/<session>/`, PTY envelopes with 90s fail-to-idle, CAS results — see `docs/lightweight-board-orchestration-design.md`
+- **Heavy runs** (parked by default via `heavyRunsEnabled: false`): RunCenter, claim/ack, G1–G8 — code retained for opt-in restore
 
 The cloud CLIs own:
 
@@ -63,16 +65,25 @@ Each session should track:
 - recent terminal output
 - layout position
 
-### Voice Pipeline
+### Voice Pipeline (Fusion)
 
 The voice pipeline has four stages:
 
-1. Capture audio.
-2. Transcribe speech to text.
-3. Convert text into a structured command.
-4. Execute the command and speak a short result.
+1. Capture audio (push-to-talk).
+2. Transcribe speech to text (Groq Whisper, on-device fallback).
+3. Route into a **Fusion lane** — command / dictate / converse / clarify  
+   (keyword parser first, LLM intent router on miss).
+4. Execute only through app tools + SafetyGate, then speak via **Qwen TTS**  
+   (Piper / system fallbacks).
 
-The command router should produce structured intents instead of blindly typing recognized text into terminals.
+Lanes:
+
+- **command** — structured desktop control (`focus`, `open`, `send_task`, …)
+- **dictate** — raw text into an agent terminal (still gated)
+- **converse** — questions / smalltalk; `status` / `show_all` run as real tools
+- **clarify** — short spoken follow-up
+
+The command router produces structured intents instead of blindly typing recognized text into terminals. Realtime duplex (Omni) is reserved for a future converse-only path and must never replace SafetyGate.
 
 Example:
 

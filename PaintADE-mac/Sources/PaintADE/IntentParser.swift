@@ -81,7 +81,28 @@ enum IntentParser {
     ]
 
     private static func isIncomplete(words: [String]) -> Bool {
-        words.count >= 3 && incompleteEndings.contains(words.last ?? "")
+        if words.count >= 3 && incompleteEndings.contains(words.last ?? "") {
+            return true
+        }
+        // "Gib Rocky die Aufgabe" / "… Aufgabe geben" without a real body
+        // (no dass/soll/zu + verb) — user stopped after the scaffolding.
+        if words.count >= 3,
+           words.contains(where: { sendTriggers.contains($0) }),
+           (words.last == "aufgabe" || words.last == "auftrag"
+            || (words.count >= 2 && taskScaffoldWords.contains(words[words.count - 1])
+                && ["die", "eine", "den", "einen"].contains(words[words.count - 2]))) {
+            let hasBodyMarker = words.contains(where: {
+                $0 == "dass" || $0 == "daß" || $0 == "soll" || $0 == "sollte"
+                    || $0 == "sollen" || $0 == "to"
+            })
+            // "zu recherchieren" counts as body
+            let hasZuInfinitive: Bool = {
+                guard let zu = words.firstIndex(of: "zu"), zu + 1 < words.count else { return false }
+                return isInfinitive(words[zu + 1])
+            }()
+            return !hasBodyMarker && !hasZuInfinitive
+        }
+        return false
     }
 
     // MARK: - Small talk
@@ -201,29 +222,47 @@ enum IntentParser {
         }
         guard let triggerIndex, triggerIndex + 1 < words.count else { return nil }
 
-        // Pass A — scan forward from the trigger. A fuzzy pool match wins; if
-        // none exists and no pronoun was used, the word DIRECTLY after the
-        // trigger is taken as a (custom) agent name ("schick Editor die Logs").
+        // Pass A — scan forward from the trigger. Prefer OPEN agents, then the
+        // name pool. Two-word open names ("Rocky Dean") beat a single-word
+        // pool hit on the first token alone.
         var sawPronoun = false
         var firstContentIndex: Int?
         var name: String?
         var nameIndex: Int?
+        /// Exclusive end index of the recipient span (for task slicing after
+        /// multi-word names).
+        var nameEndIndex: Int?
         var i = triggerIndex + 1
         while i < words.count {
             let word = words[i]
             if pronouns.contains(word) { sawPronoun = true; i += 1; continue }
             if stopWords.contains(word) { i += 1; continue }
             if firstContentIndex == nil { firstContentIndex = i }
+            // Multi-word open-agent name first (knownNames only).
+            if i + 1 < words.count,
+               let multi = resolveMultiWordName(words[i], words[i + 1], knownNames: knownNames) {
+                name = multi
+                nameIndex = i
+                nameEndIndex = i + 2
+                break
+            }
             if let match = resolveName(word, knownNames: knownNames) {
                 name = match
                 nameIndex = i
+                nameEndIndex = i + 1
                 break
             }
             i += 1
         }
         if name == nil, !sawPronoun, let firstContentIndex, firstContentIndex == triggerIndex + 1 {
-            name = capitalize(words[firstContentIndex])
-            nameIndex = firstContentIndex
+            // Custom name only when it is the word right after the trigger —
+            // and never treat pure scaffolding ("aufgabe") as a recipient.
+            let candidate = words[firstContentIndex]
+            if !taskScaffoldWords.contains(candidate) {
+                name = capitalize(candidate)
+                nameIndex = firstContentIndex
+                nameEndIndex = firstContentIndex + 1
+            }
         }
 
         // Pass B — the recipient may stand BEFORE the verb ("Kannst du bei
@@ -234,9 +273,17 @@ enum IntentParser {
             for (j, word) in words.enumerated() where j != triggerIndex {
                 if pronouns.contains(word) { sawPronoun = true; continue }
                 if stopWords.contains(word) { continue }
+                if j + 1 < words.count,
+                   let multi = resolveMultiWordName(word, words[j + 1], knownNames: knownNames) {
+                    name = multi
+                    nameIndex = j
+                    nameEndIndex = j + 2
+                    break
+                }
                 if let match = resolveName(word, knownNames: knownNames) {
                     name = match
                     nameIndex = j
+                    nameEndIndex = j + 1
                     break
                 }
             }
@@ -258,6 +305,16 @@ enum IntentParser {
                     task = String(original[triggerRange.upperBound...])
                 }
             } else if let nameRange = wordRange(of: words[nameIndex], in: original, from: triggerRange?.upperBound) {
+                // For multi-word names, task starts after the LAST name token.
+                let endIdx = nameEndIndex ?? (nameIndex + 1)
+                let taskFrom: String.Index
+                if endIdx > nameIndex + 1,
+                   endIdx - 1 < words.count,
+                   let endRange = wordRange(of: words[endIdx - 1], in: original, from: nameRange.lowerBound) {
+                    taskFrom = endRange.upperBound
+                } else {
+                    taskFrom = nameRange.upperBound
+                }
                 if nameIndex > triggerIndex + 1, let triggerRange {
                     // Recipient named late: prefer the span between trigger
                     // and recipient ("Schick das gleiche Briefing an Skye"),
@@ -282,7 +339,7 @@ enum IntentParser {
                     // Fallback: everything after the recipient
                     // ("schick Marshall die Tests schreiben",
                     //  "Gib dem Rocky den Ball").
-                    task = String(original[nameRange.upperBound...])
+                    task = String(original[taskFrom...])
                 }
             }
         }
@@ -300,6 +357,8 @@ enum IntentParser {
 
         guard let name else { return nil }
         task = cleanTask(task)
+        // "Gib Rocky die Aufgabe" without actual work content — do not invent
+        // a send. Caller falls through to incomplete / router / clarify.
         guard !task.isEmpty else { return nil }
         return .sendTask(name: name, text: task)
     }
@@ -348,11 +407,40 @@ enum IntentParser {
         task = stripLeadingPronounsAndFillers(task)
         task = stripScaffolding(task)
         task = stripLeadingPronounsAndFillers(task) // again: "die Aufgabe, dass er … soll"
+        // STT often invents a filler noun before pure scaffolding:
+        // "gib Rocky Dean die Aufgabe" (Dean ≈ den/mal) → nothing left to send.
+        task = stripOrphanBeforeBareScaffold(task)
+        task = stripScaffolding(task)
         let rest = wordsOf(task).map { $0.lowercased() }
-        if rest.isEmpty || !rest.contains(where: { !stopWords.contains($0) && !pronouns.contains($0) }) {
+        if rest.isEmpty || !rest.contains(where: { !stopWords.contains($0) && !pronouns.contains($0) && !taskScaffoldWords.contains($0) }) {
             return ""
         }
         return task
+    }
+
+    private static let taskScaffoldWords: Set<String> = [
+        "aufgabe", "aufgaben", "auftrag", "auftraege", "aufträge",
+    ]
+
+    /// If the slice is only `«orphan» die Aufgabe` / `eine Aufgabe`, drop it.
+    /// Keeps real tasks like "Dean die Architektur prüfen".
+    private static func stripOrphanBeforeBareScaffold(_ raw: String) -> String {
+        let ws = wordsOf(raw)
+        guard ws.count >= 2 else { return raw }
+        let lower = ws.map { $0.lowercased() }
+        // Exactly "X die/eine Aufgabe" with no further content.
+        if lower.count == 3,
+           (lower[1] == "die" || lower[1] == "eine" || lower[1] == "den" || lower[1] == "einen"),
+           taskScaffoldWords.contains(lower[2]) {
+            return ""
+        }
+        // "die/eine Aufgabe" alone
+        if lower.count == 2,
+           (lower[0] == "die" || lower[0] == "eine" || lower[0] == "den" || lower[0] == "einen"),
+           taskScaffoldWords.contains(lower[1]) {
+            return ""
+        }
+        return raw
     }
 
     private static func stripLeadingPronounsAndFillers(_ raw: String) -> String {
@@ -387,7 +475,10 @@ enum IntentParser {
         return task
     }
 
-    private static let taskScaffolds = ["die aufgabe", "eine aufgabe", "den auftrag", "einen auftrag"]
+    private static let taskScaffolds = [
+        "die aufgabe", "eine aufgabe", "den auftrag", "einen auftrag",
+        "die aufgaben", "den job", "einen job",
+    ]
 
     /// Strip task scaffolding ("die Aufgabe, …" / "den Auftrag zu …") — but
     /// only on a word boundary, so "die Aufgabenliste" survives untouched.
@@ -435,6 +526,7 @@ enum IntentParser {
         let realProviderID = providers.first { p in
             words.contains(p.id) || words.contains(p.label.lowercased())
         }?.id
+            ?? words.compactMap({ SpeechVocabulary.providerWordAliases[$0] }).first
         let terminalNoun = words.contains("terminal")
         let providerID = realProviderID ?? (terminalNoun ? Provider.plainTerminal.id : nil)
 
@@ -618,8 +710,22 @@ enum IntentParser {
     }
 
     /// Tiered resolution: exact → Levenshtein → Kölner phonetics ("Ski" → Skye).
+    /// Open windows (`knownNames`) win over the static name pool so a closed
+    /// pool name like "Rocky" cannot steal the match when only other agents
+    /// are actually open — wait: we still want "Rocky" to resolve when the
+    /// user says Rocky and Rocky is open. Prefer open first, then pool.
     private static func resolveName(_ word: String, knownNames: [String] = []) -> String? {
-        Phonetics.resolve(word, in: namePool + knownNames)
+        if let open = Phonetics.resolve(word, in: knownNames) {
+            return open
+        }
+        return Phonetics.resolve(word, in: namePool)
+    }
+
+    /// Exact two-token match against open agent names only ("Rocky Dean").
+    private static func resolveMultiWordName(_ a: String, _ b: String, knownNames: [String]) -> String? {
+        guard !knownNames.isEmpty else { return nil }
+        let compound = "\(a) \(b)".lowercased()
+        return knownNames.first { $0.lowercased() == compound }
     }
 
     /// Match a word against a pool of names: exact case-insensitive match

@@ -3,6 +3,12 @@ import Foundation
 /// Local stdio MCP facade.  It intentionally delegates every action to the
 /// capability-protected `paintade` client, so it cannot become a second
 /// authority or bypass the app's ACL / safety gate.
+///
+/// Product default is **board orchestration** (heavy runs parked). Tools listed
+/// here match `paintade spawn/assign/result/collect/board`. Heavy claim/report
+/// tools are omitted so leads do not invent next_task loops against a parked
+/// stack. Flip `heavyRunsEnabled` in config and rebuild the heavy tool list
+/// when that path is re-enabled.
 enum PaintADEMCP {
     static func run() {
         while let line = readLine() {
@@ -27,7 +33,11 @@ enum PaintADEMCP {
                 "protocolVersion": "2025-06-18",
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "paintade", "version": "1.0.0"],
-                "instructions": "PaintADE worker loop: paintade_next_task → work → paintade_report_task (or block). Lead: spawn/assign, then wait for real reports. Never invent results.",
+                "instructions": """
+                PaintADE board loop. Lead: paintade_spawn → paintade_assign → paintade_collect (before re-assign). \
+                Worker: after assignment envelope, paintade_result with the exact assignment_id. \
+                Never invent collect results. Providers include qwen and grok.
+                """,
             ])
         case "notifications/initialized", "notifications/cancelled": break
         case "ping": respond(id: id, result: [:])
@@ -43,38 +53,58 @@ enum PaintADEMCP {
         let command: String
         var arguments: [String] = []
         switch name {
-        case "paintade_list_agents": command = "agents"
-        case "paintade_list_tasks":
-            command = "tasks"
-            if let agent = string(input, "agent") { arguments += ["agent", agent] }
-            if let state = string(input, "state") { arguments += ["state", state] }
-        case "paintade_next_task": command = "next-task"
-        case "paintade_get_status": guard let value = string(input, "id") else { toolResult(id, "id is required", true); return }; command = "status"; arguments = [value]
-        case "paintade_spawn_worker":
-            guard let provider = string(input, "provider"), let worker = string(input, "name"), let task = string(input, "task"), let expected = string(input, "expected_output") else { toolResult(id, "provider, name, task and expected_output are required", true); return }
-            command = "agent"; arguments = [provider, worker, task, "--expect", expected]
-        case "paintade_assign_task":
-            guard let target = string(input, "target"), let task = string(input, "task"), let expected = string(input, "expected_output") else { toolResult(id, "target, task and expected_output are required", true); return }
-            command = "task"; arguments = [target, task, "--expect", expected]
-        case "paintade_ack_task":
-            guard let taskID = string(input, "task_id") else { toolResult(id, "task_id is required", true); return }
-            // This deliberately reaches the same capability-gated bridge
-            // command as `paintade ack`; the MCP facade never grants a
-            // worker authority it could not exercise from its own card.
-            command = "ack"; arguments = [taskID]
-        case "paintade_report_task":
-            guard let taskID = string(input, "task_id"), let status = string(input, "status"), ["done", "failed"].contains(status), let result = string(input, "result") else { toolResult(id, "task_id, status (done|failed), result are required", true); return }
-            command = "report"; arguments = [taskID, status, result]
-            if let next = string(input, "next_step") { arguments += ["--next", next] }
-        case "paintade_block_task": guard let taskID = string(input, "task_id"), let reason = string(input, "reason") else { toolResult(id, "task_id and reason are required", true); return }; command = "block"; arguments = [taskID, reason]
-        case "paintade_get_run": command = "run"; arguments = ["status"]
-        case "paintade_run_events": command = "run"; arguments = ["events", "--new"]
-        case "paintade_open_browser":
-            guard let taskID = string(input, "task_id") else { toolResult(id, "task_id is required so the browser artifact stays bound to work", true); return }
-            command = "browser"
-            if let url = string(input, "url") { arguments = [url] }
-            arguments += ["--task", taskID]
-        default: toolResult(id, "Unknown PaintADE tool: \(name)", true); return
+        case "paintade_list_agents":
+            command = "agents"
+        case "paintade_board":
+            command = "board"
+        case "paintade_spawn":
+            guard let provider = string(input, "provider"), let worker = string(input, "name") else {
+                toolResult(id, "provider and name are required", true); return
+            }
+            command = "spawn"
+            arguments = [provider, worker]
+            if let task = string(input, "task") {
+                arguments += ["--task", task]
+            }
+        case "paintade_assign":
+            guard let target = string(input, "target"), let task = string(input, "task") else {
+                toolResult(id, "target and task are required", true); return
+            }
+            command = "assign"
+            arguments = [target, task]
+        case "paintade_cancel_assignment":
+            guard let target = string(input, "target") else {
+                toolResult(id, "target is required", true); return
+            }
+            command = "assign"
+            arguments = [target, "--cancel"]
+        case "paintade_result":
+            guard let status = string(input, "status"),
+                  ["done", "blocked", "failed"].contains(status),
+                  let assignmentID = string(input, "assignment_id"),
+                  let text = string(input, "text") else {
+                toolResult(id, "status (done|blocked|failed), assignment_id and text are required", true); return
+            }
+            command = "result"
+            arguments = [status, assignmentID, text]
+        case "paintade_collect":
+            guard let target = string(input, "target") else {
+                toolResult(id, "target is required", true); return
+            }
+            command = "collect"
+            arguments = [target]
+        // Heavy tools: explicit redirect so old prompts fail loudly.
+        case "paintade_next_task", "paintade_ack_task", "paintade_report_task",
+             "paintade_block_task", "paintade_spawn_worker", "paintade_assign_task",
+             "paintade_get_run", "paintade_run_events", "paintade_list_tasks":
+            toolResult(
+                id,
+                "Heavy run tools are parked. Use board tools: paintade_spawn, paintade_assign, paintade_result, paintade_collect, paintade_board.",
+                true
+            )
+            return
+        default:
+            toolResult(id, "Unknown PaintADE tool: \(name)", true); return
         }
         let response = invoke(command, arguments)
         toolResult(id, response.output, response.status != 0)
@@ -115,59 +145,105 @@ enum PaintADEMCP {
 
     private static let text: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 12_000]
     private static let optionalText: [String: Any] = ["type": "string", "maxLength": 12_000]
-    private static func tool(_ name: String, _ description: String, _ properties: [String: Any] = [:], _ required: [String] = []) -> [String: Any] { ["name": name, "description": description, "inputSchema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false]] }
+    private static let assignmentID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 80]
+    private static let boardProviders: [String: Any] = [
+        "type": "string",
+        "enum": ["claude", "codex", "gemini", "opencode", "qwen", "grok"],
+    ]
+    private static func tool(_ name: String, _ description: String, _ properties: [String: Any] = [:], _ required: [String] = []) -> [String: Any] {
+        ["name": name, "description": description, "inputSchema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false]]
+    }
+
+    /// Board-first tool list (heavy stack parked by product default).
     private static let tools: [[String: Any]] = [
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
-        tool("paintade_list_tasks", "List reliable task states.", ["agent": optionalText, "state": optionalText]),
-        tool("paintade_get_status", "Get a task or agent by ID.", ["id": text], ["id"]),
-        // Only providers with a verified PaintADE MCP loading path. Grok and
-        // Qwen are deliberately omitted: the bridge refuses structured
-        // delivery for them, so advertising them here would only produce
-        // false-positive tool calls from the lead model.
-        tool("paintade_spawn_worker", "Create a worker and put its first task in the MCP inbox. Spawning is not delivery — the worker must paintade_next_task. Providers: codex, claude, gemini, opencode only.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
-        tool("paintade_assign_task", "Put a task in an existing worker's MCP inbox. Delivery happens when that worker calls paintade_next_task.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
-        tool("paintade_next_task", "Pull your own task from the PaintADE inbox. This is the receipt: the task is claimed and ready to work. Then do the work and call paintade_report_task or paintade_block_task. No separate ack is required."),
-        tool("paintade_ack_task", "Optional. next_task already confirms receipt. Kept for compatibility; safe to call again on an already-pulled task.", ["task_id": text], ["task_id"]),
-        tool("paintade_report_task", "Report a genuine worker result after paintade_next_task.", ["task_id": text, "status": ["type": "string", "enum": ["done", "failed"]], "result": text, "next_step": optionalText], ["task_id", "status", "result"]),
-        tool("paintade_block_task", "Report a concrete blocker after paintade_next_task.", ["task_id": text, "reason": text], ["task_id", "reason"]),
-        tool("paintade_get_run", "Lead only: read the live mission (goal, team, limits, status). Use after a run wake-up instead of terminal text."),
-        tool("paintade_run_events", "Lead: read new orchestration events."),
-        tool("paintade_open_browser", "Open a PaintADE browser card bound to the calling task.", ["url": optionalText, "task_id": text], ["task_id"]),
+        tool(
+            "paintade_spawn",
+            "Spawn a board worker (no MCP preflight). Providers include qwen and grok.",
+            ["provider": boardProviders, "name": text, "task": optionalText],
+            ["provider", "name"]
+        ),
+        tool(
+            "paintade_assign",
+            "Assign a task to an open worker via board PTY envelope. Returns assignment_id in data.",
+            ["target": text, "task": text],
+            ["target", "task"]
+        ),
+        tool(
+            "paintade_cancel_assignment",
+            "Cancel a stuck working assignment (lead/user).",
+            ["target": text],
+            ["target"]
+        ),
+        tool(
+            "paintade_result",
+            "Report a genuine board result for your open assignment. CAS on assignment_id.",
+            [
+                "status": ["type": "string", "enum": ["done", "blocked", "failed"]],
+                "assignment_id": assignmentID,
+                "text": text,
+            ],
+            ["status", "assignment_id", "text"]
+        ),
+        tool(
+            "paintade_collect",
+            "Lead: read a worker's lastResult only — never invents content.",
+            ["target": text],
+            ["target"]
+        ),
+        tool("paintade_board", "Board snapshot / markdown overview (lead: all; worker: own row)."),
     ]
 
-    /// Small helper-level regression check. The app's selftests cover the
-    /// bridge transition and ACL; this pins the separate MCP executable's
-    /// advertised contract so a future tools-list edit cannot silently remove
-    /// the receipt route again.
+    /// Pins the board MCP contract so a future tools-list edit cannot silently
+    /// reintroduce heavy-only spawn enums or drop result CAS fields.
     static func runSelfTest() -> Bool {
-        guard let inbox = tools.first(where: { ($0["name"] as? String) == "paintade_next_task" }),
-              let ack = tools.first(where: { ($0["name"] as? String) == "paintade_ack_task" }),
-              let spawn = tools.first(where: { ($0["name"] as? String) == "paintade_spawn_worker" }),
-              tools.contains(where: { ($0["name"] as? String) == "paintade_get_run" }),
-              let schema = ack["inputSchema"] as? [String: Any],
-              let required = schema["required"] as? [String],
-              required == ["task_id"],
-              (inbox["inputSchema"] as? [String: Any])?["required"] as? [String] == [] else {
-            print("FAIL  MCP receipt tool contract")
+        var ok = true
+        let names = Set(tools.compactMap { $0["name"] as? String })
+        let requiredBoard = [
+            "paintade_spawn", "paintade_assign", "paintade_result",
+            "paintade_collect", "paintade_board",
+        ]
+        for name in requiredBoard where !names.contains(name) {
+            print("FAIL  MCP missing board tool \(name)")
+            ok = false
+        }
+        // Heavy tools must not appear in the dormant product tool list.
+        let heavy = [
+            "paintade_next_task", "paintade_spawn_worker", "paintade_assign_task",
+            "paintade_report_task", "paintade_get_run", "paintade_ack_task",
+        ]
+        for name in heavy where names.contains(name) {
+            print("FAIL  MCP still advertises heavy tool \(name)")
+            ok = false
+        }
+
+        guard let spawn = tools.first(where: { ($0["name"] as? String) == "paintade_spawn" }),
+              let spawnSchema = spawn["inputSchema"] as? [String: Any],
+              let spawnProps = spawnSchema["properties"] as? [String: Any],
+              let provider = spawnProps["provider"] as? [String: Any],
+              let enumValues = provider["enum"] as? [String] else {
+            print("FAIL  MCP paintade_spawn provider enum missing")
             return false
         }
-        // Spawn must only advertise providers that can actually receive a
-        // structured MCP task. Listing grok/qwen taught leads to invent
-        // workers the bridge then refuses.
-        let spawnSchema = spawn["inputSchema"] as? [String: Any]
-        let properties = spawnSchema?["properties"] as? [String: Any]
-        let provider = properties?["provider"] as? [String: Any]
-        let enumValues = provider?["enum"] as? [String] ?? []
-        let allowed = Set(["codex", "claude", "gemini", "opencode"])
-        guard Set(enumValues) == allowed,
-              !enumValues.contains("grok"),
-              !enumValues.contains("qwen") else {
-            print("FAIL  MCP spawn_worker provider enum")
-            return false
+        let allowed = Set(["claude", "codex", "gemini", "opencode", "qwen", "grok"])
+        if Set(enumValues) != allowed {
+            print("FAIL  MCP paintade_spawn provider enum != boardSpawnProviderIDs")
+            ok = false
+        } else {
+            print("PASS  MCP paintade_spawn provider enum (includes qwen/grok)")
         }
-        print("PASS  MCP receipt tool contract")
-        print("PASS  MCP spawn_worker provider enum")
-        return true
+
+        guard let result = tools.first(where: { ($0["name"] as? String) == "paintade_result" }),
+              let resultSchema = result["inputSchema"] as? [String: Any],
+              let required = resultSchema["required"] as? [String],
+              Set(required) == Set(["status", "assignment_id", "text"]) else {
+            print("FAIL  MCP paintade_result required fields")
+            ok = false
+            return ok
+        }
+        print("PASS  MCP paintade_result assignment_id contract")
+        if ok { print("PASS  MCP board tool contract") }
+        return ok
     }
 }
 

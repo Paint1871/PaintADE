@@ -3,8 +3,11 @@ import Foundation
 /// Routes utterances the keyword parser cannot resolve to a fast Groq-hosted
 /// LLM, which answers with ONE flat JSON object. Fires only on parser misses —
 /// recognized commands keep their deterministic, offline, low-latency path.
-/// This is the spec's "Intent Router" module, plus the conversation layer
-/// (smalltalk/clarification answers spoken back to the user).
+///
+/// Fusion lanes (Phase 2–4): the router classifies into command / dictate /
+/// converse / clarify. It may request **conversation tools** (`status`,
+/// `show_all`) which the coordinator executes against live WindowManager
+/// state — the LLM never talks to terminals directly.
 enum IntentRouter {
     struct Context {
         var agents: [String]        // names of the open windows
@@ -13,17 +16,33 @@ enum IntentRouter {
         var lastExchange: (user: String, app: String)?
         /// Terminal excerpts — only populated when `awarenessRouting` is on.
         var agentOutputs: [(name: String, snippet: String)] = []
+        /// Always-on light activity map for the converse lane (no terminal text).
+        var agentStates: [AgentStateSnapshot] = []
         /// Voice vs typed — typed answers are written for a reader, not spoken.
         var source: InputSource = .voice
     }
 
     enum RouteDecision: Equatable {
+        /// A concrete agent-control action (from the parser or the LLM).
         case intent(VoiceIntent)
+        /// Raw dictation into an agent terminal (Fusion dictate lane).
+        case dictate(target: String?, text: String)
+        /// Spoken/written answer without a desktop action.
         case answer(String)
         case unknown
+
+        var lane: FusionLane {
+            switch self {
+            case .intent: return .command
+            case .dictate: return .dictate
+            case .answer: return .converse
+            case .unknown: return .clarify
+            }
+        }
     }
 
     private struct RouterJSON: Decodable {
+        let lane: String?
         let action: String?
         let target: String?
         let provider: String?
@@ -35,24 +54,40 @@ enum IntentRouter {
 
     static func systemPrompt(context: Context) -> String {
         let agentList = context.agents.isEmpty ? "(momentan keine)" : context.agents.joined(separator: ", ")
+        var stateLines = ""
+        if !context.agentStates.isEmpty {
+            stateLines = "\nAgent-Status (nur Aktivität, kein Terminaltext):\n"
+            for s in context.agentStates {
+                let proj = s.project.map { " Projekt=\($0)" } ?? ""
+                stateLines += "- \(s.name): \(s.activity)\(proj)\n"
+            }
+        }
         var prompt = """
-        Du bist der Intent-Router von PaintADE, einer macOS-App, die benannte KI-Agenten in Terminalfenstern steuert.
+        Du bist der Fusion-Intent-Router von PaintADE, einer macOS-App, die benannte KI-Agenten in Terminalfenstern steuert.
         Offene Agenten: \(agentList).
         Verfügbare Provider zum Öffnen: \(providerIDs.joined(separator: ", ")).
         Zuletzt fokussiert: \(context.lastFocused ?? "(nichts)").
-
+        \(stateLines)
         Antworte AUSSCHLIESSLICH mit genau einem JSON-Objekt (kein Markdown, kein Text davor oder danach) mit diesen Feldern:
-        {"action": "send_task|focus|open|close|status|show_all|smalltalk|none", "target": null, "provider": null, "text": null, "answer": null}
+        {"lane":"command|dictate|converse|clarify","action":"send_task|dictate|focus|open|close|status|show_all|smalltalk|none","target":null,"provider":null,"text":null,"answer":null}
+
+        Lanes:
+        - command: Steuerbefehl (focus/open/close/send_task/status/show_all).
+        - dictate: Reiner Text, den der User in ein Agenten-Terminal diktiert (action=dictate, text=wortwörtlich).
+        - converse: Frage, Smalltalk, Status-Erklärung — nutze action=status/show_all wenn Live-Status nötig ist, sonst smalltalk mit answer.
+        - clarify: Unklar — action=none, kurze deutsche Rückfrage in answer.
 
         Regeln:
         - "target" ist EXAKT der Name eines offenen Agenten aus der Liste (notfalls den ähnlichsten wählen), sonst null.
-        - "text" übernimmt den Aufgabentext WÖRTLICH aus der Äußerung (alles nach Einleitungsverb oder Konnektor). Entferne nur Höflichkeitsfüllungen am Anfang (bitte, mal, kannst du). Keine Umschreibungen, keine Befehlsform-Erfindung.
+        - "text" übernimmt den Aufgabentext/Diktat-Text WÖRTLICH aus der Äußerung. Entferne nur Höflichkeitsfüllungen am Anfang (bitte, mal, kannst du). Keine Umschreibungen.
         - "send_task" nur mit nichtleerem "text". Ohne "target" geht die Aufgabe an den zuletzt fokussierten Agenten.
+        - "dictate" wie send_task, aber für Diktat/„tippe das rein"/„schreib ihm" ohne Aufgaben-Umschreibung.
         - "open" mit "provider" und optionalem "target" als Wunschname.
         - "status" für "was macht X / wie weit ist X"; "show_all" für "wer ist da / welche Agenten laufen".
-        - "smalltalk" mit kurzer deutscher "answer" (maximal 2 Sätze) für Grüße, Dank und Plauderei.
+        - "smalltalk" mit kurzer deutscher "answer" (maximal 2 Sätze) für Grüße, Dank, Plauderei und erklärende Antworten, die KEINE Live-Tools brauchen.
         - "none" mit "answer" als kurzer deutscher Rückfrage, wenn die Äußerung unklar oder unvollständig ist.
         - Du steuerst nur Fenster und Eingaben. Die Agenten selbst denken und arbeiten in ihren Terminals.
+        - Erfinde keine Agenten und keine Terminalausgaben. Für Live-Status immer action=status oder show_all (der Koordinator holt die Fakten).
         """
         if let fragment = context.lastIncomplete {
             prompt += "\nHinweis: Die vorherige Äußerung war abgebrochen: «\(fragment)». Falls die neue Äußerung sie fortsetzt, kombiniere beide zu einem Intent."
@@ -100,8 +135,9 @@ enum IntentRouter {
             s.count > 200 ? String(s.prefix(200)) + " …" : s
         }
         let openList = openNames.isEmpty ? "momentan keine" : openNames.joined(separator: ", ")
+        let action = decoded.action?.lowercased()
 
-        switch decoded.action?.lowercased() {
+        switch action {
         case "send_task":
             guard let task = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !task.isEmpty else {
                 return .unknown
@@ -119,6 +155,12 @@ enum IntentRouter {
                 return .answer("Wem soll ich die Aufgabe geben? Offen sind: \(openList).")
             }
             return .answer("Ich finde keinen Agent namens \(decoded.target ?? ""). Offen sind: \(openList).")
+
+        case "dictate":
+            guard let body = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty else {
+                return .unknown
+            }
+            return .dictate(target: resolve(decoded.target), text: body)
 
         case "focus":
             if let target = resolve(decoded.target) {
@@ -144,13 +186,14 @@ enum IntentRouter {
         case "show_all":
             return .intent(.showAll)
 
-        case "smalltalk", "none":
+        case "smalltalk", "none", "converse", "clarify":
             if let answer = decoded.answer, !answer.isEmpty {
                 return .answer(cap(answer))
             }
             return .unknown
 
         default:
+            // Lane-only hints without a known action still accept an answer.
             if let answer = decoded.answer, !answer.isEmpty {
                 return .answer(cap(answer))
             }
@@ -176,7 +219,9 @@ enum IntentRouter {
                     apiKey: key
                 )
                 print("[Router] \(model) verdict: \(raw)")
-                return normalize(raw, openNames: context.agents, lastFocused: context.lastFocused)
+                let decision = normalize(raw, openNames: context.agents, lastFocused: context.lastFocused)
+                print("[Router] lane=\(decision.lane.rawValue)")
+                return decision
             } catch let error as GroqChat.ChatError {
                 switch error {
                 case .httpStatus(let code, _) where code == 404 || code == 429:

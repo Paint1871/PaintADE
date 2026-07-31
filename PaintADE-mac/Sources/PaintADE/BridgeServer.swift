@@ -38,6 +38,8 @@ enum BridgeProtocol {
         case browser, focus
         /// Orchestrator-run control; the subverb travels in args["verb"].
         case run
+        /// Lightweight board orchestration (product path when heavy runs parked).
+        case spawn, assign, result, collect, board
     }
 
     enum ErrorCode: String, Equatable {

@@ -5,16 +5,32 @@ import Foundation
 /// Example:
 /// {
 ///   "groqApiKey": "gsk_...",
-///   "ttsEngine": "piper",
-///   "piperBinary": "/opt/homebrew/bin/piper",
-///   "piperModel": "/Users/you/piper/de_DE-thorsten-medium.onnx",
+///   "dashscopeApiKey": "sk-...",
+///   "ttsEngine": "qwen",
+///   "qwenTtsVoice": "Cherry",
 ///   "confirmMode": "dangerous"
 /// }
 struct AppConfig {
     var groqApiKey: String?
-    var ttsEngine: String // "piper" or "system"
+    /// Alibaba DashScope / Model Studio key — used for Qwen TTS (and later
+    /// optional Omni Realtime on the converse lane only).
+    var dashscopeApiKey: String?
+    /// "qwen" (DashScope Qwen3-TTS), "piper" (local), or "system" (AVSpeech).
+    /// Fallback chain on failure: requested engine → piper (if configured) → system.
+    var ttsEngine: String
     var piperBinary: String?
     var piperModel: String?
+    /// Qwen TTS model id (default `qwen3-tts-flash`).
+    var qwenTtsModel: String
+    /// Built-in voice name (e.g. Cherry, Ethan, Serena). See Qwen TTS docs.
+    var qwenTtsVoice: String
+    /// `intl` (Singapore) or `cn` (Beijing). Keys are region-specific.
+    var qwenTtsRegion: String
+    /// Language hint for synthesis quality (`German`, `English`, `Auto`, …).
+    var qwenTtsLanguage: String
+    /// Optional Instruct text for clearer German (Token Plan). Empty string
+    /// disables instruction; omit/null uses the built-in German butler style.
+    var qwenTtsInstruction: String?
     /// "dangerous" (ask before dangerous tasks / closing agents — the spec's
     /// Sicherheitsmodell), "always" (ask before every task), "never"
     /// (legacy power-user valve), or "yolo" (explicitly labelled full
@@ -72,6 +88,10 @@ struct AppConfig {
     /// the codebase so the flag can be flipped back on later without rebuild-
     /// ing any of it. Set to `true` in config.json to re-enable navigation.
     var canvasNavigationEnabled: Bool = false
+    /// Heavy RunCenter / claim / G1–G8 stack. Default `false` = parked (code
+    /// remains, tick/nudge/run mutators dormant). Set `true` to re-enable.
+    /// Board orchestration is the product path when this is false.
+    var heavyRunsEnabled: Bool = false
     /// Visual appearance: "dark" or "light".
     var appearance: String
 
@@ -79,11 +99,25 @@ struct AppConfig {
         !(groqApiKey ?? "").isEmpty
     }
 
+    var usesDashScope: Bool {
+        !(dashscopeApiKey ?? "").isEmpty
+    }
+
+    var usesQwenTTS: Bool {
+        ttsEngine == "qwen" && usesDashScope
+    }
+
     var usesPiper: Bool {
         ttsEngine == "piper" && !(piperBinary ?? "").isEmpty && !(piperModel ?? "").isEmpty
     }
 
+    /// Piper is available as a fallback even when the primary engine is Qwen.
+    var piperConfigured: Bool {
+        !(piperBinary ?? "").isEmpty && !(piperModel ?? "").isEmpty
+    }
+
     static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
+    static let ttsEngines: Set<String> = ["qwen", "piper", "system"]
 
     /// Both names bypass today's confirmation gates. "yolo" is the visible,
     /// opt-in UI mode; "never" remains compatible with existing config files.
@@ -94,9 +128,16 @@ struct AppConfig {
     static func load() -> AppConfig {
         var config = AppConfig(
             groqApiKey: nil,
+            dashscopeApiKey: nil,
             ttsEngine: "system",
             piperBinary: nil,
             piperModel: nil,
+            // Token Plan (sk-sp-…) defaults — payg uses qwen3-tts-flash / Cherry.
+            qwenTtsModel: "qwen-audio-3.0-tts-plus",
+            qwenTtsVoice: "longanlingxin",
+            qwenTtsRegion: "token-plan",
+            qwenTtsLanguage: "German",
+            qwenTtsInstruction: nil, // → QwenTTS.defaultGermanInstruction
             confirmMode: "dangerous",
             llmRouting: true,
             intentModel: "llama-3.3-70b-versatile",
@@ -116,15 +157,50 @@ struct AppConfig {
             agentPermissionMode: .defaultMode,
             runLimits: .defaults,
             canvasNavigationEnabled: false,
+            heavyRunsEnabled: false,
             appearance: "dark"
         )
 
         if let data = try? Data(contentsOf: configURL()),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             config.groqApiKey = json["groqApiKey"] as? String
-            config.ttsEngine = (json["ttsEngine"] as? String) ?? "system"
+            config.dashscopeApiKey = json["dashscopeApiKey"] as? String
+            let explicitEngine = json["ttsEngine"] as? String
+            if let engine = explicitEngine, ttsEngines.contains(engine) {
+                config.ttsEngine = engine
+            } else if explicitEngine == nil {
+                // Leave default "system"; may upgrade to qwen after key resolve.
+                config.ttsEngine = "system"
+            } else {
+                config.ttsEngine = "system"
+            }
             config.piperBinary = json["piperBinary"] as? String
             config.piperModel = json["piperModel"] as? String
+            if let model = json["qwenTtsModel"] as? String, !model.isEmpty {
+                config.qwenTtsModel = model
+            }
+            if let voice = json["qwenTtsVoice"] as? String, !voice.isEmpty {
+                config.qwenTtsVoice = voice
+            }
+            if let region = json["qwenTtsRegion"] as? String {
+                let r = region.lowercased()
+                if r == "cn" || r == "beijing" {
+                    config.qwenTtsRegion = "cn"
+                } else if r == "intl" || r == "singapore" {
+                    config.qwenTtsRegion = "intl"
+                } else if r == "token-plan" || r == "token" || r == "tokenplan" {
+                    config.qwenTtsRegion = "token-plan"
+                } else {
+                    config.qwenTtsRegion = r
+                }
+            }
+            if let lang = json["qwenTtsLanguage"] as? String, !lang.isEmpty {
+                config.qwenTtsLanguage = lang
+            }
+            // Present key (even empty) is intentional: "" disables instruction.
+            if json.keys.contains("qwenTtsInstruction") {
+                config.qwenTtsInstruction = json["qwenTtsInstruction"] as? String
+            }
             if let mode = json["confirmMode"] as? String,
                confirmationModes.contains(mode) {
                 // Surface the older "never" spelling as the explicit UI
@@ -178,6 +254,12 @@ struct AppConfig {
             if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
             config.runLimits = RunLimits.clamped(limits)
             config.canvasNavigationEnabled = (json["canvasNavigationEnabled"] as? Bool) ?? false
+            // Default false when key absent — board is product orchestration.
+            if let heavy = json["heavyRunsEnabled"] as? Bool {
+                config.heavyRunsEnabled = heavy
+            } else {
+                config.heavyRunsEnabled = false
+            }
             if let a = json["appearance"] as? String, a == "dark" || a == "light" {
                 config.appearance = a
             }
@@ -186,6 +268,27 @@ struct AppConfig {
         // Environment fallback (useful when running the bundle binary from a terminal).
         if config.groqApiKey == nil || config.groqApiKey?.isEmpty == true {
             config.groqApiKey = ProcessInfo.processInfo.environment["GROQ_API_KEY"]
+        }
+        if config.dashscopeApiKey == nil || config.dashscopeApiKey?.isEmpty == true {
+            config.dashscopeApiKey =
+                ProcessInfo.processInfo.environment["DASHSCOPE_API_KEY"]
+                ?? ProcessInfo.processInfo.environment["QWEN_API_KEY"]
+        }
+        // Prefer natural Qwen speech when a DashScope key is present and the
+        // config never set ttsEngine explicitly (default remains "system" only
+        // for key-less installs).
+        if config.ttsEngine == "system", config.usesDashScope {
+            let explicit: String? = {
+                guard let data = try? Data(contentsOf: configURL()),
+                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                    // Env-only key, no config file → still prefer Qwen.
+                    return nil
+                }
+                return json["ttsEngine"] as? String
+            }()
+            if explicit == nil {
+                config.ttsEngine = "qwen"
+            }
         }
         return config
     }

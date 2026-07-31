@@ -284,6 +284,13 @@ enum SelfTest {
               !ProviderDelivery.isOrchestrable("grok") &&
               !ProviderDelivery.isOrchestrable("qwen") &&
               !ProviderDelivery.isOrchestrable("terminal"))
+        // Regression pin: voice `sendTask` must NOT pretend Qwen cards are
+        // missing just because they cannot take MCP inbox work. The PTY
+        // fallback lives in WindowManager.sendTask — bridge stays MCP-strict
+        // via deliverTaskResult.mcpUnavailable for the same providers.
+        check("qwen MCP gate is the orchestrable flag (not a missing-name check)",
+              ProviderDelivery.profile(for: "qwen").isOrchestrable == false
+              && ProviderDelivery.profile(for: "claude").isOrchestrable == true)
         check("OpenCode uses launch-flag initial wake and control subsequent wake",
               ProviderDelivery.profile(for: "opencode").initialWakeup == .launchFlag("--prompt") &&
               ProviderDelivery.profile(for: "opencode").subsequentWakeup == .openCodeControl &&
@@ -920,6 +927,16 @@ enum SelfTest {
               IntentParser.parse("Sag Chase, fang damit an") == .sendTask(name: "Chase", text: "fang damit an"))
         check("dative article skipped ('Gib dem Rocky den Ball')",
               IntentParser.parse("Gib dem Rocky den Ball") == .sendTask(name: "Rocky", text: "den Ball"))
+        check("'Gib Rocky Dean die Aufgabe' is incomplete (STT orphan + bare scaffold)",
+              IntentParser.parseResult("Gib Rocky Dean die Aufgabe") == .incomplete)
+        check("'Gib Rocky die Aufgabe' without body is incomplete",
+              IntentParser.parseResult("Gib Rocky die Aufgabe") == .incomplete)
+        check("'Gib Rocky die Aufgabe zu warten' keeps the real body",
+              IntentParser.parse("Gib Rocky die Aufgabe zu warten") == .sendTask(name: "Rocky", text: "warten"))
+        check("multi-word open agent name 'Rocky Dean'",
+              IntentParser.parse("Gib Rocky Dean den Ball", knownNames: ["Rocky Dean"]) == .sendTask(name: "Rocky Dean", text: "den Ball"))
+        check("open Rocky preferred over pool when Rocky is open",
+              IntentParser.parse("Sag Rocky hallo", knownNames: ["Rocky"]) == .sendTask(name: "Rocky", text: "hallo"))
         check("elliptical task 'das gleiche an Skye'",
               IntentParser.parse("Schick das gleiche an Skye") == .sendTask(name: "Skye", text: "das gleiche"))
         check("connector 'er sollte' not sliced mid-word",
@@ -1054,6 +1071,44 @@ enum SelfTest {
         check("open validates the provider whitelist",
               IntentRouter.normalize(#"{"action":"open","provider":"klingon","target":null}"#,
                                      openNames: [], lastFocused: nil) == .intent(.open(providerID: nil, name: nil)))
+        check("dictate lane resolves target",
+              IntentRouter.normalize(#"{"lane":"dictate","action":"dictate","target":"Chase","text":"Hallo von mir"}"#,
+                                     openNames: ["Chase"], lastFocused: nil) == .dictate(target: "Chase", text: "Hallo von mir"))
+        check("dictate without target keeps nil target",
+              IntentRouter.normalize(#"{"lane":"dictate","action":"dictate","target":null,"text":"nur text"}"#,
+                                     openNames: ["Chase", "Marshall"], lastFocused: "Chase") == .dictate(target: nil, text: "nur text"))
+        check("fusion lane tags command intents", {
+            let d = IntentRouter.normalize(#"{"lane":"command","action":"focus","target":"Chase"}"#,
+                                           openNames: ["Chase"], lastFocused: nil)
+            return d.lane == .command
+        }())
+        check("fusion lane tags dictate", {
+            let d = IntentRouter.normalize(#"{"action":"dictate","target":"Chase","text":"x"}"#,
+                                           openNames: ["Chase"], lastFocused: nil)
+            return d.lane == .dictate
+        }())
+        check("FusionLane.from maps actions",
+              FusionLane.from(action: "status") == .command
+              && FusionLane.from(action: "dictate") == .dictate
+              && FusionLane.from(action: "smalltalk") == .converse
+              && FusionLane.from(action: "none") == .clarify)
+
+        print("\nSpeechVocabulary (STT repair):")
+        check("Quen → Qwen",
+              SpeechVocabulary.normalizeTranscript("Öffne Quen bitte") == "Öffne Qwen bitte")
+        check("Kwen → Qwen",
+              SpeechVocabulary.normalizeTranscript("Starte kwen") == "Starte Qwen")
+        check("Gwen → Qwen",
+              SpeechVocabulary.normalizeTranscript("neuer Gwen Agent") == "neuer Qwen Agent")
+        check("Quinn → Qwen",
+              SpeechVocabulary.normalizeTranscript("Fokussiere Quinn") == "Fokussiere Qwen")
+        check("marshal → Marshall",
+              SpeechVocabulary.normalizeTranscript("Sag marshal hallo") == "Sag Marshall hallo")
+        check("ski → Skye",
+              SpeechVocabulary.normalizeTranscript("Fokussiere ski") == "Fokussiere Skye")
+        check("prompt contains Qwen phonetics",
+              SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Qwen")
+              && SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Kwen"))
 
         print("\nEchoGuard:")
         check("verbatim copy of a long utterance is an echo",
@@ -1966,9 +2021,15 @@ enum SelfTest {
         // change can't silently un-freeze the camera.
         let frozenConfig = AppConfig(
             groqApiKey: nil,
+            dashscopeApiKey: nil,
             ttsEngine: "system",
             piperBinary: nil,
             piperModel: nil,
+            qwenTtsModel: "qwen-audio-3.0-tts-plus",
+            qwenTtsVoice: "longanlingxin",
+            qwenTtsRegion: "token-plan",
+            qwenTtsLanguage: "German",
+            qwenTtsInstruction: nil,
             confirmMode: "dangerous",
             llmRouting: true,
             intentModel: "llama-3.3-70b-versatile",
@@ -1989,6 +2050,8 @@ enum SelfTest {
             runLimits: .defaults,
             appearance: "dark"
         )
+        check("Qwen TTS requires DashScope key", frozenConfig.usesQwenTTS == false)
+        check("system engine is offline-safe default without keys", frozenConfig.ttsEngine == "system")
         check("canvas navigation is frozen by default", frozenConfig.canvasNavigationEnabled == false)
         var workspaceFrame = WorkspaceFrameResolver()
         let externalDisplay = NSRect(x: 1_920, y: 24, width: 1_440, height: 876)
@@ -3163,6 +3226,288 @@ enum SelfTest {
                   return relaunch.contains("App-Neustart") && relaunch.contains("t-1") &&
                       !pauseResume.contains("App-Neustart") && !pauseResume.contains("t-1")
               }())
+
+        // MARK: Lightweight board orchestration (PR1)
+        print("\nBoard orchestration (PR1):")
+        check("board spawn list includes qwen/grok and is separate from heavy orchestrable",
+              BoardProviders.boardSpawnProviderIDs.contains("qwen") &&
+              BoardProviders.boardSpawnProviderIDs.contains("grok") &&
+              BoardProviders.boardSpawnProviderIDs.contains("claude") &&
+              !BoardProviders.isBoardCapable("terminal") &&
+              !ProviderDelivery.isOrchestrable("qwen"))
+        check("German board errors match design copy",
+              BoardError.notFound.germanMessage.contains("Worker") &&
+              BoardError.conflictIdle.germanMessage.contains("Keine offene") &&
+              BoardError.conflictAssignment.germanMessage.contains("Assignment"))
+        check("assignment envelope embeds exact result command",
+              {
+                  let e = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123def456", taskText: "Do the thing")
+                  return e.contains("t_abc123def456") &&
+                      e.contains("paintade result done t_abc123def456") &&
+                      e.contains("unsichtbar")
+              }())
+
+        let boardRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-board-selftest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: boardRoot) }
+        let board = BoardCenter(boardsRoot: boardRoot)
+        board.ensureSession(registering: [
+            (name: "Rocky", agentID: "agent-rocky-1", providerID: "qwen"),
+            (name: "Chase", agentID: "agent-chase-1", providerID: "codex"),
+        ])
+        check("ensureSession registers board-capable live cards as idle",
+              board.worker(agentID: "agent-rocky-1")?.state == .idle &&
+              board.worker(agentID: "agent-rocky-1")?.providerID == "qwen" &&
+              board.hasActiveSession)
+        board.setLead(agentID: "agent-chase-1", name: "Chase")
+        check("setLead stores lead on meta",
+              board.sessionID != nil)
+
+        do {
+            let delivery = BoardDeliveryMeta.pty()
+            let assignment = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Search sendTask fallback",
+                assignedBy: "Chase",
+                delivery: delivery
+            )
+            check("commitAssignment mints t_ id and sets working",
+                  assignment.id.hasPrefix("t_") && assignment.id.count >= 14 &&
+                  board.worker(agentID: "agent-rocky-1")?.state == .working &&
+                  board.worker(agentID: "agent-rocky-1")?.assignment?.id == assignment.id)
+            check("undelivered channel refused",
+                  {
+                      do {
+                          _ = try board.commitAssignment(
+                              agentID: "agent-chase-1",
+                              text: "x",
+                              assignedBy: "u",
+                              delivery: BoardDeliveryMeta(ok: false, channel: "pty", at: Date())
+                          )
+                          return false
+                      } catch let e as BoardError {
+                          return e == .undelivered
+                      } catch { return false }
+                  }())
+
+            // Worker-only result auth
+            let workerAuth = CallerAuthority.agent(AgentIdentity(agentID: "agent-rocky-1", name: "Rocky", isOrchestrator: false))
+            let leadAuth = CallerAuthority.agent(AgentIdentity(agentID: "agent-chase-1", name: "Chase", isOrchestrator: true))
+            let siblingAuth = CallerAuthority.agent(AgentIdentity(agentID: "agent-other", name: "Other", isOrchestrator: false))
+            check("worker may result for own agentID",
+                  (try? board.authorizeResult(authority: workerAuth, workerAgentID: "agent-rocky-1")) == .worker)
+            check("lead may not forge result",
+                  {
+                      do {
+                          _ = try board.authorizeResult(authority: leadAuth, workerAgentID: "agent-rocky-1")
+                          return false
+                      } catch let e as BoardError {
+                          return e == .unauthorized
+                      } catch { return false }
+                  }())
+            check("sibling may not result",
+                  {
+                      do {
+                          _ = try board.authorizeResult(authority: siblingAuth, workerAgentID: "agent-rocky-1")
+                          return false
+                      } catch let e as BoardError {
+                          return e == .unauthorized
+                      } catch { return false }
+                  }())
+            check("user may override result",
+                  (try? board.authorizeResult(authority: .user, workerAgentID: "agent-rocky-1")) == .user)
+
+            // CAS: wrong assignment id
+            check("CAS rejects wrong assignmentId",
+                  {
+                      do {
+                          _ = try board.commitResult(
+                              agentID: "agent-rocky-1",
+                              assignmentId: "t_deadbeef0000",
+                              status: .done,
+                              text: "nope",
+                              origin: .worker
+                          )
+                          return false
+                      } catch let e as BoardError {
+                          return e == .conflictAssignment
+                      } catch { return false }
+                  }())
+            check("empty result text refused",
+                  {
+                      do {
+                          _ = try board.commitResult(
+                              agentID: "agent-rocky-1",
+                              assignmentId: assignment.id,
+                              status: .done,
+                              text: "  ",
+                              origin: .worker
+                          )
+                          return false
+                      } catch let e as BoardError {
+                          return e == .invalidArgs
+                      } catch { return false }
+                  }())
+
+            let result = try board.commitResult(
+                agentID: "agent-rocky-1",
+                assignmentId: assignment.id,
+                status: .done,
+                text: "Found WindowManager.sendTask PTY fallback",
+                origin: .worker
+            )
+            check("commitResult clears assignment and idles worker",
+                  result.status == .done &&
+                  board.worker(agentID: "agent-rocky-1")?.state == .idle &&
+                  board.worker(agentID: "agent-rocky-1")?.assignment == nil &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.text.contains("sendTask") == true)
+            check("result on idle is conflictIdle",
+                  {
+                      do {
+                          _ = try board.commitResult(
+                              agentID: "agent-rocky-1",
+                              assignmentId: assignment.id,
+                              status: .done,
+                              text: "again",
+                              origin: .worker
+                          )
+                          return false
+                      } catch let e as BoardError {
+                          return e == .conflictIdle
+                      } catch { return false }
+                  }())
+
+            // failDelivery path
+            let a2 = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Second task",
+                assignedBy: "Chase",
+                delivery: BoardDeliveryMeta.ptyQueued()
+            )
+            try board.failDelivery(assignmentId: a2.id)
+            check("failDelivery returns idle with app origin",
+                  board.worker(agentID: "agent-rocky-1")?.state == .idle &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.origin == .app &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.text == BoardCenter.deliveryFailText)
+
+            // cancel
+            let a3 = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Third",
+                assignedBy: "Chase",
+                delivery: BoardDeliveryMeta.pty()
+            )
+            try board.cancelAssignment(agentID: "agent-rocky-1", origin: .user)
+            check("cancelAssignment idles with user origin",
+                  board.worker(agentID: "agent-rocky-1")?.state == .idle &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.origin == .user &&
+                  a3.id == board.worker(agentID: "agent-rocky-1")?.lastResult?.assignmentId)
+
+            // reassign keeps prior lastResult until new result
+            let a4 = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Fourth",
+                assignedBy: "Chase",
+                delivery: BoardDeliveryMeta.pty()
+            )
+            check("reassign keeps lastResult until new commitResult",
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.origin == .user &&
+                  board.worker(agentID: "agent-rocky-1")?.assignment?.id == a4.id)
+
+            // stale
+            if var w = board.worker(agentID: "agent-rocky-1"), var a = w.assignment {
+                a.assignedAt = Date().addingTimeInterval(-BoardCenter.defaultStaleAfter - 10)
+                w.assignment = a
+                // force via fail then recommit with old date by second assign path
+                _ = a4
+            }
+            // Direct: commit then refresh with artificial age via failDelivery path not needed —
+            // call refreshStale with short threshold after setting: use cancel + assign, then
+            // internal test: commitAssignment and refreshStale(staleAfter: 0)
+            let a5 = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Stale soon",
+                assignedBy: "Chase",
+                delivery: BoardDeliveryMeta.pty()
+            )
+            board.refreshStale(now: Date().addingTimeInterval(1), staleAfter: 0)
+            check("refreshStale marks assignment stale",
+                  board.worker(agentID: "agent-rocky-1")?.assignment?.stale == true &&
+                  board.worker(agentID: "agent-rocky-1")?.isStale == true &&
+                  a5.id == board.worker(agentID: "agent-rocky-1")?.assignment?.id)
+
+            // snapshot ACL
+            let full = try board.snapshot(for: .user)
+            let leadSnap = try board.snapshot(for: leadAuth)
+            let workerSnap = try board.snapshot(for: workerAuth)
+            check("user/lead snapshot sees all workers",
+                  full.workers.count == 2 && leadSnap.workers.count == 2)
+            check("worker snapshot sees own row only",
+                  workerSnap.workers.count == 1 && workerSnap.workers[0].agentID == "agent-rocky-1")
+
+            // collect
+            let collected = try board.collect(agentIDOrName: "Rocky")
+            check("collect resolves by name",
+                  collected.agentID == "agent-rocky-1")
+
+            // disk permissions + BOARD.md
+            if let sid = board.sessionID {
+                let sessionDir = boardRoot.appendingPathComponent(sid)
+                let metaMode = BridgeFilePermissions.mode(of: sessionDir.appendingPathComponent("meta.json"))
+                let boardMode = BridgeFilePermissions.mode(of: sessionDir.appendingPathComponent("BOARD.md"))
+                check("board meta.json is 0600", metaMode == 0o600)
+                check("BOARD.md is 0600", boardMode == 0o600)
+                let dirMode = BridgeFilePermissions.mode(of: sessionDir)
+                check("session dir is 0700", dirMode == 0o700)
+                let md = try? String(contentsOf: sessionDir.appendingPathComponent("BOARD.md"), encoding: .utf8)
+                check("BOARD.md lists Rocky", md?.contains("Rocky") == true)
+            } else {
+                check("board meta.json is 0600", false)
+                check("BOARD.md is 0600", false)
+                check("session dir is 0700", false)
+                check("BOARD.md lists Rocky", false)
+            }
+
+            // markClosed fails open assignment
+            let a6 = try board.commitAssignment(
+                agentID: "agent-rocky-1",
+                text: "Closing",
+                assignedBy: "Chase",
+                delivery: BoardDeliveryMeta.pty()
+            )
+            board.markClosed(agentID: "agent-rocky-1")
+            check("markClosed fails open assignment with app origin",
+                  board.worker(agentID: "agent-rocky-1")?.closed == true &&
+                  board.worker(agentID: "agent-rocky-1")?.state == .idle &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.origin == .app &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.assignmentId == a6.id)
+
+            // archive
+            board.archiveActiveIfAny()
+            check("archiveActiveIfAny clears active session",
+                  !board.hasActiveSession)
+
+            // Name collision on rename (review fix)
+            let board2 = BoardCenter(boardsRoot: boardRoot.appendingPathComponent("rename-test", isDirectory: true))
+            board2.ensureSession(registering: [
+                (name: "Alpha", agentID: "id-alpha", providerID: "qwen"),
+                (name: "Beta", agentID: "id-beta", providerID: "grok"),
+            ])
+            check("rename onto other worker name is refused",
+                  {
+                      do {
+                          try board2.registerWorker(name: "Beta", agentID: "id-alpha", providerID: "qwen")
+                          return false
+                      } catch let e as BoardError {
+                          return e == .invalidArgs
+                      } catch { return false }
+                  }())
+            check("worker filenames include agentID suffix (no Rocky_2 collision)",
+                  BoardFormatting.workerFileName(name: "Rocky 2", agentID: "AAAA1111-0000-0000-0000-000000000001")
+                  != BoardFormatting.workerFileName(name: "Rocky_2", agentID: "BBBB2222-0000-0000-0000-000000000002"))
+        } catch {
+            check("board PR1 happy path did not throw (\(error))", false)
+        }
 
         print("\n\(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1

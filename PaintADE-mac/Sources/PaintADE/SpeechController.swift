@@ -402,16 +402,12 @@ final class SpeechController {
         }
     }
 
-    /// Whisper prompt conditioning: a glossary of the agent names and
-    /// providers (correct capitalization propagates to the output) plus
-    /// DECLARATIVE example sentences. Never start a conditioning sentence
-    /// with a trigger verb: if Whisper echoes the prompt on ambiguous audio,
-    /// an echoed declarative parses to nothing, while an echoed command
-    /// ("Gib Chase …") would execute. (Observed in the wild: a mumbled
-    /// utterance came back as "Gib Chase, …" from an imperative prompt.)
+    /// Whisper prompt conditioning: glossary + declarative examples, with
+    /// explicit Qwen/provider phonetics. Never lead with command verbs —
+    /// Whisper sometimes echoes the prompt on noise, and an echoed
+    /// imperative would execute.
     private var recognitionPrompt: String {
-        let names = (namePool + providers.map { $0.label }).joined(separator: ", ")
-        return "\(names). Chase plant gerade die Architektur. Marshall recherchiert über Italien und Wein. Skye hört zu und wartet."
+        SpeechVocabulary.recognitionPrompt()
     }
 
     private func transcribeWithGroq(_ url: URL, generation: Int) {
@@ -470,7 +466,7 @@ final class SpeechController {
             let request = SFSpeechURLRecognitionRequest(url: url)
             request.shouldReportPartialResults = false
             request.taskHint = .confirmation
-            request.contextualStrings = namePool + providers.map { $0.label }
+            request.contextualStrings = SpeechVocabulary.contextualStrings()
             if #available(macOS 13.0, *) {
                 request.addsPunctuation = false
             }
@@ -501,11 +497,17 @@ final class SpeechController {
     }
 
     private func deliver(_ text: String, source: String) {
-        print("[Speech] \(source) transcript: '\(text)'")
-        if text.isEmpty || SpeechController.isPromptEcho(text, prompt: recognitionPrompt) {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fixed = SpeechVocabulary.normalizeTranscript(raw)
+        if fixed != raw {
+            print("[Speech] \(source) transcript: '\(raw)' → normalized: '\(fixed)'")
+        } else {
+            print("[Speech] \(source) transcript: '\(fixed)'")
+        }
+        if fixed.isEmpty || SpeechController.isPromptEcho(fixed, prompt: recognitionPrompt) {
             onTranscript?(.failure(.noSpeech))
         } else {
-            onTranscript?(.success(text))
+            onTranscript?(.success(fixed))
         }
     }
 

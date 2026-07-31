@@ -1,9 +1,18 @@
 import AppKit
 
-/// The shared command pipeline for voice AND typed input:
-/// utterance -> (pending-gate answer) -> IntentParser -> typed provider
-/// shortcuts -> LLM router -> fallback, with spoken confirmations and the
-/// SafetyGate covering both modalities on the identical path.
+/// Fusion voice coordinator for voice AND typed input.
+///
+/// Pipeline:
+///   utterance → pending-gate → IntentParser (command fast path)
+///            → Fusion LLM router (command | dictate | converse | clarify)
+///            → SafetyGate → WindowManager tools → SpeechFeedback (Qwen TTS)
+///
+/// Conversation tools (`status`, `show_all`, focus/open/send via intents) are
+/// the only side effects — the LLM never writes a PTY itself.
+///
+/// Realtime duplex (Qwen Omni) is intentionally not wired here yet; if added,
+/// it may only power the **converse** lane and must still exit through
+/// SafetyGate for any mutating action.
 ///
 /// Voice-specific pre-processing (TTS echo guard, cut-off fragment memory,
 /// task rewrite) stays in the voice entry; everything downstream is
@@ -26,6 +35,8 @@ final class VoiceCoordinator {
     private struct PendingAction {
         enum Kind {
             case sendTask(name: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true)
+            /// Board assign after SafetyGate (heavy runs parked product path).
+            case boardAssign(name: String, text: String)
             case close(name: String)
             case startRun(goal: String)
         }
@@ -138,6 +149,32 @@ final class VoiceCoordinator {
         )
     }
 
+    /// Board-path SafetyGate for CLI `assign` / `spawn --task` when heavy is parked.
+    /// Does not deliver until the user confirms (same singular confirmation slot).
+    func dispatchBridgedBoardAssign(targetName: String, text: String) {
+        let feedback = windowManager.speech
+        guard !config.bypassesConfirmations else {
+            do {
+                _ = try windowManager.assignBoardTask(
+                    toNameOrID: targetName,
+                    text: text,
+                    assignedBy: "user",
+                    authority: .user
+                )
+                feedback.respond("Aufgabe an \(targetName) gesendet")
+            } catch {
+                feedback.respond("Aufgabe an \(targetName) konnte nicht zugestellt werden.")
+            }
+            return
+        }
+        let quoted = "«\(text)»"
+        ask(
+            PendingAction(kind: .boardAssign(name: targetName, text: text), source: .typed),
+            question: "Das würde \(quoted) als Board-Aufgabe an \(targetName) senden. Soll ich das wirklich senden?",
+            feedback: feedback
+        )
+    }
+
     // MARK: Voice entry (pre-processing only)
 
     private func handle(_ result: Result<String, SpeechController.SpeechFailure>) {
@@ -208,21 +245,24 @@ final class VoiceCoordinator {
             }
         }
 
-        // (2) Parser (shared).
+        // (2) Parser (shared) — Fusion command / smalltalk fast path.
         let knownNames = windowManager.agents().map { $0.name }
         switch IntentParser.parseResult(trimmed, knownNames: knownNames) {
         case .intent(let intent):
             lastIncomplete = nil
+            print("[Fusion] lane=command source=parser")
             execute(intent, transcript: trimmed, source: source, feedback: feedback)
             return
         case .smallTalk(let kind):
             lastIncomplete = nil
             lastExchange = (trimmed, "smalltalk")
+            print("[Fusion] lane=converse source=parser-canned")
             feedback.respond(CannedReplies.reply(for: kind))
             return
         case .incomplete:
             // Fragment memory drives SPOKEN completion only.
             if source == .voice { lastIncomplete = trimmed }
+            print("[Fusion] lane=clarify source=parser-incomplete")
             feedback.respond(CannedReplies.incompleteReply)
             return
         case .none:
@@ -281,6 +321,17 @@ final class VoiceCoordinator {
         return agents.count == 1 ? agents[0].name : nil
     }
 
+    /// Honest missing-target copy: pool names like Rocky are always parseable,
+    /// but only open windows can receive tasks — say who is actually there.
+    private func missingAgentMessage(_ name: String) -> String {
+        let open = windowManager.agents().map(\.name)
+        if open.isEmpty {
+            return "\(name) ist nicht geöffnet — gerade läuft gar kein Agent. Sage zum Beispiel: Öffne Codex als \(name)."
+        }
+        let list = open.joined(separator: ", ")
+        return "\(name) ist nicht geöffnet. Offen sind: \(list)."
+    }
+
     private func execute(_ intent: VoiceIntent, transcript: String, source: InputSource, feedback: FeedbackChannel) {
         switch intent {
         case .open(let providerID, let name):
@@ -298,7 +349,7 @@ final class VoiceCoordinator {
             } else if let target = resolve(name), windowManager.focus(name: target) {
                 feedback.respond("\(target) im Fokus")
             } else {
-                feedback.respond("Kein Agent namens \(name) gefunden")
+                feedback.respond(missingAgentMessage(name))
             }
 
         case .sendTask(let name, let text):
@@ -307,7 +358,7 @@ final class VoiceCoordinator {
             } else if let target = resolve(name) {
                 sendWithGate(target: target, text: text, source: source, feedback: feedback)
             } else {
-                feedback.respond("Kein Agent namens \(name) gefunden")
+                feedback.respond(missingAgentMessage(name))
             }
 
         case .sendTaskToFocused(let text):
@@ -339,7 +390,7 @@ final class VoiceCoordinator {
                         feedback: feedback)
                 }
             } else {
-                feedback.respond("Kein Agent namens \(name) gefunden")
+                feedback.respond(missingAgentMessage(name))
             }
 
         case .status(let name):
@@ -389,8 +440,11 @@ final class VoiceCoordinator {
             }
             if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
                 feedback.respond("Aufgabe an \(target) gesendet")
+            } else if self.windowManager.resolveAgentName(target) != nil {
+                // Card exists but delivery failed (missing CLI, MCP refused, …).
+                feedback.respond("\(target) ist da, aber die Aufgabe konnte ich gerade nicht zustellen. Prüfe, ob die CLI läuft.")
             } else {
-                feedback.respond("Kein Agent namens \(target) gefunden")
+                feedback.respond(self.missingAgentMessage(target))
             }
         }
     }
@@ -418,6 +472,18 @@ final class VoiceCoordinator {
         switch action.kind {
         case .sendTask(let name, let text, let sourceName, let sourceAgentID, let expectedOutput, let runID, let required):
             send(target: name, text: text, source: action.source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
+        case .boardAssign(let name, let text):
+            do {
+                _ = try windowManager.assignBoardTask(
+                    toNameOrID: name,
+                    text: text,
+                    assignedBy: "user",
+                    authority: .user
+                )
+                feedback.respond("Aufgabe an \(name) gesendet")
+            } catch {
+                feedback.respond("Aufgabe an \(name) konnte nicht zugestellt werden.")
+            }
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)
@@ -521,12 +587,26 @@ final class VoiceCoordinator {
 
     private func routeAsync(_ transcript: String, source: InputSource, feedback: FeedbackChannel) {
         let generation = routeGeneration
+        let agents = windowManager.agents()
+        let states: [AgentStateSnapshot] = agents.compactMap { agent in
+            guard let info = windowManager.statusInfo(name: agent.name) else {
+                return AgentStateSnapshot(name: agent.name, activity: "idle", project: nil)
+            }
+            let activity: String
+            switch info.activity {
+            case .busy: activity = "busy"
+            case .waiting: activity = "waiting"
+            case .idle: activity = "idle"
+            }
+            return AgentStateSnapshot(name: agent.name, activity: activity, project: info.project)
+        }
         let context = IntentRouter.Context(
-            agents: windowManager.agents().map { $0.name },
+            agents: agents.map { $0.name },
             lastFocused: windowManager.lastFocused,
             lastIncomplete: lastIncomplete,
             lastExchange: lastExchange,
             agentOutputs: config.awarenessRouting ? windowManager.agentOutputSnippets() : [],
+            agentStates: states,
             source: source
         )
         Task { @MainActor in
@@ -535,11 +615,16 @@ final class VoiceCoordinator {
                 print("[Router] dropping stale route decision")
                 return
             }
+            print("[Fusion] lane=\(decision.lane.rawValue) source=router")
             switch decision {
             case .intent(let intent):
+                // Conversation tools (status/show_all) and commands share execute().
                 self.lastIncomplete = nil
                 self.lastExchange = (transcript, "Befehl ausgeführt")
                 self.execute(intent, transcript: transcript, source: source, feedback: feedback)
+            case .dictate(let target, let text):
+                self.lastIncomplete = nil
+                self.handleDictate(target: target, text: text, source: source, feedback: feedback)
             case .answer(let answer):
                 self.lastIncomplete = nil
                 self.lastExchange = (transcript, answer)
@@ -551,5 +636,29 @@ final class VoiceCoordinator {
                 }
             }
         }
+    }
+
+    /// Fusion dictate lane: type raw text into an agent terminal (still
+    /// SafetyGate-protected). Voice dictation still gets optional rewrite;
+    /// typed dictation is left intact.
+    private func handleDictate(target: String?, text: String, source: InputSource, feedback: FeedbackChannel) {
+        let agents = windowManager.agents()
+        var resolved = target.flatMap { resolve($0) }
+        if resolved == nil {
+            var focus = windowManager.lastFocused
+            if let f = focus, !agents.contains(where: { $0.name == f }) {
+                focus = nil
+            }
+            if focus == nil, agents.count == 1 {
+                focus = agents[0].name
+            }
+            resolved = focus
+        }
+        guard let resolved else {
+            feedback.respond("Wem soll ich das diktieren? Nenn einen Agenten.")
+            return
+        }
+        lastExchange = (text, "Diktat an \(resolved)")
+        sendWithGate(target: resolved, text: text, source: source, feedback: feedback)
     }
 }

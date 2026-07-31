@@ -37,15 +37,21 @@ enum SystemSpeechProfile {
     }
 }
 
-/// Spoken feedback for agent actions. Uses Piper (natural, local) when configured,
-/// otherwise the system text-to-speech voice. If Piper fails at runtime (missing
-/// binary, bad model, playback error), the utterance falls back to the system
-/// voice instead of being dropped silently.
-/// Speech synthesis needs no special permissions (unlike speech recognition).
+/// Spoken feedback for agent actions.
+///
+/// Engine preference (Fusion voice out):
+/// 1. **Qwen TTS** (DashScope cloud) — natural German butler voice
+/// 2. **Piper** (local) — offline natural voice when configured
+/// 3. **System AVSpeech** — always-available last resort
+///
+/// On failure the next engine in the chain is tried so a network blip never
+/// silences a safety confirmation.
 final class SpeechFeedback {
     private let synthesizer = AVSpeechSynthesizer()
     private let systemVoice: AVSpeechSynthesisVoice?
+    private let qwen: QwenTTS?
     private let piper: PiperSpeech?
+    private let primaryEngine: String
 
     /// The last spoken text and when speaking started — used by the echo
     /// guard so the mic picking up the app's own voice cannot trigger commands.
@@ -54,32 +60,81 @@ final class SpeechFeedback {
 
     init(config: AppConfig, language: String = "de-DE") {
         systemVoice = SystemSpeechProfile.preferredGermanVoice(language: language)
-        if config.usesPiper, let binary = config.piperBinary, let model = config.piperModel {
+        primaryEngine = config.ttsEngine
+
+        if config.usesDashScope, let key = config.dashscopeApiKey {
+            qwen = QwenTTS(
+                apiKey: key,
+                model: config.qwenTtsModel,
+                voice: config.qwenTtsVoice,
+                languageType: config.qwenTtsLanguage,
+                region: config.qwenTtsRegion,
+                instruction: config.qwenTtsInstruction
+            )
+            let instrNote: String = {
+                if let i = config.qwenTtsInstruction, !i.isEmpty { return "custom-instr" }
+                return "no-instr"
+            }()
+            print("[TTS] Qwen channel=\(QwenTTS.resolveChannel(apiKey: key, region: config.qwenTtsRegion).rawValue) model=\(config.qwenTtsModel) voice=\(config.qwenTtsVoice) \(instrNote)")
+        } else {
+            qwen = nil
+        }
+
+        if config.piperConfigured, let binary = config.piperBinary, let model = config.piperModel {
             piper = PiperSpeech(binary: binary, model: model)
-            print("[TTS] using Piper (\(model))")
         } else {
             piper = nil
+        }
+
+        switch config.ttsEngine {
+        case "qwen" where qwen != nil:
+            print("[TTS] primary=Qwen (\(config.qwenTtsModel) / \(config.qwenTtsVoice) / \(config.qwenTtsRegion))")
+        case "piper" where piper != nil:
+            print("[TTS] primary=Piper (\(config.piperModel ?? "?"))")
+        default:
             let selected = systemVoice.map { "\($0.name) [\($0.quality)]" } ?? "Systemstandard"
-            print("[TTS] using system voice: \(selected)")
+            print("[TTS] primary=system voice: \(selected)")
+        }
+        if qwen != nil && config.ttsEngine != "qwen" {
+            print("[TTS] Qwen available as fallback")
+        }
+        if piper != nil && config.ttsEngine != "piper" {
+            print("[TTS] Piper available as fallback")
         }
     }
 
     func speak(_ text: String) {
-        lastUtterance = text
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lastUtterance = trimmed
         lastSpokeAt = Date()
-        if let piper {
-            piper.speak(text) { [weak self] in
-                print("[TTS] Piper failed — falling back to system voice")
-                self?.speakWithSystem(text)
-            }
-        } else {
-            speakWithSystem(text)
+
+        // Prefer the configured primary engine, then cascade.
+        switch primaryEngine {
+        case "qwen":
+            speakWithQwen(trimmed, then: { [weak self] in
+                self?.speakWithPiper(trimmed, then: { [weak self] in
+                    self?.speakWithSystem(trimmed)
+                })
+            })
+        case "piper":
+            speakWithPiper(trimmed, then: { [weak self] in
+                self?.speakWithQwen(trimmed, then: { [weak self] in
+                    self?.speakWithSystem(trimmed)
+                })
+            })
+        default:
+            // system primary: still try Qwen if the key is there and user
+            // might have forgotten ttsEngine — no: stick to system for
+            // predictable offline behaviour when engine is "system".
+            speakWithSystem(trimmed)
         }
     }
 
     /// Barge-in: cut the current utterance short.
     func interrupt() {
         synthesizer.stopSpeaking(at: .immediate)
+        qwen?.stopPlayback()
         piper?.stopPlayback()
     }
 
@@ -91,7 +146,35 @@ final class SpeechFeedback {
         return Date().timeIntervalSince(lastSpokeAt) < window
     }
 
+    // MARK: - Engines
+
+    private func speakWithQwen(_ text: String, then onFailure: @escaping () -> Void) {
+        guard let qwen else {
+            print("[TTS] Qwen not configured (missing dashscopeApiKey?) — cascading")
+            onFailure()
+            return
+        }
+        print("[TTS] speaking via Qwen…")
+        qwen.speak(text) {
+            print("[TTS] Qwen failed — cascading fallback (you will hear Mac/Piper)")
+            onFailure()
+        }
+    }
+
+    private func speakWithPiper(_ text: String, then onFailure: @escaping () -> Void) {
+        guard let piper else {
+            onFailure()
+            return
+        }
+        print("[TTS] speaking via Piper…")
+        piper.speak(text) {
+            print("[TTS] Piper failed — cascading fallback")
+            onFailure()
+        }
+    }
+
     private func speakWithSystem(_ text: String) {
+        print("[TTS] speaking via system AVSpeech")
         let utterance = AVSpeechUtterance(string: SystemSpeechProfile.speakable(text))
         utterance.voice = systemVoice
         // Slightly calmer than the system default; brief phrase spacing makes

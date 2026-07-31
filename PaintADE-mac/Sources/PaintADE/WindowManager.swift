@@ -208,9 +208,17 @@ final class WindowManager {
     /// Leaves visual breathing room above the compact command bar.
     private let layoutBottomInset: CGFloat = 72
 
+    /// Lightweight board orchestration (product path when heavy runs parked).
+    private(set) var boardCenter = BoardCenter()
+    /// When false, RunCenter.tick/nudge stay dormant (design: heavyRunsEnabled).
+    private(set) var heavyRunsEnabled: Bool = false
+
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
         canvasNavigationEnabled = config.canvasNavigationEnabled
+        heavyRunsEnabled = config.heavyRunsEnabled
+        // v1: archive any prior board so agent tokens never mismatch restored rows.
+        boardCenter.archiveActiveIfAny()
         // When canvas navigation is frozen, force an identity camera (offset
         // zero, zoom 1×) regardless of any persisted pan/zoom, so native
         // windows map 1:1 to screen space. Re-enabling the flag restores the
@@ -449,6 +457,8 @@ final class WindowManager {
         }
         registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
+        // After a board session exists, voice/UI opens auto-register idle workers.
+        autoRegisterBoardWorkerIfNeeded(controller)
 
         let initialFrame: NSRect
         switch autoArrangeMode {
@@ -562,6 +572,15 @@ final class WindowManager {
             }
             self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
         }
+        controller.onBoardAssignmentTimedOut = { [weak self] controller, assignmentIDs in
+            self?.handleBoardAssignmentTimeouts(controller: controller, assignmentIDs: assignmentIDs)
+        }
+        controller.onBoardLeadWakeTimedOut = { [weak self] controller in
+            self?.handleBoardLeadWakeTimeout(controller: controller)
+        }
+        controller.onBoardDeliveryFlushed = { [weak self] controller, assignmentId, leadWake in
+            self?.handleBoardDeliveryFlushed(controller: controller, assignmentId: assignmentId, leadWake: leadWake)
+        }
         controller.onRunWakeupTimedOut = { [weak self] controller, runID in
             guard let self else { return }
             let reason = "Orchestrator \(controller.name) wurde nicht eingabebereit; MCP-Run-Wakeup nicht zugestellt."
@@ -656,6 +675,10 @@ final class WindowManager {
 
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
+        // Board: keep the row for collect, fail open assignment, revoke token separately.
+        if boardCenter.hasActiveSession {
+            boardCenter.markClosed(agentID: controller.agentID)
+        }
         windows.removeAll { $0 === controller }
         agentOverviewRefreshes.removeValue(forKey: ObjectIdentifier(controller))?.cancel()
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
@@ -1231,6 +1254,11 @@ final class WindowManager {
         agentRegistry[id] != nil
     }
 
+    /// Board path: resolve open card controller by agent id (internal to WM).
+    func boardControllerByAgentID(_ agentID: String) -> AgentWindowController? {
+        windows.first { $0.agentID == agentID }
+    }
+
     /// Assign exactly one non-terminal agent as coordinator. The selected card
     /// receives the visible briefing; all providers inherit `paintade` in PATH.
     @discardableResult
@@ -1254,6 +1282,16 @@ final class WindowManager {
         }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
+        // Board path: elect lead + paste five-verb contract (badge alone is not enough).
+        if !heavyRunsEnabled {
+            ensureBoardSession()
+            if enabling {
+                boardCenter.setLead(agentID: target.agentID, name: target.name)
+                deliverBoardLeadWake(to: target)
+            } else {
+                boardCenter.setLead(agentID: nil, name: nil)
+            }
+        }
         // Re-election while an active run's orchestrator binding no longer
         // matches the live role (card closed mid-run → B3 blocked, or the
         // user simply moved the role): rebind so the run can resume under
@@ -1497,12 +1535,71 @@ final class WindowManager {
         return true
     }
 
+    /// User-facing task send (voice / typed command bar).
+    ///
+    /// - **Orchestrable** providers (Claude, Codex, Gemini, OpenCode): structured
+    ///   MCP inbox delivery only — same protocol as the bridge.
+    /// - **Non-orchestrable** (Qwen, Grok, plain shell): type the task into the
+    ///   PTY. These cards cannot receive MCP work; saying "agent not found"
+    ///   when Rocky (Qwen) is sitting on the canvas was a false negative.
+    ///
+    /// Bridge/orchestrator code must keep calling `deliverTask` /
+    /// `deliverTaskResult` directly so unsupported providers stay MCP-strict.
+    ///
+    /// When heavy runs are parked and a board session/lead exists, voice and
+    /// typed sends use **board assign** so `paintade collect` can see results.
     @discardableResult
     func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true) -> Bool {
         guard let controller = controller(named: name) else { return false }
-        // A source that does not resolve to a real open card is dropped —
-        // activity attribution is trust-bound, never free text.
-        return deliverTask(to: controller, text: text, sourceName: sourceName.flatMap { resolveAgentName($0) }, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) != nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // Board product path (PR4): voice/typed → board assign only when a
+        // lead is elected (title-bar orchestrator) — no soft-elect, no
+        // assign-on-session-alone without lead.
+        if !heavyRunsEnabled, BoardProviders.isBoardCapable(controller.provider.id) {
+            let leadElected = boardCenter.meta?.leadAgentID != nil
+                || agentRecords().contains(where: { $0.isOrchestrator })
+            if leadElected {
+                do {
+                    ensureBoardSession()
+                    _ = try assignBoardTask(
+                        toNameOrID: controller.agentID,
+                        text: trimmed,
+                        assignedBy: sourceName.flatMap { resolveAgentName($0) } ?? "user",
+                        authority: .user
+                    )
+                    controller.lastTask = trimmed
+                    onActivityChanged?()
+                    return true
+                } catch {
+                    // Fall through to legacy paths if assign refuses.
+                }
+            }
+        }
+
+        if controller.canReceiveMCPTaskDelivery() {
+            // A source that does not resolve to a real open card is dropped —
+            // activity attribution is trust-bound, never free text.
+            return deliverTask(
+                to: controller,
+                text: trimmed,
+                sourceName: sourceName.flatMap { resolveAgentName($0) },
+                sourceAgentID: sourceAgentID,
+                expectedOutput: expectedOutput,
+                runID: runID,
+                required: required
+            ) != nil
+        }
+
+        // PTY fallback for Qwen / Grok / terminal (no board session/lead).
+        if controller.isProviderMissing { return false }
+        controller.lastTask = trimmed
+        // Queue-or-send: false only means "not this instant" (busy TUI) — the
+        // line sits in pendingInputs until the next provider prompt. Voice
+        // still treats that as accepted so the user is not told Rocky vanished.
+        _ = controller.sendInput(TerminalInput.submitting(trimmed))
+        return true
     }
 
     /// Why a structured delivery could not be created. Surfaces MCP capability

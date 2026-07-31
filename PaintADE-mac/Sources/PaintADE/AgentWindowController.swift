@@ -275,6 +275,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// A task that never reaches an interactive provider prompt must fail
     /// honestly; keeping it in an eternal queued state looks like delivery.
     var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
+    /// Board assignment ids that timed out while still queued (90s board receipt).
+    var onBoardAssignmentTimedOut: ((AgentWindowController, [String]) -> Void)?
+    /// Board lead-wake envelopes that never flushed.
+    var onBoardLeadWakeTimedOut: ((AgentWindowController) -> Void)?
+    /// Board-tagged pending line was typed successfully (flush path).
+    var onBoardDeliveryFlushed: ((AgentWindowController, String?, Bool) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
     var onRunWakeupControlFailed: ((AgentWindowController, String) -> Void)?
     /// Native launch prompts bypass the queued-input path. They still need a
@@ -744,7 +750,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         /// A run wake-up is not a task delivery.  It still needs a durable,
         /// visible outcome if no provider prompt ever accepts it.
         let runID: String?
+        /// Board assignment receipt (design: fail-to-idle on timeout).
+        let boardAssignmentId: String?
+        let boardLeadWake: Bool
         let text: String
+        /// When this entry was enqueued — board tags use a longer receipt window.
+        let enqueuedAt: Date
     }
     private var isReadyForInput = false
     /// A launch-ready CLI is not automatically safe to type into forever.
@@ -754,24 +765,76 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var pendingInputs: [PendingInput] = []
     private var pendingInputTimeout: DispatchWorkItem?
     private let pendingInputTimeoutInterval: TimeInterval = 30
+    /// Board envelopes must not share the silent 30s drop — 90s then failDelivery.
+    private let boardPendingTimeoutInterval: TimeInterval = 90
+    private var boardPendingTimeout: DispatchWorkItem?
 
     @discardableResult
     func sendInput(_ text: String, taskID: String? = nil) -> Bool {
+        enqueueOrSend(text: text, taskID: taskID, runID: nil, boardAssignmentId: nil, boardLeadWake: false)
+    }
+
+    /// Board assign / lead-wake path: tagged so timeouts call board fail paths.
+    /// - Returns `true` if written immediately (`pty`).
+    /// - Returns `false` if queued (`pty-queued`) — still a live receipt.
+    @discardableResult
+    func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> Bool {
+        enqueueOrSend(
+            text: text,
+            taskID: nil,
+            runID: nil,
+            boardAssignmentId: boardAssignmentId,
+            boardLeadWake: boardLeadWake
+        )
+    }
+
+    func hasPendingBoardAssignment(_ assignmentId: String) -> Bool {
+        pendingInputs.contains { $0.boardAssignmentId == assignmentId }
+    }
+
+    func dropPendingBoardAssignment(_ assignmentId: String) {
+        pendingInputs.removeAll { $0.boardAssignmentId == assignmentId }
+        if !pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
+            boardPendingTimeout?.cancel()
+            boardPendingTimeout = nil
+        }
+        if pendingInputs.isEmpty {
+            pendingInputTimeout?.cancel()
+            pendingInputTimeout = nil
+        }
+    }
+
+    private func enqueueOrSend(
+        text: String,
+        taskID: String?,
+        runID: String?,
+        boardAssignmentId: String?,
+        boardLeadWake: Bool
+    ) -> Bool {
+        let entry = PendingInput(
+            taskID: taskID,
+            runID: runID,
+            boardAssignmentId: boardAssignmentId,
+            boardLeadWake: boardLeadWake,
+            text: text,
+            enqueuedAt: Date()
+        )
         // FIFO: at most one automatic message per observed provider prompt.
-        // A task arriving while the TUI is thinking stays in its MCP inbox;
-        // it must never be pasted into a busy editor or tool call.
         guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
-            pendingInputs.append(PendingInput(taskID: taskID, runID: nil, text: text))
+            pendingInputs.append(entry)
             schedulePendingInputTimeout()
+            if boardAssignmentId != nil || boardLeadWake {
+                scheduleBoardPendingTimeout()
+            }
             return false
         }
         isProviderInputSafe = false
         guard terminal.sendAutomaticInput(text) else {
-            // The terminal rejected a stale readiness callback. Preserve the
-            // entire message for the next real provider prompt; dropping it
-            // here would turn a race into a silent task loss.
-            pendingInputs.append(PendingInput(taskID: taskID, runID: nil, text: text))
+            pendingInputs.append(entry)
             schedulePendingInputTimeout()
+            if boardAssignmentId != nil || boardLeadWake {
+                scheduleBoardPendingTimeout()
+            }
             return false
         }
         return true
@@ -806,13 +869,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             return
         }
         guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
-            pendingInputs.append(PendingInput(taskID: nil, runID: runID, text: TerminalInput.submitting(text)))
+            pendingInputs.append(PendingInput(
+                taskID: nil, runID: runID, boardAssignmentId: nil, boardLeadWake: false,
+                text: TerminalInput.submitting(text), enqueuedAt: Date()
+            ))
             schedulePendingInputTimeout()
             return
         }
         isProviderInputSafe = false
         guard terminal.sendAutomaticInput(TerminalInput.submitting(text)) else {
-            pendingInputs.append(PendingInput(taskID: nil, runID: runID, text: TerminalInput.submitting(text)))
+            pendingInputs.append(PendingInput(
+                taskID: nil, runID: runID, boardAssignmentId: nil, boardLeadWake: false,
+                text: TerminalInput.submitting(text), enqueuedAt: Date()
+            ))
             schedulePendingInputTimeout()
             return
         }
@@ -880,12 +949,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             return
         }
         pendingInputs.removeFirst()
+        // Board receipt: upgrade delivery / lead wake after a real write.
+        if pending.boardAssignmentId != nil || pending.boardLeadWake {
+            onBoardDeliveryFlushed?(self, pending.boardAssignmentId, pending.boardLeadWake)
+        }
         // `sendAutomaticInput` synchronously consumes the terminal permit;
         // mirror it locally so another queued task cannot slip through until
         // the provider paints a fresh prompt.
         if pendingInputs.isEmpty {
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
+        }
+        if !pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
+            boardPendingTimeout?.cancel()
+            boardPendingTimeout = nil
         }
     }
 
@@ -894,18 +971,63 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let timeout = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingInputTimeout = nil
+            // Only drop *untagged* / task / run entries on the 30s permit timer.
+            // Board-tagged lines keep waiting for the 90s board receipt timer.
             let timedOutIDs = self.pendingInputs.compactMap(\.taskID)
             let timedOutRunIDs = Array(Set(self.pendingInputs.compactMap(\.runID)))
-            self.pendingInputs.removeAll()
+            self.pendingInputs.removeAll {
+                $0.boardAssignmentId == nil && !$0.boardLeadWake
+            }
             if !timedOutIDs.isEmpty {
                 self.onPendingInputTimedOut?(self, timedOutIDs)
             }
             for runID in timedOutRunIDs {
                 self.onRunWakeupTimedOut?(self, runID)
             }
+            if self.pendingInputs.isEmpty {
+                self.boardPendingTimeout?.cancel()
+                self.boardPendingTimeout = nil
+            }
         }
         pendingInputTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputTimeoutInterval, execute: timeout)
+    }
+
+    private func scheduleBoardPendingTimeout() {
+        guard boardPendingTimeout == nil else { return }
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.boardPendingTimeout = nil
+            let now = Date()
+            let expired = self.pendingInputs.filter {
+                ($0.boardAssignmentId != nil || $0.boardLeadWake)
+                    && now.timeIntervalSince($0.enqueuedAt) >= self.boardPendingTimeoutInterval
+            }
+            guard !expired.isEmpty else {
+                // Still have younger board entries — reschedule.
+                if self.pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
+                    self.scheduleBoardPendingTimeout()
+                }
+                return
+            }
+            let assignmentIDs = expired.compactMap(\.boardAssignmentId)
+            let hadLeadWake = expired.contains(where: \.boardLeadWake)
+            let expiredKeys = Set(expired.map { "\($0.boardAssignmentId ?? "")|\($0.boardLeadWake)|\($0.enqueuedAt.timeIntervalSince1970)" })
+            self.pendingInputs.removeAll { entry in
+                expiredKeys.contains("\(entry.boardAssignmentId ?? "")|\(entry.boardLeadWake)|\(entry.enqueuedAt.timeIntervalSince1970)")
+            }
+            if !assignmentIDs.isEmpty {
+                self.onBoardAssignmentTimedOut?(self, assignmentIDs)
+            }
+            if hadLeadWake {
+                self.onBoardLeadWakeTimedOut?(self)
+            }
+            if self.pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
+                self.scheduleBoardPendingTimeout()
+            }
+        }
+        boardPendingTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + boardPendingTimeoutInterval, execute: timeout)
     }
 
     private func scheduleRunWakeupReceiptTimeout() {
@@ -926,12 +1048,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func abandonPendingInputs() {
         let taskIDs = pendingInputs.compactMap(\.taskID)
         let runIDs = Array(Set(pendingInputs.compactMap(\.runID)))
+        let boardIDs = pendingInputs.compactMap(\.boardAssignmentId)
+        let hadLeadWake = pendingInputs.contains(where: \.boardLeadWake)
         pendingInputs.removeAll()
+        boardPendingTimeout?.cancel()
+        boardPendingTimeout = nil
+        pendingInputTimeout?.cancel()
+        pendingInputTimeout = nil
         if !taskIDs.isEmpty {
             onPendingInputTimedOut?(self, taskIDs)
         }
         for runID in runIDs {
             onRunWakeupTimedOut?(self, runID)
+        }
+        if !boardIDs.isEmpty {
+            onBoardAssignmentTimedOut?(self, boardIDs)
+        }
+        if hadLeadWake {
+            onBoardLeadWakeTimedOut?(self)
         }
     }
 

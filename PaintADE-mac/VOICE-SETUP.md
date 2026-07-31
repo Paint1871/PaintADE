@@ -1,10 +1,24 @@
-# Voice-Setup (Groq STT + Piper TTS)
+# Voice-Setup (Fusion: Groq STT + Qwen TTS)
 
-Die Sprachsteuerung nutzt **Groq Whisper** für die Erkennung (schnell, gutes Deutsch)
-und **Piper** für natürliche Sprachausgabe. Beides wird über eine Config-Datei
-eingeschaltet; ohne Config fällt die App auf die eingebauten Mac-Funktionen zurück.
+PaintADE nutzt einen **Fusion-Voice-Koordinator**:
 
-## 1. Config-Datei anlegen
+1. **STT** — Groq Whisper (cloud) mit `SFSpeechRecognizer`-Fallback  
+2. **Verstehen** — Keyword-Parser (schnell) → LLM-Intent-Router (Fusion-Lanes)  
+3. **Handeln** — nur erlaubte App-Aktionen + SafetyGate  
+4. **Sprechen** — **Qwen TTS** (natürlich), optional Piper, sonst Mac-Stimme  
+
+## Fusion-Lanes
+
+| Lane | Bedeutung | Beispiel |
+|------|-----------|----------|
+| **command** | Steuerbefehl | „Fokussiere Chase“ |
+| **dictate** | Rohtext in Agent-Terminal | „Schreib Chase: refactor auth“ |
+| **converse** | Frage / Smalltalk / Status | „Was macht Marshall?“ |
+| **clarify** | Unklar → Rückfrage | abgebrochene Sätze |
+
+Realtime-Duplex (Qwen Omni) ist **noch nicht** verdrahtet. Wenn es kommt, nur für die Converse-Lane — nie als Ersatz für Parser/SafetyGate.
+
+## 1. Config-Datei
 
 Pfad: `~/Library/Application Support/PaintADE/config.json`
 
@@ -13,48 +27,128 @@ mkdir -p "$HOME/Library/Application Support/PaintADE"
 open -e "$HOME/Library/Application Support/PaintADE/config.json"
 ```
 
-### Nur Groq (STT), Mac-Stimme für Ausgabe – der schnelle Einstieg
+### Empfohlen: Groq (STT) + Qwen TTS (Ausgabe)
+
+**Token Plan (International, Key beginnt mit `sk-sp-`):**
 
 ```json
 {
-  "groqApiKey": "gsk_DEIN_KEY"
+  "groqApiKey": "gsk_DEIN_KEY",
+  "dashscopeApiKey": "sk-sp-…",
+  "ttsEngine": "qwen",
+  "qwenTtsModel": "qwen-audio-3.0-tts-plus",
+  "qwenTtsVoice": "longanlingxin",
+  "qwenTtsRegion": "token-plan",
+  "qwenTtsLanguage": "German",
+  "confirmMode": "dangerous",
+  "llmRouting": true
 }
 ```
 
-### Groq (STT) + Piper (TTS) – komplett
+**Pay-as-you-go DashScope (Key beginnt mit `sk-`, nicht `sk-sp-`):**
+
+```json
+{
+  "dashscopeApiKey": "sk-…",
+  "ttsEngine": "qwen",
+  "qwenTtsModel": "qwen3-tts-flash",
+  "qwenTtsVoice": "Cherry",
+  "qwenTtsRegion": "intl"
+}
+```
+
+Keys:
+
+| Key | Quelle |
+|-----|--------|
+| `groqApiKey` | [console.groq.com](https://console.groq.com) |
+| `dashscopeApiKey` | Model Studio **Token Plan** (`sk-sp-…`) oder payg DashScope (`sk-…`) |
+
+Env-Fallbacks (nützlich beim Bundle-Start aus dem Terminal):
+
+- `GROQ_API_KEY`
+- `DASHSCOPE_API_KEY` oder `QWEN_API_KEY`
+
+**Region / Endpoint (`qwenTtsRegion`):**
+
+| Wert | Wann | Base |
+|------|------|------|
+| `token-plan` | Token Plan International (`sk-sp-`) | `token-plan.ap-southeast-1.maas.aliyuncs.com` |
+| `intl` | Payg Singapore | `dashscope-intl.aliyuncs.com` |
+| `cn` | Payg Beijing | `dashscope.aliyuncs.com` |
+
+**Wichtig:** Token-Plan-Keys funktionieren **nicht** auf dem normalen DashScope-Payg-Host (401).  
+`sk-sp-` Keys und `token-plan` Region gehören zusammen.
+
+**Token-Plan-Stimmen** (Plus): z. B. `longanlingxin` (warm), `longanlufeng` (hell).  
+Nur diese beiden Plus-Stimmen sind auf dem Token Plan freigeschaltet.  
+`Cherry` / `Lenn` gehören zur payg-`qwen3-tts-flash`-Familie (anderer Key/Endpoint).
+
+**Deutscher Akzent:** Token-Plan-Stimmen sind chinesisch/englisch trainiert.  
+**Instruct ist standardmäßig AUS** — freie Instruct-Texte liefern oft  
+`Instruction is invalid!` und würden still auf Mac-TTS fallen.  
+Wenn du eine *getestete* Instruct-Zeile hast:
+
+```json
+"qwenTtsInstruction": "…"
+```
+
+Bei Ablehnung retried die App einmal **ohne** Instruct.  
+Für nativ deutsches Timbre: **Piper** (`de_DE-thorsten`).
+
+**STT „Qwen“:** Whisper verhört den Namen oft (Quen/Kwen/Gwen/Quinn).  
+Die App korrigiert das nach dem Transkript und coach Whisper per Prompt.
+
+Wenn `dashscopeApiKey` gesetzt ist und `ttsEngine` **nicht** in der Config steht, wählt die App automatisch `qwen`.
+
+### Fallback-Kette (Ausgabe)
+
+1. Primär: `ttsEngine` (`qwen` / `piper` / `system`)  
+2. Bei Fehler: nächste verfügbare Engine  
+3. Zuletzt immer: Mac-Systemstimme  
+
+So bleibt eine Safety-Bestätigung nie stumm, wenn Qwen kurz offline ist.
+
+### Nur Groq (STT), Mac-Stimme – schneller Einstieg
+
+```json
+{
+  "groqApiKey": "gsk_DEIN_KEY",
+  "ttsEngine": "system"
+}
+```
+
+### Optional: Piper (lokal, offline)
 
 ```json
 {
   "groqApiKey": "gsk_DEIN_KEY",
   "ttsEngine": "piper",
   "piperBinary": "/opt/homebrew/bin/piper",
-  "piperModel": "/Users/lennox/piper-voices/de_DE-thorsten-medium.onnx",
-  "confirmMode": "dangerous"
+  "piperModel": "/Users/lennox/piper-voices/de_DE-thorsten-medium.onnx"
 }
 ```
 
-(`piperBinary`/`piperModel` an deine echten Pfade anpassen – siehe Schritt 3.)
+Piper-Installation (falls gewünscht):
 
-### Bestätigungen (Sicherheitsmodell)
+```bash
+pip install piper-tts
+mkdir -p ~/piper-voices && cd ~/piper-voices
+curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx
+curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx.json
+```
 
-`confirmMode` steuert, wann die App vor Aktionen nachfragt:
+## 2. Bestätigungen (Sicherheitsmodell)
 
-- `"dangerous"` (Default): fragt nach bei gefährlichen Aufgaben (`rm`, `git push`,
-  `sudo`, `löschen`, Installationen, `--force` …) und **immer** vor dem Beenden
-  eines Agenten. Antwort per Stimme: „Ja, mach." / „Nein." (20 Sekunden Bedenkzeit).
-- `"always"`: fragt vor jeder Aufgabe nach.
-- `"never"`: nie nachfragen (Power-User, auf eigenes Risiko).
+`confirmMode`:
 
-Negation wird respektiert: „Beende **nicht** Chase" macht nichts — ein „nicht"
-*nach* dem Konnektor bleibt dagegen Aufgabeninhalt („Sag Chase, er soll **nicht** pushen").
+- `"dangerous"` (Default): fragt bei gefährlichen Tasks und vor Agent-Close  
+- `"always"`: vor jeder Aufgabe  
+- `"yolo"` / `"never"`: keine Nachfragen (Power-User)
 
-### Intent-Router (Conversation-Ebene)
+Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
 
-Was der Keyword-Parser nicht versteht, geht an einen schnellen LLM-Router auf
-Groq — natürliche Formulierungen („Kannst du Marshall bitten, nach dem Fehler
-zu schauen?"), Grüße mit Kontext („Hallo!" → „Chase und Marshall sind offen —
-was kann ich für dich tun?"), Rückfragen. Erkannte Befehle bleiben weiter auf
-dem deterministischen Offline-Pfad (keine Extra-Latenz, kein Netz).
+## 3. Intent-Router (Fusion Conversation)
 
 ```json
 {
@@ -64,181 +158,29 @@ dem deterministischen Offline-Pfad (keine Extra-Latenz, kein Netz).
 }
 ```
 
-- `llmRouting`: `false` schaltet die Conversation-Ebene komplett ab
-  (Kill-Switch; dann nur Keyword-Parser).
-- **Wichtig:** Groq stellt `llama-3.3-70b-versatile` UND `llama-3.1-8b-instant`
-  am **16.08.2026** ab. Bei 404/429 wechselt die App automatisch auf
-  `intentModelFallback` — zur Not dort ein aktuelles Modell eintragen.
-- Datenschutz: Bei aktivem Routing gehen Transkript + Aufgabentext + die Namen
-  der offenen Agenten an Groq (Audio geht für die Erkennung ohnehin dorthin).
-  Terminal-Inhalte gehen NICHT an den Router (Ausnahme: `awarenessRouting`,
-  siehe unten).
+- Parser-Hits bleiben offline und schnell.  
+- Parser-Misses gehen an den Router mit **Agent-Aktivitäts-Snapshot** (busy/waiting/idle — ohne Terminaltext).  
+- `awarenessRouting: true` sendet zusätzlich kurze Terminal-Snippets (privater).  
+- Status-Fragen (`status` / `show_all`) werden als **Tools** im Koordinator ausgeführt, nicht vom LLM erfunden.
 
-### Agent Awareness & Proaktivität (optional)
+## 4. Bedienung
 
-```json
-{
-  "awarenessRouting": false,
-  "proactiveNotify": false
-}
-```
+- **Control halten** = sprechen, loslassen = senden  
+- Menü Voice / ⌃⇧⌘V = Toggle-Diktat  
+- Barge-in: Control während die App spricht → bricht Qwen/Piper/System ab  
+- Logs im Terminal: `[Speech]`, `[TTS]`, `[Fusion] lane=…`, `[Router]`
 
-- Statusfragen funktionieren immer und offline: „Was macht Chase?" → „Chase
-  arbeitet noch — zuletzt: <letzte Terminalzeile>" bzw. „Skye ist fertig und
-  wartet auf deine Antwort" (anhand der PTY-Ausgabe erkannt).
-- `awarenessRouting: true`: kurze Terminalauszüge (~200 Zeichen pro Agent)
-  gehen zusätzlich an den Router, damit er Statusfragen natürlich formulieren
-  kann. Default `false` (Terminalinhalte sind privat).
-- `proactiveNotify: true`: wenn ein Agent eine per Stimme gegebene Aufgabe
-  abgearbeitet hat, sagt die App einmalig Bescheid („Chase ist fertig mit der
-  Aufgabe."). Default `false`.
+## 5. Diagnose
 
-### Aufgaben-Umschreibung (Task-Rewrite)
+| Symptom | Check |
+|---------|--------|
+| Robotische Stimme | `ttsEngine` ist `system` oder kein `dashscopeApiKey` |
+| `[TTS] Qwen failed` | Key/Region, Netz, Kontingent; Cascade greift |
+| Kein Mic | Bundle starten (`./build_app.sh` + `open PaintADE.app`), nicht nur `swift run` |
+| Router stumm | `llmRouting` + `groqApiKey` |
 
-Gesprochene Aufgaben-Stichpunkte werden vor dem Eintippen in einen sauberen
-Imperativ umgeformt — aus „über Italien recherchieren" wird
-„Recherchiere über Italien." Die Agent-CLIs arbeiten mit echten Anweisungen
-spürbar besser.
+## 6. Architektur-Notiz (Phase 5 — Realtime später)
 
-```json
-{
-  "taskRewrite": true,
-  "rewriteModel": "qwen/qwen3.6-27b",
-  "rewriteModelFallback": "openai/gpt-oss-20b"
-}
-```
-
-- `taskRewrite: false` schaltet die Umschreibung ab — dann wird der gesprochene
-  Text 1:1 getippt (maximale Wörtlichkeit).
-- Der Inhalt wird dabei **nicht** verändert (nur Form), und die Sicherheits-
-  prüfung läuft immer auf dem Originaltext.
-- Schlägt die Umschreibung fehl (Netz, Modell weg, leere Antwort), wird
-  automatisch der Originaltext gesendet — eine Aufgabe blockiert nie.
-- Bei HTTP 404/429 wechselt die App automatisch auf `rewriteModelFallback`
-  (wichtig, weil `qwen/qwen3.6-27b` Preview-Status hat und sich ändern kann).
-
-## Command Center (Bar + Launcher + Eingabe)
-
-### Die Bar (unten)
-
-- **Mikrofon-Zone** links: leer = idle, roter Punkt mit Pulsring = hört zu. Klick
-  startet/stoppert eine Diktat-Session (wie der Menüpunkt).
-- **Eingabefeld**: zeigt im Ruhezustand das letzte Transkript. Klicken → tippen →
-  **Enter** sendet smart: erst Intent („fokussiere Chase"), dann Provider-Shortcut
-  (`codex`, `claude`, `agy`, `grok`, `qwen`, `opencode`, `terminal`/`shell`/`zsh`/`bash`),
-  dann LLM-Router, dann Chat-Fallback an den fokussierten Agenten. **Esc** leert und
-  entfokusiert, **↑/↓** blättert durch die letzten 20 Eingaben. Leeres Enter öffnet den Launcher.
-- **Projekt-Dropdown**, **Lupe** und **„+"-Menü**: Projekt wechseln/öffnen/anlegen, die Spotlight-Suche öffnen sowie CLIs und Terminal starten. Die Identität offener Agenten steht bewusst an den Fenstern und in Spotlight, nicht mehr in einer zweiten Chip-Leiste.
-
-### Der Launcher (⌥Space)
-
-- **⌥Space** (Option+Leertaste) öffnet von überall eine kompakte Spotlight-artige Suche —
-  keine Extra-Berechtigungen nötig. Fallback-Kombo falls belegt: **⌃⌥⇧K** (im Log protokolliert). Der globale Carbon-Hotkey ist die einzige Tastenkombination dafür; der Menüeintrag zeigt sie nur an, damit kein zweites Toggle entsteht.
-- Suchbegriff matcht fuzzy (umlaut-tolerant) über offene Agenten, CLIs, Terminal,
-  Projekte und Aktionen; ↑↓ wählen, Enter führt aus, **⌘Enter** sendet den rohen Text
-  durch die Pipeline, Tab vervollständigt, Esc schließt.
-
-### Projekte
-
-- **Neues Projekt…** legt `~/Documents/PaintADE-Projekte/<name>` an (Konflikt → „Name 2"),
-  **Projekt öffnen…** übernimmt einen beliebigen Ordner.
-- Neu geöffnete Agent-Fenster starten im aktuellen Projekt; laufende Fenster bleiben,
-  wo sie sind. Jedes Fenster merkt sich seinen Ordner über Neustarts hinweg.
-- „Aus Liste entfernen" löscht nur den Eintrag, **nie** den Ordner.
-
-### Verhalten im Gespräch
-
-- **Unterbrechen (Barge-in):** Control drücken, während die App spricht →
-  sie verstummt sofort und hört dir zu.
-- **Echo-Schutz:** hört sich die App versehentlich selbst (Mikrofon nimmt die
-  eigene Stimme auf), wird das Transkript verworfen — kein Befehl wird doppelt
-  ausgeführt.
-- Abgebrochene Sätze („Kannst du einmal Chase die …") merkt sich die App: den
-  Rest kannst du im nächsten Satz nachliefern.
-
-## 2. Groq-Key
-
-- Account auf https://console.groq.com → API-Keys → Key erstellen (beginnt mit `gsk_`).
-- Free-Tier, für normales Nutzen ausreichend.
-- Alternativ: Key als Umgebungsvariable `GROQ_API_KEY` (wirkt, wenn das Bundle-Binary
-  aus dem Terminal gestartet wird).
-
-## 3. Piper installieren (nur für natürliche Stimme)
-
-```bash
-# CLI installieren
-pip install piper-tts        # oder: pipx install piper-tts
-
-# Pfad zum Binary herausfinden (in config.json als piperBinary eintragen)
-which piper
-
-# Deutsche Stimme (Thorsten, medium) herunterladen
-mkdir -p ~/piper-voices && cd ~/piper-voices
-curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx
-curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx.json
-```
-
-Den `.onnx`-Pfad in `config.json` als `piperModel` eintragen.
-
-Hinweis: RAM-Bedarf ~150 MB (medium), läuft auf der CPU. Falls die Piper-Flags bei dir
-anders heißen, kurz `piper --help` prüfen und Bescheid geben.
-
-## 4. Starten & testen
-
-Das Bundle aus dem **Terminal** starten, dann siehst du die Diagnose-Logs:
-
-```bash
-cd PaintADE-mac
-./PaintADE.app/Contents/MacOS/PaintADE
-```
-
-### Push-to-Talk: Control halten
-
-- **Control-Taste halten** → die Aufnahme startet sofort (still, damit kein Wort abgeschnitten
-  wird) → nach einem kurzen Moment ertönt ein Beep und oben erscheint **„🎙 Hört zu …"** →
-  sprechen → **Control loslassen** → wird gesendet (kurzer Bestätigungston).
-- **Schnelles Antippen** von Control (< ¼ Sekunde, z. B. für Ctrl+C) macht nichts — kein Beep,
-  keine Aufnahme.
-- Eine **andere Taste** drücken, während Control gehalten wird → Aufnahme wird verworfen
-  (Terminal-Shortcuts wie Ctrl+C bleiben so voll funktionsfähig). **Esc** bricht ebenfalls ab.
-- Nach 60 Sekunden stoppt die Aufnahme automatisch.
-- Alternative ohne Halten: Menü **Voice ▸ „Sprechen (Control halten)"** bzw. **Ctrl+Shift+Cmd+V**
-  startet/stoppert eine Diktat-Session (der Menüeintrag zeigt den Hört-zu-Status an; Beenden
-  nur über den Menüpunkt oder Esc — Tastenloslassen beendet diese Session nicht).
-- Push-to-Talk wirkt, solange PaintADE die vorderste App ist (auf dem Agent-Desktop der Normalfall).
-- Im Terminal erscheinen `[Speech] …`-Logs (Groq-Transkript, ggf. Fehler).
-- Bei Piper-Ausgabe: `[TTS] using Piper`; sonst `[TTS] using system voice`.
-
-### Was du sagen kannst
-
-| Befehl | Beispiel |
-| --- | --- |
-| Agent öffnen | „Öffne einen Codex-Agenten namens Chase" / „Starte Gemini" |
-| Fokussieren | „Fokussiere Chase" / „Chase in den Vordergrund" / **einfach „Chase"** |
-| Aufgabe senden | „Sag Chase, er soll die Architektur planen" / „Schick das gleiche Briefing an Skye" |
-| Aufgabe an den aktiven Agenten | „Sag ihm, er soll warten" |
-| Schließen | „Schließe Chase" / „Beende Marshall" |
-| Status | „Was macht Chase?" / „Wie ist der Status?" |
-| Alle anzeigen | „Zeig alle Agenten" / „Welche Agents laufen?" |
-
-- Agent-Namen werden fehlertolerant erkannt („Sky" → Skye, „Marshal" → Marshall);
-  frei vergebene Namen (z. B. „Editor") funktionieren ebenfalls, solange das Fenster offen ist.
-- Doppelte Namen bekommen automatisch ein Suffix („Chase 2").
-- Bei einem unverstandenen Befehl spricht die App aus, **was sie gehört hat** — so erkennst du
-  sofort, ob die Erkennung oder der Befehl das Problem war.
-
-## Fallback-Verhalten
-
-- Kein `groqApiKey` → Erkennung über den eingebauten `SFSpeechRecognizer`
-  (braucht die Berechtigungen im Bundle).
-- **Groq-Fehler zur Laufzeit** (Netzwerk, Timeout, Quota) → die Aufnahme wird automatisch
-  lokal über den `SFSpeechRecognizer` erkannt, statt stumm zu verfallen.
-- `ttsEngine` nicht `piper` (oder Piper-Pfade fehlen) → Ausgabe über die Mac-Stimme.
-  Tipp: In den Systemeinstellungen eine Premium-Stimme laden für besseren Klang.
-- **Piper-Fehler zur Laufzeit** (Binary fehlt, Absturz, Wiedergabefehler) → die jeweilige
-  Ansage wird über die Mac-Stimme ausgegeben (`[TTS] Piper failed …` im Log).
-- Unterschiedliche Fehler werden unterschiedlich angesagt (Mikrofon nicht freigegeben,
-  Spracherkennung nicht freigegeben, Netzwerkfehler, nichts verstanden) – nicht mehr
-  nur ein einzelner generischer Satz.
-- Die Groq-Erkennung bekommt alle Agent-Namen als Wortliste mit (Prompt-Conditioning),
-  damit „Chase", „Skye" & Co. zuverlässig richtig erkannt werden.
+Optional später: `qwen3.5-omni-flash-realtime` **nur** für längere Converse-Sessions.  
+Commands und Safety bleiben utterance-basiert (STT → Parser/Router → Gate).  
+Kein Full-Replace des Fusion-Stacks.

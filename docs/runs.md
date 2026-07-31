@@ -4,6 +4,44 @@ Stand: nach der Orchestrierungs-Runde (Run-Modell, Event-Spur, Bridge-Verben,
 Run-Übersicht). Dieses Dokument beschreibt die Autorisierungsregeln, die
 ehrlichen Sicherheitsgrenzen und den Skizzenpfad für echte Isolation.
 
+## Product default: Board Orchestration (lightweight)
+
+Since the board vertical ship, **product orchestration defaults to the
+lightweight board path**. Heavy runs (claim/ack, G1–G8, RunCenter tick/nudge)
+are **parked, not deleted**.
+
+| Flag | Location | Default |
+| --- | --- | --- |
+| `heavyRunsEnabled` | `~/Library/Application Support/PaintADE/config.json` | **`false`** |
+
+When `heavyRunsEnabled == false`:
+
+| Surface | Behavior |
+| --- | --- |
+| Verbs | `paintade spawn / assign / result / collect / board` |
+| Aliases | `paintade agent` → board spawn; `paintade task` → board assign |
+| Heavy mutators | `run *`, `next-task`, `ack`, heavy `report`/`block` refused with German redirect |
+| Tick | `boardCenter.refreshStale()` every 5s (no `runCenter.tick` / nudge) |
+| UI | Run-Übersicht menu hidden; Arbeitsübersicht remains |
+| Providers | Board spawn includes **qwen** and **grok** (no MCP preflight for card open) |
+
+When `heavyRunsEnabled == true`: legacy heavy run semantics restore; board verbs
+remain available in parallel.
+
+Full design: `docs/lightweight-board-orchestration-design.md`.
+
+### Board verbs (short ACL)
+
+| Verb | user | Lead (orchestrator title-bar) | Worker |
+| --- | --- | --- | --- |
+| spawn / assign / collect | ✅ | ✅ | ❌ |
+| result | ✅ (override, origin=user) | ❌ forge | ✅ own assignment (CAS) |
+| board | full | full | own row only |
+
+Assignment delivery is **PTY envelope + board receipt** (90s fail-to-idle). Workers
+report with `paintade result done|blocked|failed <assignmentId> "…"`. Collect never
+synthesizes results.
+
 ## Autorisierungsmatrix (Bridge-Verben)
 
 Identität wird **serverseitig** aus dem präsentierten Secret abgeleitet —

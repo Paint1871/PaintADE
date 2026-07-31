@@ -1,0 +1,289 @@
+import Foundation
+
+// MARK: - Board enums
+
+enum BoardError: Error, Equatable {
+    case notFound
+    case unauthorized
+    case conflictIdle
+    case conflictAssignment
+    case closed
+    case invalidArgs
+    case undelivered
+    case gatePending
+    case noSession
+
+    /// German product messages pinned by SelfTest / design.
+    var germanMessage: String {
+        switch self {
+        case .notFound: return "Worker nicht auf dem Board."
+        case .unauthorized: return "Keine Berechtigung."
+        case .conflictIdle: return "Keine offene Board-Aufgabe — nichts zu melden."
+        case .conflictAssignment: return "Assignment veraltet oder unbekannt — `paintade board` prüfen."
+        case .closed: return "Karte ist geschlossen — Ergebnis nicht mehr annehmbar."
+        case .invalidArgs: return "Ungültige Argumente."
+        case .undelivered: return "Aufgabe konnte nicht zugestellt werden."
+        case .gatePending: return "Sicherheitsbestätigung steht noch aus."
+        case .noSession: return "Kein aktives Board — zuerst spawn oder Lead wählen."
+        }
+    }
+}
+
+enum BoardResultStatus: String, Codable, Equatable {
+    case done
+    case blocked
+    case failed
+}
+
+enum BoardResultOrigin: String, Codable, Equatable {
+    case worker
+    case user
+    case app
+}
+
+enum BoardWorkerState: String, Codable, Equatable {
+    case idle
+    case working
+}
+
+enum BoardLeadWakeState: String, Codable, Equatable {
+    case none
+    case queued
+    case written
+    case failed
+}
+
+// MARK: - Board records
+
+struct BoardDeliveryMeta: Codable, Equatable {
+    var ok: Bool
+    /// `pty` | `pty-queued` only.
+    var channel: String
+    var at: Date
+
+    static func pty(at date: Date = Date()) -> BoardDeliveryMeta {
+        BoardDeliveryMeta(ok: true, channel: "pty", at: date)
+    }
+
+    static func ptyQueued(at date: Date = Date()) -> BoardDeliveryMeta {
+        BoardDeliveryMeta(ok: true, channel: "pty-queued", at: date)
+    }
+}
+
+struct BoardAssignment: Codable, Equatable {
+    let id: String
+    var text: String
+    var assignedAt: Date
+    var assignedBy: String
+    var stale: Bool
+    var delivery: BoardDeliveryMeta
+}
+
+struct BoardResult: Codable, Equatable {
+    let assignmentId: String
+    var status: BoardResultStatus
+    var text: String
+    var at: Date
+    var origin: BoardResultOrigin
+}
+
+struct BoardWorker: Codable, Equatable {
+    var name: String
+    var agentID: String
+    var providerID: String
+    var state: BoardWorkerState
+    var assignment: BoardAssignment?
+    var lastResult: BoardResult?
+    var closed: Bool
+    var updatedAt: Date
+
+    /// Top-level convenience for collect/board JSON.
+    var isStale: Bool { assignment?.stale == true }
+}
+
+struct BoardMeta: Codable, Equatable {
+    var sessionID: String
+    var createdAt: Date
+    var leadAgentID: String?
+    var leadName: String?
+    var revision: Int
+    var archived: Bool
+    var leadWakeState: BoardLeadWakeState
+    var leadWokenAt: Date?
+
+    static func fresh(sessionID: String = UUID().uuidString, at date: Date = Date()) -> BoardMeta {
+        BoardMeta(
+            sessionID: sessionID,
+            createdAt: date,
+            leadAgentID: nil,
+            leadName: nil,
+            revision: 0,
+            archived: false,
+            leadWakeState: .none,
+            leadWokenAt: nil
+        )
+    }
+}
+
+struct BoardSnapshot: Equatable {
+    var sessionID: String
+    var leadName: String?
+    var leadAgentID: String?
+    var revision: Int
+    var leadWakeState: BoardLeadWakeState
+    var workers: [BoardWorker]
+}
+
+// MARK: - Providers
+
+enum BoardProviders {
+    /// Separate from `ProviderDelivery.orchestrableProviderIDs` (heavy MCP path).
+    static let boardSpawnProviderIDs: [String] =
+        ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
+
+    static func isBoardCapable(_ providerID: String) -> Bool {
+        boardSpawnProviderIDs.contains(providerID)
+    }
+}
+
+// MARK: - Envelope / markdown helpers (pure)
+
+enum BoardFormatting {
+    static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    /// Sanitize display name for worker JSON filenames.
+    static func sanitizedFileName(_ name: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let mapped = name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let raw = String(mapped)
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return trimmed.isEmpty ? "worker" : String(trimmed.prefix(64))
+    }
+
+    /// Filename includes agentID prefix so "Rocky 2" and "Rocky_2" cannot collide.
+    static func workerFileName(name: String, agentID: String) -> String {
+        let base = sanitizedFileName(name)
+        let hex = agentID.replacingOccurrences(of: "-", with: "").lowercased()
+        let suffix = String(hex.prefix(8))
+        return "\(base)_\(suffix).json"
+    }
+
+    static func mintAssignmentID(existing: Set<String> = []) -> String {
+        var id: String
+        repeat {
+            let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            id = "t_" + String(hex.prefix(12))
+        } while existing.contains(id)
+        return id
+    }
+
+    static func assignmentEnvelope(assignmentId: String, taskText: String) -> String {
+        """
+        [PaintADE assignment \(assignmentId)]
+        \(taskText)
+
+        WICHTIG: Freitext in diesem Terminal ist für collect unsichtbar.
+        Wenn fertig, genau ausführen:
+          paintade result done \(assignmentId) "<kurze Zusammenfassung>"
+        Bei Blockade:
+          paintade result blocked \(assignmentId) "<grund>"
+        Bei Fehler:
+          paintade result failed \(assignmentId) "<grund>"
+        Aufgabe erneut lesen: paintade board
+        """
+    }
+
+    static let leadWakePrompt = """
+        Du bist PaintADE-Lead auf dem Board. Nur echte Worker-Ergebnisse verwenden — nie erfinden.
+
+        Verben:
+          paintade spawn <provider> <name>
+          paintade assign <name> "<aufgabe>"
+          paintade collect <name>          # poll; vor erneutem assign immer collect
+          paintade board                   # Übersicht; stale=true wartet auf dich
+          paintade assign <name> --cancel  # hängende Aufgabe beenden
+
+        Worker melden mit:
+          paintade result done|blocked|failed <assignmentId> "<text>"
+
+        User-Override (session.json):
+          paintade result done|blocked|failed <assignmentId> "<text>"
+          (assignmentId ist global eindeutig — kein --target nötig)
+
+        Provider: claude, codex, gemini, opencode, qwen, grok
+        """
+
+    static func renderBoardMarkdown(meta: BoardMeta, workers: [BoardWorker]) -> String {
+        let lead = meta.leadName ?? "—"
+        var lines: [String] = [
+            "# Board  (session \(meta.sessionID.prefix(8))… · lead \(lead))",
+            "",
+            "| Worker | Provider | State | Assignment | Last result |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for w in workers.sorted(by: { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }) {
+            let assign: String
+            if let a = w.assignment {
+                let clip = a.text.count > 40 ? String(a.text.prefix(40)) + "…" : a.text
+                assign = clip.replacingOccurrences(of: "|", with: "/")
+            } else {
+                assign = "—"
+            }
+            let result: String
+            if let r = w.lastResult {
+                let clip = r.text.count > 40 ? String(r.text.prefix(40)) + "…" : r.text
+                result = "\(r.status.rawValue): \(clip)".replacingOccurrences(of: "|", with: "/")
+            } else {
+                result = "—"
+            }
+            let state = w.closed ? "closed/\(w.state.rawValue)" : w.state.rawValue
+            lines.append("| \(w.name) | \(w.providerID) | \(state) | \(assign) | \(result) |")
+        }
+        lines.append("")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Collect/board worker JSON object (design schema).
+    static func workerDataDict(_ w: BoardWorker) -> [String: Any] {
+        var d: [String: Any] = [
+            "name": w.name,
+            "agentID": w.agentID,
+            "providerID": w.providerID,
+            "state": w.state.rawValue,
+            "closed": w.closed,
+            "stale": w.isStale,
+        ]
+        if let a = w.assignment {
+            d["assignment"] = [
+                "id": a.id,
+                "text": a.text,
+                "assignedAt": isoFormatter.string(from: a.assignedAt),
+                "assignedBy": a.assignedBy,
+                "stale": a.stale,
+                "delivery": [
+                    "ok": a.delivery.ok,
+                    "channel": a.delivery.channel,
+                    "at": isoFormatter.string(from: a.delivery.at),
+                ],
+            ] as [String: Any]
+        } else {
+            d["assignment"] = NSNull()
+        }
+        if let r = w.lastResult {
+            d["lastResult"] = [
+                "assignmentId": r.assignmentId,
+                "status": r.status.rawValue,
+                "text": r.text,
+                "at": isoFormatter.string(from: r.at),
+                "origin": r.origin.rawValue,
+            ] as [String: Any]
+        } else {
+            d["lastResult"] = NSNull()
+        }
+        return d
+    }
+}

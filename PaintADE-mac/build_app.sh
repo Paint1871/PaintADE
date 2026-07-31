@@ -86,6 +86,25 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <string>PaintADE nutzt Spracherkennung, um Agenten per Stimme zu steuern.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>PaintADE nutzt das Mikrofon für Sprachbefehle.</string>
+    <!-- Qwen TTS sometimes returns temporary http:// OSS URLs; we upgrade to
+         https in code, but allow local-network/media fallbacks safely. -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <false/>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>aliyuncs.com</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+                <key>NSExceptionRequiresForwardSecrecy</key>
+                <false/>
+            </dict>
+        </dict>
+    </dict>
 </dict>
 </plist>
 PLIST

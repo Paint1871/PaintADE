@@ -20,6 +20,8 @@ final class ActivityOverviewPanel {
     var screenProvider: (() -> NSScreen?)?
     /// Newest-first audit trail — rendered compactly as "Ereignisse".
     var auditProvider: (() -> [AuditEvent])?
+    /// Lightweight board snapshot (product path when heavy runs parked).
+    var boardSnapshotProvider: (() -> BoardSnapshot?)?
 
     private static let width: CGFloat = 470
     private static let maxHeight: CGFloat = 520
@@ -121,6 +123,19 @@ final class ActivityOverviewPanel {
             }
             if overview.agents.count > visibleAgents.count {
                 root.addArrangedSubview(makeOverflowRow("+ \(overview.agents.count - visibleAgents.count) weitere Karten im Canvas"))
+            }
+        }
+
+        // Board strip (PR4): worker state visible without opening a terminal.
+        if let board = boardSnapshotProvider?(), !board.workers.isEmpty {
+            let lead = board.leadName.map { " · lead \($0)" } ?? ""
+            root.addArrangedSubview(sectionLabel("BOARD\(lead)"))
+            let visible = Array(board.workers.prefix(8))
+            for worker in visible {
+                root.addArrangedSubview(makeBoardWorkerRow(worker))
+            }
+            if board.workers.count > visible.count {
+                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) weitere Board-Worker"))
             }
         }
 
@@ -229,6 +244,47 @@ final class ActivityOverviewPanel {
         row.agentName = agent.name
         row.toolTip = agent.lastLine?.isEmpty == false ? agent.lastLine : "Agent fokussieren"
         row.setAccessibilityLabel("\(agent.name), \(status.0), fokussieren")
+        return row
+    }
+
+    private func makeBoardWorkerRow(_ worker: BoardWorker) -> NSView {
+        let stateColor: NSColor
+        let trailing: String
+        if worker.closed {
+            stateColor = Theme.textDim
+            trailing = "geschlossen"
+        } else if worker.isStale {
+            stateColor = Accent.amber.color
+            trailing = "stale"
+        } else {
+            switch worker.state {
+            case .working:
+                stateColor = Accent.cyan.color
+                trailing = "working"
+            case .idle:
+                stateColor = Theme.textDim
+                trailing = "idle"
+            }
+        }
+        let detail: String
+        if let a = worker.assignment {
+            detail = truncated(a.text, at: 48)
+        } else if let r = worker.lastResult {
+            detail = truncated("\(r.status.rawValue): \(r.text)", at: 48)
+        } else {
+            detail = worker.providerID
+        }
+        let row = compactRow(
+            title: worker.name,
+            subtitle: detail,
+            trailing: trailing,
+            color: stateColor,
+            symbol: "rectangle.split.3x1"
+        )
+        row.target = self
+        row.action = #selector(focusAgent(_:))
+        row.agentName = worker.name
+        row.toolTip = "Board-Worker fokussieren"
         return row
     }
 

@@ -36,24 +36,37 @@ RUN_VALUE=""
 AFTER_VALUE=""
 OPTIONAL_MODE=0
 BROWSER_TASK_VALUE=""
+TASK_VALUE=""
+CANCEL_MODE=0
 
 usage() {
   cat <<'EOF'
 PaintADE control client
 
-Agents & tasks:
+Board orchestration (product path; works for qwen/grok too):
+  paintade spawn <provider> <name> [--task "<aufgabe>"]
+                                      Open a worker card (no MCP preflight)
+  paintade assign <name|id> "<aufgabe>"
+                                      Deliver task envelope, commit working
+  paintade assign <name|id> --cancel  Clear stuck working assignment
+  paintade result <done|blocked|failed> <assignmentId> "<text>"
+                                      Worker (or user override) reports result
+  paintade collect <name|id>          Lead: read worker lastResult only
+  paintade board                      Snapshot / BOARD.md overview
+
+Agents & tasks (heavy path when heavyRunsEnabled; else aliases to board):
   paintade agent <provider> <name> [task] [--expect "<expected result>"]
-                                      Start a specialist, hand it a first task
+                                      Start a specialist / board spawn alias
   paintade task <agent-id|name> <task> [--expect "<expected result>"]
-                                      Delegate to an open agent
+                                      Delegate / board assign alias
   paintade agents                     List open agents (ids, states)
   paintade tasks [agent <id|name>] [state s]
                                       List tasks
-  paintade next-task                  Pull the calling worker's next assigned task
+  paintade next-task                  Pull next heavy-inbox task (parked if board)
   paintade status <task-id|agent-id|name>
                                       One task or agent in detail
 
-Report protocol (worker → app):
+Report protocol (worker → app; heavy path):
   paintade ack <task-id>              Confirm a task was received
   paintade report <task-id> done "<result>" [--next "<next step>"]
                                       Report success WITH a result
@@ -64,7 +77,7 @@ Report protocol (worker → app):
   paintade retry <task-id>            Re-send a blocked/failed task
   paintade cancel <task-id>           Cancel an open task
 
-Orchestrator runs (user starts; orchestrator orchestrates):
+Orchestrator runs (parked when heavyRunsEnabled=false):
   paintade run start "<goal>"         USER only; dangerous goals ask first
   paintade run list                   All runs visible to the caller
   paintade run status [run-id]        Full run state (defaults: own run)
@@ -96,11 +109,13 @@ Desktop:
 Flags:
   --expect "<text>"                   Expected result for agent/task
                                       (MANDATORY for delegations inside a run)
+  --task "<text>"                     First board assignment on spawn
   --next "<text>"                     Next-step recommendation for report/block
   --run <run-id>                      Attach agent/task to a run explicitly
                                       (run subverbs take the id positionally)
   --after "id1,id2"                   Only if those run tasks are done
   --optional                          Task is not required for completion
+  --cancel                            With assign: clear working assignment
   --json                              Print the full response envelope
                                       {ok, error, message, data} to stdout
   Flags may appear anywhere on the command line and never leak into the
@@ -112,7 +127,8 @@ Output: without --json, data (JSON) or the message goes to stdout and
 errors to stderr. Exit codes: 0 success, 1 app-side/auth error, 2 usage.
 Ids may be shortened to a unique prefix (8+ chars).
 
-Providers: codex, claude, gemini, grok, qwen, opencode, terminal.
+Providers (board): claude, codex, gemini, opencode, qwen, grok
+Providers (general): codex, claude, gemini, grok, qwen, opencode, terminal.
 EOF
 }
 
@@ -372,11 +388,18 @@ while [ "$remaining" -gt 0 ]; do
         --next) NEXT_VALUE=$value ;;
         --run) RUN_VALUE=$value ;;
         --after) AFTER_VALUE=$value ;;
-        --task) BROWSER_TASK_VALUE=$value ;;
+        # --task is dual-use: browser bind id OR board spawn first assignment.
+        # Browser command still requires the flag; spawn/assign read TASK_VALUE.
+        --task) BROWSER_TASK_VALUE=$value; TASK_VALUE=$value ;;
       esac
       ;;
     --optional)
       OPTIONAL_MODE=1
+      shift
+      remaining=$((remaining - 1))
+      ;;
+    --cancel)
+      CANCEL_MODE=1
       shift
       remaining=$((remaining - 1))
       ;;
@@ -392,6 +415,40 @@ command=${1:-help}
 [ "$#" -gt 0 ] && shift || true
 
 case "$command" in
+  spawn)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    provider=$1
+    name=$2
+    shift 2
+    # Positional leftover or --task flag (TASK_VALUE from global flags).
+    task="${TASK_VALUE:-$*}"
+    bridge_call spawn "$(args_object "provider=$provider" "name=$name" "task=$task")"
+    ;;
+  assign)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    to=$1
+    shift
+    if [ "$CANCEL_MODE" = "1" ]; then
+      bridge_call assign "$(args_object "to=$to" "cancel=1")"
+    else
+      [ "$#" -ge 1 ] || { echo "paintade assign <name|id> \"<aufgabe>\"  oder  --cancel" >&2; exit 2; }
+      bridge_call assign "$(args_object "to=$to" "text=$*")"
+    fi
+    ;;
+  result)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    status=$1
+    assignment_id=$2
+    shift 2
+    bridge_call result "$(args_object "status=$status" "assignmentId=$assignment_id" "text=$*")"
+    ;;
+  collect)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call collect "$(args_object "name=$1")"
+    ;;
+  board)
+    bridge_call board "{}"
+    ;;
   agent)
     [ "$#" -ge 2 ] || { usage >&2; exit 2; }
     provider=$1
@@ -400,6 +457,7 @@ case "$command" in
     task="$*"
     optional_arg=""
     [ "$OPTIONAL_MODE" = "1" ] && optional_arg="1"
+    # App aliases agent → board spawn when heavyRunsEnabled=false.
     bridge_call agent "$(args_object "provider=$provider" "name=$name" "task=$task" "expect=$EXPECT_VALUE" "run=$RUN_VALUE" "after=$AFTER_VALUE" "optional=$optional_arg")"
     ;;
   task)
@@ -408,6 +466,7 @@ case "$command" in
     shift
     optional_arg=""
     [ "$OPTIONAL_MODE" = "1" ] && optional_arg="1"
+    # App aliases task → board assign when heavyRunsEnabled=false.
     bridge_call task "$(args_object "to=$to" "text=$*" "expect=$EXPECT_VALUE" "run=$RUN_VALUE" "after=$AFTER_VALUE" "optional=$optional_arg")"
     ;;
   agents)

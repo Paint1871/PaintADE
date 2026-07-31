@@ -154,7 +154,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // the runtime/overflow caps. Timers coalesce, so every run verb
         // also checks lazily (defense in depth per design).
         runTickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.windowManager.runCenter.tick()
+            guard let self else { return }
+            // Heavy stack parked when heavyRunsEnabled is false (board is product path).
+            if self.config.heavyRunsEnabled {
+                self.windowManager.runCenter.tick()
+            } else {
+                self.windowManager.boardCenter.refreshStale()
+            }
         }
 
         // Command bar wiring (replaces the icon dock + listening pill).
@@ -178,7 +184,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.activityOverview.toggle()
         }
         commandBar.onOpenRunOverview = { [weak self] in
-            self?.runOverviewPanel.toggle()
+            guard let self, self.config.heavyRunsEnabled else { return }
+            self.runOverviewPanel.toggle()
         }
         commandBar.onOpenSettings = { [weak self] in
             self?.settingsPanel.toggle()
@@ -246,7 +253,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.activityOverview.toggle()
         }
         settingsPanel.onOpenRunOverview = { [weak self] in
-            self?.runOverviewPanel.toggle()
+            guard let self, self.config.heavyRunsEnabled else { return }
+            self.runOverviewPanel.toggle()
+        }
+        settingsPanel.heavyRunsEnabledProvider = { [weak self] in
+            self?.config.heavyRunsEnabled ?? false
         }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
@@ -255,7 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
-            self?.runOverviewPanel.refreshIfVisible()
+            if self?.config.heavyRunsEnabled == true {
+                self?.runOverviewPanel.refreshIfVisible()
+            }
             self?.windowManager.refreshRunVisuals()
         }
         windowManager.onProjectsChanged = { [weak self] in
@@ -292,6 +305,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         activityOverview.overviewProvider = { [weak self] in
             self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+        }
+        activityOverview.boardSnapshotProvider = { [weak self] in
+            guard let self else { return nil }
+            guard self.windowManager.boardCenter.hasActiveSession else { return nil }
+            return try? self.windowManager.boardCenter.snapshot(for: .user)
         }
         activityOverview.auditProvider = { [weak self] in
             self?.audit.recent ?? []
@@ -498,6 +516,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         switch command {
         case .agent:
+            // Board product path: agent → spawn (no MCP preflight).
+            if !config.heavyRunsEnabled {
+                return handleBoardRequest(request, authority: authority, command: .spawn)
+            }
             guard didCreateWorkspace else { return workspaceStarting(request) }
             guard let providerID = cleanArg(request.args["provider"], max: 40),
                   let provider = Provider.resolve(id: providerID) else {
@@ -599,6 +621,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: message, data: agentLaunchData(result))
 
         case .task:
+            // Board product path: task → assign (PTY envelope + board receipt).
+            if !config.heavyRunsEnabled {
+                return handleBoardRequest(request, authority: authority, command: .assign)
+            }
             guard didCreateWorkspace else { return workspaceStarting(request) }
             guard let to = cleanArg(request.args["to"], max: 80),
                   let text = cleanArg(request.args["text"], max: 12_000) else {
@@ -700,6 +726,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
 
         case .nextTask:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere Inbox ist geparkt. Worker: paintade result done|blocked|failed <assignmentId> \"…\".",
+                    data: nil
+                )
+            }
             // Inbox pull is the delivery receipt: claim + acknowledge in one
             // step. Task payload stays private to this capability-scoped card.
             // Trail (audit + run-event) follows TaskClaimTrail only — never
@@ -785,6 +820,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
 
         case .ack:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere Ack ist geparkt. Nutze paintade result … <assignmentId> …",
+                    data: nil
+                )
+            }
             // Optional alias after a real pull only. Never create
             // acknowledged-without-claim zombies (user/orch intervention
             // uses report/block/cancel, not bare ack on unclaimed rows).
@@ -809,6 +853,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
 
         case .report:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere report ist geparkt. Nutze paintade result done|blocked|failed <assignmentId> \"…\".",
+                    data: nil
+                )
+            }
             guard let id = cleanArg(request.args["id"], max: 80),
                   let outcomeRaw = cleanArg(request.args["outcome"], max: 10) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Ergebnis (done|failed) fehlen.", data: nil)
@@ -846,6 +899,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
 
         case .block:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere block ist geparkt. Nutze paintade result blocked <assignmentId> \"…\".",
+                    data: nil
+                )
+            }
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
@@ -972,8 +1034,293 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return bridgeResponse(request, message: "\(resolved) im Fokus.", data: nil)
 
+        case .spawn, .assign, .result, .collect, .board:
+            return handleBoardRequest(request, authority: authority, command: command)
+
         case .run:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere Runs sind geparkt (heavyRunsEnabled=false). Nutze paintade spawn/assign/collect/board.",
+                    data: nil
+                )
+            }
             return handleRunRequest(request, authority: authority)
+        }
+    }
+
+    // MARK: Board bridge (lightweight orchestration)
+
+    private func handleBoardRequest(
+        _ request: BridgeProtocol.Request,
+        authority: CallerAuthority,
+        command: BridgeProtocol.Command
+    ) -> BridgeProtocol.Response {
+        guard didCreateWorkspace else { return workspaceStarting(request) }
+        do {
+            switch command {
+            case .spawn:
+                guard mayBoardLead(authority) else {
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                }
+                // Global spawn ceiling for agent-initiated board spawns (design B4).
+                if case .agent = authority {
+                    let agentSpawned = windowManager.agentRecords().filter { $0.depth > 0 }.count
+                    if agentSpawned >= AppDelegate.globalSpawnCeiling {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .conflict,
+                            message: "Globales Spawn-Limit erreicht (\(AppDelegate.globalSpawnCeiling) aktive Agent-Karten).",
+                            data: nil
+                        )
+                    }
+                }
+                guard let providerID = cleanArg(request.args["provider"], max: 40),
+                      let provider = Provider.resolve(id: providerID),
+                      BoardProviders.isBoardCapable(provider.id) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder nicht board-fähig (claude, codex, gemini, opencode, qwen, grok).", data: nil)
+                }
+                let name = cleanArg(request.args["name"], max: 80)
+                let task = cleanArg(request.args["task"], max: 12_000)
+                let by = authority.auditName
+                windowManager.maybeDeliverBoardLeadWake(for: authority)
+                // SafetyGate on spawn --task: open idle card first, gate before assign.
+                if let task, taskRequiresGate(task) {
+                    let launched = try windowManager.spawnBoardAgent(
+                        provider: provider,
+                        name: name,
+                        task: nil,
+                        assignedBy: by,
+                        authority: authority
+                    )
+                    if case .agent = authority {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .conflict,
+                            message: "\(launched.name) gestartet (idle). Gefährliche Aufgabe — Lead braucht App-YOLO oder User-Assign.",
+                            data: [
+                                "name": launched.name,
+                                "agentID": launched.agentID,
+                                "providerID": provider.id,
+                                "state": "idle",
+                            ]
+                        )
+                    }
+                    guard voice?.hasPendingConfirmation != true else {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .conflict,
+                            message: "\(launched.name) gestartet — eine andere Sicherheitsabfrage wartet noch; Aufgabe nicht gesendet.",
+                            data: [
+                                "name": launched.name,
+                                "agentID": launched.agentID,
+                                "providerID": provider.id,
+                                "state": "idle",
+                            ]
+                        )
+                    }
+                    voice?.dispatchBridgedBoardAssign(targetName: launched.name, text: task)
+                    return bridgeResponse(
+                        request,
+                        message: "\(launched.name) gestartet — Sicherheitsabfrage für die Aufgabe gestellt; sie entsteht erst bei Bestätigung.",
+                        data: [
+                            "name": launched.name,
+                            "agentID": launched.agentID,
+                            "providerID": provider.id,
+                            "state": "idle",
+                        ]
+                    )
+                }
+                let launched = try windowManager.spawnBoardAgent(
+                    provider: provider,
+                    name: name,
+                    task: task,
+                    assignedBy: by,
+                    authority: authority
+                )
+                var data: [String: Any] = [
+                    "name": launched.name,
+                    "agentID": launched.agentID,
+                    "providerID": provider.id,
+                ]
+                if let aid = launched.assignmentId {
+                    data["assignmentId"] = aid
+                    data["state"] = "working"
+                } else {
+                    data["state"] = "idle"
+                }
+                return bridgeResponse(request, message: "\(launched.name) gestartet.", data: data)
+
+            case .assign:
+                guard mayBoardLead(authority) else {
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                }
+                guard let target = cleanArg(request.args["to"], max: 80)
+                        ?? cleanArg(request.args["name"], max: 80) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel (to/name) fehlt.", data: nil)
+                }
+                if request.args["cancel"] == "1" || request.args["cancel"] == "true" {
+                    try windowManager.cancelBoardAssignment(nameOrID: target, authority: authority)
+                    let agentID = windowManager.boardCenter.resolveAgentID(nameOrID: target) ?? target
+                    let worker = windowManager.boardCenter.worker(agentID: agentID)
+                    return bridgeResponse(
+                        request,
+                        message: "Board-Aufgabe abgebrochen — Worker ist idle.",
+                        data: [
+                            "name": worker?.name ?? target,
+                            "agentID": worker?.agentID ?? agentID,
+                            "state": "idle",
+                        ] as [String: Any]
+                    )
+                }
+                guard let text = cleanArg(request.args["text"], max: 12_000) ?? cleanArg(request.args["task"], max: 12_000) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Aufgabentext fehlt.", data: nil)
+                }
+                windowManager.maybeDeliverBoardLeadWake(for: authority)
+                // SafetyGate parity (design B1): no deliver/commit until confirm or YOLO.
+                if taskRequiresGate(text) {
+                    if case .agent = authority {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .conflict,
+                            message: "Gefährliche Aufgabe — Lead braucht App-YOLO oder User-Assign.",
+                            data: nil
+                        )
+                    }
+                    guard voice?.hasPendingConfirmation != true else {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .conflict,
+                            message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.",
+                            data: nil
+                        )
+                    }
+                    voice?.dispatchBridgedBoardAssign(targetName: target, text: text)
+                    return bridgeResponse(
+                        request,
+                        message: "Sicherheitsabfrage für Aufgabe an \(target) gestellt — die Aufgabe entsteht erst bei Bestätigung.",
+                        data: nil
+                    )
+                }
+                let outcome = try windowManager.assignBoardTask(
+                    toNameOrID: target,
+                    text: text,
+                    assignedBy: authority.auditName,
+                    authority: authority
+                )
+                return bridgeResponse(
+                    request,
+                    message: "Aufgabe an \(outcome.name) gesendet (\(outcome.channel)).",
+                    data: [
+                        "name": outcome.name,
+                        "agentID": outcome.agentID,
+                        "assignmentId": outcome.assignmentId,
+                        "state": "working",
+                        "delivery": ["ok": true, "channel": outcome.channel],
+                    ] as [String: Any]
+                )
+
+            case .result:
+                let statusRaw = cleanArg(request.args["status"], max: 20)
+                let assignmentId = cleanArg(request.args["assignmentId"], max: 80)
+                    ?? cleanArg(request.args["assignment_id"], max: 80)
+                let text = cleanArg(request.args["text"], max: 12_000)
+                    ?? cleanArg(request.args["result"], max: 12_000)
+                guard let statusRaw,
+                      let status = BoardResultStatus(rawValue: statusRaw),
+                      let assignmentId,
+                      let text else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Usage: result <done|blocked|failed> <assignmentId> \"<text>\"", data: nil)
+                }
+                guard let worker = windowManager.boardCenter.findWorker(assignmentId: assignmentId) else {
+                    return bridgeResponse(request, ok: false, error: .conflict, message: BoardError.conflictAssignment.germanMessage, data: nil)
+                }
+                let origin = try windowManager.boardCenter.authorizeResult(
+                    authority: authority,
+                    workerAgentID: worker.agentID
+                )
+                _ = try windowManager.boardCenter.commitResult(
+                    agentID: worker.agentID,
+                    assignmentId: assignmentId,
+                    status: status,
+                    text: text,
+                    origin: origin
+                )
+                windowManager.notifyBoardActivityChanged()
+                let updated = windowManager.boardCenter.worker(agentID: worker.agentID) ?? worker
+                return bridgeResponse(
+                    request,
+                    message: "Ergebnis gemeldet (\(status.rawValue)).",
+                    data: BoardFormatting.workerDataDict(updated)
+                )
+
+            case .collect:
+                guard mayBoardLead(authority) || {
+                    if case .agent = authority { return true }
+                    return false
+                }() else {
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                }
+                guard let target = cleanArg(request.args["name"], max: 80) ?? cleanArg(request.args["to"], max: 80) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name fehlt.", data: nil)
+                }
+                // Workers may only collect own row
+                if case .agent(let id) = authority, !id.isOrchestrator {
+                    guard let own = windowManager.boardCenter.resolveAgentID(nameOrID: target),
+                          own == id.agentID else {
+                        return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                    }
+                }
+                let w = try windowManager.boardCenter.collect(agentIDOrName: target)
+                return bridgeResponse(request, message: nil, data: BoardFormatting.workerDataDict(w))
+
+            case .board:
+                let snap = try windowManager.boardCenter.snapshot(for: authority)
+                let workers = snap.workers.map { BoardFormatting.workerDataDict($0) }
+                var lead: [String: Any] = [:]
+                if let n = snap.leadName { lead["name"] = n }
+                if let a = snap.leadAgentID { lead["agentID"] = a }
+                return bridgeResponse(
+                    request,
+                    message: windowManager.boardCenter.renderBoardMarkdown(),
+                    data: [
+                        "sessionID": snap.sessionID,
+                        "lead": lead,
+                        "revision": snap.revision,
+                        "workers": workers,
+                    ] as [String: Any]
+                )
+
+            default:
+                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Board-Befehl.", data: nil)
+            }
+        } catch let error as BoardError {
+            let code: BridgeProtocol.ErrorCode
+            switch error {
+            case .notFound: code = .notFound
+            case .unauthorized: code = .unauthorized
+            case .conflictIdle, .conflictAssignment, .closed, .gatePending: code = .conflict
+            case .invalidArgs, .noSession: code = .invalidArgs
+            case .undelivered: code = .unavailable
+            }
+            return bridgeResponse(request, ok: false, error: code, message: error.germanMessage, data: nil)
+        } catch {
+            return bridgeResponse(request, ok: false, error: .unavailable, message: error.localizedDescription, data: nil)
+        }
+    }
+
+    private func mayBoardLead(_ authority: CallerAuthority) -> Bool {
+        switch authority {
+        case .user: return true
+        case .agent(let id): return id.isOrchestrator
+        case .none: return false
         }
     }
 

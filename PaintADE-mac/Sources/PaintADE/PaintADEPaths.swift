@@ -36,4 +36,9 @@ enum PaintADEPaths {
     static var mcpDirectory: URL {
         root.appendingPathComponent("mcp", isDirectory: true)
     }
+
+    /// Lightweight board orchestration sessions (`boards/<session-id>/`).
+    static var boardsDirectory: URL {
+        root.appendingPathComponent("boards", isDirectory: true)
+    }
 }

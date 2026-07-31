@@ -78,6 +78,8 @@ final class SettingsPanel {
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onOpenActivityOverview: (() -> Void)?
     var onOpenRunOverview: (() -> Void)?
+    /// When false, the heavy Run-Übersicht link is hidden (board is product path).
+    var heavyRunsEnabledProvider: (() -> Bool)?
     var screenProvider: (() -> NSScreen?)?
 
     private static let width: CGFloat = 360
@@ -536,14 +538,17 @@ final class SettingsPanel {
             self?.hide()
             self?.onOpenActivityOverview?()
         })
-        stack.addArrangedSubview(linkRow(
-            title: "Run-Übersicht",
-            symbol: "point.3.connected.trianglepath.dotted",
-            width: innerW
-        ) { [weak self] in
-            self?.hide()
-            self?.onOpenRunOverview?()
-        })
+        // Heavy run panel only when heavyRunsEnabled (board is product default).
+        if heavyRunsEnabledProvider?() ?? false {
+            stack.addArrangedSubview(linkRow(
+                title: "Run-Übersicht",
+                symbol: "point.3.connected.trianglepath.dotted",
+                width: innerW
+            ) { [weak self] in
+                self?.hide()
+                self?.onOpenRunOverview?()
+            })
+        }
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: card.topAnchor),
