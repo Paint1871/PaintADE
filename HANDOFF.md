@@ -657,7 +657,7 @@ Arithmetic (round 2): 100 −2 (bridge wiring unpinned) −1 (legacy delivery na
 - **Definition of 95:** Pure reconstruction/order pins; no success path leaves verified claim without acknowledged (or documented recovery); Critic ≥95.
 - **Dependencies:** none. **Status:** queued after channel-honesty close.
 
-## Gauntlet — 2026-07-31 (track: Claim fact vs audit/run-event coupling, CLOSED)
+## Gauntlet — 2026-07-31 (track: Claim fact vs audit/run-event coupling, CLOSED at `c7cc7fd`)
 
 ### Track card
 - **Problem:** Inbox pull mutated claim in WindowManager; AppDelegate freelanced audit/run events. Crash mid-pull could leave claimed without trail; finishReceipt did not re-signal trail; retry left trail mark set.
@@ -684,7 +684,7 @@ Arithmetic (final): 100 −2 (dual kind residual) −2 (weak contains pins resid
 Open Critical/High: **none**. Close authorized by Critic.
 
 ### Status
-- [x] track CLOSED at **95/100** — Critic authorized close
+- [x] track CLOSED at **95/100** — Critic authorized close; commit `c7cc7fd` pushed
 - Selftest **554 passed, 0 failed**
 
 ### Continuation decision (next track card — not yet scored)
