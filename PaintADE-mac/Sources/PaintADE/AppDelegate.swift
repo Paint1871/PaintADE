@@ -159,7 +159,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self.config.heavyRunsEnabled {
                 self.windowManager.runCenter.tick()
             } else {
-                self.windowManager.boardCenter.refreshStale()
+                let staleAfter = self.config.boardStaleAfterSec
+                if self.windowManager.boardCenter.refreshStale(staleAfter: staleAfter) {
+                    self.windowManager.notifyBoardActivityChanged()
+                }
             }
         }
 
@@ -932,6 +935,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
 
         case .retry:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere retry ist geparkt. Nutze paintade assign erneut oder board.",
+                    data: nil
+                )
+            }
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
@@ -975,6 +987,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: ProviderDelivery.assignInboxMessage(agentName: task.targetName) + " (Retry \(task.retryCount)).", data: retryData)
 
         case .cancel:
+            if !config.heavyRunsEnabled {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: "Schwere cancel ist geparkt. Nutze paintade assign <name> --cancel.",
+                    data: nil
+                )
+            }
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
@@ -1253,6 +1274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     text: text,
                     origin: origin
                 )
+                windowManager.cancelBoardResultReminder(assignmentId: assignmentId)
                 windowManager.notifyBoardActivityChanged()
                 let updated = windowManager.boardCenter.worker(agentID: worker.agentID) ?? worker
                 return bridgeResponse(

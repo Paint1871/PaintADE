@@ -11,6 +11,14 @@ enum VoiceIntent: Equatable {
     case close(name: String)
     case status(name: String?)
     case showAll
+    /// „Mach Chase zum Lead“
+    case setLead(name: String)
+    /// „Was hat Rocky gemeldet?“ / collect
+    case boardCollect(name: String)
+    /// „Board-Status“ / „Wer arbeitet?“
+    case boardStatus
+    /// „Rocky ist fertig: …“ user-origin board result
+    case boardUserResult(name: String, status: BoardResultStatus, text: String)
 }
 
 /// Social speech that is not a command.
@@ -148,6 +156,10 @@ enum IntentParser {
     // MARK: - Intents
 
     private static func parseIntent(_ original: String, text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
+        // Board product intents before generic send/status (avoid "fertig" collision).
+        if let intent = parseBoardIntent(original, text: text, words: words, knownNames: knownNames) {
+            return intent
+        }
         if let intent = parseSendTask(original, words: words, knownNames: knownNames) { return intent }
         if browserWords.contains(where: { words.contains($0) }) { return .openBrowser }
         if let intent = parseOpen(words: words, knownNames: knownNames) { return intent }
@@ -157,6 +169,95 @@ enum IntentParser {
         if let intent = parseStatus(text: text, words: words, knownNames: knownNames) { return intent }
         if let intent = parseBareName(words: words, knownNames: knownNames) { return intent }
         return nil
+    }
+
+    /// Board orchestration voice (collect / lead / status / user result).
+    private static func parseBoardIntent(
+        _ original: String,
+        text: String,
+        words: [String],
+        knownNames: [String]
+    ) -> VoiceIntent? {
+        // Board overview
+        if text.contains("board-status") || text.contains("board status")
+            || text.contains("wer arbeitet") || text == "board"
+            || (words.contains("board") && (words.contains("status") || words.contains("übersicht") || words.contains("uebersicht"))) {
+            return .boardStatus
+        }
+
+        // User-origin result: "Rocky ist fertig: summary" / "Rocky fertig: …"
+        if let colon = original.firstIndex(of: ":") {
+            let head = String(original[..<colon]).trimmingCharacters(in: .whitespaces)
+            let body = String(original[original.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !body.isEmpty {
+                let headLower = head.lowercased()
+                let headWords = headLower
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                let status: BoardResultStatus?
+                if headWords.contains("fertig") || headWords.contains("done") {
+                    status = .done
+                } else if headWords.contains("blockiert") || headWords.contains("blocked") {
+                    status = .blocked
+                } else if headWords.contains("fehlgeschlagen") || headWords.contains("failed") {
+                    status = .failed
+                } else {
+                    status = nil
+                }
+                if let status,
+                   let name = headWords.first(where: {
+                       matchName($0, knownNames: knownNames) != nil
+                   }).flatMap({ matchName($0, knownNames: knownNames) })
+                    ?? knownNames.first(where: { headLower.contains($0.lowercased()) }) {
+                    return .boardUserResult(name: name, status: status, text: body)
+                }
+            }
+        }
+
+        // Collect: "was hat Rocky gemeldet" / "collect Rocky" / "ergebnis von Rocky"
+        if words.contains("collect")
+            || words.contains("gemeldet")
+            || (words.contains("ergebnis") && words.contains(where: { $0 == "von" || $0 == "von" }))
+            || text.contains("was hat") {
+            if let name = firstKnownName(in: words, knownNames: knownNames)
+                ?? knownNames.first(where: { text.contains($0.lowercased()) }) {
+                return .boardCollect(name: name)
+            }
+        }
+
+        // Lead: only explicit elect language — not "Fokus auf Orchestrator".
+        let electVerb = words.contains(where: {
+            ["mach", "mache", "machen", "wird", "setze", "setz"].contains($0)
+        })
+        let electPhrase = text.contains("zum lead") || text.contains("als lead")
+            || text.contains("als orchestrator") || text.contains("ist lead")
+            || text.contains("führt") || text.contains("fuehrt")
+        if electVerb || electPhrase {
+            if words.contains("lead") || words.contains("orchestrator") || electPhrase {
+                if let name = firstKnownName(in: words, knownNames: knownNames)
+                    ?? knownNames.first(where: { text.contains($0.lowercased()) }) {
+                    return .setLead(name: name)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func firstKnownName(in words: [String], knownNames: [String]) -> String? {
+        for w in words {
+            if let m = matchName(w, knownNames: knownNames) { return m }
+        }
+        return nil
+    }
+
+    private static func matchName(_ token: String, knownNames: [String]) -> String? {
+        // Reuse open-window resolution if available as private — fuzzy via known list.
+        let needle = token.lowercased()
+        if let exact = knownNames.first(where: { $0.lowercased() == needle }) { return exact }
+        if let prefix = knownNames.first(where: { $0.lowercased().hasPrefix(needle) && needle.count >= 3 }) {
+            return prefix
+        }
+        return Phonetics.resolve(token, in: knownNames)
     }
 
     /// Send-task triggers as German verb families (imperative + common spoken

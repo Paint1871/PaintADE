@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| **Status** | Ready for implementation (design consensus, 0 open review issues) |
+| **Status** | Shipped (PR1–PR4); see post-ship scan/ideas + hardening follow-ups |
 | **Author** | — |
 | **Date** | 2026-07-31 |
 | **Audience** | Senior engineers implementing multi-agent orchestration |

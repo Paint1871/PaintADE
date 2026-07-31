@@ -121,8 +121,8 @@ extension WindowManager {
             controller.dropPendingBoardAssignment(old.id)
         }
 
-        // Mint id first so the PTY envelope embeds the final assignment id.
-        let provisionalId = BoardFormatting.mintAssignmentID()
+        // F11: mint against live assignment ids so envelope matches commit.
+        let provisionalId = BoardFormatting.mintAssignmentID(existing: boardCenter.allAssignmentIDsPublic())
         let envelope = BoardFormatting.assignmentEnvelope(assignmentId: provisionalId, taskText: trimmed)
         if controller.isProviderMissing {
             throw BoardError.undelivered
@@ -141,7 +141,15 @@ extension WindowManager {
             delivery: delivery,
             preferredId: provisionalId
         )
+        // Preferred must stick — otherwise PTY text and SoT diverge.
+        if assignment.id != provisionalId {
+            controller.dropPendingBoardAssignment(provisionalId)
+            try? boardCenter.failDelivery(assignmentId: assignment.id, reason: "Assignment-ID-Kollision — erneut assign.")
+            throw BoardError.undelivered
+        }
+        auditBoard(action: "board.assign", target: controller.name, outcome: channel, detail: assignment.id)
         onActivityChanged?()
+        scheduleBoardResultReminder(agentID: agentID, assignmentId: assignment.id)
         return BoardAssignOutcome(
             name: controller.name,
             agentID: agentID,
@@ -170,6 +178,7 @@ extension WindowManager {
         default: origin = .app
         }
         try boardCenter.cancelAssignment(agentID: agentID, origin: origin)
+        auditBoard(action: "board.cancel", target: agentID, outcome: "idle", detail: nil)
         onActivityChanged?()
     }
 
@@ -177,6 +186,14 @@ extension WindowManager {
         ensureBoardSession()
         if boardCenter.meta?.leadWakeState == .written { return }
         if boardCenter.meta?.leadWakeState == .queued { return }
+        // F9: cap 3 attempts per session (re-elect resets via setLead).
+        if (boardCenter.meta?.leadWakeAttempts ?? 0) >= 3 {
+            boardCenter.setLeadWakeState(.failed)
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "capped", detail: "attempts=3")
+            speech.respond("Lead-Briefing: 3 Versuche — bitte Krone nochmal umschalten.")
+            return
+        }
+        boardCenter.incrementLeadWakeAttempts()
         let written = controller.sendBoardInput(
             TerminalInput.submitting(BoardFormatting.leadWakePrompt),
             boardAssignmentId: nil,
@@ -184,8 +201,12 @@ extension WindowManager {
         )
         if written {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: nil)
+            speech.respond("Lead-Briefing an \(controller.name) zugestellt.")
         } else {
             boardCenter.setLeadWakeState(.queued)
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "queued", detail: nil)
+            speech.respond("Lead-Briefing noch in der Warteschlange.")
         }
     }
 
@@ -212,23 +233,61 @@ extension WindowManager {
 
     func handleBoardAssignmentTimeouts(controller: AgentWindowController, assignmentIDs: [String]) {
         for id in assignmentIDs {
+            cancelBoardResultReminder(assignmentId: id)
             try? boardCenter.failDelivery(assignmentId: id)
+            auditBoard(action: "board.delivery-timeout", target: controller.name, outcome: "failed", detail: id)
         }
         if !assignmentIDs.isEmpty { onActivityChanged?() }
     }
 
     func handleBoardLeadWakeTimeout(controller: AgentWindowController) {
         boardCenter.setLeadWakeState(.failed)
+        auditBoard(action: "board.lead-wake", target: controller.name, outcome: "failed", detail: "timeout")
+        speech.respond("Lead-Briefing fehlgeschlagen — Krone nochmal umschalten.")
     }
 
     /// Flush success: upgrade pty-queued → pty / lead wake → written.
     func handleBoardDeliveryFlushed(controller: AgentWindowController, assignmentId: String?, leadWake: Bool) {
         if let assignmentId {
             boardCenter.markDeliveryFlushed(assignmentId: assignmentId)
+            auditBoard(action: "board.delivery-flushed", target: controller.name, outcome: "pty", detail: assignmentId)
         }
         if leadWake {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: "flush")
+            speech.respond("Lead-Briefing an \(controller.name) zugestellt.")
         }
+    }
+
+    /// After N minutes working without result, re-type only the result command (cap 1).
+    private func scheduleBoardResultReminder(agentID: String, assignmentId: String) {
+        cancelBoardResultReminder(assignmentId: assignmentId)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.boardReminderWorkItems[assignmentId] = nil
+            guard let worker = self.boardCenter.worker(agentID: agentID),
+                  worker.state == .working,
+                  worker.assignment?.id == assignmentId,
+                  let controller = self.boardControllerByAgentID(agentID),
+                  !controller.isProviderMissing else { return }
+            _ = controller.sendBoardInput(
+                TerminalInput.submitting(BoardFormatting.resultReminderEnvelope(assignmentId: assignmentId)),
+                boardAssignmentId: nil,
+                boardLeadWake: false
+            )
+            self.auditBoard(action: "board.reminder", target: worker.name, outcome: "ping", detail: assignmentId)
+        }
+        boardReminderWorkItems[assignmentId] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.boardReminderDelay, execute: work)
+    }
+
+    func cancelBoardResultReminder(assignmentId: String) {
+        boardReminderWorkItems[assignmentId]?.cancel()
+        boardReminderWorkItems[assignmentId] = nil
+    }
+
+    private func auditBoard(action: String, target: String, outcome: String, detail: String?) {
+        auditEvent?(AuditEvent(action: action, source: "board", target: target, outcome: outcome, detail: detail ?? ""))
     }
 
     /// UI/voice open of a board-capable card after a session exists.
@@ -246,5 +305,83 @@ extension WindowManager {
     /// Bridge result path (and other AppDelegate board writes) refresh overview.
     func notifyBoardActivityChanged() {
         onActivityChanged?()
+    }
+
+    /// Voice: collect + speak lastResult honestly (never invent).
+    func speakBoardCollect(nameOrID: String, feedback: FeedbackChannel) {
+        ensureBoardSession()
+        do {
+            let w = try boardCenter.collect(agentIDOrName: nameOrID)
+            if let r = w.lastResult {
+                let who = r.origin == .user ? "du hast markiert" : (r.origin == .worker ? "Worker" : "App")
+                feedback.respond("\(w.name): \(r.status.rawValue) (\(who)) — \(String(r.text.prefix(180)))")
+            } else if w.state == .working {
+                feedback.respond("\(w.name) arbeitet noch — kein Ergebnis auf dem Board.")
+            } else {
+                feedback.respond("\(w.name) idle, kein lastResult.")
+            }
+        } catch {
+            feedback.respond("Collect fehlgeschlagen — Worker nicht auf dem Board.")
+        }
+    }
+
+    /// Voice: short board snapshot.
+    func speakBoardStatus(feedback: FeedbackChannel) {
+        ensureBoardSession()
+        guard let snap = try? boardCenter.snapshot(for: .user) else {
+            feedback.respond("Kein aktives Board.")
+            return
+        }
+        let working = snap.workers.filter { $0.state == .working && !$0.closed }
+        let stale = working.filter(\.isStale)
+        let idle = snap.workers.filter { $0.state == .idle && !$0.closed }
+        let lead = snap.leadName ?? "keiner"
+        var parts = ["Lead \(lead), \(working.count) arbeiten, \(idle.count) bereit"]
+        if !stale.isEmpty {
+            parts.append("\(stale.count) hängend")
+        }
+        if working.isEmpty && idle.isEmpty {
+            feedback.respond("Board leer — Lead \(lead).")
+        } else {
+            feedback.respond(parts.joined(separator: ", ") + ".")
+        }
+    }
+
+    /// User-origin board result (voice/UI override for non-MCP workers).
+    func commitUserBoardResult(
+        nameOrID: String,
+        status: BoardResultStatus,
+        text: String,
+        feedback: FeedbackChannel
+    ) {
+        ensureBoardSession()
+        guard let agentID = boardCenter.resolveAgentID(nameOrID: nameOrID)
+                ?? boardController(agentIDOrName: nameOrID)?.agentID else {
+            feedback.respond("Worker nicht auf dem Board.")
+            return
+        }
+        guard let worker = boardCenter.worker(agentID: agentID),
+              let assignmentId = worker.assignment?.id else {
+            feedback.respond("Keine offene Board-Aufgabe — nichts zu melden.")
+            return
+        }
+        do {
+            let origin = try boardCenter.authorizeResult(authority: .user, workerAgentID: agentID)
+            _ = try boardCenter.commitResult(
+                agentID: agentID,
+                assignmentId: assignmentId,
+                status: status,
+                text: text,
+                origin: origin
+            )
+            cancelBoardResultReminder(assignmentId: assignmentId)
+            auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
+            onActivityChanged?()
+            feedback.respond("\(worker.name) als \(status.rawValue) markiert (du).")
+        } catch let error as BoardError {
+            feedback.respond(error.germanMessage)
+        } catch {
+            feedback.respond("Ergebnis konnte nicht geschrieben werden.")
+        }
     }
 }

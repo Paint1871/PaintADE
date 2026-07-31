@@ -3236,15 +3236,53 @@ enum SelfTest {
               !BoardProviders.isBoardCapable("terminal") &&
               !ProviderDelivery.isOrchestrable("qwen"))
         check("German board errors match design copy",
-              BoardError.notFound.germanMessage.contains("Worker") &&
-              BoardError.conflictIdle.germanMessage.contains("Keine offene") &&
-              BoardError.conflictAssignment.germanMessage.contains("Assignment"))
+              BoardError.notFound.germanMessage == "Worker nicht auf dem Board." &&
+              BoardError.conflictIdle.germanMessage == "Keine offene Board-Aufgabe — nichts zu melden." &&
+              BoardError.conflictAssignment.germanMessage == "Assignment veraltet oder unbekannt — `paintade board` prüfen." &&
+              BoardError.closed.germanMessage == "Karte ist geschlossen — Ergebnis nicht mehr annehmbar." &&
+              BoardError.unauthorized.germanMessage == "Keine Berechtigung.")
         check("assignment envelope embeds exact result command",
               {
                   let e = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123def456", taskText: "Do the thing")
                   return e.contains("t_abc123def456") &&
                       e.contains("paintade result done t_abc123def456") &&
-                      e.contains("unsichtbar")
+                      e.contains("TASK:")
+              }())
+        check("heavyRunsEnabled defaults false without config key",
+              {
+                  // Synthesized memberwise leaves default; product pin.
+                  let c = AppConfig(
+                      groqApiKey: nil, dashscopeApiKey: nil, ttsEngine: "system",
+                      piperBinary: nil, piperModel: nil,
+                      qwenTtsModel: "x", qwenTtsVoice: "x", qwenTtsRegion: "token-plan",
+                      qwenTtsLanguage: "German", qwenTtsInstruction: nil,
+                      confirmMode: "dangerous", llmRouting: true,
+                      intentModel: "m", intentModelFallback: "m",
+                      awarenessRouting: false, proactiveNotify: false,
+                      taskRewrite: false, rewriteModel: "m", rewriteModelFallback: "m",
+                      backgroundImage: nil, backgroundScrim: 0.1,
+                      canvasOffsetX: 0, canvasOffsetY: 0, canvasZoom: 1,
+                      orchestratorName: nil, autoArrangeMode: .defaultMode,
+                      agentPermissionMode: .defaultMode, runLimits: .defaults,
+                      appearance: "dark"
+                  )
+                  return c.heavyRunsEnabled == false && c.boardStaleAfterSec == BoardCenter.defaultStaleAfter
+              }())
+        check("leadWokenAt only set when written",
+              {
+                  let root = FileManager.default.temporaryDirectory
+                      .appendingPathComponent("paintade-wake-\(UUID().uuidString)", isDirectory: true)
+                  defer { try? FileManager.default.removeItem(at: root) }
+                  let b = BoardCenter(boardsRoot: root)
+                  b.ensureSession(registering: [(name: "L", agentID: "a1", providerID: "claude")])
+                  b.setLead(agentID: "a1", name: "L")
+                  b.setLeadWakeState(.queued)
+                  let queuedNil = b.meta?.leadWokenAt == nil
+                  b.setLeadWakeState(.written, wokenAt: Date())
+                  let writtenSet = b.meta?.leadWokenAt != nil
+                  b.setLeadWakeState(.failed)
+                  let failedNil = b.meta?.leadWokenAt == nil
+                  return queuedNil && writtenSet && failedNil
               }())
 
         let boardRoot = FileManager.default.temporaryDirectory

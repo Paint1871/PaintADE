@@ -212,6 +212,9 @@ final class WindowManager {
     private(set) var boardCenter = BoardCenter()
     /// When false, RunCenter.tick/nudge stay dormant (design: heavyRunsEnabled).
     private(set) var heavyRunsEnabled: Bool = false
+    /// Result-command re-ping timers keyed by assignmentId (one per open assign).
+    var boardReminderWorkItems: [String: DispatchWorkItem] = [:]
+    static let boardReminderDelay: TimeInterval = 8 * 60
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
@@ -370,10 +373,24 @@ final class WindowManager {
             self.orchestratorName = nil
             persistOrchestratorName()
         }
+        // F3: restored crown badge must rebind board lead + wake (session was archived).
+        rebindBoardLeadAfterRestore()
         restoreBrowsers()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = windows.last?.name
+    }
+
+    /// After layout restore: if a card is orchestrator, start a board session,
+    /// set lead on meta, and deliver BoardLeadWake (badge alone is not enough).
+    private func rebindBoardLeadAfterRestore() {
+        guard !heavyRunsEnabled else { return }
+        guard let lead = windows.first(where: { $0.isOrchestrator }),
+              BoardProviders.isBoardCapable(lead.provider.id) else { return }
+        ensureBoardSession()
+        boardCenter.setLead(agentID: lead.agentID, name: lead.name)
+        deliverBoardLeadWake(to: lead)
+        speech.respond("\(lead.name) ist Lead — Board-Briefing wird zugestellt.")
     }
 
     @discardableResult
@@ -1555,8 +1572,8 @@ final class WindowManager {
         guard !trimmed.isEmpty else { return false }
 
         // Board product path (PR4): voice/typed → board assign only when a
-        // lead is elected (title-bar orchestrator) — no soft-elect, no
-        // assign-on-session-alone without lead.
+        // lead is elected — no soft-elect. F4: never fall through to untagged
+        // PTY/MCP (collect would stay empty while the TUI saw free text).
         if !heavyRunsEnabled, BoardProviders.isBoardCapable(controller.provider.id) {
             let leadElected = boardCenter.meta?.leadAgentID != nil
                 || agentRecords().contains(where: { $0.isOrchestrator })
@@ -1570,10 +1587,14 @@ final class WindowManager {
                         authority: .user
                     )
                     controller.lastTask = trimmed
-                    onActivityChanged?()
+                    // assignBoardTask already notifies activity
                     return true
+                } catch let error as BoardError {
+                    speech.respond("Board-Aufgabe an \(controller.name): \(error.germanMessage)")
+                    return false
                 } catch {
-                    // Fall through to legacy paths if assign refuses.
+                    speech.respond("Board-Aufgabe an \(controller.name) konnte nicht zugestellt werden.")
+                    return false
                 }
             }
         }

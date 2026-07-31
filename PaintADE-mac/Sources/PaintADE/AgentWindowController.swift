@@ -661,6 +661,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         runWakeupReceiptTimeout?.cancel()
         runWakeupReceiptTimeout = nil
         runWakeupReceipt.cancel()
+        // F1: board/task pending must not silent-drop on close — fire callbacks
+        // so board fail-to-idle / failQueuedTasks settle before the PTY dies.
+        abandonPendingInputs()
         releaseWorkspaceMCPConfiguration()
         terminal.terminateProcessTree()
     }
@@ -993,8 +996,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputTimeoutInterval, execute: timeout)
     }
 
+    /// F2: fire at earliest board entry's deadline (enqueuedAt + 90s), not +90s from now.
     private func scheduleBoardPendingTimeout() {
         guard boardPendingTimeout == nil else { return }
+        let boardEntries = pendingInputs.filter { $0.boardAssignmentId != nil || $0.boardLeadWake }
+        guard let earliest = boardEntries.map(\.enqueuedAt).min() else { return }
+        let deadline = earliest.addingTimeInterval(boardPendingTimeoutInterval)
+        let delay = max(0.05, deadline.timeIntervalSinceNow)
         let timeout = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.boardPendingTimeout = nil
@@ -1004,7 +1012,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                     && now.timeIntervalSince($0.enqueuedAt) >= self.boardPendingTimeoutInterval
             }
             guard !expired.isEmpty else {
-                // Still have younger board entries — reschedule.
                 if self.pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
                     self.scheduleBoardPendingTimeout()
                 }
@@ -1027,7 +1034,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
         boardPendingTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + boardPendingTimeoutInterval, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
 
     private func scheduleRunWakeupReceiptTimeout() {

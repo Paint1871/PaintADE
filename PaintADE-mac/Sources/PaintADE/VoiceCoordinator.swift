@@ -398,6 +398,42 @@ final class VoiceCoordinator {
 
         case .showAll:
             reportStatus(name: nil, feedback: feedback)
+
+        case .setLead(let name):
+            if isNegated(transcript) {
+                feedback.respond("Okay, mache ich nicht.")
+            } else if let target = resolve(name) {
+                // Ensure ON: if already orchestrator, leave on; else toggle once.
+                if windowManager.agents().first(where: { $0.name == target })?.isOrchestrator == true {
+                    // Re-arm wake via off→on.
+                    _ = windowManager.toggleOrchestrator(named: target)
+                    _ = windowManager.toggleOrchestrator(named: target)
+                    feedback.respond("\(target) bleibt Lead — Briefing erneut.")
+                } else if windowManager.toggleOrchestrator(named: target) == true {
+                    feedback.respond("\(target) ist jetzt Lead.")
+                } else {
+                    feedback.respond(missingAgentMessage(name))
+                }
+            } else {
+                feedback.respond(missingAgentMessage(name))
+            }
+
+        case .boardCollect(let name):
+            if let target = resolve(name) {
+                windowManager.speakBoardCollect(nameOrID: target, feedback: feedback)
+            } else {
+                feedback.respond(missingAgentMessage(name))
+            }
+
+        case .boardStatus:
+            windowManager.speakBoardStatus(feedback: feedback)
+
+        case .boardUserResult(let name, let status, let text):
+            if let target = resolve(name) {
+                windowManager.commitUserBoardResult(nameOrID: target, status: status, text: text, feedback: feedback)
+            } else {
+                feedback.respond(missingAgentMessage(name))
+            }
         }
     }
 

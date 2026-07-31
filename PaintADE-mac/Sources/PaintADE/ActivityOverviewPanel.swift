@@ -113,6 +113,27 @@ final class ActivityOverviewPanel {
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
+        // Board-first when session active (product path orientation).
+        if let board = boardSnapshotProvider?(), !board.workers.isEmpty {
+            var leadBits: [String] = []
+            if let n = board.leadName { leadBits.append("lead \(n)") }
+            switch board.leadWakeState {
+            case .written: leadBits.append("wake ok")
+            case .queued: leadBits.append("wake wartet")
+            case .failed: leadBits.append("wake fehlgeschlagen")
+            case .none: break
+            }
+            let lead = leadBits.isEmpty ? "" : " · " + leadBits.joined(separator: " · ")
+            root.addArrangedSubview(sectionLabel("BOARD\(lead)"))
+            let visible = Array(board.workers.prefix(8))
+            for worker in visible {
+                root.addArrangedSubview(makeBoardWorkerRow(worker))
+            }
+            if board.workers.count > visible.count {
+                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) weitere Board-Worker"))
+            }
+        }
+
         if overview.agents.isEmpty {
             root.addArrangedSubview(makeEmptyRow("Noch keine aktiven Agenten."))
         } else {
@@ -123,19 +144,6 @@ final class ActivityOverviewPanel {
             }
             if overview.agents.count > visibleAgents.count {
                 root.addArrangedSubview(makeOverflowRow("+ \(overview.agents.count - visibleAgents.count) weitere Karten im Canvas"))
-            }
-        }
-
-        // Board strip (PR4): worker state visible without opening a terminal.
-        if let board = boardSnapshotProvider?(), !board.workers.isEmpty {
-            let lead = board.leadName.map { " · lead \($0)" } ?? ""
-            root.addArrangedSubview(sectionLabel("BOARD\(lead)"))
-            let visible = Array(board.workers.prefix(8))
-            for worker in visible {
-                root.addArrangedSubview(makeBoardWorkerRow(worker))
-            }
-            if board.workers.count > visible.count {
-                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) weitere Board-Worker"))
             }
         }
 
@@ -253,24 +261,45 @@ final class ActivityOverviewPanel {
         if worker.closed {
             stateColor = Theme.textDim
             trailing = "geschlossen"
+        } else if worker.state == .working, let a = worker.assignment {
+            if a.delivery.channel == "pty-queued" {
+                stateColor = Accent.amber.color
+                trailing = "Eingabe wartet"
+            } else if worker.isStale {
+                stateColor = Accent.amber.color
+                trailing = "hängend"
+            } else if let r = worker.lastResult, r.origin == .app,
+                      r.text.contains("nicht rechtzeitig") {
+                stateColor = Accent.red.color
+                trailing = "Zustellung fehlgeschlagen"
+            } else {
+                stateColor = Accent.cyan.color
+                trailing = "arbeitet"
+            }
         } else if worker.isStale {
             stateColor = Accent.amber.color
-            trailing = "stale"
+            trailing = "hängend"
         } else {
             switch worker.state {
             case .working:
                 stateColor = Accent.cyan.color
-                trailing = "working"
+                trailing = "arbeitet"
             case .idle:
-                stateColor = Theme.textDim
-                trailing = "idle"
+                if let r = worker.lastResult, r.origin == .app, r.text.contains("nicht rechtzeitig") {
+                    stateColor = Accent.red.color
+                    trailing = "Zustellung fehlgeschlagen"
+                } else {
+                    stateColor = Theme.textDim
+                    trailing = "bereit"
+                }
             }
         }
         let detail: String
         if let a = worker.assignment {
             detail = truncated(a.text, at: 48)
         } else if let r = worker.lastResult {
-            detail = truncated("\(r.status.rawValue): \(r.text)", at: 48)
+            let origin = r.origin == .user ? "du" : (r.origin == .worker ? "worker" : "app")
+            detail = truncated("\(r.status.rawValue) (\(origin)): \(r.text)", at: 48)
         } else {
             detail = worker.providerID
         }

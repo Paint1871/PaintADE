@@ -92,6 +92,8 @@ struct AppConfig {
     /// remains, tick/nudge/run mutators dormant). Set `true` to re-enable.
     /// Board orchestration is the product path when this is false.
     var heavyRunsEnabled: Bool = false
+    /// Seconds before a board assignment is marked stale (F12). Clamped 60…86400.
+    var boardStaleAfterSec: TimeInterval = BoardCenter.defaultStaleAfter
     /// Visual appearance: "dark" or "light".
     var appearance: String
 
@@ -158,6 +160,7 @@ struct AppConfig {
             runLimits: .defaults,
             canvasNavigationEnabled: false,
             heavyRunsEnabled: false,
+            boardStaleAfterSec: BoardCenter.defaultStaleAfter,
             appearance: "dark"
         )
 
@@ -259,6 +262,11 @@ struct AppConfig {
                 config.heavyRunsEnabled = heavy
             } else {
                 config.heavyRunsEnabled = false
+            }
+            if let stale = json["boardStaleAfterSec"] as? Double {
+                config.boardStaleAfterSec = min(86_400, max(60, stale))
+            } else if let staleInt = json["boardStaleAfterSec"] as? Int {
+                config.boardStaleAfterSec = min(86_400, max(60, TimeInterval(staleInt)))
             }
             if let a = json["appearance"] as? String, a == "dark" || a == "light" {
                 config.appearance = a

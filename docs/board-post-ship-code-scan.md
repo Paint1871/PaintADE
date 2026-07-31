@@ -6,7 +6,7 @@
 | **Scope** | Lightweight Board Orchestration stack + integrations |
 | **Method** | Design hard constraints + PR1–4 reviews, full source read/grep, `swift build` + dual selftest |
 | **Build / tests** | `swift build` OK · `PaintADE --selftest` **604 passed, 0 failed** · `PaintADEMCP --selftest` **PASS** |
-| **Action** | Analysis only — **do not implement fixes from this document** |
+| **Action** | Analysis baseline; **hardening landed 2026-07-31** (F1–F16+ product spikes) |
 
 ---
 

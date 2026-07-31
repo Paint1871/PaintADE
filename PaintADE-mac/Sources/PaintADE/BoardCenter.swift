@@ -18,6 +18,8 @@ final class BoardCenter {
     private var workersByAgentID: [String: BoardWorker] = [:]
     /// Case-insensitive name → agentID.
     private var nameIndex: [String: String] = [:]
+    /// F14: last on-disk worker filename per agent (avoid full dir scan).
+    private var workerFileByAgentID: [String: String] = [:]
 
     var sessionID: String? { meta?.sessionID }
     var revision: Int { meta?.revision ?? 0 }
@@ -66,13 +68,14 @@ final class BoardCenter {
             }
             // Optional rename for human browsing
             let stamp = Int(Date().timeIntervalSince1970)
-            let archived = boardsRoot.appendingPathComponent("archived-\(m.sessionID.prefix(8))-\(stamp)", isDirectory: true)
+            let archived = boardsRoot.appendingPathComponent("archived-\(m.sessionID)-\(stamp)", isDirectory: true)
             try? fileManager.moveItem(at: dir, to: archived)
         }
         // Clear in-memory if we archived the active session
         meta = nil
         workersByAgentID = [:]
         nameIndex = [:]
+        workerFileByAgentID = [:]
     }
 
     /// Mint a new session and register live cards as idle workers.
@@ -83,8 +86,10 @@ final class BoardCenter {
         meta = BoardMeta.fresh(sessionID: sessionID)
         workersByAgentID = [:]
         nameIndex = [:]
+        workerFileByAgentID = [:]
         ensureSessionDirs()
         persistMeta()
+        writeCheatSheet()
         for card in live where BoardProviders.isBoardCapable(card.providerID) {
             try? registerWorker(name: card.name, agentID: card.agentID, providerID: card.providerID)
         }
@@ -95,10 +100,11 @@ final class BoardCenter {
         guard var m = meta, !m.archived else { return }
         m.leadAgentID = agentID
         m.leadName = name
-        // Re-arm lead wake when electing
+        // Re-arm lead wake when electing (reset attempt budget).
         if agentID != nil {
             m.leadWakeState = .none
             m.leadWokenAt = nil
+            m.leadWakeAttempts = 0
         }
         bump(&m)
         meta = m
@@ -419,8 +425,10 @@ final class BoardCenter {
         regenerateBoardMarkdown()
     }
 
-    func refreshStale(now: Date = Date(), staleAfter: TimeInterval = BoardCenter.defaultStaleAfter) {
-        guard hasActiveSession else { return }
+    /// Marks assignments past `staleAfter` as stale. Returns whether any row changed (F6).
+    @discardableResult
+    func refreshStale(now: Date = Date(), staleAfter: TimeInterval = BoardCenter.defaultStaleAfter) -> Bool {
+        guard hasActiveSession else { return false }
         var changed = false
         for (id, var w) in workersByAgentID {
             guard w.state == .working, var a = w.assignment, !a.stale else { continue }
@@ -437,6 +445,7 @@ final class BoardCenter {
             bumpRevision()
             regenerateBoardMarkdown()
         }
+        return changed
     }
 
     func renderBoardMarkdown() -> String {
@@ -470,6 +479,8 @@ final class BoardCenter {
 
     // MARK: - Private
 
+    func allAssignmentIDsPublic() -> Set<String> { allAssignmentIDs() }
+
     private func allAssignmentIDs() -> Set<String> {
         var ids = Set<String>()
         for w in workersByAgentID.values {
@@ -477,6 +488,36 @@ final class BoardCenter {
             if let r = w.lastResult { ids.insert(r.assignmentId) }
         }
         return ids
+    }
+
+    func incrementLeadWakeAttempts() {
+        guard var m = meta, !m.archived else { return }
+        m.leadWakeAttempts += 1
+        bump(&m)
+        meta = m
+        persistMeta()
+    }
+
+    /// Session cheat sheet for agents (`cat` after spawn).
+    func writeCheatSheet() {
+        guard let dir = sessionDir() else { return }
+        let text = """
+        # PaintADE Board — Cheat Sheet
+
+        Lead:
+          paintade spawn <provider> <name>
+          paintade assign <name> "<task>"
+          paintade collect <name>
+          paintade board
+          paintade assign <name> --cancel
+
+        Worker:
+          paintade result done|blocked|failed <assignmentId> "<text>"
+
+        Providers: claude, codex, gemini, opencode, qwen, grok
+        """
+        guard let data = text.data(using: .utf8) else { return }
+        _ = BridgeFilePermissions.atomicWriteRestricted(data, to: dir.appendingPathComponent("CHEAT.md"))
     }
 
     private func findWorkerMutable(assignmentId: String) -> BoardWorker? {
@@ -520,17 +561,11 @@ final class BoardCenter {
         let workersDir = dir.appendingPathComponent("workers", isDirectory: true)
         let file = BoardFormatting.workerFileName(name: worker.name, agentID: worker.agentID)
         let url = workersDir.appendingPathComponent(file)
-        // Remove stale name files for this agentID
-        if let existing = try? fileManager.contentsOfDirectory(at: workersDir, includingPropertiesForKeys: nil) {
-            for entry in existing where entry.pathExtension == "json" {
-                if let data = try? Data(contentsOf: entry),
-                   let w = try? decoder.decode(BoardWorker.self, from: data),
-                   w.agentID == worker.agentID,
-                   entry.lastPathComponent != file {
-                    try? fileManager.removeItem(at: entry)
-                }
-            }
+        // F14: only remove previous file for this agentID (no full decode scan).
+        if let oldName = workerFileByAgentID[worker.agentID], oldName != file {
+            try? fileManager.removeItem(at: workersDir.appendingPathComponent(oldName))
         }
+        workerFileByAgentID[worker.agentID] = file
         guard let data = try? encoder.encode(worker) else { return }
         _ = BridgeFilePermissions.atomicWriteRestricted(data, to: url)
     }

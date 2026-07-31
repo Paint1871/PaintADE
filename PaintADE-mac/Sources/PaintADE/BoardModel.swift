@@ -110,6 +110,8 @@ struct BoardMeta: Codable, Equatable {
     var archived: Bool
     var leadWakeState: BoardLeadWakeState
     var leadWokenAt: Date?
+    /// F9: lead-wake delivery attempts this session (cap 3).
+    var leadWakeAttempts: Int
 
     static func fresh(sessionID: String = UUID().uuidString, at date: Date = Date()) -> BoardMeta {
         BoardMeta(
@@ -120,8 +122,63 @@ struct BoardMeta: Codable, Equatable {
             revision: 0,
             archived: false,
             leadWakeState: .none,
-            leadWokenAt: nil
+            leadWokenAt: nil,
+            leadWakeAttempts: 0
         )
+    }
+
+    /// Backward-compatible decode when older meta.json lacks leadWakeAttempts.
+    enum CodingKeys: String, CodingKey {
+        case sessionID, createdAt, leadAgentID, leadName, revision, archived
+        case leadWakeState, leadWokenAt, leadWakeAttempts
+    }
+
+    init(
+        sessionID: String,
+        createdAt: Date,
+        leadAgentID: String?,
+        leadName: String?,
+        revision: Int,
+        archived: Bool,
+        leadWakeState: BoardLeadWakeState,
+        leadWokenAt: Date?,
+        leadWakeAttempts: Int = 0
+    ) {
+        self.sessionID = sessionID
+        self.createdAt = createdAt
+        self.leadAgentID = leadAgentID
+        self.leadName = leadName
+        self.revision = revision
+        self.archived = archived
+        self.leadWakeState = leadWakeState
+        self.leadWokenAt = leadWokenAt
+        self.leadWakeAttempts = leadWakeAttempts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decode(String.self, forKey: .sessionID)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        leadAgentID = try c.decodeIfPresent(String.self, forKey: .leadAgentID)
+        leadName = try c.decodeIfPresent(String.self, forKey: .leadName)
+        revision = try c.decode(Int.self, forKey: .revision)
+        archived = try c.decode(Bool.self, forKey: .archived)
+        leadWakeState = try c.decodeIfPresent(BoardLeadWakeState.self, forKey: .leadWakeState) ?? .none
+        leadWokenAt = try c.decodeIfPresent(Date.self, forKey: .leadWokenAt)
+        leadWakeAttempts = try c.decodeIfPresent(Int.self, forKey: .leadWakeAttempts) ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(leadAgentID, forKey: .leadAgentID)
+        try c.encodeIfPresent(leadName, forKey: .leadName)
+        try c.encode(revision, forKey: .revision)
+        try c.encode(archived, forKey: .archived)
+        try c.encode(leadWakeState, forKey: .leadWakeState)
+        try c.encodeIfPresent(leadWokenAt, forKey: .leadWokenAt)
+        try c.encode(leadWakeAttempts, forKey: .leadWakeAttempts)
     }
 }
 
@@ -181,19 +238,26 @@ enum BoardFormatting {
         return id
     }
 
+    /// Compact envelope: machine command first (models execute), prose below.
     static func assignmentEnvelope(assignmentId: String, taskText: String) -> String {
         """
-        [PaintADE assignment \(assignmentId)]
-        \(taskText)
+        [PaintADE \(assignmentId)]
+        REPORT (exact — freitext is invisible to collect):
+          paintade result done \(assignmentId) "<summary>"
+          paintade result blocked \(assignmentId) "<reason>"
+          paintade result failed \(assignmentId) "<reason>"
 
-        WICHTIG: Freitext in diesem Terminal ist für collect unsichtbar.
-        Wenn fertig, genau ausführen:
-          paintade result done \(assignmentId) "<kurze Zusammenfassung>"
-        Bei Blockade:
-          paintade result blocked \(assignmentId) "<grund>"
-        Bei Fehler:
-          paintade result failed \(assignmentId) "<grund>"
-        Aufgabe erneut lesen: paintade board
+        TASK:
+        \(taskText)
+        """
+    }
+
+    /// Reminder-only envelope (re-ping while still working).
+    static func resultReminderEnvelope(assignmentId: String) -> String {
+        """
+        [PaintADE reminder \(assignmentId)]
+        Still open — report with:
+          paintade result done \(assignmentId) "<summary>"
         """
     }
 
