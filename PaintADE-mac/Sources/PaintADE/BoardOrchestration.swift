@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// WindowManager surface for lightweight board orchestration (design PR2).
@@ -79,6 +80,8 @@ extension WindowManager {
         var agentID: String
         var assignmentId: String
         var channel: String
+        /// True when previous idle result was not yet collected by lead.
+        var unreadResultWarning: Bool
     }
 
     /// Deliver-then-commit assign with board-tagged PTY envelope.
@@ -115,11 +118,20 @@ extension WindowManager {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw BoardError.invalidArgs }
 
-        // Superseding assign: drop prior board-tagged pending so stale envelopes
-        // cannot flush after SoT moved to a new assignment id (review B2).
+        // Agent lead cannot supersede while still working — forces collect/cancel
+        // discipline and avoids CAS chaos from chained assigns (product readiness).
+        if case .agent = authority,
+           boardCenter.worker(agentID: agentID)?.state == .working {
+            throw BoardError.workingMustCancel
+        }
+
+        // Superseding assign (user only while working): drop prior board-tagged pending.
         if let old = boardCenter.worker(agentID: agentID)?.assignment {
             controller.dropPendingBoardAssignment(old.id)
+            cancelBoardResultReminder(assignmentId: old.id)
         }
+
+        let unreadWarning = boardCenter.hasUnreadResult(agentID: agentID)
 
         // F11: mint against live assignment ids so envelope matches commit.
         let provisionalId = BoardFormatting.mintAssignmentID(existing: boardCenter.allAssignmentIDsPublic())
@@ -148,13 +160,15 @@ extension WindowManager {
             throw BoardError.undelivered
         }
         auditBoard(action: "board.assign", target: controller.name, outcome: channel, detail: assignment.id)
+        refreshBoardChrome(for: controller)
         onActivityChanged?()
         scheduleBoardResultReminder(agentID: agentID, assignmentId: assignment.id)
         return BoardAssignOutcome(
             name: controller.name,
             agentID: agentID,
             assignmentId: assignment.id,
-            channel: channel
+            channel: channel,
+            unreadResultWarning: unreadWarning
         )
     }
 
@@ -179,6 +193,9 @@ extension WindowManager {
         }
         try boardCenter.cancelAssignment(agentID: agentID, origin: origin)
         auditBoard(action: "board.cancel", target: agentID, outcome: "idle", detail: nil)
+        if let c = boardControllerByAgentID(agentID) {
+            c.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+        }
         onActivityChanged?()
     }
 
@@ -237,7 +254,10 @@ extension WindowManager {
             try? boardCenter.failDelivery(assignmentId: id)
             auditBoard(action: "board.delivery-timeout", target: controller.name, outcome: "failed", detail: id)
         }
-        if !assignmentIDs.isEmpty { onActivityChanged?() }
+        if !assignmentIDs.isEmpty {
+            refreshBoardChrome(for: controller)
+            onActivityChanged?()
+        }
     }
 
     func handleBoardLeadWakeTimeout(controller: AgentWindowController) {
@@ -304,7 +324,73 @@ extension WindowManager {
 
     /// Bridge result path (and other AppDelegate board writes) refresh overview.
     func notifyBoardActivityChanged() {
+        refreshAllBoardChrome()
         onActivityChanged?()
+    }
+
+    func refreshBoardChrome(for controller: AgentWindowController) {
+        guard let w = boardCenter.worker(agentID: controller.agentID),
+              w.state == .working,
+              let a = w.assignment else {
+            controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+            return
+        }
+        controller.setBoardAssignmentChrome(assignmentId: a.id, shortLabel: a.text)
+    }
+
+    func refreshAllBoardChrome() {
+        for record in agentRecords() {
+            if let c = boardControllerByAgentID(record.id) {
+                refreshBoardChrome(for: c)
+            }
+        }
+    }
+
+    /// Card strip: prompt for short summary, commit user-origin result.
+    func promptUserBoardResult(controller: AgentWindowController, status: BoardResultStatus) {
+        ensureBoardSession()
+        guard let worker = boardCenter.worker(agentID: controller.agentID),
+              let assignmentId = worker.assignment?.id else {
+            speech.respond("Keine offene Board-Aufgabe.")
+            controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Board-Ergebnis: \(status.rawValue)"
+        alert.informativeText = "Kurze Zusammenfassung für \(controller.name) (User-Override)."
+        alert.alertStyle = .informational
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = status == .done
+            ? "Manuell als erledigt markiert."
+            : (status == .blocked ? "Manuell als blockiert markiert." : "Manuell als fehlgeschlagen markiert.")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Speichern")
+        alert.addButton(withTitle: "Abbrechen")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            speech.respond("Text fehlt.")
+            return
+        }
+        do {
+            let origin = try boardCenter.authorizeResult(authority: .user, workerAgentID: controller.agentID)
+            _ = try boardCenter.commitResult(
+                agentID: controller.agentID,
+                assignmentId: assignmentId,
+                status: status,
+                text: text,
+                origin: origin
+            )
+            cancelBoardResultReminder(assignmentId: assignmentId)
+            controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+            auditBoard(action: "board.result", target: controller.name, outcome: status.rawValue, detail: "user-ui")
+            notifyBoardActivityChanged()
+            speech.respond("\(controller.name) als \(status.rawValue) markiert.")
+        } catch let error as BoardError {
+            speech.respond(error.germanMessage)
+        } catch {
+            speech.respond("Ergebnis konnte nicht gespeichert werden.")
+        }
     }
 
     /// Voice: collect + speak lastResult honestly (never invent).
@@ -376,7 +462,10 @@ extension WindowManager {
             )
             cancelBoardResultReminder(assignmentId: assignmentId)
             auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
-            onActivityChanged?()
+            if let c = boardControllerByAgentID(agentID) {
+                c.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+            }
+            notifyBoardActivityChanged()
             feedback.respond("\(worker.name) als \(status.rawValue) markiert (du).")
         } catch let error as BoardError {
             feedback.respond(error.germanMessage)

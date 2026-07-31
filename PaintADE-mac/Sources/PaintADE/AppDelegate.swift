@@ -1236,15 +1236,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     assignedBy: authority.auditName,
                     authority: authority
                 )
+                var message = "Aufgabe an \(outcome.name) gesendet (\(outcome.channel))."
+                if outcome.unreadResultWarning {
+                    message += " Hinweis: vorheriges Ergebnis war ungelesen — collect empfohlen."
+                }
                 return bridgeResponse(
                     request,
-                    message: "Aufgabe an \(outcome.name) gesendet (\(outcome.channel)).",
+                    message: message,
                     data: [
                         "name": outcome.name,
                         "agentID": outcome.agentID,
                         "assignmentId": outcome.assignmentId,
                         "state": "working",
                         "delivery": ["ok": true, "channel": outcome.channel],
+                        "unreadResultWarning": outcome.unreadResultWarning,
                     ] as [String: Any]
                 )
 
@@ -1275,6 +1280,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     origin: origin
                 )
                 windowManager.cancelBoardResultReminder(assignmentId: assignmentId)
+                if let c = windowManager.boardControllerByAgentID(worker.agentID) {
+                    c.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
+                }
                 windowManager.notifyBoardActivityChanged()
                 let updated = windowManager.boardCenter.worker(agentID: worker.agentID) ?? worker
                 return bridgeResponse(
@@ -1328,7 +1336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch error {
             case .notFound: code = .notFound
             case .unauthorized: code = .unauthorized
-            case .conflictIdle, .conflictAssignment, .closed, .gatePending: code = .conflict
+            case .conflictIdle, .conflictAssignment, .closed, .gatePending, .workingMustCancel: code = .conflict
             case .invalidArgs, .noSession: code = .invalidArgs
             case .undelivered: code = .unavailable
             }

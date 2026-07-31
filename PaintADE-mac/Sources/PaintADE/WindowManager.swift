@@ -598,6 +598,9 @@ final class WindowManager {
         controller.onBoardDeliveryFlushed = { [weak self] controller, assignmentId, leadWake in
             self?.handleBoardDeliveryFlushed(controller: controller, assignmentId: assignmentId, leadWake: leadWake)
         }
+        controller.onBoardUserResultRequest = { [weak self] controller, status in
+            self?.promptUserBoardResult(controller: controller, status: status)
+        }
         controller.onRunWakeupTimedOut = { [weak self] controller, runID in
             guard let self else { return }
             let reason = "Orchestrator \(controller.name) wurde nicht eingabebereit; MCP-Run-Wakeup nicht zugestellt."

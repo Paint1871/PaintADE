@@ -3284,6 +3284,8 @@ enum SelfTest {
                   let failedNil = b.meta?.leadWokenAt == nil
                   return queuedNil && writtenSet && failedNil
               }())
+        check("workingMustCancel German message",
+              BoardError.workingMustCancel.germanMessage.contains("arbeitet noch"))
 
         let boardRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-board-selftest-\(UUID().uuidString)", isDirectory: true)
@@ -3399,6 +3401,13 @@ enum SelfTest {
                   board.worker(agentID: "agent-rocky-1")?.state == .idle &&
                   board.worker(agentID: "agent-rocky-1")?.assignment == nil &&
                   board.worker(agentID: "agent-rocky-1")?.lastResult?.text.contains("sendTask") == true)
+            check("lastResult starts unread",
+                  board.worker(agentID: "agent-rocky-1")?.hasUnreadResult == true &&
+                  board.worker(agentID: "agent-rocky-1")?.lastResult?.seenByLead == false)
+            let afterCollect = try board.collect(agentIDOrName: "Rocky")
+            check("collect marks lastResult seenByLead",
+                  afterCollect.lastResult?.seenByLead == true &&
+                  board.worker(agentID: "agent-rocky-1")?.hasUnreadResult == false)
             check("result on idle is conflictIdle",
                   {
                       do {

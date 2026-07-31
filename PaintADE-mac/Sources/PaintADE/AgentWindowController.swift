@@ -252,6 +252,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
     private var orchestratorButton: NSButton!
+    private var boardStrip: NSView!
+    private var boardStripHeight: NSLayoutConstraint!
+    private var boardDoneButton: NSButton!
+    private var boardBlockedButton: NSButton!
+    private var boardFailedButton: NSButton!
+    private var boardStripLabel: NSTextField!
+    private var boardAssignmentId: String?
     private var scrimView: NSView!
     private var titleDividerView: NSView!
     private var isClosed = false
@@ -281,6 +288,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onBoardLeadWakeTimedOut: ((AgentWindowController) -> Void)?
     /// Board-tagged pending line was typed successfully (flush path).
     var onBoardDeliveryFlushed: ((AgentWindowController, String?, Bool) -> Void)?
+    /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
+    var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
     var onRunWakeupControlFailed: ((AgentWindowController, String) -> Void)?
     /// Native launch prompts bypass the queued-input path. They still need a
@@ -421,6 +430,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleBar.addSubview(titleDivider)
         titleDividerView = titleDivider
 
+        // Board result strip (user override for non-MCP workers) — hidden until assign.
+        boardStrip = NSView()
+        boardStrip.wantsLayer = true
+        boardStrip.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.18).cgColor
+        boardStrip.translatesAutoresizingMaskIntoConstraints = false
+        boardStrip.isHidden = true
+        card.addSubview(boardStrip)
+        boardStripLabel = NSTextField(labelWithString: "Board")
+        boardStripLabel.font = Theme.mono(9)
+        boardStripLabel.textColor = Theme.textDim
+        boardStripLabel.translatesAutoresizingMaskIntoConstraints = false
+        boardStrip.addSubview(boardStripLabel)
+        boardDoneButton = makeBoardStripButton(title: "Done", color: Accent.mint.color)
+        boardDoneButton.toolTip = "Als erledigt markieren (User)"
+        boardDoneButton.target = self
+        boardDoneButton.action = #selector(boardStripDone)
+        boardStrip.addSubview(boardDoneButton)
+        boardBlockedButton = makeBoardStripButton(title: "Block", color: Accent.amber.color)
+        boardBlockedButton.toolTip = "Als blockiert markieren (User)"
+        boardBlockedButton.target = self
+        boardBlockedButton.action = #selector(boardStripBlocked)
+        boardStrip.addSubview(boardBlockedButton)
+        boardFailedButton = makeBoardStripButton(title: "Fail", color: Accent.red.color)
+        boardFailedButton.toolTip = "Als fehlgeschlagen markieren (User)"
+        boardFailedButton.target = self
+        boardFailedButton.action = #selector(boardStripFailed)
+        boardStrip.addSubview(boardFailedButton)
+
         // Barely-there ink under the terminal — wallpaper should read through.
         let scrim = NSView()
         scrim.wantsLayer = true
@@ -474,6 +511,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         card.addSubview(resizeHandle)
 
         titleBarHeightConstraint = titleBar.heightAnchor.constraint(equalToConstant: 26)
+        boardStripHeight = boardStrip.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             shadow.topAnchor.constraint(equalTo: contentView.topAnchor, constant: exteriorInset),
             shadow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: exteriorInset),
@@ -514,12 +552,26 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleDivider.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
             titleDivider.heightAnchor.constraint(equalToConstant: 1),
 
-            scrim.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            boardStrip.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            boardStrip.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            boardStrip.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            boardStripHeight,
+
+            boardStripLabel.leadingAnchor.constraint(equalTo: boardStrip.leadingAnchor, constant: 10),
+            boardStripLabel.centerYAnchor.constraint(equalTo: boardStrip.centerYAnchor),
+            boardDoneButton.trailingAnchor.constraint(equalTo: boardBlockedButton.leadingAnchor, constant: -4),
+            boardDoneButton.centerYAnchor.constraint(equalTo: boardStrip.centerYAnchor),
+            boardBlockedButton.trailingAnchor.constraint(equalTo: boardFailedButton.leadingAnchor, constant: -4),
+            boardBlockedButton.centerYAnchor.constraint(equalTo: boardStrip.centerYAnchor),
+            boardFailedButton.trailingAnchor.constraint(equalTo: boardStrip.trailingAnchor, constant: -8),
+            boardFailedButton.centerYAnchor.constraint(equalTo: boardStrip.centerYAnchor),
+
+            scrim.topAnchor.constraint(equalTo: boardStrip.bottomAnchor),
             scrim.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             scrim.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             scrim.bottomAnchor.constraint(equalTo: card.bottomAnchor),
 
-            terminal.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            terminal.topAnchor.constraint(equalTo: boardStrip.bottomAnchor),
             terminal.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             terminal.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             terminal.bottomAnchor.constraint(equalTo: card.bottomAnchor),
@@ -914,6 +966,42 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // Active orchestrator stays readable without title-bar hover.
         orchestratorButton.alphaValue = enabled ? 0.85 : 0.28
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
+    private func makeBoardStripButton(title: String, color: NSColor) -> NSButton {
+        let b = NSButton(title: title, target: nil, action: nil)
+        b.isBordered = false
+        b.bezelStyle = .inline
+        b.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
+        b.contentTintColor = color
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        return b
+    }
+
+    /// Show/hide Done/Block/Fail strip for an open board assignment.
+    func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?) {
+        boardAssignmentId = assignmentId
+        let open = assignmentId != nil
+        boardStrip.isHidden = !open
+        boardStripHeight.constant = open ? 22 : 0
+        if open {
+            let idShort = String((assignmentId ?? "").suffix(6))
+            let task = shortLabel.map { String($0.prefix(28)) } ?? ""
+            boardStripLabel.stringValue = task.isEmpty ? "Board \(idShort)" : "\(task) · \(idShort)"
+        }
+        window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    @objc private func boardStripDone() {
+        onBoardUserResultRequest?(self, .done)
+    }
+    @objc private func boardStripBlocked() {
+        onBoardUserResultRequest?(self, .blocked)
+    }
+    @objc private func boardStripFailed() {
+        onBoardUserResultRequest?(self, .failed)
     }
 
     @objc private func toggleOrchestrator() {

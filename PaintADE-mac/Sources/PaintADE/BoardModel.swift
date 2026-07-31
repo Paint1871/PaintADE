@@ -12,6 +12,8 @@ enum BoardError: Error, Equatable {
     case undelivered
     case gatePending
     case noSession
+    /// Agent lead tried to supersede while worker still working.
+    case workingMustCancel
 
     /// German product messages pinned by SelfTest / design.
     var germanMessage: String {
@@ -25,6 +27,8 @@ enum BoardError: Error, Equatable {
         case .undelivered: return "Aufgabe konnte nicht zugestellt werden."
         case .gatePending: return "Sicherheitsbestätigung steht noch aus."
         case .noSession: return "Kein aktives Board — zuerst spawn oder Lead wählen."
+        case .workingMustCancel:
+            return "Worker arbeitet noch — erst collect, dann assign, oder assign --cancel."
         }
     }
 }
@@ -85,6 +89,48 @@ struct BoardResult: Codable, Equatable {
     var text: String
     var at: Date
     var origin: BoardResultOrigin
+    /// Lead called collect after this result (or user marked seen).
+    var seenByLead: Bool
+
+    init(
+        assignmentId: String,
+        status: BoardResultStatus,
+        text: String,
+        at: Date,
+        origin: BoardResultOrigin,
+        seenByLead: Bool = false
+    ) {
+        self.assignmentId = assignmentId
+        self.status = status
+        self.text = text
+        self.at = at
+        self.origin = origin
+        self.seenByLead = seenByLead
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case assignmentId, status, text, at, origin, seenByLead
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        assignmentId = try c.decode(String.self, forKey: .assignmentId)
+        status = try c.decode(BoardResultStatus.self, forKey: .status)
+        text = try c.decode(String.self, forKey: .text)
+        at = try c.decode(Date.self, forKey: .at)
+        origin = try c.decode(BoardResultOrigin.self, forKey: .origin)
+        seenByLead = try c.decodeIfPresent(Bool.self, forKey: .seenByLead) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(assignmentId, forKey: .assignmentId)
+        try c.encode(status, forKey: .status)
+        try c.encode(text, forKey: .text)
+        try c.encode(at, forKey: .at)
+        try c.encode(origin, forKey: .origin)
+        try c.encode(seenByLead, forKey: .seenByLead)
+    }
 }
 
 struct BoardWorker: Codable, Equatable {
@@ -99,6 +145,10 @@ struct BoardWorker: Codable, Equatable {
 
     /// Top-level convenience for collect/board JSON.
     var isStale: Bool { assignment?.stale == true }
+    var hasUnreadResult: Bool {
+        guard let r = lastResult, state == .idle else { return false }
+        return !r.seenByLead
+    }
 }
 
 struct BoardMeta: Codable, Equatable {
@@ -321,6 +371,7 @@ enum BoardFormatting {
             "closed": w.closed,
             "stale": w.isStale,
         ]
+        d["hasUnreadResult"] = w.hasUnreadResult
         if let a = w.assignment {
             d["assignment"] = [
                 "id": a.id,
@@ -344,6 +395,7 @@ enum BoardFormatting {
                 "text": r.text,
                 "at": isoFormatter.string(from: r.at),
                 "origin": r.origin.rawValue,
+                "seenByLead": r.seenByLead,
             ] as [String: Any]
         } else {
             d["lastResult"] = NSNull()

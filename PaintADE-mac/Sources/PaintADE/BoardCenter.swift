@@ -370,10 +370,25 @@ final class BoardCenter {
     func collect(agentIDOrName: String) throws -> BoardWorker {
         guard hasActiveSession else { throw BoardError.noSession }
         guard let id = resolveAgentID(nameOrID: agentIDOrName),
-              let w = workersByAgentID[id] else {
+              var w = workersByAgentID[id] else {
             throw BoardError.notFound
         }
-        return w
+        // Collect = lead (or self) has read lastResult — mark seen.
+        if var r = w.lastResult, !r.seenByLead {
+            r.seenByLead = true
+            w.lastResult = r
+            w.updatedAt = Date()
+            workersByAgentID[id] = w
+            bumpRevision()
+            persistWorker(w)
+            regenerateBoardMarkdown()
+        }
+        return workersByAgentID[id]!
+    }
+
+    /// Whether lead should prefer collect before a new assign (unread result).
+    func hasUnreadResult(agentID: String) -> Bool {
+        workersByAgentID[agentID]?.hasUnreadResult == true
     }
 
     /// Snapshot filtered by authority. Workers see only their own row.
