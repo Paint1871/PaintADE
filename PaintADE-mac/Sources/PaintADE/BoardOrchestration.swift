@@ -139,18 +139,12 @@ extension WindowManager {
         if controller.isProviderMissing {
             throw BoardError.undelivered
         }
-        // Force into PTY (no permit). Only commit working after real write or
-        // while still booting (queued + force-flush retries).
         let written = controller.sendBoardInput(
             TerminalInput.submitting(envelope),
             boardAssignmentId: provisionalId,
             boardLeadWake: false
         )
         let channel = written ? "pty" : "pty-queued"
-        // Ready but force-send failed → refuse (never fake "gesendet").
-        if !written, controller.isInputReadyForBoard {
-            throw BoardError.undelivered
-        }
         let delivery = BoardDeliveryMeta(ok: true, channel: channel, at: Date())
         let assignment = try boardCenter.commitAssignment(
             agentID: agentID,
@@ -169,11 +163,6 @@ extension WindowManager {
         refreshBoardChrome(for: controller)
         onActivityChanged?()
         scheduleBoardResultReminder(agentID: agentID, assignmentId: assignment.id)
-        if channel == "pty" {
-            speech.respond("Aufgabe an \(controller.name) im Terminal.")
-        } else {
-            speech.respond("\(controller.name) startet noch — Aufgabe wird gleich reingeschrieben.")
-        }
         return BoardAssignOutcome(
             name: controller.name,
             agentID: agentID,
@@ -229,12 +218,12 @@ extension WindowManager {
         )
         if written {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
-            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: "force")
-            speech.respond("Lead-Briefing an \(controller.name) im Terminal.")
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: nil)
+            speech.respond("Lead-Briefing an \(controller.name) zugestellt.")
         } else {
             boardCenter.setLeadWakeState(.queued)
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "queued", detail: nil)
-            speech.respond("\(controller.name) startet noch — Lead-Briefing kommt gleich.")
+            speech.respond("Lead-Briefing noch in der Warteschlange.")
         }
     }
 
@@ -346,13 +335,7 @@ extension WindowManager {
             controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             return
         }
-        let hint: String?
-        if a.delivery.channel == "pty-queued" {
-            hint = controller.hasPendingBoardAssignment(a.id) ? "wartet…" : "wartet…"
-        } else {
-            hint = nil
-        }
-        controller.setBoardAssignmentChrome(assignmentId: a.id, shortLabel: a.text, deliveryHint: hint)
+        controller.setBoardAssignmentChrome(assignmentId: a.id, shortLabel: a.text)
     }
 
     func refreshAllBoardChrome() {

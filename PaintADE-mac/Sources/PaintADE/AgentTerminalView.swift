@@ -145,33 +145,6 @@ final class AgentTerminalView: LocalProcessTerminalView {
         return true
     }
 
-    /// Board path only: mint one permit so a queued envelope can flush when
-    /// the provider TUI never emits a recognized prompt (common for Qwen).
-    /// Still requires the provider launch to have completed.
-    func grantOneShotBoardInputPermit() {
-        guard providerHasLaunched else { return }
-        _ = automaticInputPermit.observePrompt()
-        notifyInputReadiness(true)
-    }
-
-    /// **Board force path:** write bytes to the PTY without the prompt-permit
-    /// gate. Heavy task delivery must keep using `sendAutomaticInput`. Board
-    /// orchestration failed for Qwen/Grok because those TUIs never mint permits.
-    @discardableResult
-    func forceSendRaw(_ text: String) -> Bool {
-        guard providerHasLaunched else { return false }
-        promptEpoch += 1
-        promptEvidence.reset()
-        settledPromptWork?.cancel()
-        settledPromptWork = nil
-        // Invalidate any live permit so we don't double-send later.
-        _ = automaticInputPermit.consume()
-        notifyInputReadiness(false)
-        process.send(data: ArraySlice(Array(text.utf8)))
-        print("[Board] forceSendRaw \(text.count) bytes")
-        return true
-    }
-
     private func observeProviderOutput(_ output: String) {
         promptEpoch += 1
         let epoch = promptEpoch

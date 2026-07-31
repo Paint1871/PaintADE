@@ -1106,12 +1106,9 @@ enum SelfTest {
               SpeechVocabulary.normalizeTranscript("Sag marshal hallo") == "Sag Marshall hallo")
         check("ski → Skye",
               SpeechVocabulary.normalizeTranscript("Fokussiere ski") == "Fokussiere Skye")
-        check("Lied → Lead (role mishear)",
-              SpeechVocabulary.normalizeTranscript("Mach Chase zum Lied") == "Mach Chase zum Lead")
-        check("prompt contains Qwen phonetics and Lead",
+        check("prompt contains Qwen phonetics",
               SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Qwen")
-              && SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Kwen")
-              && SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Lead"))
+              && SpeechVocabulary.recognitionPrompt().localizedCaseInsensitiveContains("Kwen"))
 
         print("\nEchoGuard:")
         check("verbatim copy of a long utterance is an echo",

@@ -116,17 +116,6 @@ struct ProviderLaunchReadiness: Equatable {
             $0.hasPrefix("tab agents") || ($0.hasPrefix("ctrl+p") && $0.contains("commands"))
         })
         if openCodeInput { return true }
-        // Qwen Code / similar agent TUIs (German+EN chrome). Without these,
-        // board envelopes stay pty-queued forever and only the card strip shows.
-        if recentLines.contains(where: {
-            $0.contains("qwen") && ($0.contains(">") || $0.contains("›") || $0.contains("ready"))
-                || $0.hasPrefix("you:") || $0.hasPrefix("user:")
-                || $0 == "type a message" || $0.hasPrefix("type a message")
-                || $0.contains("enter to send") || $0.contains("press enter")
-                || $0.hasSuffix(">") || $0.hasSuffix("›") || $0.hasSuffix("❯")
-        }) {
-            return true
-        }
         return lower.range(
             of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
             options: .regularExpression
