@@ -492,9 +492,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
             self.isReadyForInput = true
             self.onLaunchStateChanged?(.ready)
-            // The terminal owns the input permit.  `onInputReadinessChanged`
-            // may already have queued a true value, or may run immediately
-            // after this callback; never mint a second permit here.
+            // Board first (force PTY) — don't leave assign stuck behind permit gates.
+            self.forceFlushBoardPending()
+            // Heavy/task path still uses the prompt permit.
             self.flushNextPendingInputIfSafe()
         }
         terminal.onInputReadinessChanged = { [weak self] isSafe in
@@ -813,6 +813,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let enqueuedAt: Date
     }
     private var isReadyForInput = false
+    /// Board force-send may run once the provider CLI has launched.
+    var isInputReadyForBoard: Bool { isReadyForInput && !isProviderMissing }
     /// A launch-ready CLI is not automatically safe to type into forever.
     /// This permit is consumed by each automatic nudge and re-opened only by
     /// a later, observed provider prompt.
@@ -829,18 +831,76 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         enqueueOrSend(text: text, taskID: taskID, runID: nil, boardAssignmentId: nil, boardLeadWake: false)
     }
 
-    /// Board assign / lead-wake path: tagged so timeouts call board fail paths.
-    /// - Returns `true` if written immediately (`pty`).
-    /// - Returns `false` if queued (`pty-queued`) — still a live receipt.
+    /// Board assign / lead-wake: **force into the PTY** once the provider has
+    /// launched. No prompt-permit dance (that made Qwen "gesendet" but empty).
+    /// - Returns `true` only if bytes were written.
+    /// - Returns `false` only if still booting (queued) or CLI missing.
     @discardableResult
     func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> Bool {
-        enqueueOrSend(
-            text: text,
+        if isProviderMissing { return false }
+        // Already running: write now. This is the product path for board.
+        if isReadyForInput {
+            let ok = terminal.forceSendRaw(text)
+            if ok {
+                if boardAssignmentId != nil || boardLeadWake {
+                    onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
+                }
+            }
+            return ok
+        }
+        // Still booting — queue board-tagged and force-flush as soon as ready.
+        let entry = PendingInput(
             taskID: nil,
             runID: nil,
             boardAssignmentId: boardAssignmentId,
-            boardLeadWake: boardLeadWake
+            boardLeadWake: boardLeadWake,
+            text: text,
+            enqueuedAt: Date()
         )
+        pendingInputs.append(entry)
+        scheduleBoardPendingTimeout()
+        scheduleBoardForceFlushAttempts()
+        return false
+    }
+
+    /// Drain board-tagged pending with forceSendRaw (not permit-gated).
+    func forceFlushBoardPending() {
+        guard isReadyForInput, !isProviderMissing else { return }
+        var i = 0
+        while i < pendingInputs.count {
+            let entry = pendingInputs[i]
+            guard entry.boardAssignmentId != nil || entry.boardLeadWake else {
+                i += 1
+                continue
+            }
+            pendingInputs.remove(at: i)
+            if terminal.forceSendRaw(entry.text) {
+                onBoardDeliveryFlushed?(self, entry.boardAssignmentId, entry.boardLeadWake)
+            } else {
+                // Put back if process not ready (should be rare after isReadyForInput).
+                pendingInputs.insert(entry, at: i)
+                i += 1
+            }
+        }
+        if !pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
+            boardPendingTimeout?.cancel()
+            boardPendingTimeout = nil
+        }
+    }
+
+    /// Boot race: keep trying to force-flush board queue for a few seconds.
+    private func scheduleBoardForceFlushAttempts() {
+        for delay in [0.4, 1.0, 2.0, 4.0, 8.0] as [TimeInterval] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                let hasBoard = self.pendingInputs.contains {
+                    $0.boardAssignmentId != nil || $0.boardLeadWake
+                }
+                guard hasBoard else { return }
+                print("[Board] force-flush attempt after \(delay)s for \(self.name) ready=\(self.isReadyForInput)")
+                self.forceFlushBoardPending()
+            }
+        }
     }
 
     func hasPendingBoardAssignment(_ assignmentId: String) -> Bool {
@@ -981,15 +1041,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     /// Show/hide Done/Block/Fail strip for an open board assignment.
-    func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?) {
+    /// `deliveryHint`: e.g. "wartet" when still pty-queued (not yet in terminal).
+    func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?, deliveryHint: String? = nil) {
         boardAssignmentId = assignmentId
         let open = assignmentId != nil
         boardStrip.isHidden = !open
         boardStripHeight.constant = open ? 22 : 0
         if open {
             let idShort = String((assignmentId ?? "").suffix(6))
-            let task = shortLabel.map { String($0.prefix(28)) } ?? ""
-            boardStripLabel.stringValue = task.isEmpty ? "Board \(idShort)" : "\(task) · \(idShort)"
+            let task = shortLabel.map { String($0.prefix(22)) } ?? ""
+            let hint = deliveryHint.map { " · \($0)" } ?? ""
+            boardStripLabel.stringValue = task.isEmpty
+                ? "Board \(idShort)\(hint)"
+                : "\(task) · \(idShort)\(hint)"
         }
         window?.contentView?.layoutSubtreeIfNeeded()
     }

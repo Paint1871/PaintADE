@@ -26,7 +26,9 @@ enum SpeechVocabulary {
         \(glossary). \
         Qwen wird Qwen geschrieben und klingt wie Kwen. \
         Codex, Claude, Gemini, Grok und OpenCode sind Agenten-CLIs. \
+        Lead und Orchestrator sind Rollen (nicht Lied). \
         Chase plant die Architektur. Marshall recherchiert. Skye wartet. \
+        Mach Chase zum Lead. Rocky ist Orchestrator. \
         Ein neuer Qwen-Agent startet. Codex und Claude sind geöffnet.
         """
     }
@@ -35,7 +37,10 @@ enum SpeechVocabulary {
     static func contextualStrings(openAgentNames: [String] = []) -> [String] {
         var set = Set(agentNames + providerLabels + brands + openAgentNames)
         // Common mishears as context helps the local model self-correct too.
-        set.formUnion(["Qwen", "Kwen", "Quen", "Codex", "Claude", "Gemini", "Grok", "OpenCode", "PaintADE"])
+        set.formUnion([
+            "Qwen", "Kwen", "Quen", "Codex", "Claude", "Gemini", "Grok", "OpenCode", "PaintADE",
+            "Lead", "Orchestrator", "Board", "Assign", "Collect", "Spawn",
+        ])
         return Array(set)
     }
 
@@ -73,6 +78,19 @@ enum SpeechVocabulary {
         "ski": "Skye",
         "sky": "Skye",
         "skai": "Skye",
+        // "Lead" (role) is routinely heard as German "Lied"
+        "lied": "Lead",
+        "leid": "Lead",
+        "leet": "Lead",
+        "leed": "Lead",
+        "led": "Lead",
+        "leader": "Lead",
+        "leiter": "Lead", // "Mach Chase zum Leiter"
+        "anführer": "Lead",
+        "anfuehrer": "Lead",
+        "orchestrator": "Orchestrator",
+        "orchesterator": "Orchestrator",
+        "orchester": "Orchestrator",
     ]
 
     /// Aliases that only apply when the utterance is about opening/focusing a
@@ -135,6 +153,13 @@ enum SpeechVocabulary {
             (" dean die aufgabe", " die Aufgabe"),
             (" Dean die Aufgabe", " die Aufgabe"),
             (" dean die Aufgabe", " die Aufgabe"),
+            // Role elect mishears
+            ("zum lied", "zum Lead"),
+            ("als lied", "als Lead"),
+            ("zum leiter", "zum Lead"),
+            ("zum anführer", "zum Lead"),
+            ("zum anfuehrer", "zum Lead"),
+            ("ist lied", "ist Lead"),
         ]
         for (from, to) in phrases {
             text = text.replacingOccurrences(of: from, with: to, options: .caseInsensitive)

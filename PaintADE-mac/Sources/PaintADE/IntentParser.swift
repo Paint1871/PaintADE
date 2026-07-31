@@ -226,14 +226,18 @@ enum IntentParser {
         }
 
         // Lead: only explicit elect language — not "Fokus auf Orchestrator".
+        // After STT normalize, "Lied" is often already "Lead".
         let electVerb = words.contains(where: {
             ["mach", "mache", "machen", "wird", "setze", "setz"].contains($0)
         })
         let electPhrase = text.contains("zum lead") || text.contains("als lead")
             || text.contains("als orchestrator") || text.contains("ist lead")
+            || text.contains("zum lied") || text.contains("als lied")
+            || text.contains("zum leiter") || text.contains("anführer") || text.contains("anfuehrer")
             || text.contains("führt") || text.contains("fuehrt")
         if electVerb || electPhrase {
-            if words.contains("lead") || words.contains("orchestrator") || electPhrase {
+            if words.contains("lead") || words.contains("lied") || words.contains("leiter")
+                || words.contains("orchestrator") || electPhrase {
                 if let name = firstKnownName(in: words, knownNames: knownNames)
                     ?? knownNames.first(where: { text.contains($0.lowercased()) }) {
                     return .setLead(name: name)
