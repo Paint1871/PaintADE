@@ -14,7 +14,42 @@ final class FloatingWindow: NSWindow {
 
 // MARK: - Title bar that drags the window
 
+/// Drag handle for a card. Hover state is shared with chrome controls so
+/// close/orchestrator can stay quiet until the cursor arrives.
 final class TitleBar: NSView {
+    var onHoverChange: ((Bool) -> Void)?
+    private var hovering = false {
+        didSet {
+            guard hovering != oldValue else { return }
+            onHoverChange?(hovering)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        // Child controls (close, orchestrator) sit inside the title bar; exiting
+        // into a child fires mouseExited on us. Re-check the real cursor.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            let p = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            self.hovering = self.bounds.insetBy(dx: -2, dy: -2).contains(p)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
     }

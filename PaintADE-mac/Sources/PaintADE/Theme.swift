@@ -43,13 +43,16 @@ enum Theme {
         well: NSColor(srgbRed: 0.031, green: 0.039, blue: 0.051, alpha: 1),       // #080a0d
         terminalInk: NSColor(srgbRed: 0.035, green: 0.078, blue: 0.114, alpha: 1),// #09141d
         cursor: NSColor(srgbRed: 0.435, green: 0.702, blue: 0.780, alpha: 1),     // #6fb3c7
-        border: NSColor(white: 1, alpha: 0.06),
-        rimBody: NSColor(white: 1, alpha: 0.08),
-        rimTop: NSColor(white: 1, alpha: 0.22),
-        glassAlphaCard: 0.08,
-        glassAlphaBar: 0.10,
-        glassAlphaPopup: 0.30,
-        terminalTextPlaneAlpha: 0.30
+        border: NSColor(white: 1, alpha: 0.08),
+        rimBody: NSColor(white: 1, alpha: 0.10),
+        rimTop: NSColor(white: 1, alpha: 0.28),
+        // Low tint = wallpaper shows through empty card regions (CNVS-like).
+        glassAlphaCard: 0.04,
+        // Bar needs enough body for placeholder/project text over bright sky.
+        glassAlphaBar: 0.16,
+        // Popovers (settings) should read as solid glass, not washed wallpaper.
+        glassAlphaPopup: 0.48,
+        terminalTextPlaneAlpha: 0.14
     )
 
     private static let lightPalette = Palette(
@@ -104,8 +107,8 @@ enum Theme {
     static let gripShadow = NSColor(white: 0, alpha: 0.40)
     /// Clear breathing room inside a borderless window. It gives the custom
     /// rounded shadow a real canvas to fade into instead of clipping it at
-    /// the window's rectangular backing edge.
-    static let cardExteriorInset: CGFloat = 14
+    /// the window's rectangular backing edge. Kept modest so cards feel light.
+    static let cardExteriorInset: CGFloat = 12
 
     static func mono(_ size: CGFloat) -> NSFont {
         NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
@@ -166,14 +169,13 @@ private final class RoundedCardShadowView: NSView {
         layer?.cornerRadius = cornerRadius
         // A nearly transparent fill gives Core Animation a shape to cast
         // without introducing another visible dark card behind the glass.
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.012).cgColor
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.008).cgColor
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.32
-        // Keep the entire falloff inside `cardExteriorInset` (14pt): 10pt
-        // radius plus 3pt downward offset leaves a soft, unclipped edge on
-        // every side while staying quieter than the old system rectangle.
-        layer?.shadowRadius = 10
-        layer?.shadowOffset = CGSize(width: 0, height: -3)
+        // Soft lift only — heavy shadows make translucent cards look solid.
+        layer?.shadowOpacity = 0.22
+        // Keep the entire falloff inside `cardExteriorInset` (12pt).
+        layer?.shadowRadius = 8
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
         layer?.masksToBounds = false
     }
 
@@ -408,33 +410,34 @@ struct Provider {
         case .automatic:
             switch id {
             case "claude":
-                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "AUTO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "auto", usesFallback: false)
             case "grok":
-                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "AUTO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --permission-mode auto", badge: "auto", usesFallback: false)
             case "opencode":
-                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "AUTO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "auto", usesFallback: false)
             default:
                 // Keep providers with no verified interactive auto mode safe;
                 // never guess an undocumented permission flag.
-                return ProviderLaunchConfiguration(command: command, badge: "AUTO N/V", usesFallback: true)
+                return ProviderLaunchConfiguration(command: command, badge: "auto?", usesFallback: true)
             }
         case .yolo:
             switch id {
             case "codex":
                 // This bypasses both approvals and Codex's sandbox.
-                return ProviderLaunchConfiguration(command: "\(command) --dangerously-bypass-approvals-and-sandbox", badge: "YOLO · UNSANDBOXED", usesFallback: false)
+                // Quiet title badge only — full risk copy lives in the tooltip.
+                return ProviderLaunchConfiguration(command: "\(command) --dangerously-bypass-approvals-and-sandbox", badge: "yolo", usesFallback: false)
             case "claude", "gemini":
-                return ProviderLaunchConfiguration(command: "\(command) --dangerously-skip-permissions", badge: "YOLO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --dangerously-skip-permissions", badge: "yolo", usesFallback: false)
             case "grok":
-                return ProviderLaunchConfiguration(command: "\(command) --always-approve", badge: "YOLO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --always-approve", badge: "yolo", usesFallback: false)
             case "qwen":
-                return ProviderLaunchConfiguration(command: "\(command) --approval-mode=yolo", badge: "YOLO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --approval-mode=yolo", badge: "yolo", usesFallback: false)
             case "opencode":
                 // OpenCode keeps explicit deny rules even in this closest
                 // session-scoped equivalent.
-                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "AUTO", usesFallback: false)
+                return ProviderLaunchConfiguration(command: "\(command) --auto", badge: "auto", usesFallback: false)
             default:
-                return ProviderLaunchConfiguration(command: command, badge: "AUTO N/V", usesFallback: true)
+                return ProviderLaunchConfiguration(command: command, badge: "auto?", usesFallback: true)
             }
         }
     }

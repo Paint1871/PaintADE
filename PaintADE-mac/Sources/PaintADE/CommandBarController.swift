@@ -213,7 +213,7 @@ final class CommandField: NSTextField {
         delegate = self
         target = self
         action = #selector(enterPressed)
-        setPlaceholder("Befehl eingeben – oder Control halten")
+        setPlaceholder("Befehl eingeben")
 
         appearanceObserver = NotificationCenter.default.addObserver(
             forName: Theme.Appearance.changed, object: nil, queue: .main
@@ -248,7 +248,8 @@ final class CommandField: NSTextField {
         if shown.count > 90 { shown = String(shown.prefix(90)) + "…" }
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Theme.mono(13),
-            .foregroundColor: Theme.textDim,
+            // Brighter than textDim so the bar stays readable over bright wallpaper.
+            .foregroundColor: Theme.text.withAlphaComponent(0.72),
         ]
         let attr = NSAttributedString(string: shown, attributes: attrs)
         // Draw via the cell's drawInterior so vertical centering works from
@@ -392,14 +393,14 @@ private final class ProjectTriggerView: NSView {
         chevron = NSImageView()
         super.init(frame: .zero)
         label.font = Theme.mono(12)
-        label.textColor = Theme.textDim
+        label.textColor = Theme.text.withAlphaComponent(0.82)
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
 
         chevron.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 8, weight: .semibold))
-        chevron.contentTintColor = Theme.textDim
+        chevron.contentTintColor = Theme.text.withAlphaComponent(0.55)
         chevron.imageScaling = .scaleNone
         chevron.translatesAutoresizingMaskIntoConstraints = false
         addSubview(chevron)
@@ -420,6 +421,11 @@ private final class ProjectTriggerView: NSView {
 
     func setText(_ text: String) {
         label.stringValue = text
+    }
+
+    func retheme() {
+        label.textColor = Theme.text.withAlphaComponent(0.82)
+        chevron.contentTintColor = Theme.text.withAlphaComponent(0.55)
     }
 }
 
@@ -479,8 +485,8 @@ final class CommandBarController {
     /// falling back to the primary display.
     private var workspaceFrameResolver = WorkspaceFrameResolver()
 
-    private static let capsuleW: CGFloat = 636
-    private static let capsuleH: CGFloat = 34
+    private static let capsuleW: CGFloat = 600
+    private static let capsuleH: CGFloat = 30
 
     init() {
         panel = CommandBarPanel(
@@ -504,71 +510,74 @@ final class CommandBarController {
         container = CommandBarContainer(frame: NSRect(origin: .zero, size: NSSize(width: Self.capsuleW, height: Self.capsuleH)))
         panel.contentView = container
 
-        capsule = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaBar)
+        capsule = Theme.makeGlass(cornerRadius: 9, tintAlpha: Theme.glassAlphaBar)
         capsule.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH)
         container.addSubview(capsule)
 
-        // Zones left→right inside the capsule.
+        // Zones left→right inside the compact capsule.
         mic = MicStatusView()
-        mic.frame = NSRect(x: 4, y: 3, width: 28, height: 28)
+        mic.frame = NSRect(x: 3, y: 2, width: 26, height: 26)
         capsule.addSubview(mic)
 
         let hairline = NSView()
         hairline.wantsLayer = true
-        hairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-        hairline.frame = NSRect(x: 38, y: 7, width: 1, height: 20)
+        hairline.layer?.backgroundColor = Theme.border.cgColor
+        hairline.frame = NSRect(x: 33, y: 6, width: 1, height: 18)
         capsule.addSubview(hairline)
         barHairline = hairline
 
         field = CommandField()
-        field.frame = NSRect(x: 46, y: 2, width: 300, height: 30)
+        field.frame = NSRect(x: 40, y: 1, width: 280, height: 28)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 355, y: 2, width: 130, height: 30), cornerRadius: 6, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 326, y: 1, width: 118, height: 28), cornerRadius: 5, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
+
+        let iconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        let iconTint = Theme.text.withAlphaComponent(0.72)
 
         let search = NSImageView()
         search.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Spotlight-Suche")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        search.contentTintColor = Theme.textDim
+            .withSymbolConfiguration(iconCfg)
+        search.contentTintColor = iconTint
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 494, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Spotlight-Suche")
+        searchButton = BarButton(content: search, frame: NSRect(x: 450, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
         searchIcon = search
 
         let arrange = NSImageView()
         arrange.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Fenster anordnen")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        arrange.contentTintColor = Theme.textDim
+            .withSymbolConfiguration(iconCfg)
+        arrange.contentTintColor = iconTint
         arrange.imageScaling = .scaleNone
         arrange.imageAlignment = .alignCenter
-        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 530, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Fenster anordnen")
+        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 480, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Fenster anordnen")
         arrangeButton.toolTip = "Fenster anordnen"
         capsule.addSubview(arrangeButton)
         arrangeIcon = arrange
 
         let plus = NSImageView()
         plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        plus.contentTintColor = Theme.textDim
+            .withSymbolConfiguration(iconCfg)
+        plus.contentTintColor = iconTint
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 566, y: 2, width: 28, height: 30), cornerRadius: 6, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 510, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
         plusIcon = plus
 
         let settings = NSImageView()
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Einstellungen")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-        settings.contentTintColor = Theme.textDim
+            .withSymbolConfiguration(iconCfg)
+        settings.contentTintColor = iconTint
         settings.imageScaling = .scaleNone
         settings.imageAlignment = .alignCenter
-        settingsButton = BarButton(content: settings, frame: NSRect(x: 600, y: 2, width: 32, height: 30), cornerRadius: 6, accessibilityLabel: "Einstellungen")
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 540, y: 1, width: 28, height: 28), cornerRadius: 5, accessibilityLabel: "Einstellungen")
         settingsButton.toolTip = "Einstellungen"
         capsule.addSubview(settingsButton)
         settingsIcon = settings
@@ -601,11 +610,12 @@ final class CommandBarController {
     }
 
     private func retheme() {
-        let tint = Theme.textDim
+        let tint = Theme.text.withAlphaComponent(0.72)
         searchIcon?.contentTintColor = tint
         arrangeIcon?.contentTintColor = tint
         plusIcon?.contentTintColor = tint
         settingsIcon?.contentTintColor = tint
+        projectTriggerContent.retheme()
         barHairline?.layer?.backgroundColor = Theme.border.cgColor
     }
 

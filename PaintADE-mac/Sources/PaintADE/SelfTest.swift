@@ -660,10 +660,10 @@ enum SelfTest {
         check("plain shell becomes ready on shell output", shellReadiness.receivedOutput() == .ready)
 
         print("\nProvider permission launch modes:")
-        check("Codex YOLO explicitly marks the sandbox bypass", {
+        check("Codex YOLO bypasses the sandbox with a quiet title badge", {
             let launch = providers.first { $0.id == "codex" }?.launchConfiguration(for: .yolo)
             return launch?.command?.contains("--dangerously-bypass-approvals-and-sandbox") == true &&
-                launch?.badge?.contains("UNSANDBOXED") == true
+                launch?.badge == "yolo"
         }())
         check("Claude Auto uses its scoped auto permission mode",
               providers.first { $0.id == "claude" }?.launchConfiguration(for: .automatic).command == "claude --permission-mode auto")
@@ -1629,7 +1629,7 @@ enum SelfTest {
             rewriteModel: "qwen/qwen3.6-27b",
             rewriteModelFallback: "openai/gpt-oss-20b",
             backgroundImage: nil,
-            backgroundScrim: 0.18,
+            backgroundScrim: 0.14,
             canvasOffsetX: 120,
             canvasOffsetY: -80,
             canvasZoom: 0.42,

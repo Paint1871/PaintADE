@@ -67,8 +67,8 @@ enum BackgroundRenderer {
         let linear = CGGradient(
             colorsSpace: space,
             colors: [
-                NSColor.black.withAlphaComponent(0.18).cgColor,
-                NSColor.black.withAlphaComponent(0.06).cgColor,
+                NSColor.black.withAlphaComponent(0.12).cgColor,
+                NSColor.black.withAlphaComponent(0.03).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -81,13 +81,13 @@ enum BackgroundRenderer {
             )
         }
 
-        // Just enough edge falloff to keep bright photos calm.
+        // Barely-there edge falloff — keep the sky open.
         let span = max(pixelSize.width, pixelSize.height)
         let vignette = CGGradient(
             colorsSpace: space,
             colors: [
                 NSColor.black.withAlphaComponent(0).cgColor,
-                NSColor.black.withAlphaComponent(0.10).cgColor,
+                NSColor.black.withAlphaComponent(0.06).cgColor,
             ] as CFArray,
             locations: [0, 1]
         )
@@ -285,7 +285,7 @@ final class DesktopBackgroundView: NSView {
     /// Persist and immediately apply the workspace brightness choice. The
     /// treatment is baked so it stays deterministic across resize/relaunch.
     func setBackgroundScrim(_ value: Double) {
-        let clamped = min(max(value, 0.10), 0.38)
+        let clamped = min(max(value, 0.08), 0.38)
         AppConfig.write { $0["backgroundScrim"] = clamped }
         guard currentImageURL != nil else {
             needsDisplay = true

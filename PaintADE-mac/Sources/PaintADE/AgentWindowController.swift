@@ -351,7 +351,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     private func build() {
         window = FloatingWindow(
-            contentRect: NSRect(origin: .zero, size: NSSize(width: 700, height: 440)),
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 560, height: 360)),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -369,20 +369,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let exteriorInset = Theme.cardExteriorInset
 
         // Card (liquid glass floating over the desktop background)
-        let shadow = Theme.makeCardShadow(cornerRadius: 18)
+        let shadow = Theme.makeCardShadow(cornerRadius: 16)
         shadow.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(shadow)
-        let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
+        let card = Theme.makeGlass(cornerRadius: 16, tintAlpha: Theme.glassAlphaCard)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
-        // Title bar (drag handle)
+        // Title bar (drag handle). Controls stay quiet until hover.
         let titleBar = TitleBar()
         titleBar.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.onHoverChange = { [weak self] hovering in
+            self?.setChromeHovering(hovering)
+        }
         card.addSubview(titleBar)
 
         closeButton = WindowCloseButton()
         closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.alphaValue = 0.28
         closeButton.onClose = { [weak self] in
             guard let self else { return }
             if let onCloseRequest {
@@ -395,13 +399,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         orchestratorButton = NSButton(
             image: NSImage(systemSymbolName: "person.3", accessibilityDescription: "Orchestrator umschalten")!
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))!,
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .medium))!,
             target: self,
             action: #selector(toggleOrchestrator)
         )
         orchestratorButton.isBordered = false
         orchestratorButton.bezelStyle = .regularSquare
-        orchestratorButton.contentTintColor = Theme.textDim.withAlphaComponent(0.72)
+        orchestratorButton.contentTintColor = Theme.textDim.withAlphaComponent(0.55)
+        orchestratorButton.alphaValue = 0.28
         orchestratorButton.toolTip = "Als Orchestrator festlegen"
         orchestratorButton.setAccessibilityLabel("Als Orchestrator festlegen")
         orchestratorButton.isHidden = provider.isPlainShell
@@ -419,30 +424,29 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // than one uniformly coloured sentence. It reads quieter and makes
         // the provider recognisable at a glance without Mac-style traffic UI.
         titleLabel = NSTextField(labelWithString: "")
-        titleLabel.font = Theme.mono(12)
+        titleLabel.font = Theme.mono(11)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
 
         let titleDivider = NSView()
         titleDivider.wantsLayer = true
-        titleDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.075).cgColor
+        titleDivider.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
         titleDivider.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleDivider)
         titleDividerView = titleDivider
 
-        // A faint ink layer. The terminal is composited above it, so code can
-        // stay legible without returning to a solid black slab.
+        // Barely-there ink under the terminal — wallpaper should read through.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.06).cgColor
+        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.03).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
         scrimView = scrim
 
         // Terminal (PTY-backed)
         terminal = AgentTerminalView(frame: .zero)
-        terminal.font = Theme.mono(13)
+        terminal.font = Theme.mono(12)
         terminal.nativeForegroundColor = Theme.text
         terminal.caretColor = Theme.cursor
         // The background cells are translucent, but foreground glyphs remain
@@ -484,7 +488,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(resizeHandle)
 
-        titleBarHeightConstraint = titleBar.heightAnchor.constraint(equalToConstant: 30)
+        titleBarHeightConstraint = titleBar.heightAnchor.constraint(equalToConstant: 26)
         NSLayoutConstraint.activate([
             shadow.topAnchor.constraint(equalTo: contentView.topAnchor, constant: exteriorInset),
             shadow.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: exteriorInset),
@@ -501,27 +505,27 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             titleBarHeightConstraint,
 
-            providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
+            providerDot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 11),
             providerDot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
             providerDot.widthAnchor.constraint(equalToConstant: 5),
             providerDot.heightAnchor.constraint(equalToConstant: 5),
 
             titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -6),
 
-            orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -3),
+            orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
             orchestratorButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            orchestratorButton.widthAnchor.constraint(equalToConstant: 20),
-            orchestratorButton.heightAnchor.constraint(equalToConstant: 20),
+            orchestratorButton.widthAnchor.constraint(equalToConstant: 18),
+            orchestratorButton.heightAnchor.constraint(equalToConstant: 18),
 
-            closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -7),
+            closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -6),
             closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 20),
-            closeButton.heightAnchor.constraint(equalToConstant: 20),
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
 
-            titleDivider.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 10),
-            titleDivider.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -10),
+            titleDivider.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 8),
+            titleDivider.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -8),
             titleDivider.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
             titleDivider.heightAnchor.constraint(equalToConstant: 1),
 
@@ -560,9 +564,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let scale: CGFloat = 1
         guard abs(scale - displayedCanvasScale) > 0.001 else { return }
         displayedCanvasScale = scale
-        titleBarHeightConstraint.constant = max(20, 30 * scale)
-        terminal.font = Theme.mono(max(8, 13 * scale))
+        titleBarHeightConstraint.constant = max(18, 26 * scale)
+        terminal.font = Theme.mono(max(8, 12 * scale))
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
+    private func setChromeHovering(_ hovering: Bool) {
+        let alpha: CGFloat = hovering ? 1.0 : 0.28
+        closeButton?.animator().alphaValue = alpha
+        // Keep orchestrator slightly more visible when it is active.
+        let orchBase: CGFloat = isOrchestrator ? max(alpha, 0.7) : alpha
+        orchestratorButton?.animator().alphaValue = provider.isPlainShell ? 0 : orchBase
     }
 
     private func launch(activate: Bool) {
@@ -833,10 +845,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
         orchestratorButton.contentTintColor = enabled
-            ? provider.accent.color.withAlphaComponent(0.95)
-            : Theme.textDim.withAlphaComponent(0.72)
+            ? provider.accent.color.withAlphaComponent(0.90)
+            : Theme.textDim.withAlphaComponent(0.55)
         orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
         orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
+        // Active orchestrator stays readable without title-bar hover.
+        orchestratorButton.alphaValue = enabled ? 0.85 : 0.28
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
@@ -854,9 +868,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
             )
         }
-        scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.06).cgColor
-        titleDividerView?.layer?.backgroundColor = Theme.border.cgColor
-        orchestratorButton?.contentTintColor = Theme.textDim.withAlphaComponent(0.72)
+        scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.03).cgColor
+        titleDividerView?.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
+        orchestratorButton?.contentTintColor = isOrchestrator
+            ? provider.accent.color.withAlphaComponent(0.90)
+            : Theme.textDim.withAlphaComponent(0.55)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
@@ -967,47 +983,62 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func setWindowTitle(missingCLI: Bool = false) {
         let baseAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: max(9, 11 * displayedCanvasScale), weight: .medium),
-            .foregroundColor: Theme.text.withAlphaComponent(0.84),
+            .foregroundColor: Theme.text.withAlphaComponent(0.82),
         ]
         let separatorAttributes: [NSAttributedString.Key: Any] = [
             .font: Theme.mono(max(8, 10 * displayedCanvasScale)),
-            .foregroundColor: Theme.textDim.withAlphaComponent(0.45),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.38),
         ]
         let providerAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .medium),
-            .foregroundColor: provider.accent.color.withAlphaComponent(missingCLI ? 0.58 : 0.72),
+            .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .regular),
+            .foregroundColor: Theme.textDim.withAlphaComponent(missingCLI ? 0.50 : 0.62),
+        ]
+        let quietMeta: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: Theme.textDim.withAlphaComponent(0.52),
         ]
         let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
         result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
         result.append(NSAttributedString(string: provider.label.lowercased(), attributes: providerAttributes))
+        // Permission mode is a whisper, not a banner. Full risk text is on the tooltip.
         if let badge = launchConfiguration.badge {
-            let badgeColor: NSColor = badge.contains("UNSANDBOXED")
-                ? NSColor.systemRed.withAlphaComponent(0.90)
-                : provider.accent.color.withAlphaComponent(0.82)
+            let badgeColor: NSColor = badge.hasPrefix("yolo")
+                ? Accent.amber.color.withAlphaComponent(0.55)
+                : Theme.textDim.withAlphaComponent(0.50)
             result.append(NSAttributedString(string: "  ·  \(badge)", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .bold),
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
                 .foregroundColor: badgeColor,
             ]))
         }
         if isOrchestrator {
-            result.append(NSAttributedString(string: "  ·  ORCHESTRATOR", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
-                .foregroundColor: provider.accent.color.withAlphaComponent(0.88),
-            ]))
+            result.append(NSAttributedString(string: "  ·  orch", attributes: quietMeta))
         }
         if let runBadge {
             result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
-                .foregroundColor: Accent.cyan.color.withAlphaComponent(0.85),
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
+                .foregroundColor: Accent.cyan.color.withAlphaComponent(0.65),
             ]))
         }
         if missingCLI || didReportMissingWorkspaceMCP {
-            result.append(NSAttributedString(string: didReportMissingWorkspaceMCP ? "  MCP FEHLT" : "  CLI FEHLT", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .semibold),
-                .foregroundColor: NSColor.systemRed.withAlphaComponent(0.82),
+            result.append(NSAttributedString(string: didReportMissingWorkspaceMCP ? "  mcp?" : "  cli?", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .semibold),
+                .foregroundColor: NSColor.systemRed.withAlphaComponent(0.72),
             ]))
         }
         titleLabel.attributedStringValue = result
+
+        // Risk detail lives off-chrome so title bars stay fleet-quiet.
+        if let badge = launchConfiguration.badge, badge.hasPrefix("yolo") {
+            let unsandboxed = launchConfiguration.command?.contains("sandbox") == true
+                || launchConfiguration.command?.contains("dangerously-bypass") == true
+            titleLabel.toolTip = unsandboxed
+                ? "CLI-YOLO · Sandbox umgangen (unsandboxed)"
+                : "CLI-YOLO · Anbieter-Bestätigungen übersprungen"
+        } else if let badge = launchConfiguration.badge {
+            titleLabel.toolTip = "Agenten-Rechte: \(badge)"
+        } else {
+            titleLabel.toolTip = nil
+        }
     }
 
     private func inspectProviderLaunchOutput(_ slice: ArraySlice<UInt8>) {

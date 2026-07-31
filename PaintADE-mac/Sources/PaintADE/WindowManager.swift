@@ -80,50 +80,69 @@ enum WorkspaceScreenGeometry {
 /// Pure, deterministic window geometry. Keeping this separate from AppKit
 /// window ownership makes every arrangement testable without launching UI.
 enum WindowLayout {
-    static func frames(count: Int, canvas: NSRect, gap: CGFloat = 16) -> [NSRect] {
+    /// Fleet-style tiles: leave wallpaper breathing room instead of stretching
+    /// two full-height slabs across the workspace.
+    static func frames(count: Int, canvas: NSRect, gap: CGFloat = 20) -> [NSRect] {
         guard count > 0 else { return [] }
         let halfWidth = (canvas.width - gap) / 2
-        let halfHeight = (canvas.height - gap) / 2
         func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
             NSRect(x: x, y: y, width: width, height: height).integral
+        }
+        func centeredPair(tileW: CGFloat, tileH: CGFloat) -> [NSRect] {
+            let totalW = tileW * 2 + gap
+            let originX = canvas.minX + max(0, (canvas.width - totalW) / 2)
+            let originY = canvas.minY + max(0, (canvas.height - tileH) / 2)
+            return [
+                rect(originX, originY, tileW, tileH),
+                rect(originX + tileW + gap, originY, tileW, tileH),
+            ]
         }
 
         switch count {
         case 1:
-            let width = min(canvas.width, max(minWindowSize.width, canvas.width * 0.72))
-            let height = min(canvas.height, max(minWindowSize.height, canvas.height * 0.78))
+            let width = min(canvas.width, max(minWindowSize.width, canvas.width * 0.56))
+            let height = min(canvas.height, max(minWindowSize.height, canvas.height * 0.62))
             return [rect(canvas.midX - width / 2, canvas.midY - height / 2, width, height)]
         case 2:
-            return [
-                rect(canvas.minX, canvas.minY, halfWidth, canvas.height),
-                rect(canvas.minX + halfWidth + gap, canvas.minY, halfWidth, canvas.height),
-            ]
+            let tileW = min(halfWidth * 0.94, max(minWindowSize.width, canvas.width * 0.42))
+            let tileH = min(max(minWindowSize.height, canvas.height * 0.64), canvas.height * 0.72)
+            return centeredPair(tileW: tileW, tileH: tileH)
         case 3:
-            let primaryWidth = (canvas.width - gap) * 0.59
-            let sideWidth = canvas.width - primaryWidth - gap
+            // One primary + two stacked side tiles, all inset from canvas edges.
+            let inset: CGFloat = max(8, gap * 0.5)
+            let usable = canvas.insetBy(dx: inset, dy: inset)
+            let primaryWidth = (usable.width - gap) * 0.54
+            let sideWidth = usable.width - primaryWidth - gap
+            let sideHeight = (usable.height - gap) / 2
             return [
-                rect(canvas.minX, canvas.minY, primaryWidth, canvas.height),
-                rect(canvas.minX + primaryWidth + gap, canvas.minY + halfHeight + gap, sideWidth, halfHeight),
-                rect(canvas.minX + primaryWidth + gap, canvas.minY, sideWidth, halfHeight),
+                rect(usable.minX, usable.minY, primaryWidth, usable.height),
+                rect(usable.minX + primaryWidth + gap, usable.minY + sideHeight + gap, sideWidth, sideHeight),
+                rect(usable.minX + primaryWidth + gap, usable.minY, sideWidth, sideHeight),
             ]
         case 4:
+            let inset: CGFloat = max(8, gap * 0.5)
+            let usable = canvas.insetBy(dx: inset, dy: inset)
+            let cellW = (usable.width - gap) / 2
+            let cellH = (usable.height - gap) / 2
             return [
-                rect(canvas.minX, canvas.minY + halfHeight + gap, halfWidth, halfHeight),
-                rect(canvas.minX + halfWidth + gap, canvas.minY + halfHeight + gap, halfWidth, halfHeight),
-                rect(canvas.minX, canvas.minY, halfWidth, halfHeight),
-                rect(canvas.minX + halfWidth + gap, canvas.minY, halfWidth, halfHeight),
+                rect(usable.minX, usable.minY + cellH + gap, cellW, cellH),
+                rect(usable.minX + cellW + gap, usable.minY + cellH + gap, cellW, cellH),
+                rect(usable.minX, usable.minY, cellW, cellH),
+                rect(usable.minX + cellW + gap, usable.minY, cellW, cellH),
             ]
         default:
             let columns = Int(ceil(sqrt(Double(count))))
             let rows = Int(ceil(Double(count) / Double(columns)))
-            let width = (canvas.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
-            let height = (canvas.height - gap * CGFloat(rows - 1)) / CGFloat(rows)
+            let inset: CGFloat = max(6, gap * 0.4)
+            let usable = canvas.insetBy(dx: inset, dy: inset)
+            let width = (usable.width - gap * CGFloat(columns - 1)) / CGFloat(columns)
+            let height = (usable.height - gap * CGFloat(rows - 1)) / CGFloat(rows)
             return (0..<count).map { index in
                 let row = index / columns
                 let column = index % columns
                 return rect(
-                    canvas.minX + CGFloat(column) * (width + gap),
-                    canvas.maxY - CGFloat(row + 1) * height - CGFloat(row) * gap,
+                    usable.minX + CGFloat(column) * (width + gap),
+                    usable.maxY - CGFloat(row + 1) * height - CGFloat(row) * gap,
                     width,
                     height
                 )
@@ -184,10 +203,10 @@ final class WindowManager {
     private var browserOverviewRefreshes: [ObjectIdentifier: DispatchWorkItem] = [:]
     private var isApplyingCanvasProjection = false
 
-    private let layoutMargin: CGFloat = 24
-    private let layoutGap: CGFloat = 16
+    private let layoutMargin: CGFloat = 32
+    private let layoutGap: CGFloat = 22
     /// Leaves visual breathing room above the compact command bar.
-    private let layoutBottomInset: CGFloat = 64
+    private let layoutBottomInset: CGFloat = 72
 
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)

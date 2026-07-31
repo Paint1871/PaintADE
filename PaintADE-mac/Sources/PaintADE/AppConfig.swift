@@ -107,7 +107,7 @@ struct AppConfig {
             rewriteModel: "qwen/qwen3.6-27b",
             rewriteModelFallback: "openai/gpt-oss-20b",
             backgroundImage: nil,
-            backgroundScrim: 0.18,
+            backgroundScrim: 0.14,
             canvasOffsetX: 0,
             canvasOffsetY: 0,
             canvasZoom: Double(CanvasViewport.defaultZoom),
@@ -151,8 +151,10 @@ struct AppConfig {
             if let scrim = json["backgroundScrim"] as? Double {
                 // 0.42 was the former implicit default, before this became a
                 // user-facing choice. Migrate it to the lighter default.
-                let migrated = abs(scrim - 0.42) < 0.001 ? 0.18 : scrim
-                config.backgroundScrim = min(max(migrated, 0.10), 0.38)
+                // Legacy "heavy" default → current light fleet default.
+                let migrated = abs(scrim - 0.42) < 0.001 ? 0.14
+                    : (abs(scrim - 0.18) < 0.001 ? 0.14 : scrim)
+                config.backgroundScrim = min(max(migrated, 0.08), 0.38)
             }
             config.canvasOffsetX = (json["canvasOffsetX"] as? Double) ?? 0
             config.canvasOffsetY = (json["canvasOffsetY"] as? Double) ?? 0

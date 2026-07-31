@@ -220,7 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onSelectAgentPermissionMode = { [weak self] mode in
             self?.selectAgentPermissionMode(mode)
         }
-        commandBar.backgroundScrimProvider = { [weak self] in self?.config.backgroundScrim ?? 0.18 }
+        commandBar.backgroundScrimProvider = { [weak self] in self?.config.backgroundScrim ?? 0.14 }
         commandBar.onSelectBackgroundScrim = { [weak self] value in
             guard let self else { return }
             self.backgroundView?.setBackgroundScrim(value)
