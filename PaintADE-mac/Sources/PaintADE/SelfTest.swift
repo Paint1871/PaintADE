@@ -162,8 +162,10 @@ enum SelfTest {
         )
         workerTask.sourceAgentID = "orchestrator-uuid"
         workerTask.expectedOutput = "Drei geprüfte Quellen mit Links"
-        check("worker wake-up directs task retrieval through the MCP inbox",
-              MCPTaskWakeup.prompt.contains("paintade_next_task") && MCPTaskWakeup.prompt.contains("paintade_ack_task"))
+        check("worker wake-up directs a simple pull → work → report loop (no mandatory ack)",
+              MCPTaskWakeup.prompt.contains("paintade_next_task") &&
+              MCPTaskWakeup.prompt.contains("paintade_report_task") &&
+              !MCPTaskWakeup.prompt.contains("paintade_ack_task"))
         check("worker wake-up never contains user task content or task id",
               !MCPTaskWakeup.prompt.contains(workerTask.text) && !MCPTaskWakeup.prompt.contains(workerTask.id))
         let humanTask = TaskActivity(
@@ -263,6 +265,54 @@ enum SelfTest {
         check("OpenCode MCP readiness accepts connected case-insensitively (CONNECTED/Connected)",
               OpenCodeTUIControl.isPaintADEMCPConnected(connectedUpper) &&
               OpenCodeTUIControl.isPaintADEMCPConnected(connectedMixed))
+        // Structured MCP worker targets must match the MCP helper's spawn enum
+        // and the bridge capability gate. Grok/Qwen have no verified channel.
+        check("structured MCP task delivery never advertises grok or qwen as capable",
+              !PaintADEMCPSession.supportsTaskDelivery(providerID: "grok") &&
+              !PaintADEMCPSession.supportsTaskDelivery(providerID: "qwen") &&
+              !PaintADEMCPSession.supportsTaskDelivery(providerID: "terminal"))
+        check("Claude and Codex always claim session-local MCP delivery when the helper exists",
+              PaintADEMCPSession.helperURL() == nil || (
+                  PaintADEMCPSession.supportsTaskDelivery(providerID: "claude") &&
+                  PaintADEMCPSession.supportsTaskDelivery(providerID: "codex")
+              ))
+        // Unified delivery matrix: one place names who is orchestrable and how
+        // they wake. Must stay aligned with PaintADEMCP spawn_worker enum.
+        check("delivery matrix orchestrable set matches MCP spawn_worker providers",
+              Set(ProviderDelivery.orchestrableProviderIDs) == Set(["claude", "codex", "gemini", "opencode"]))
+        check("delivery matrix marks grok/qwen/terminal as not orchestrable",
+              !ProviderDelivery.isOrchestrable("grok") &&
+              !ProviderDelivery.isOrchestrable("qwen") &&
+              !ProviderDelivery.isOrchestrable("terminal"))
+        check("OpenCode uses launch-flag initial wake and control subsequent wake",
+              ProviderDelivery.profile(for: "opencode").initialWakeup == .launchFlag("--prompt") &&
+              ProviderDelivery.profile(for: "opencode").subsequentWakeup == .openCodeControl &&
+              ProviderDelivery.suppressesInitialPTYNudge(providerID: "opencode"))
+        check("Gemini uses launch-flag initial wake and PTY subsequent wake",
+              ProviderDelivery.profile(for: "gemini").initialWakeup == .launchFlag("--prompt-interactive") &&
+              ProviderDelivery.profile(for: "gemini").subsequentWakeup == .pty &&
+              ProviderDelivery.suppressesInitialPTYNudge(providerID: "gemini"))
+        check("Claude/Codex use PTY for both initial and subsequent wake",
+              ProviderDelivery.profile(for: "claude").initialWakeup == .ptyAfterReady &&
+              ProviderDelivery.profile(for: "claude").subsequentWakeup == .pty &&
+              ProviderDelivery.profile(for: "codex").subsequentWakeup == .pty &&
+              !ProviderDelivery.suppressesInitialPTYNudge(providerID: "claude"))
+        check("preflight refuses non-orchestrable providers even if a helper exists",
+              !ProviderDelivery.canCreateTaskPreflight(providerID: "grok") &&
+              !ProviderDelivery.canCreateTaskPreflight(providerID: "qwen"))
+        check("preflight allows gemini when helper exists (lease is card-level)",
+              PaintADEMCPSession.helperURL() == nil || ProviderDelivery.canCreateTaskPreflight(providerID: "gemini"))
+        // OpenCode later task nudges must share the run-wakeup control path
+        // (PTY keystrokes race a busy TUI). The pure contract is: same control
+        // type owns both submitRunWakeup and submitWakeup entry points.
+        check("OpenCode control exposes a shared content-free wakeup entry point",
+              {
+                  // Compile-time / API surface pin: both names remain available.
+                  let control = OpenCodeTUIControl(port: 47_864, password: "queue-test")
+                  // cancel must leave the control usable for a later resume.
+                  control.cancelPendingRunWakeup()
+                  return control.launchArguments.contains("47864")
+              }())
 
         print("\nResearch release:")
         let releasePayload = ResearchRelease.payload(

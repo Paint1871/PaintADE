@@ -512,12 +512,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if rawExpect != nil, expect == nil {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
             }
-            // Never create a worker task for a provider that has no verified
-            // MCP loading path. Gemini's workspace lease is checked while its
-            // card is prepared; all other provider facts are knowable here,
-            // before a task id could be returned to the orchestrator.
-            if task != nil, provider.id != "gemini", !PaintADEMCPSession.supportsTaskDelivery(providerID: provider.id) {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "\(provider.label) hat keinen verifizierten PaintADE-MCP-Kanal; es wurde kein Worker und keine Aufgabe angelegt.", data: nil)
+            // One matrix for every provider. Gemini still gets a second hard
+            // gate on the card (workspace lease); preflight only refuses
+            // providers that can never receive structured MCP tasks.
+            if task != nil, !ProviderDelivery.canCreateTaskPreflight(providerID: provider.id) {
+                return bridgeResponse(
+                    request,
+                    ok: false,
+                    error: .unavailable,
+                    message: ProviderDelivery.unavailableMessage(providerID: provider.id, label: provider.label)
+                        + " Es wurde kein Worker und keine Aufgabe angelegt.",
+                    data: nil
+                )
             }
 
             // Run context: explicit --run or auto-attach (the active run's
@@ -616,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, runID: runID, required: taskRequired)
                 return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt — die Aufgabe entsteht erst bei Bestätigung.", data: nil)
             }
-            guard let task = windowManager.deliverTask(
+            let delivery = windowManager.deliverTaskResult(
                 toIDOrName: target.id,
                 text: text,
                 sourceName: sourceIdentity?.name,
@@ -625,10 +631,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 runID: runID,
                 required: taskRequired,
                 actor: authority.runActor
-            ) else {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "Aufgabe konnte nicht übergeben werden (Agent geschlossen oder CLI fehlt).", data: nil)
+            )
+            guard let task = delivery.task else {
+                let message: String
+                switch delivery.failure {
+                case .mcpUnavailable:
+                    message = "\(target.name) hat keinen verifizierten PaintADE-MCP-Kanal; die Aufgabe wurde nicht angelegt."
+                case .providerMissing:
+                    message = "Aufgabe konnte nicht übergeben werden (\(target.name): CLI fehlt)."
+                case .runIneligible:
+                    message = "Aufgabe konnte dem Run nicht zugeordnet werden (Run pausiert, beendet oder Limits)."
+                case .targetGone, .none:
+                    message = "Aufgabe konnte nicht übergeben werden (Agent geschlossen)."
+                }
+                return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
             }
-            return bridgeResponse(request, message: "Aufgabe an \(target.name) gesendet.", data: taskData(task, fullText: false))
+            return bridgeResponse(request, message: "Aufgabe an \(target.name) in die MCP-Inbox gelegt; Bestätigung des Workers steht aus.", data: taskData(task, fullText: false))
 
         case .agents:
             let records = windowManager.agentRecords()
@@ -669,9 +687,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
 
         case .nextTask:
-            // A task payload is private to the target card.  This is the
-            // delivery inbox: the worker actively pulls it over its own
-            // capability-scoped MCP connection and then acknowledges it.
+            // Inbox pull is the delivery receipt: claim + acknowledge in one
+            // step. Task payload stays private to this capability-scoped card.
             guard case .agent(let identity) = authority else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Die MCP-Inbox ist nur für einen PaintADE-Worker verfügbar.", data: nil)
             }
@@ -683,7 +700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 action: "task.inbox-read",
                 source: identity.name,
                 target: task.id,
-                outcome: "assigned",
+                outcome: "acknowledged",
                 detail: "mcp"
             )) }
             if claim.didClaim, let runID = task.runID {
@@ -697,7 +714,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     detail: "mcp"
                 )
             }
-            return bridgeResponse(request, message: "Aufgabe aus MCP-Inbox gelesen; jetzt mit ack bestätigen.", data: taskData(task, fullText: true))
+            let message = claim.didClaim
+                ? "Aufgabe aus MCP-Inbox übernommen — bitte erledigen und mit report/block melden."
+                : "Offene Aufgabe (bereits übernommen) — bitte erledigen und mit report/block melden."
+            return bridgeResponse(request, message: message, data: taskData(task, fullText: true))
 
         case .status:
             guard let reference = cleanArg(request.args["id"], max: 80) ?? cleanArg(request.args["ref"], max: 80) else {
@@ -733,6 +753,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
 
         case .ack:
+            // Optional alias. Preferred path is next_task (pull = receipt).
+            // Keep ack for CLI habits and older prompts; make it idempotent
+            // once the worker has already pulled the task.
             guard let id = cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
             }
@@ -742,8 +765,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard mayReportOn(existing, as: authority) else {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
             }
+            if existing.state == .acknowledged, mayAdvanceClaimedTask(existing, as: authority) {
+                return bridgeResponse(request, message: "Aufgabe war bereits übernommen (next_task genügt; ack ist optional).", data: taskData(existing, fullText: false))
+            }
             guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Diese Aufgabe muss zuerst vom Ziel-Worker über paintade_next_task geclaimt werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task aufrufen — das übernimmt die Aufgabe (ack ist optional).", data: nil)
             }
             guard let task = windowManager.acknowledgeTask(id: existing.id, actorName: authority.auditName) else {
                 return taskTransitionFailure(request, id: existing.id)
@@ -765,7 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
             }
             guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Diese Aufgabe muss zuerst vom Ziel-Worker über paintade_next_task geclaimt werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task — erst nach dem Pull darf gemeldet werden.", data: nil)
             }
             // Over-long values are an error, never a silent drop: a failed
             // report that loses its reason would read as success.
@@ -798,7 +824,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
             }
             guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Diese Aufgabe muss zuerst vom Ziel-Worker über paintade_next_task geclaimt werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Zuerst paintade_next_task — erst nach dem Pull darf blockiert werden.", data: nil)
             }
             let rawReason = request.args["reason"]
             let reason = cleanArg(rawReason, max: 12_000)
@@ -838,9 +864,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if windowManager.task(id: id) == nil {
                     return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
                 }
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status oder Agent geschlossen).", data: nil)
+                // Distinguish MCP-channel loss from a pure transition refusal so
+                // the orchestrator can fix the workspace instead of retrying forever.
+                // Only report MCP when the target card is still open but its
+                // delivery channel is gone — a closed card is a different error.
+                if let existing = windowManager.task(id: id),
+                   windowManager.agentRecord(idOrName: existing.targetAgentID ?? existing.targetName) != nil,
+                   !windowManager.agentCanReceiveMCPTask(idOrName: existing.targetAgentID ?? existing.targetName) {
+                    return bridgeResponse(request, ok: false, error: .unavailable, message: "Retry abgelehnt: \(existing.targetName) hat keinen verifizierten PaintADE-MCP-Kanal.", data: nil)
+                }
+                return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status, Agent geschlossen oder CLI fehlt).", data: nil)
             }
-            return bridgeResponse(request, message: "Aufgabe erneut an \(task.targetName) gesendet (Retry \(task.retryCount)).", data: taskData(task, fullText: false))
+            return bridgeResponse(request, message: "Aufgabe erneut in die MCP-Inbox von \(task.targetName) gelegt (Retry \(task.retryCount)); Bestätigung steht aus.", data: taskData(task, fullText: false))
 
         case .cancel:
             guard let id = cleanArg(request.args["id"], max: 80) else {

@@ -30,16 +30,13 @@ enum PaintADEMCPSession {
         }
     }
 
-    /// Only these providers currently have a concrete PaintADE MCP loading
-    /// path. Grok/Qwen/plain shells are deliberately not guessed into worker
-    /// delivery: a task for them must fail visibly rather than wait forever.
+    /// Back-compat entry for call sites and tests. Prefer `ProviderDelivery`
+    /// for new code — this only answers "channel configured without a card".
+    /// Gemini needs a workspace lease and is therefore false here; card-level
+    /// `canReceiveMCPTaskDelivery` remains the hard gate for Gemini.
     static func supportsTaskDelivery(providerID: String) -> Bool {
-        guard helperURL() != nil else { return false }
-        switch providerID {
-        case "claude", "codex": return true
-        case "opencode": return OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(helper: helperURL())
-        default: return false
-        }
+        ProviderDelivery.canCreateTaskPreflight(providerID: providerID)
+            && providerID != "gemini"
     }
 
     private static func configurationFile(for helper: URL) -> URL? {

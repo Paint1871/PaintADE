@@ -1,16 +1,22 @@
 import Foundation
 
-/// A deliberately small, durable audit trail for work handed to an agent,
-/// extended into the orchestration protocol: stable IDs, a report format
-/// (done | blocked | failed with result + next step), ACK, retry and cancel
-/// as real state transitions. It is still not a project-management product:
-/// PaintADE records the hand-off, its origin, and a clear terminal state so
-/// the Canvas remains understandable after a relaunch.
+/// A deliberately small, durable audit trail for work handed to an agent.
+///
+/// Simple core (what a worker actually needs):
+/// 1. `next_task` — pull oldest assignment (claim + receipt in one step)
+/// 2. do the work
+/// 3. `report` / `block` — terminal outcome with a real result or reason
+///
+/// `ack` remains as an optional CLI/MCP alias for already-pulled work; it is
+/// not required after a successful `next_task`. Retry and cancel stay real
+/// transitions. This is still not a project-management product: PaintADE
+/// records the hand-off, its origin, and a clear terminal state so the
+/// Canvas remains understandable after a relaunch.
 enum TaskActivityState: String, CaseIterable, Equatable {
-    /// App has selected a delivery path, but the worker has not confirmed
-    /// receipt yet. It may still fail if the provider never reaches a prompt.
+    /// In the MCP inbox; the worker has not pulled it yet. May still fail if
+    /// the provider never confirms receipt within the deadline.
     case assigned
-    /// The agent confirmed receipt via `paintade ack`.
+    /// Worker pulled the task via `next_task` (or an explicit optional `ack`).
     case acknowledged
     /// Reported done with a result.
     case done

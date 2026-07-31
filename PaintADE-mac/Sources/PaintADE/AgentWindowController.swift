@@ -144,7 +144,8 @@ enum TerminalInput {
 /// structured assignment through its own authenticated MCP connection; this
 /// terminal nudge only asks an already-ready provider to check that inbox.
 enum MCPTaskWakeup {
-    static let prompt = "PaintADE: Es wartet Arbeit in deiner MCP-Inbox. Rufe jetzt das Tool paintade_next_task auf, bestätige die zurückgegebene Task-ID mit paintade_ack_task und arbeite erst danach."
+    /// Content-free nudge only. Pull is the receipt; no separate ack step.
+    static let prompt = "PaintADE: Arbeit in deiner MCP-Inbox. Rufe paintade_next_task auf, erledige die Aufgabe und melde das Ergebnis mit paintade_report_task (oder paintade_block_task)."
 }
 
 /// Run-start follows the same rule as worker delivery: terminal text is only
@@ -155,38 +156,16 @@ enum MCPRunWakeup {
     static let prompt = "PaintADE: Eine neue Mission ist bereit. Rufe jetzt das Tool paintade_get_run auf und koordiniere ausschließlich über die zurückgegebenen PaintADE-Tools."
 }
 
-/// Keep provider launch commands free of task text. The task itself is sent
-/// only after `ProviderLaunchReadiness` observed output from the provider's
-/// interactive UI. This avoids a CLI treating a launch argument as terminal
-/// echo while opening an empty conversation.
+/// Thin alias — launch command composition lives in `ProviderDelivery` so
+/// AppDelegate, cards and tests share one matrix.
 enum ProviderCommandBuilder {
-    /// Providers with a verified interactive startup-prompt option receive
-    /// the static MCP inbox wake-up as part of their first invocation. It
-    /// contains neither task content nor IDs, but avoids a fragile second PTY
-    /// write while a freshly-spawned TUI is still painting.
-    ///
-    /// This is deliberately not used for an already-running card or a run
-    /// wake-up: those retain their explicit, receipt-gated control path.
     static func launchCommand(base: String?, providerID: String, initialMCPWakeup: Bool = false, openCodeControl: OpenCodeTUIControl? = nil) -> String? {
-        guard let base, !base.isEmpty else { return nil }
-        let controlledBase: String
-        if providerID == "opencode", let openCodeControl {
-            controlledBase = "\(base) \(openCodeControl.launchArguments)"
-        } else {
-            controlledBase = base
-        }
-        guard initialMCPWakeup else { return controlledBase }
-        let prompt = PaintADEMCPSession.shellQuote(MCPTaskWakeup.prompt)
-        switch providerID {
-        // Verified locally with `opencode --help`.
-        case "opencode":
-            return "\(controlledBase) --prompt \(prompt)"
-        // Verified locally with `agy --help`.
-        case "gemini":
-            return "\(controlledBase) --prompt-interactive \(prompt)"
-        default:
-            return controlledBase
-        }
+        ProviderDelivery.launchCommand(
+            base: base,
+            providerID: providerID,
+            initialMCPWakeup: initialMCPWakeup,
+            openCodeControl: openCodeControl
+        )
     }
 }
 
@@ -601,12 +580,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
         let hasWorkspaceMCP = prepareWorkspaceMCP()
-        let mcpCommand = PaintADEMCPSession.command(
+        // MCP inject + control port + optional launch wakeup: one façade.
+        let command = ProviderDelivery.launchCommand(
             base: launchConfiguration.command,
-            providerID: provider.id
-        )
-        let command = ProviderCommandBuilder.launchCommand(
-            base: mcpCommand,
             providerID: provider.id,
             initialMCPWakeup: initialTaskReceipt.taskID != nil,
             openCodeControl: openCodeControl
@@ -687,25 +663,39 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// the assignment itself is never pasted into the provider terminal.
     func queueInitialTaskWakeup(taskID: String) {
         guard initialTaskReceipt.arm(taskID: taskID) else { return }
-        // OpenCode and Gemini receive the same task-free request through a
-        // verified startup option in `launch()`. Sending it again via the
-        // PTY races their first TUI paint and can make a worker miss inbox.
-        if provider.id != "opencode", provider.id != "gemini" {
-            wakeForMCPTask(taskID: taskID)
-        }
+        // Launch-flag providers already get the content-free nudge in argv;
+        // a second PTY write races first paint. Matrix-driven, not provider ifs.
+        if ProviderDelivery.suppressesInitialPTYNudge(providerID: provider.id) { return }
+        wakeForMCPTask(taskID: taskID)
     }
 
     /// Notify an already-ready provider that it should pull its own work. The
     /// task payload remains server-side until `paintade_next_task` returns it
-    /// to this card's capability-scoped MCP process.
+    /// to this card's capability-scoped MCP process. Wake strategy comes from
+    /// `ProviderDelivery` (OpenCode control vs shared PTY).
     func wakeForMCPTask(taskID: String) {
-        sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
+        switch ProviderDelivery.profile(for: provider.id).subsequentWakeup {
+        case .openCodeControl:
+            guard let openCodeControl else {
+                // Control missing: fail closed to PTY rather than drop the nudge.
+                sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
+                return
+            }
+            openCodeControl.submitWakeup(MCPTaskWakeup.prompt) { [weak self] submitted in
+                guard let self else { return }
+                if !submitted {
+                    NSLog("[Delivery] control wake-up failed for task \(taskID) on \(self.name) (\(self.provider.id))")
+                }
+            }
+        case .pty:
+            sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
+        case .unsupported:
+            NSLog("[Delivery] wake refused for non-orchestrable provider \(provider.id)")
+        }
     }
 
-    /// May be queried by the delivery choke point after the card was shown.
-    /// Gemini acquires its workspace lease here; other providers use their
-    /// explicit session/global discovery path. No user configuration is
-    /// changed by this query.
+    /// Live delivery gate: matrix + provider-specific channel prepare
+    /// (Gemini workspace lease, OpenCode config probe, Claude/Codex helper).
     func canReceiveMCPTaskDelivery() -> Bool { prepareWorkspaceMCP() }
 
     /// A failed delivery preflight happens before this controller owns a
@@ -964,19 +954,29 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func prepareWorkspaceMCP() -> Bool {
+        // Non-orchestrable providers fail closed immediately.
+        guard ProviderDelivery.isOrchestrable(provider.id) else { return false }
+
         if provider.id != "gemini" {
-            return PaintADEMCPSession.supportsTaskDelivery(providerID: provider.id)
+            // OpenCode re-reads config each call; Claude/Codex need the helper.
+            return ProviderDelivery.canCreateTaskPreflight(providerID: provider.id)
         }
-        if didPrepareWorkspaceMCP { return workspaceMCPAvailable }
-        didPrepareWorkspaceMCP = true
+        // Gemini adapter: workspace lease (or compatible user-managed entry).
+        if workspaceMCPLease != nil { return true }
         let helper = PaintADEMCPSession.helperURL()
         if let helper,
            let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
             workspaceMCPLease = lease
             workspaceMCPAvailable = true
-        } else {
-            workspaceMCPAvailable = WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
+            didPrepareWorkspaceMCP = true
+            if didReportMissingWorkspaceMCP {
+                didReportMissingWorkspaceMCP = false
+                setWindowTitle(missingCLI: didReportMissingProviderCLI)
+            }
+            return true
         }
+        workspaceMCPAvailable = WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
+        didPrepareWorkspaceMCP = true
         return workspaceMCPAvailable
     }
 

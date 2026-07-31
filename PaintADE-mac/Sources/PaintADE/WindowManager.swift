@@ -1505,18 +1505,38 @@ final class WindowManager {
         return deliverTask(to: controller, text: text, sourceName: sourceName.flatMap { resolveAgentName($0) }, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) != nil
     }
 
+    /// Why a structured delivery could not be created. Surfaces MCP capability
+    /// failures separately from missing CLI / closed cards so the bridge and
+    /// orchestrator see an honest reason instead of a generic "CLI fehlt".
+    enum TaskDeliveryFailure: Equatable {
+        case targetGone
+        case providerMissing
+        case mcpUnavailable
+        case runIneligible
+    }
+
     /// Bridge delivery by exact id or (fallback) name.
     @discardableResult
     func deliverTask(toIDOrName target: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, depth: Int = 0, required: Bool = true, planEntryID: String? = nil, actor: RunActor = .user) -> TaskActivity? {
-        guard let controller = controller(named: target) else { return nil }
-        return deliverTask(to: controller, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, depth: depth, required: required, planEntryID: planEntryID, actor: actor)
+        deliverTaskResult(
+            toIDOrName: target,
+            text: text,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            depth: depth,
+            required: required,
+            planEntryID: planEntryID,
+            actor: actor
+        ).task
     }
 
     /// The shared delivery path for voice, URL and bridge hand-offs. Creates
-    /// the task record (stable id, exact source/target agent ids when known),
-    /// submits the text to the terminal, and persists everything. The record
-    /// stores the RAW assignment server-side. The target receives only a
-    /// content-free MCP wake-up and pulls its own task with `next_task`.
+    /// the task record (stable id, exact source/target agent ids when known)
+    /// and persists it. The record stores the RAW assignment server-side. The
+    /// target receives only a content-free MCP wake-up and pulls its own task
+    /// with `next_task`.
     @discardableResult
     func deliverTask(
         to controller: AgentWindowController,
@@ -1530,10 +1550,70 @@ final class WindowManager {
         planEntryID: String? = nil,
         actor: RunActor = .user
     ) -> TaskActivity? {
+        deliverTaskResult(
+            to: controller,
+            text: text,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            depth: depth,
+            required: required,
+            planEntryID: planEntryID,
+            actor: actor
+        ).task
+    }
+
+    func deliverTaskResult(
+        toIDOrName target: String,
+        text: String,
+        sourceName: String?,
+        sourceAgentID: String? = nil,
+        expectedOutput: String? = nil,
+        runID: String? = nil,
+        depth: Int = 0,
+        required: Bool = true,
+        planEntryID: String? = nil,
+        actor: RunActor = .user
+    ) -> (task: TaskActivity?, failure: TaskDeliveryFailure?) {
+        guard let controller = controller(named: target) else {
+            return (nil, .targetGone)
+        }
+        return deliverTaskResult(
+            to: controller,
+            text: text,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID,
+            expectedOutput: expectedOutput,
+            runID: runID,
+            depth: depth,
+            required: required,
+            planEntryID: planEntryID,
+            actor: actor
+        )
+    }
+
+    func deliverTaskResult(
+        to controller: AgentWindowController,
+        text: String,
+        sourceName: String?,
+        sourceAgentID: String? = nil,
+        expectedOutput: String? = nil,
+        runID: String? = nil,
+        depth: Int = 0,
+        required: Bool = true,
+        planEntryID: String? = nil,
+        actor: RunActor = .user
+    ) -> (task: TaskActivity?, failure: TaskDeliveryFailure?) {
         // Every task delivery is a structured MCP capability, never a
         // best-effort terminal paste. A user may still open an unsupported
         // provider card, but it cannot be handed work through this protocol.
-        if !controller.canReceiveMCPTaskDelivery() { return nil }
+        if !controller.canReceiveMCPTaskDelivery() {
+            return (nil, .mcpUnavailable)
+        }
+        if controller.isProviderMissing {
+            return (nil, .providerMissing)
+        }
         guard let activity = makeAssignedTask(
             for: controller,
             text: text,
@@ -1544,10 +1624,14 @@ final class WindowManager {
             depth: depth,
             required: required,
             planEntryID: planEntryID
-        ) else { return nil }
+        ) else {
+            // makeAssignedTask refuses missing CLI and ineligible runs; CLI
+            // was already checked above, so the remaining case is run membership.
+            return (nil, .runIneligible)
+        }
         controller.wakeForMCPTask(taskID: activity.id)
         recordAssignedTask(activity, to: controller, actor: actor)
-        return activity
+        return (activity, nil)
     }
 
     /// Build an assignment before delivery. A first task needs a real stable
@@ -1641,37 +1725,79 @@ final class WindowManager {
 
     func tasks() -> [TaskActivity] { taskActivities }
 
-    /// The authenticated worker's MCP inbox. It may retrieve only its own
-    /// oldest assigned task; the call does not mutate task state — `ack` is
-    /// still the explicit, durable receipt proof.
+    /// Worker inbox pull — the one required receipt step.
+    ///
+    /// Returns, in order:
+    /// 1. the worker's already-open task (acknowledged + claimed by them), so
+    ///    a second `next_task` does not skip ahead while work is in flight;
+    /// 2. otherwise the oldest unclaimed `assigned` row for that agent.
+    ///
+    /// A first pull claims the row, moves it to `acknowledged`, and settles
+    /// the delivery receipt. A separate `ack` is not required.
     func claimNextAssignedTask(forAgentID agentID: String) -> (task: TaskActivity, didClaim: Bool)? {
+        // Idempotent: while this worker already holds open work, re-return it.
+        if let openIndex = taskActivities.indices
+            .filter({
+                taskActivities[$0].targetAgentID == agentID
+                    && taskActivities[$0].state == .acknowledged
+                    && taskActivities[$0].isVerifiedInboxClaim(by: agentID)
+            })
+            .sorted(by: {
+                taskActivities[$0].createdAt == taskActivities[$1].createdAt
+                    ? taskActivities[$0].id < taskActivities[$1].id
+                    : taskActivities[$0].createdAt < taskActivities[$1].createdAt
+            })
+            .first {
+            markAgentReadyFromMCP(agentID: agentID)
+            return (taskActivities[openIndex], false)
+        }
+
         guard let index = taskActivities.indices
             .filter({ taskActivities[$0].targetAgentID == agentID && taskActivities[$0].state == .assigned })
-            .sorted(by: { taskActivities[$0].createdAt == taskActivities[$1].createdAt ? taskActivities[$0].id < taskActivities[$1].id : taskActivities[$0].createdAt < taskActivities[$1].createdAt })
+            .sorted(by: {
+                taskActivities[$0].createdAt == taskActivities[$1].createdAt
+                    ? taskActivities[$0].id < taskActivities[$1].id
+                    : taskActivities[$0].createdAt < taskActivities[$1].createdAt
+            })
             .first else { return nil }
+
+        let workerName = agentRegistry[agentID]?.name
+        // Rare: claimed but still assigned (pre-simplification rows, or a
+        // crash mid-transition). Finish the receipt without inventing a
+        // second claim event.
         if taskActivities[index].isVerifiedInboxClaim(by: agentID) {
-            // An idempotent re-read still proves this target card's MCP
-            // inbox is live. Keep the readiness fact close to the durable
-            // claim rather than depending on a broader AppDelegate route.
             markAgentReadyFromMCP(agentID: agentID)
+            if let opened = acknowledgeTask(id: taskActivities[index].id, actorName: workerName) {
+                return (opened, false)
+            }
             return (taskActivities[index], false)
         }
         guard taskActivities[index].claimedByAgentID == nil else { return nil }
+
+        let taskID = taskActivities[index].id
         taskActivities[index].claimedByAgentID = agentID
         taskActivities[index].claimedAt = Date()
         taskActivities[index].updatedAt = Date()
         store.saveTaskActivities(taskActivities)
-        // Only a successfully persisted, target-bound inbox claim promotes
-        // launch readiness. Generic bridge requests and failed/foreign
-        // reads never reach this point.
         guard taskActivities[index].isVerifiedInboxClaim(by: agentID) else { return nil }
         markAgentReadyFromMCP(agentID: agentID)
-        onActivityChanged?()
-        return (taskActivities[index], true)
+
+        // Claim is the receipt: auto-ack so workers go pull → work → report.
+        guard let opened = acknowledgeTask(id: taskID, actorName: workerName) else {
+            return (taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index], true)
+        }
+        return (opened, true)
     }
 
     func isClaimed(_ task: TaskActivity, by agentID: String) -> Bool {
         task.isVerifiedInboxClaim(by: agentID)
+    }
+
+    /// Bridge/UI helper: whether the named card currently has a verified MCP
+    /// delivery channel (session-local, workspace lease, or compatible user
+    /// config). Missing cards report false.
+    func agentCanReceiveMCPTask(idOrName: String) -> Bool {
+        controller(named: idOrName)?.canReceiveMCPTaskDelivery() ?? false
     }
 
     func nextAssignedTask(forAgentID agentID: String) -> TaskActivity? {

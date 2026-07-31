@@ -27,7 +27,7 @@ enum PaintADEMCP {
                 "protocolVersion": "2025-06-18",
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "paintade", "version": "1.0.0"],
-                "instructions": "Use PaintADE tools for delegation and reports. Never claim an action without a successful tool result.",
+                "instructions": "PaintADE worker loop: paintade_next_task → work → paintade_report_task (or block). Lead: spawn/assign, then wait for real reports. Never invent results.",
             ])
         case "notifications/initialized", "notifications/cancelled": break
         case "ping": respond(id: id, result: [:])
@@ -120,14 +120,18 @@ enum PaintADEMCP {
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
         tool("paintade_list_tasks", "List reliable task states.", ["agent": optionalText, "state": optionalText]),
         tool("paintade_get_status", "Get a task or agent by ID.", ["id": text], ["id"]),
-        tool("paintade_spawn_worker", "Create a worker and place its first structured task in that worker's MCP inbox. The worker must pull and acknowledge it; spawning is not delivery.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
-        tool("paintade_assign_task", "Place a structured task in an existing worker's MCP inbox. It is not delivered until the worker pulls and acknowledges it.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
-        tool("paintade_next_task", "Pull your own oldest assigned task from the PaintADE MCP inbox. Then call paintade_ack_task with its id before starting work."),
-        tool("paintade_ack_task", "Confirm that this worker has actually received a task returned by paintade_next_task. Call immediately after the task is visible, before work starts.", ["task_id": text], ["task_id"]),
-        tool("paintade_report_task", "Report a genuine worker result.", ["task_id": text, "status": ["type": "string", "enum": ["done", "failed"]], "result": text, "next_step": optionalText], ["task_id", "status", "result"]),
-        tool("paintade_block_task", "Report a concrete blocker.", ["task_id": text, "reason": text], ["task_id", "reason"]),
-        tool("paintade_get_run", "Read the calling orchestrator's live PaintADE mission: goal, team, limits, status and evidence requirements. Use this after a mission wake-up instead of relying on terminal text."),
-        tool("paintade_run_events", "Read new orchestration events."),
+        // Only providers with a verified PaintADE MCP loading path. Grok and
+        // Qwen are deliberately omitted: the bridge refuses structured
+        // delivery for them, so advertising them here would only produce
+        // false-positive tool calls from the lead model.
+        tool("paintade_spawn_worker", "Create a worker and put its first task in the MCP inbox. Spawning is not delivery — the worker must paintade_next_task. Providers: codex, claude, gemini, opencode only.", ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "opencode"]], "name": text, "task": text, "expected_output": text], ["provider", "name", "task", "expected_output"]),
+        tool("paintade_assign_task", "Put a task in an existing worker's MCP inbox. Delivery happens when that worker calls paintade_next_task.", ["target": text, "task": text, "expected_output": text], ["target", "task", "expected_output"]),
+        tool("paintade_next_task", "Pull your own task from the PaintADE inbox. This is the receipt: the task is claimed and ready to work. Then do the work and call paintade_report_task or paintade_block_task. No separate ack is required."),
+        tool("paintade_ack_task", "Optional. next_task already confirms receipt. Kept for compatibility; safe to call again on an already-pulled task.", ["task_id": text], ["task_id"]),
+        tool("paintade_report_task", "Report a genuine worker result after paintade_next_task.", ["task_id": text, "status": ["type": "string", "enum": ["done", "failed"]], "result": text, "next_step": optionalText], ["task_id", "status", "result"]),
+        tool("paintade_block_task", "Report a concrete blocker after paintade_next_task.", ["task_id": text, "reason": text], ["task_id", "reason"]),
+        tool("paintade_get_run", "Lead only: read the live mission (goal, team, limits, status). Use after a run wake-up instead of terminal text."),
+        tool("paintade_run_events", "Lead: read new orchestration events."),
         tool("paintade_open_browser", "Open a PaintADE browser card bound to the calling task.", ["url": optionalText, "task_id": text], ["task_id"]),
     ]
 
@@ -138,6 +142,7 @@ enum PaintADEMCP {
     static func runSelfTest() -> Bool {
         guard let inbox = tools.first(where: { ($0["name"] as? String) == "paintade_next_task" }),
               let ack = tools.first(where: { ($0["name"] as? String) == "paintade_ack_task" }),
+              let spawn = tools.first(where: { ($0["name"] as? String) == "paintade_spawn_worker" }),
               tools.contains(where: { ($0["name"] as? String) == "paintade_get_run" }),
               let schema = ack["inputSchema"] as? [String: Any],
               let required = schema["required"] as? [String],
@@ -146,7 +151,22 @@ enum PaintADEMCP {
             print("FAIL  MCP receipt tool contract")
             return false
         }
+        // Spawn must only advertise providers that can actually receive a
+        // structured MCP task. Listing grok/qwen taught leads to invent
+        // workers the bridge then refuses.
+        let spawnSchema = spawn["inputSchema"] as? [String: Any]
+        let properties = spawnSchema?["properties"] as? [String: Any]
+        let provider = properties?["provider"] as? [String: Any]
+        let enumValues = provider?["enum"] as? [String] ?? []
+        let allowed = Set(["codex", "claude", "gemini", "opencode"])
+        guard Set(enumValues) == allowed,
+              !enumValues.contains("grok"),
+              !enumValues.contains("qwen") else {
+            print("FAIL  MCP spawn_worker provider enum")
+            return false
+        }
         print("PASS  MCP receipt tool contract")
+        print("PASS  MCP spawn_worker provider enum")
         return true
     }
 }
