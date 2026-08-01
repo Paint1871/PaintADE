@@ -162,6 +162,11 @@ final class WindowManager {
     private let taskReceiptTimeoutInterval: TimeInterval = 90
     private let store = SessionStore()
     let speech: SpeechFeedback
+
+    /// Hot-reload TTS engines after Settings key/engine changes.
+    func applySpeechConfig(_ config: AppConfig) {
+        speech.reconfigure(with: config)
+    }
     private var saveWorkItem: DispatchWorkItem?
     /// Feature flag: when false (default) the shared canvas camera is pinned
     /// to identity — pan/pinch gestures become no-ops and world frames project
@@ -1566,10 +1571,16 @@ final class WindowManager {
     /// Bridge/orchestrator code must keep calling `deliverTask` /
     /// `deliverTaskResult` directly so unsupported providers stay MCP-strict.
     ///
+    /// Last failure copy for voice/bar (single speaker — avoid double TTS).
+    /// Cleared on each `sendTask` entry; set only when returning false with a
+    /// user-facing reason. Callers should prefer this over a generic message.
+    private(set) var lastSendTaskFailureMessage: String?
+
     /// When heavy runs are parked and a board session/lead exists, voice and
     /// typed sends use **board assign** so `paintade collect` can see results.
     @discardableResult
     func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true) -> Bool {
+        lastSendTaskFailureMessage = nil
         guard let controller = controller(named: name) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1593,10 +1604,11 @@ final class WindowManager {
                     // assignBoardTask already notifies activity
                     return true
                 } catch let error as BoardError {
-                    speech.respond("Board-Aufgabe an \(controller.name): \(error.germanMessage)")
+                    // Single speaker: VoiceCoordinator reads lastSendTaskFailureMessage.
+                    lastSendTaskFailureMessage = "Board-Aufgabe an \(controller.name): \(error.germanMessage)"
                     return false
                 } catch {
-                    speech.respond("Board-Aufgabe an \(controller.name) konnte nicht zugestellt werden.")
+                    lastSendTaskFailureMessage = "Board-Aufgabe an \(controller.name) konnte nicht zugestellt werden."
                     return false
                 }
             }
@@ -1605,7 +1617,7 @@ final class WindowManager {
         if controller.canReceiveMCPTaskDelivery() {
             // A source that does not resolve to a real open card is dropped —
             // activity attribution is trust-bound, never free text.
-            return deliverTask(
+            let ok = deliverTask(
                 to: controller,
                 text: trimmed,
                 sourceName: sourceName.flatMap { resolveAgentName($0) },
@@ -1614,10 +1626,17 @@ final class WindowManager {
                 runID: runID,
                 required: required
             ) != nil
+            if !ok {
+                lastSendTaskFailureMessage = "\(controller.name) ist da, aber die Aufgabe konnte ich gerade nicht zustellen. Prüfe, ob die CLI läuft."
+            }
+            return ok
         }
 
         // PTY fallback for Qwen / Grok / terminal (no board session/lead).
-        if controller.isProviderMissing { return false }
+        if controller.isProviderMissing {
+            lastSendTaskFailureMessage = "\(controller.name): Die \(controller.provider.label)-CLI fehlt. Aufgabe nicht gesendet."
+            return false
+        }
         controller.lastTask = trimmed
         // Queue-or-send: false only means "not this instant" (busy TUI) — the
         // line sits in pendingInputs until the next provider prompt. Voice

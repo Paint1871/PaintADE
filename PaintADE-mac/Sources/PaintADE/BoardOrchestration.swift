@@ -137,7 +137,7 @@ extension WindowManager {
         let provisionalId = BoardFormatting.mintAssignmentID(existing: boardCenter.allAssignmentIDsPublic())
         let envelope = BoardFormatting.assignmentEnvelope(assignmentId: provisionalId, taskText: trimmed)
         if controller.isProviderMissing {
-            throw BoardError.undelivered
+            throw BoardError.cliMissing(providerLabel: controller.provider.label)
         }
         let written = controller.sendBoardInput(
             TerminalInput.submitting(envelope),
@@ -163,6 +163,13 @@ extension WindowManager {
         refreshBoardChrome(for: controller)
         onActivityChanged?()
         scheduleBoardResultReminder(agentID: agentID, assignmentId: assignment.id)
+        // Loud honesty: strip shows work, but CLI may still be waiting for a
+        // recognized idle prompt before the envelope is typed.
+        if !written {
+            speech.respond(
+                "Aufgabe an \(controller.name) wartet auf die CLI (noch kein freies Eingabefeld). Sobald \(controller.provider.label) bereit ist, tippe ich sie rein — oder klick in die Karte und Enter."
+            )
+        }
         return BoardAssignOutcome(
             name: controller.name,
             agentID: agentID,
@@ -249,12 +256,25 @@ extension WindowManager {
     }
 
     func handleBoardAssignmentTimeouts(controller: AgentWindowController, assignmentIDs: [String]) {
+        var failedNames: [String] = []
         for id in assignmentIDs {
             cancelBoardResultReminder(assignmentId: id)
-            try? boardCenter.failDelivery(assignmentId: id)
-            auditBoard(action: "board.delivery-timeout", target: controller.name, outcome: "failed", detail: id)
+            let nameBefore = boardCenter.worker(agentID: controller.agentID)?.name ?? controller.name
+            // Only speak when failDelivery actually moved a row (not after Fertig/result already cleared it).
+            if (try? boardCenter.failDelivery(assignmentId: id)) != nil {
+                failedNames.append(nameBefore)
+                auditBoard(action: "board.delivery-timeout", target: controller.name, outcome: "failed", detail: id)
+            } else {
+                auditBoard(action: "board.delivery-timeout", target: controller.name, outcome: "noop", detail: id)
+            }
         }
-        if !assignmentIDs.isEmpty {
+        if !failedNames.isEmpty {
+            refreshBoardChrome(for: controller)
+            onActivityChanged?()
+            let who = Array(Set(failedNames)).joined(separator: ", ")
+            speech.respond("Board-Zustellung an \(who) fehlgeschlagen — Aufgabe idle. Nochmal assign oder Karte prüfen.")
+        } else if !assignmentIDs.isEmpty {
+            // Pending lines dropped but board already idle (e.g. user hit Fertig) — chrome only.
             refreshBoardChrome(for: controller)
             onActivityChanged?()
         }
@@ -280,6 +300,8 @@ extension WindowManager {
     }
 
     /// After N minutes working without result, re-type only the result command (cap 1).
+    /// Immediate write only — never queue (queued untagged reminders can be
+    /// silent-dropped at 30s; board-tagging them would false-failDelivery).
     private func scheduleBoardResultReminder(agentID: String, assignmentId: String) {
         cancelBoardResultReminder(assignmentId: assignmentId)
         let work = DispatchWorkItem { [weak self] in
@@ -290,12 +312,12 @@ extension WindowManager {
                   worker.assignment?.id == assignmentId,
                   let controller = self.boardControllerByAgentID(agentID),
                   !controller.isProviderMissing else { return }
-            _ = controller.sendBoardInput(
-                TerminalInput.submitting(BoardFormatting.resultReminderEnvelope(assignmentId: assignmentId)),
-                boardAssignmentId: nil,
-                boardLeadWake: false
-            )
-            self.auditBoard(action: "board.reminder", target: worker.name, outcome: "ping", detail: assignmentId)
+            let text = TerminalInput.submitting(BoardFormatting.resultReminderEnvelope(assignmentId: assignmentId))
+            if controller.trySendImmediate(text) {
+                self.auditBoard(action: "board.reminder", target: worker.name, outcome: "ping", detail: assignmentId)
+            } else {
+                self.auditBoard(action: "board.reminder", target: worker.name, outcome: "skipped-busy", detail: assignmentId)
+            }
         }
         boardReminderWorkItems[assignmentId] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.boardReminderDelay, execute: work)
@@ -356,8 +378,8 @@ extension WindowManager {
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Board-Ergebnis: \(status.rawValue)"
-        alert.informativeText = "Kurze Zusammenfassung für \(controller.name) (User-Override)."
+        alert.messageText = "Board-Ergebnis: \(BoardFormatting.statusGerman(status))"
+        alert.informativeText = "Kurze Zusammenfassung für \(controller.name) (User-Override → collect sieht das)."
         alert.alertStyle = .informational
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = status == .done
@@ -381,11 +403,13 @@ extension WindowManager {
                 text: text,
                 origin: origin
             )
+            // Drop any still-queued PTY envelope so a late flush cannot type work after Fertig.
+            controller.dropPendingBoardAssignment(assignmentId)
             cancelBoardResultReminder(assignmentId: assignmentId)
             controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             auditBoard(action: "board.result", target: controller.name, outcome: status.rawValue, detail: "user-ui")
             notifyBoardActivityChanged()
-            speech.respond("\(controller.name) als \(status.rawValue) markiert.")
+            speech.respond("\(controller.name) als \(BoardFormatting.statusGerman(status)) markiert.")
         } catch let error as BoardError {
             speech.respond(error.germanMessage)
         } catch {
@@ -400,11 +424,12 @@ extension WindowManager {
             let w = try boardCenter.collect(agentIDOrName: nameOrID)
             if let r = w.lastResult {
                 let who = r.origin == .user ? "du hast markiert" : (r.origin == .worker ? "Worker" : "App")
-                feedback.respond("\(w.name): \(r.status.rawValue) (\(who)) — \(String(r.text.prefix(180)))")
+                let statusDE = BoardFormatting.statusGerman(r.status)
+                feedback.respond("\(w.name): \(statusDE) (\(who)) — \(String(r.text.prefix(180)))")
             } else if w.state == .working {
-                feedback.respond("\(w.name) arbeitet noch — kein Ergebnis auf dem Board.")
+                feedback.respond("\(w.name) arbeitet noch — kein Ergebnis auf dem Board. Karte: Fertig, oder Voice: „\(w.name) ist fertig: …“.")
             } else {
-                feedback.respond("\(w.name) idle, kein lastResult.")
+                feedback.respond("\(w.name) ist bereit, kein Ergebnis auf dem Board.")
             }
         } catch {
             feedback.respond("Collect fehlgeschlagen — Worker nicht auf dem Board.")
@@ -461,12 +486,13 @@ extension WindowManager {
                 origin: origin
             )
             cancelBoardResultReminder(assignmentId: assignmentId)
-            auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
             if let c = boardControllerByAgentID(agentID) {
+                c.dropPendingBoardAssignment(assignmentId)
                 c.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             }
+            auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
             notifyBoardActivityChanged()
-            feedback.respond("\(worker.name) als \(status.rawValue) markiert (du).")
+            feedback.respond("\(worker.name) als \(BoardFormatting.statusGerman(status)) markiert (du).")
         } catch let error as BoardError {
             feedback.respond(error.germanMessage)
         } catch {

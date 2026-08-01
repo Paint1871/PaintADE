@@ -162,9 +162,11 @@ enum SelfTest {
         )
         workerTask.sourceAgentID = "orchestrator-uuid"
         workerTask.expectedOutput = "Drei geprüfte Quellen mit Links"
-        check("worker wake-up directs a simple pull → work → report loop (no mandatory ack)",
-              MCPTaskWakeup.prompt.contains("paintade_next_task") &&
-              MCPTaskWakeup.prompt.contains("paintade_report_task") &&
+        check("worker wake-up teaches board report tools (not parked heavy claim tools)",
+              MCPTaskWakeup.prompt.contains("paintade_result") &&
+              MCPTaskWakeup.prompt.contains("paintade_collect") &&
+              !MCPTaskWakeup.prompt.contains("paintade_next_task") &&
+              !MCPTaskWakeup.prompt.contains("paintade_report_task") &&
               !MCPTaskWakeup.prompt.contains("paintade_ack_task"))
         check("worker wake-up never contains user task content or task id",
               !MCPTaskWakeup.prompt.contains(workerTask.text) && !MCPTaskWakeup.prompt.contains(workerTask.id))
@@ -784,6 +786,30 @@ enum SelfTest {
               }())
         check("prompt detector ignores Markdown quote prose",
               !ProviderLaunchReadiness.hasInteractivePrompt("The report says > 95 percent.\r\n"))
+        // Codex 0.145 / Claude Code 2.x idle chrome (user screenshots 2026-08-01):
+        // board strip showed work but PTY never unlocked — footer/tip patterns.
+        check("Codex idle tip + model footer unlocks automatic input",
+              ProviderLaunchReadiness.hasInteractivePrompt(
+                "Tip: New Use /fast to enable our fastest inference.\r\nUse /skills to list available skills\r\ngpt-5.6-luna high · ~/Documents/PaintADE-Projekte/test\r\n"
+              ))
+        check("Codex /skills tip alone on a line unlocks",
+              ProviderLaunchReadiness.hasInteractivePrompt("Use /skills to list available skills\r\n"))
+        check("Claude Code bypass-permissions footer unlocks",
+              ProviderLaunchReadiness.hasInteractivePrompt(
+                "bypass permissions on (shift+tab to cycle) · for agents\r\n"
+              ))
+        check("prose mentioning skills mid-sentence does not unlock",
+              !ProviderLaunchReadiness.hasInteractivePrompt(
+                "In this guide we explain how to use /skills to list available skills for power users.\r\n"
+              ))
+        check("generic skills documentation does not unlock",
+              !ProviderLaunchReadiness.hasInteractivePrompt(
+                "Skills are powerful. Learn about the skills system in our docs.\r\n"
+              ))
+        check("Claude thinking prose does not unlock",
+              !ProviderLaunchReadiness.hasInteractivePrompt(
+                "I will now bypass permissions and call the tool.\r\nThinking…\r\n"
+              ))
         var inputPermit = ProviderInputPermit()
         check("one observed prompt grants exactly one automatic input",
               inputPermit.observePrompt() && inputPermit.consume() && !inputPermit.consume())
@@ -1041,6 +1067,47 @@ enum SelfTest {
               SafetyGate.classifyConfirmation("James Bond suchen") == .unclear)
         check("long unrelated sentence is unclear",
               SafetyGate.classifyConfirmation("Er soll die Architektur planen") == .unclear)
+
+        print("\nIntentRouter circuit breaker:")
+        IntentRouter.resetCircuitBreakerForTests()
+        check("breaker starts closed",
+              {
+                  var b = IntentRouter.CircuitBreaker()
+                  let t = Date(timeIntervalSince1970: 1_000)
+                  return b.allowCall(now: t) && !b.isOpen(at: t)
+              }())
+        check("breaker opens after threshold failures",
+              {
+                  var b = IntentRouter.CircuitBreaker()
+                  b.threshold = 3
+                  b.cooldown = 60
+                  let t0 = Date(timeIntervalSince1970: 2_000)
+                  b.recordFailure(now: t0)
+                  b.recordFailure(now: t0)
+                  b.recordFailure(now: t0)
+                  return b.isOpen(at: t0.addingTimeInterval(10))
+                      && !b.allowCall(now: t0.addingTimeInterval(10))
+              }())
+        check("breaker allows calls after cooldown",
+              {
+                  var b = IntentRouter.CircuitBreaker()
+                  b.threshold = 2
+                  b.cooldown = 30
+                  let t0 = Date(timeIntervalSince1970: 3_000)
+                  b.recordFailure(now: t0)
+                  b.recordFailure(now: t0)
+                  return b.allowCall(now: t0.addingTimeInterval(31)) && b.consecutiveFailures == 0
+              }())
+        check("success resets failure streak",
+              {
+                  var b = IntentRouter.CircuitBreaker()
+                  b.threshold = 5
+                  b.recordFailure()
+                  b.recordFailure()
+                  b.recordSuccess()
+                  return b.consecutiveFailures == 0 && b.openUntil == nil
+              }())
+        IntentRouter.resetCircuitBreakerForTests()
 
         print("\nIntentRouter normalize:")
         check("send_task with target",
@@ -2032,8 +2099,8 @@ enum SelfTest {
             qwenTtsInstruction: nil,
             confirmMode: "dangerous",
             llmRouting: true,
-            intentModel: "llama-3.3-70b-versatile",
-            intentModelFallback: "openai/gpt-oss-120b",
+            intentModel: "openai/gpt-oss-120b",
+            intentModelFallback: "openai/gpt-oss-20b",
             awarenessRouting: false,
             proactiveNotify: false,
             taskRewrite: true,
@@ -3240,14 +3307,22 @@ enum SelfTest {
               BoardError.conflictIdle.germanMessage == "Keine offene Board-Aufgabe — nichts zu melden." &&
               BoardError.conflictAssignment.germanMessage == "Assignment veraltet oder unbekannt — `paintade board` prüfen." &&
               BoardError.closed.germanMessage == "Karte ist geschlossen — Ergebnis nicht mehr annehmbar." &&
-              BoardError.unauthorized.germanMessage == "Keine Berechtigung.")
+              BoardError.unauthorized.germanMessage == "Keine Berechtigung." &&
+              BoardError.cliMissing(providerLabel: "Qwen").germanMessage == "Die Qwen-CLI fehlt. Aufgabe nicht gesendet.")
         check("assignment envelope embeds exact result command",
               {
                   let e = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123def456", taskText: "Do the thing")
                   return e.contains("t_abc123def456") &&
                       e.contains("paintade result done t_abc123def456") &&
-                      e.contains("TASK:")
+                      e.contains("TASK:") &&
+                      e.contains("Fertig") &&
+                      // Single-line (TUI-safe): no embedded newlines before submit.
+                      !e.contains("\n")
               }())
+        check("board status German labels",
+              BoardFormatting.statusGerman(.done) == "erledigt" &&
+              BoardFormatting.statusGerman(.blocked) == "blockiert" &&
+              BoardFormatting.statusGerman(.failed) == "fehlgeschlagen")
         check("heavyRunsEnabled defaults false without config key",
               {
                   // Synthesized memberwise leaves default; product pin.

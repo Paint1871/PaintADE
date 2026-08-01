@@ -52,7 +52,7 @@ final class SpeechController {
         case menu       // started via menu item; toggle or Esc ends it
     }
 
-    private let config: AppConfig
+    private var config: AppConfig
     private let audioEngine = AVAudioEngine()
     private let localRecognizer: SFSpeechRecognizer?
     private var audioFile: AVAudioFile?
@@ -124,6 +124,12 @@ final class SpeechController {
 
     var available: Bool {
         config.usesGroq || (localRecognizer?.isAvailable ?? false)
+    }
+
+    /// Settings saved mid-session (Groq key) — next transcription uses the new config.
+    func applyConfig(_ config: AppConfig) {
+        self.config = config
+        print("[Speech] config reloaded — Groq: \(config.usesGroq)")
     }
 
     /// Voice menu: start a hands-free session, or send a running menu session.

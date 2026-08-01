@@ -8,7 +8,59 @@ import Foundation
 /// converse / clarify. It may request **conversation tools** (`status`,
 /// `show_all`) which the coordinator executes against live WindowManager
 /// state — the LLM never talks to terminals directly.
+///
+/// Network flapping: a small circuit breaker skips Groq after repeated hard
+/// failures so the voice loop degrades to parser-only / speakBack instead of
+/// a death spiral of timeouts.
 enum IntentRouter {
+    /// Pure breaker state — SelfTest drives this without network.
+    struct CircuitBreaker: Equatable {
+        var consecutiveFailures: Int = 0
+        var openUntil: Date?
+        /// Failures in a row before opening.
+        var threshold: Int = 3
+        /// How long to stay open (parser-only).
+        var cooldown: TimeInterval = 60
+
+        /// `true` = may call the network.
+        mutating func allowCall(now: Date = Date()) -> Bool {
+            if let until = openUntil {
+                if now < until { return false }
+                openUntil = nil
+                consecutiveFailures = 0
+            }
+            return true
+        }
+
+        mutating func recordSuccess() {
+            consecutiveFailures = 0
+            openUntil = nil
+        }
+
+        mutating func recordFailure(now: Date = Date()) {
+            consecutiveFailures += 1
+            if consecutiveFailures >= threshold {
+                openUntil = now.addingTimeInterval(cooldown)
+            }
+        }
+
+        func isOpen(at now: Date = Date()) -> Bool {
+            guard let until = openUntil else { return false }
+            return now < until
+        }
+    }
+
+    /// Main-actor voice path only — no cross-thread callers today.
+    private static var breaker = CircuitBreaker()
+
+    /// Test / diagnostics only.
+    static func resetCircuitBreakerForTests() {
+        breaker = CircuitBreaker()
+    }
+
+    static func circuitBreakerSnapshotForTests() -> CircuitBreaker {
+        breaker
+    }
     struct Context {
         var agents: [String]        // names of the open windows
         var lastFocused: String?
@@ -202,10 +254,16 @@ enum IntentRouter {
     }
 
     /// Route one transcript through Groq. Tries the configured model, then the
-    /// fallback model once on 404/429 (the llama-3.3/3.1 models are sunset by
-    /// Groq on 2026-08-16 — the fallback keeps routing alive afterwards).
+    /// fallback model once on 404/429 (rate limit / retired id). Opens the
+    /// circuit after repeated hard failures so voice stays responsive offline.
     static func route(transcript: String, context: Context, config: AppConfig) async -> RouteDecision {
         guard let key = config.groqApiKey, !key.isEmpty else { return .unknown }
+
+        if !breaker.allowCall() {
+            print("[Router] circuit open — skipping Groq (parser-only / speakBack)")
+            return .unknown
+        }
+
         let prompt = systemPrompt(context: context)
         let models = config.intentModel == config.intentModelFallback
             ? [config.intentModel]
@@ -221,6 +279,7 @@ enum IntentRouter {
                 print("[Router] \(model) verdict: \(raw)")
                 let decision = normalize(raw, openNames: context.agents, lastFocused: context.lastFocused)
                 print("[Router] lane=\(decision.lane.rawValue)")
+                breaker.recordSuccess()
                 return decision
             } catch let error as GroqChat.ChatError {
                 switch error {
@@ -229,13 +288,24 @@ enum IntentRouter {
                     continue
                 default:
                     print("[Router] error: \(error.localizedDescription)")
+                    noteHardFailure()
                     return .unknown
                 }
             } catch {
                 print("[Router] error: \(error.localizedDescription)")
+                noteHardFailure()
                 return .unknown
             }
         }
+        // All models exhausted (404/429 chain) — count as one hard failure.
+        noteHardFailure()
         return .unknown
+    }
+
+    private static func noteHardFailure() {
+        breaker.recordFailure()
+        if breaker.isOpen() {
+            print("[Router] circuit OPEN for \(Int(breaker.cooldown))s after \(breaker.threshold) failures")
+        }
     }
 }

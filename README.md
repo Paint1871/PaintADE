@@ -85,9 +85,13 @@ open PaintADE.app
 
 ## Docs
 
+- **[Erste Session / Happy Path](./docs/first-session.md)** (German) — 20‑Min-Script vor Closed Test
+- **[v1 Ship Bar](./docs/v1-ship-bar.md)** — Lifetime 25–50 $, Gate A/B/C, Scope
+- [Gate A Run Log](./docs/gate-a-run-log.md) — Checkliste für 10× Live-Läufe
 - [Product Spec](./local-agent-desktop-environment-spec.md) (German)
 - [Architecture Notes](./docs/architecture.md)
 - [Runs: Autorisierung, Grenzen, Isolation](./docs/runs.md) (German)
 - [MVP Roadmap](./docs/mvp-roadmap.md)
 - [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
+- [MCP / Voice Audit](./docs/mcp-voice-audit-2026-08-01.md)
 - [Handoff](./HANDOFF.md) — operational state for contributors

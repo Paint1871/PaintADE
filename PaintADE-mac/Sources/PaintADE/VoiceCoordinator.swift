@@ -123,6 +123,12 @@ final class VoiceCoordinator {
         clearPending()
     }
 
+    /// Full config hot-reload after Settings (keys, TTS, routing flags).
+    func applyConfig(_ config: AppConfig) {
+        self.config = config
+        speechController.applyConfig(config)
+    }
+
     /// Raises the run-start confirmation through the SAME single pending
     /// slot as task/close confirmations — a parallel queue would let two
     /// dangerous actions race the one "ja" answer.
@@ -476,8 +482,10 @@ final class VoiceCoordinator {
             }
             if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
                 feedback.respond("Aufgabe an \(target) gesendet")
+            } else if let specific = self.windowManager.lastSendTaskFailureMessage {
+                // Single speaker: sendTask sets the message, does not speak.
+                feedback.respond(specific)
             } else if self.windowManager.resolveAgentName(target) != nil {
-                // Card exists but delivery failed (missing CLI, MCP refused, …).
                 feedback.respond("\(target) ist da, aber die Aufgabe konnte ich gerade nicht zustellen. Prüfe, ob die CLI läuft.")
             } else {
                 feedback.respond(self.missingAgentMessage(target))

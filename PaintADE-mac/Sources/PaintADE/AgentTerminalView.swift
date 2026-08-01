@@ -127,6 +127,9 @@ final class AgentTerminalView: LocalProcessTerminalView {
         }
     }
 
+    /// True once the provider CLI has been observed past launch (not merely zsh).
+    var hasProviderLaunched: Bool { providerHasLaunched }
+
     /// Send a programmatic task nudge only when the owning controller has
     /// observed a fresh provider prompt.  Consume that permit before writing
     /// so two assignments can never land in the same editor.
@@ -136,13 +139,29 @@ final class AgentTerminalView: LocalProcessTerminalView {
     @discardableResult
     func sendAutomaticInput(_ text: String) -> Bool {
         guard automaticInputPermit.consume() else { return false }
+        writeProgrammaticInput(text)
+        return true
+    }
+
+    /// Board / lead-wake path: modern Codex/Claude TUIs repaint footers
+    /// continuously, so the quiet-period permit often never re-arms. Once the
+    /// provider has launched, board envelopes must still reach the PTY —
+    /// otherwise the card strip shows work the CLI never saw (user-visible bug).
+    @discardableResult
+    func forceSendInput(_ text: String) -> Bool {
+        guard providerHasLaunched || launchCommand == nil else { return false }
+        _ = automaticInputPermit.consume()
+        writeProgrammaticInput(text)
+        return true
+    }
+
+    private func writeProgrammaticInput(_ text: String) {
         promptEpoch += 1
         promptEvidence.reset()
         settledPromptWork?.cancel()
         settledPromptWork = nil
         notifyInputReadiness(false)
         process.send(data: ArraySlice(Array(text.utf8)))
-        return true
     }
 
     private func observeProviderOutput(_ output: String) {

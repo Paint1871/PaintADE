@@ -140,18 +140,20 @@ enum TerminalInput {
     }
 }
 
-/// A wake-up is deliberately task-content-free. The worker retrieves its
-/// structured assignment through its own authenticated MCP connection; this
-/// terminal nudge only asks an already-ready provider to check that inbox.
+/// A wake-up is deliberately task-content-free. Product MCP tools are
+/// **board-only** (`paintade_result` / collect / board). Heavy claim tools
+/// (`paintade_next_task`, `paintade_report_task`) are parked and must never
+/// appear here — a worker that follows a stale heavy prompt gets hard errors.
+/// Assignment text lives in the PTY envelope or on the board SoT; this nudge
+/// only tells a ready provider how to report.
 enum MCPTaskWakeup {
-    /// Content-free nudge only. Pull is the receipt; no separate ack step.
-    static let prompt = "PaintADE: Arbeit in deiner MCP-Inbox. Rufe paintade_next_task auf, erledige die Aufgabe und melde das Ergebnis mit paintade_report_task (oder paintade_block_task)."
+    /// Content-free board report loop. Never embeds task text or assignment ids.
+    static let prompt = "PaintADE: Board-Arbeit. Erledige dein Assignment (Terminal-Envelope oder paintade_board) und melde das echte Ergebnis mit paintade_result (status done|blocked|failed, assignment_id, text). Lead liest nur per paintade_collect — erfinde nichts."
 }
 
-/// Run-start follows the same rule as worker delivery: terminal text is only
-/// a small, content-free nudge.  The orchestrator reads the live goal, team,
-/// limits and task truth through its authenticated MCP tool instead of
-/// receiving a stale, multi-line contract pasted into its editor.
+/// Heavy-run start nudge (only when `heavyRunsEnabled`). Terminal text stays
+/// content-free; the lead pulls live state through MCP. Board product path
+/// uses `BoardFormatting.leadWakePrompt` instead.
 enum MCPRunWakeup {
     static let prompt = "PaintADE: Eine neue Mission ist bereit. Rufe jetzt das Tool paintade_get_run auf und koordiniere ausschließlich über die zurückgegebenen PaintADE-Tools."
 }
@@ -443,18 +445,23 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         boardStripLabel.textColor = Theme.textDim
         boardStripLabel.translatesAutoresizingMaskIntoConstraints = false
         boardStrip.addSubview(boardStripLabel)
-        boardDoneButton = makeBoardStripButton(title: "Done", color: Accent.mint.color)
-        boardDoneButton.toolTip = "Als erledigt markieren (User)"
+        // German labels (v1 ship bar): Qwen/Grok users need an obvious
+        // non-CLI report path on the card — not English Done/Block/Fail.
+        boardDoneButton = makeBoardStripButton(title: "Fertig", color: Accent.mint.color, width: 44)
+        boardDoneButton.toolTip = "Als erledigt markieren (User-Override für collect)"
+        boardDoneButton.setAccessibilityLabel("Board-Ergebnis erledigt")
         boardDoneButton.target = self
         boardDoneButton.action = #selector(boardStripDone)
         boardStrip.addSubview(boardDoneButton)
-        boardBlockedButton = makeBoardStripButton(title: "Block", color: Accent.amber.color)
-        boardBlockedButton.toolTip = "Als blockiert markieren (User)"
+        boardBlockedButton = makeBoardStripButton(title: "Block", color: Accent.amber.color, width: 40)
+        boardBlockedButton.toolTip = "Als blockiert markieren (User-Override)"
+        boardBlockedButton.setAccessibilityLabel("Board-Ergebnis blockiert")
         boardBlockedButton.target = self
         boardBlockedButton.action = #selector(boardStripBlocked)
         boardStrip.addSubview(boardBlockedButton)
-        boardFailedButton = makeBoardStripButton(title: "Fail", color: Accent.red.color)
-        boardFailedButton.toolTip = "Als fehlgeschlagen markieren (User)"
+        boardFailedButton = makeBoardStripButton(title: "Fail", color: Accent.red.color, width: 36)
+        boardFailedButton.toolTip = "Als fehlgeschlagen markieren (User-Override)"
+        boardFailedButton.setAccessibilityLabel("Board-Ergebnis fehlgeschlagen")
         boardFailedButton.target = self
         boardFailedButton.action = #selector(boardStripFailed)
         boardStrip.addSubview(boardFailedButton)
@@ -731,10 +738,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         wakeForMCPTask(taskID: taskID)
     }
 
-    /// Notify an already-ready provider that it should pull its own work. The
-    /// task payload remains server-side until `paintade_next_task` returns it
-    /// to this card's capability-scoped MCP process. Wake strategy comes from
-    /// `ProviderDelivery` (OpenCode control vs shared PTY).
+    /// Notify an already-ready provider that work is waiting. Board product
+    /// path: report via `paintade_result` (assignment lives in envelope / board).
+    /// Heavy path (when unparked): worker pulls via claim tools. Wake strategy
+    /// comes from `ProviderDelivery` (OpenCode control vs shared PTY).
     func wakeForMCPTask(taskID: String) {
         switch ProviderDelivery.profile(for: provider.id).subsequentWakeup {
         case .openCodeControl:
@@ -875,25 +882,39 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             text: text,
             enqueuedAt: Date()
         )
-        // FIFO: at most one automatic message per observed provider prompt.
-        guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
-            pendingInputs.append(entry)
-            schedulePendingInputTimeout()
-            if boardAssignmentId != nil || boardLeadWake {
-                scheduleBoardPendingTimeout()
+        let isBoard = boardAssignmentId != nil || boardLeadWake
+
+        // Prefer the strict one-permit path (safe for busy TUIs).
+        if isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty {
+            isProviderInputSafe = false
+            if terminal.sendAutomaticInput(text) {
+                if isBoard {
+                    onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
+                }
+                return true
             }
-            return false
         }
-        isProviderInputSafe = false
-        guard terminal.sendAutomaticInput(text) else {
-            pendingInputs.append(entry)
-            schedulePendingInputTimeout()
-            if boardAssignmentId != nil || boardLeadWake {
-                scheduleBoardPendingTimeout()
+
+        // Board/lead-wake: if the provider is up but the permit never re-arms
+        // (Codex/Claude footer repaint), force the envelope into the PTY so the
+        // strip and the terminal cannot diverge. Also try when launch-ready
+        // even if the safety flag is stale-false.
+        if isBoard, pendingInputs.isEmpty, (isReadyForInput || terminal.hasProviderLaunched) {
+            isProviderInputSafe = false
+            if terminal.forceSendInput(text) {
+                if !isReadyForInput { isReadyForInput = true }
+                onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
+                NSLog("[Delivery] board force-send to \(name) (\(provider.id))")
+                return true
             }
-            return false
         }
-        return true
+
+        pendingInputs.append(entry)
+        schedulePendingInputTimeout()
+        if isBoard {
+            scheduleBoardPendingTimeout()
+        }
+        return false
     }
 
     /// A run must never sit in "planning" merely because its compact MCP
@@ -969,19 +990,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
-    private func makeBoardStripButton(title: String, color: NSColor) -> NSButton {
+    private func makeBoardStripButton(title: String, color: NSColor, width: CGFloat = 36) -> NSButton {
         let b = NSButton(title: title, target: nil, action: nil)
         b.isBordered = false
         b.bezelStyle = .inline
         b.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
         b.contentTintColor = color
         b.translatesAutoresizingMaskIntoConstraints = false
-        b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        b.widthAnchor.constraint(equalToConstant: width).isActive = true
         b.heightAnchor.constraint(equalToConstant: 18).isActive = true
         return b
     }
 
-    /// Show/hide Done/Block/Fail strip for an open board assignment.
+    /// Show/hide Fertig/Block/Fail strip for an open board assignment.
     func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?) {
         boardAssignmentId = assignmentId
         let open = assignmentId != nil
@@ -989,10 +1010,23 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         boardStripHeight.constant = open ? 22 : 0
         if open {
             let idShort = String((assignmentId ?? "").suffix(6))
-            let task = shortLabel.map { String($0.prefix(28)) } ?? ""
-            boardStripLabel.stringValue = task.isEmpty ? "Board \(idShort)" : "\(task) · \(idShort)"
+            let task = shortLabel.map { String($0.prefix(22)) } ?? ""
+            // Hint the report path in the strip label (Happy Path P0.1).
+            boardStripLabel.stringValue = task.isEmpty
+                ? "Board \(idShort) · Fertig?"
+                : "\(task) · \(idShort)"
         }
         window?.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    /// Immediate PTY write only — never queues. Used for optional reminders so
+    /// a busy TUI cannot leave untagged pending that the 30s timer silent-drops
+    /// or a board-tagged timeout that would falsely failDelivery.
+    @discardableResult
+    func trySendImmediate(_ text: String) -> Bool {
+        guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else { return false }
+        isProviderInputSafe = false
+        return terminal.sendAutomaticInput(text)
     }
 
     @objc private func boardStripDone() {
@@ -1030,11 +1064,24 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     deinit { NotificationCenter.default.removeObserver(self) }
 
     private func flushNextPendingInputIfSafe() {
-        guard isReadyForInput, isProviderInputSafe,
-              !pendingInputs.isEmpty else { return }
+        guard isReadyForInput, !pendingInputs.isEmpty else { return }
         let pending = pendingInputs[0]
-        isProviderInputSafe = false
-        guard terminal.sendAutomaticInput(pending.text) else {
+        let isBoard = pending.boardAssignmentId != nil || pending.boardLeadWake
+
+        var wrote = false
+        if isProviderInputSafe {
+            isProviderInputSafe = false
+            wrote = terminal.sendAutomaticInput(pending.text)
+        }
+        // Re-arm path for board lines stuck behind a dead permit.
+        if !wrote, isBoard, terminal.hasProviderLaunched {
+            isProviderInputSafe = false
+            wrote = terminal.forceSendInput(pending.text)
+            if wrote {
+                NSLog("[Delivery] board force-flush to \(name) (\(provider.id))")
+            }
+        }
+        guard wrote else {
             // The queue head remains intact until a fresh, live input permit
             // exists. This is the final no-loss backstop for stale callbacks.
             schedulePendingInputTimeout()
@@ -1042,7 +1089,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         pendingInputs.removeFirst()
         // Board receipt: upgrade delivery / lead wake after a real write.
-        if pending.boardAssignmentId != nil || pending.boardLeadWake {
+        if isBoard {
             onBoardDeliveryFlushed?(self, pending.boardAssignmentId, pending.boardLeadWake)
         }
         // `sendAutomaticInput` synchronously consumes the terminal permit;

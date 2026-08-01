@@ -38,9 +38,10 @@ struct AppConfig {
     var confirmMode: String
     /// Route parser misses through a Groq-hosted LLM (conversation layer).
     var llmRouting: Bool
-    /// Groq chat model for the intent router. NOTE: llama-3.3-70b-versatile and
-    /// llama-3.1-8b-instant are sunset by Groq on 2026-08-16 — hence the
-    /// fallback model and why both live in config.
+    /// Groq chat model for the intent router. Default is a production model
+    /// that survives the 2026-08-16 llama sunset (`llama-3.3-70b-versatile` /
+    /// `llama-3.1-8b-instant`). Override via config if desired; fallback runs
+    /// once on HTTP 404/429.
     var intentModel: String
     var intentModelFallback: String
     /// Send short terminal output excerpts to the router so it can phrase
@@ -142,8 +143,8 @@ struct AppConfig {
             qwenTtsInstruction: nil, // → QwenTTS.defaultGermanInstruction
             confirmMode: "dangerous",
             llmRouting: true,
-            intentModel: "llama-3.3-70b-versatile",
-            intentModelFallback: "openai/gpt-oss-120b",
+            intentModel: "openai/gpt-oss-120b",
+            intentModelFallback: "openai/gpt-oss-20b",
             awarenessRouting: false,
             proactiveNotify: false,
             taskRewrite: true,

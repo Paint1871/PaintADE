@@ -116,6 +116,10 @@ enum PaintADEMCP {
         return !value.isEmpty && value.count <= 12_000 ? value : nil
     }
 
+    /// Hard cap so a stalled bridge / hung `paintade` cannot freeze the host
+    /// CLI's MCP tool call forever (stdio server is single-threaded).
+    private static let invokeTimeoutSeconds: TimeInterval = 30
+
     private static func invoke(_ command: String, _ arguments: [String]) -> (output: String, status: Int32) {
         guard !((ProcessInfo.processInfo.environment["PAINTADE_AGENT_TOKEN"] ?? "").isEmpty) else {
             return ("PaintADE MCP is only available inside a PaintADE agent card.", 77)
@@ -126,12 +130,33 @@ enum PaintADEMCP {
         let process = Process(); let stdout = Pipe(); let stderr = Pipe()
         process.executableURL = executable; process.arguments = [command] + arguments + ["--json"]
         process.standardOutput = stdout; process.standardError = stderr
+        let group = DispatchGroup()
+        group.enter()
+        process.terminationHandler = { _ in group.leave() }
         do {
-            try process.run(); process.waitUntilExit()
-            let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let error = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return (output.isEmpty ? error : output, process.terminationStatus)
-        } catch { return ("PaintADE client could not start: \(error.localizedDescription)", 1) }
+            try process.run()
+        } catch {
+            return ("PaintADE client could not start: \(error.localizedDescription)", 1)
+        }
+        let waitResult = group.wait(timeout: .now() + invokeTimeoutSeconds)
+        if waitResult == .timedOut {
+            process.terminate()
+            // Brief grace for terminate; then escalate so we never block the MCP loop.
+            let killWait = group.wait(timeout: .now() + 2)
+            if killWait == .timedOut {
+                process.interrupt()
+                _ = group.wait(timeout: .now() + 1)
+            }
+            return (
+                "PaintADE client timed out after \(Int(invokeTimeoutSeconds))s (\(command)). Bridge busy or app not responding.",
+                124
+            )
+        }
+        let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let error = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (output.isEmpty ? error : output, process.terminationStatus)
     }
 
     private static func toolResult(_ id: Any?, _ text: String, _ error: Bool) { respond(id: id, result: ["content": [["type": "text", "text": text]], "isError": error]) }
@@ -198,6 +223,12 @@ enum PaintADEMCP {
     /// reintroduce heavy-only spawn enums or drop result CAS fields.
     static func runSelfTest() -> Bool {
         var ok = true
+        if invokeTimeoutSeconds < 5 || invokeTimeoutSeconds > 120 {
+            print("FAIL  MCP invoke timeout out of sane range (\(invokeTimeoutSeconds)s)")
+            ok = false
+        } else {
+            print("PASS  MCP invoke timeout (\(Int(invokeTimeoutSeconds))s)")
+        }
         let names = Set(tools.compactMap { $0["name"] as? String })
         let requiredBoard = [
             "paintade_spawn", "paintade_assign", "paintade_result",

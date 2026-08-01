@@ -49,9 +49,9 @@ enum SystemSpeechProfile {
 final class SpeechFeedback {
     private let synthesizer = AVSpeechSynthesizer()
     private let systemVoice: AVSpeechSynthesisVoice?
-    private let qwen: QwenTTS?
-    private let piper: PiperSpeech?
-    private let primaryEngine: String
+    private var qwen: QwenTTS?
+    private var piper: PiperSpeech?
+    private var primaryEngine: String
 
     /// The last spoken text and when speaking started — used by the echo
     /// guard so the mic picking up the app's own voice cannot trigger commands.
@@ -61,7 +61,17 @@ final class SpeechFeedback {
     init(config: AppConfig, language: String = "de-DE") {
         systemVoice = SystemSpeechProfile.preferredGermanVoice(language: language)
         primaryEngine = config.ttsEngine
+        applyEngines(from: config)
+    }
 
+    /// Hot-reload after Settings save (keys / TTS engine) without restarting the app.
+    func reconfigure(with config: AppConfig) {
+        interrupt()
+        primaryEngine = config.ttsEngine
+        applyEngines(from: config)
+    }
+
+    private func applyEngines(from config: AppConfig) {
         if config.usesDashScope, let key = config.dashscopeApiKey {
             qwen = QwenTTS(
                 apiKey: key,

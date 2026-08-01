@@ -236,6 +236,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.backgroundView?.setBackgroundScrim(value)
             self.config = AppConfig.load()
         }
+        settingsPanel.configProvider = { [weak self] in
+            self?.config ?? AppConfig.load()
+        }
+        settingsPanel.onSaveAPIKeys = { [weak self] groq, dashscope in
+            self?.saveAPIKeys(groq: groq, dashscope: dashscope)
+        }
+        settingsPanel.onSelectTTSEngine = { [weak self] engine in
+            self?.selectTTSEngine(engine)
+        }
+        settingsPanel.onTestVoice = { [weak self] in
+            self?.windowManager.speech.speak("PaintADE. Die Stimme ist bereit.")
+        }
         settingsPanel.confirmationModeProvider = commandBar.confirmationModeProvider
         settingsPanel.onSelectConfirmationMode = { [weak self] mode in
             self?.commandBar.onSelectConfirmationMode?(mode)
@@ -1281,6 +1293,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
                 windowManager.cancelBoardResultReminder(assignmentId: assignmentId)
                 if let c = windowManager.boardControllerByAgentID(worker.agentID) {
+                    // Clear queued envelope so a late flush cannot type after report.
+                    c.dropPendingBoardAssignment(assignmentId)
                     c.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
                 }
                 windowManager.notifyBoardActivityChanged()
@@ -1338,7 +1352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .unauthorized: code = .unauthorized
             case .conflictIdle, .conflictAssignment, .closed, .gatePending, .workingMustCancel: code = .conflict
             case .invalidArgs, .noSession: code = .invalidArgs
-            case .undelivered: code = .unavailable
+            case .undelivered, .cliMissing: code = .unavailable
             }
             return bridgeResponse(request, ok: false, error: code, message: error.germanMessage, data: nil)
         } catch {
@@ -2234,6 +2248,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.setYoloMode(mode == "yolo")
         audit.record(AuditEvent(action: "yolo.app", source: "user", target: "", outcome: mode, detail: "App-Bestätigungen"))
         windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
+    }
+
+    /// BYOK: `nil` = leave key unchanged, `""` = remove, non-empty = set.
+    private func saveAPIKeys(groq: String?, dashscope: String?) {
+        var setGroq = false
+        var setDash = false
+        var cleared = false
+        AppConfig.write { json in
+            if let groq {
+                if groq.isEmpty {
+                    json.removeValue(forKey: "groqApiKey")
+                    cleared = true
+                } else {
+                    json["groqApiKey"] = groq
+                    setGroq = true
+                }
+            }
+            if let dashscope {
+                if dashscope.isEmpty {
+                    json.removeValue(forKey: "dashscopeApiKey")
+                    cleared = true
+                } else {
+                    json["dashscopeApiKey"] = dashscope
+                    setDash = true
+                    // Prefer Qwen TTS once a DashScope key exists (unless user locked Piper).
+                    let engine = (json["ttsEngine"] as? String) ?? "system"
+                    if engine == "system" || engine.isEmpty {
+                        json["ttsEngine"] = "qwen"
+                    }
+                }
+            }
+        }
+        reloadVoiceConfigFromDisk()
+        audit.record(AuditEvent(
+            action: "config.keys",
+            source: "user",
+            target: "",
+            outcome: cleared && !setGroq && !setDash ? "cleared" : "saved",
+            detail: [setGroq ? "groq" : nil, setDash ? "dashscope" : nil, cleared ? "cleared" : nil]
+                .compactMap { $0 }.joined(separator: ",")
+        ))
+        if cleared && !setGroq && !setDash {
+            windowManager.speech.respond("API-Keys gelöscht.")
+        } else {
+            windowManager.speech.respond("Keys gespeichert. Stimme und Erkennung nutzen die neuen Werte.")
+        }
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func selectTTSEngine(_ engine: String) {
+        guard AppConfig.ttsEngines.contains(engine) else { return }
+        AppConfig.write { $0["ttsEngine"] = engine }
+        reloadVoiceConfigFromDisk()
+        let label: String
+        switch engine {
+        case "qwen": label = "Qwen"
+        case "piper": label = "Piper"
+        default: label = "System"
+        }
+        windowManager.speech.respond("Stimme: \(label).")
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func reloadVoiceConfigFromDisk() {
+        config = AppConfig.load()
+        voice?.applyConfig(config)
+        windowManager.applySpeechConfig(config)
     }
 
     private func selectAutoArrangeMode(_ mode: AutoArrangeMode) {

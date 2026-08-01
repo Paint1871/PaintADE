@@ -153,11 +153,12 @@ Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
 ```json
 {
   "llmRouting": true,
-  "intentModel": "llama-3.3-70b-versatile",
-  "intentModelFallback": "openai/gpt-oss-120b"
+  "intentModel": "openai/gpt-oss-120b",
+  "intentModelFallback": "openai/gpt-oss-20b"
 }
 ```
 
+- Defaults avoid Groq's sunset models (`llama-3.3-70b-versatile` / `llama-3.1-8b-instant`, retired 2026-08-16). Override in `config.json` if you prefer another live model; fallback runs once on HTTP 404/429.  
 - Parser-Hits bleiben offline und schnell.  
 - Parser-Misses gehen an den Router mit **Agent-Aktivitäts-Snapshot** (busy/waiting/idle — ohne Terminaltext).  
 - `awarenessRouting: true` sendet zusätzlich kurze Terminal-Snippets (privater).  

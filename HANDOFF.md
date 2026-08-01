@@ -153,7 +153,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 
 ## Suggested Next Steps
 
-- **Groq model migration (time-critical):** `llama-3.3-70b-versatile` and `llama-3.1-8b-instant` are sunset by Groq on **2026-08-16**. The router already falls back to `intentModelFallback` (`openai/gpt-oss-120b`) on 404/429, but re-verify the default `intentModel` before that date and update config/docs.
+- **Groq model migration (done 2026-08-01):** defaults are now `intentModel: openai/gpt-oss-120b` and `intentModelFallback: openai/gpt-oss-20b` (survives the 2026-08-16 llama sunset). Existing `config.json` values still win if set — clear or update a stale `llama-3.3-70b-versatile` entry before that date.
 - **Piper install (owner planned it):** `pip install piper-tts`, download the Thorsten voice (VOICE-SETUP §3), then set `piperBinary`/`piperModel` in config for the natural butler voice.
 - **English support** is deferred by decision: STT is pinned to `de-DE` (Groq `language: "de"`), all replies German; the parser understands English phrasings already. Add a language/locale config knob when English becomes a requirement.
 - **Global hotkey** that works when PaintADE is not frontmost (needs Accessibility permission) — hold-to-talk currently requires the app to be active; deactivation cancels an in-progress session.

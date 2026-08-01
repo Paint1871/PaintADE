@@ -10,6 +10,8 @@ enum BoardError: Error, Equatable {
     case closed
     case invalidArgs
     case undelivered
+    /// Provider CLI missing on an open card (loud, specific — not generic undelivered).
+    case cliMissing(providerLabel: String)
     case gatePending
     case noSession
     /// Agent lead tried to supersede while worker still working.
@@ -25,6 +27,8 @@ enum BoardError: Error, Equatable {
         case .closed: return "Karte ist geschlossen — Ergebnis nicht mehr annehmbar."
         case .invalidArgs: return "Ungültige Argumente."
         case .undelivered: return "Aufgabe konnte nicht zugestellt werden."
+        case .cliMissing(let label):
+            return "Die \(label)-CLI fehlt. Aufgabe nicht gesendet."
         case .gatePending: return "Sicherheitsbestätigung steht noch aus."
         case .noSession: return "Kein aktives Board — zuerst spawn oder Lead wählen."
         case .workingMustCancel:
@@ -288,17 +292,25 @@ enum BoardFormatting {
         return id
     }
 
-    /// Compact envelope: machine command first (models execute), prose below.
-    static func assignmentEnvelope(assignmentId: String, taskText: String) -> String {
-        """
-        [PaintADE \(assignmentId)]
-        REPORT (exact — freitext is invisible to collect):
-          paintade result done \(assignmentId) "<summary>"
-          paintade result blocked \(assignmentId) "<reason>"
-          paintade result failed \(assignmentId) "<reason>"
+    /// German product labels for board result status (voice / UI speech).
+    static func statusGerman(_ status: BoardResultStatus) -> String {
+        switch status {
+        case .done: return "erledigt"
+        case .blocked: return "blockiert"
+        case .failed: return "fehlgeschlagen"
+        }
+    }
 
-        TASK:
-        \(taskText)
+    /// Compact envelope for interactive TUIs (Codex/Claude): one submit with
+    /// `\r`. Multi-paragraph paste often sits unsent in the composer.
+    /// User override paths stay first-class for non-MCP workers (Happy Path P0.1).
+    static func assignmentEnvelope(assignmentId: String, taskText: String) -> String {
+        let task = taskText
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return """
+        [PaintADE \(assignmentId)] TASK: \(task) — REPORT exact: paintade result done \(assignmentId) "<summary>" (or blocked/failed). Card: Fertig / voice „Name ist fertig: …“. Freitext ohne result ist invisible to collect.
         """
     }
 
@@ -311,25 +323,15 @@ enum BoardFormatting {
         """
     }
 
-    static let leadWakePrompt = """
-        Du bist PaintADE-Lead auf dem Board. Nur echte Worker-Ergebnisse verwenden — nie erfinden.
-
-        Verben:
-          paintade spawn <provider> <name>
-          paintade assign <name> "<aufgabe>"
-          paintade collect <name>          # poll; vor erneutem assign immer collect
-          paintade board                   # Übersicht; stale=true wartet auf dich
-          paintade assign <name> --cancel  # hängende Aufgabe beenden
-
-        Worker melden mit:
-          paintade result done|blocked|failed <assignmentId> "<text>"
-
-        User-Override (session.json):
-          paintade result done|blocked|failed <assignmentId> "<text>"
-          (assignmentId ist global eindeutig — kein --target nötig)
-
-        Provider: claude, codex, gemini, opencode, qwen, grok
-        """
+    /// Short lead contract for interactive TUIs (one submit). Long manuals
+    /// clutter the composer and feel like a dump when crowning Orchestrator.
+    static let leadWakePrompt =
+        "[PaintADE Lead] Du bist Board-Lead. Nur echte Worker-Ergebnisse — nie erfinden. " +
+        "Loop: paintade spawn <provider> <name> → paintade assign <name> \"<task>\" → " +
+        "paintade collect <name> (vor erneutem assign) → paintade board. " +
+        "Cancel: paintade assign <name> --cancel. " +
+        "Worker: paintade result done|blocked|failed <assignmentId> \"<text>\". " +
+        "Providers: claude, codex, gemini, opencode, qwen, grok."
 
     static func renderBoardMarkdown(meta: BoardMeta, workers: [BoardWorker]) -> String {
         let lead = meta.leadName ?? "—"

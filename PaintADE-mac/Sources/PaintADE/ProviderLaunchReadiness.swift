@@ -94,8 +94,9 @@ struct ProviderLaunchReadiness: Equatable {
         // a model repeating the same phrase in prose must not unlock input.
         let recentLines = lower
             .split(whereSeparator: { $0.isNewline })
-            .suffix(8)
+            .suffix(10)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         // Prompt/footer forms emitted by the supported interactive CLIs. A
         // bare `>` must be at the end of a line so prose/Markdown cannot
         // unlock queued work accidentally.
@@ -103,6 +104,27 @@ struct ProviderLaunchReadiness: Equatable {
             $0.hasPrefix("? for shortcuts") ||
             $0.hasPrefix("shift+tab:mode") ||
             $0.hasSuffix("ctrl+x:shortcuts")
+        }) {
+            return true
+        }
+        // Codex CLI (OpenAI, ~0.14x+): idle tip + model·path footer, no classic "> ".
+        // Prefer line prefixes so prose "how to use /skills…" mid-paragraph stays locked.
+        if recentLines.contains(where: {
+            $0.hasPrefix("use /skills") ||
+            ($0.hasPrefix("tip:") && ($0.contains("/fast") || $0.contains("/skills"))) ||
+            // Footer e.g. "gpt-5.6-luna high · ~/Documents/…"
+            ($0.hasPrefix("gpt-") && $0.contains(" high") && ($0.contains("·") || $0.contains("~/") || $0.contains("/documents/"))) ||
+            // Header box: ">_ openai codex" / "permissions: yolo mode"
+            $0.contains("openai codex") ||
+            $0.hasPrefix("permissions:") && ($0.contains("yolo") || $0.contains("mode"))
+        }) {
+            return true
+        }
+        // Claude Code (~2.x): permission footer when the composer is idle.
+        if recentLines.contains(where: {
+            $0.hasPrefix("bypass permissions") ||
+            $0.hasPrefix("shift+tab to cycle") ||
+            ($0.contains("shift+tab to cycle") && $0.contains("permissions"))
         }) {
             return true
         }
