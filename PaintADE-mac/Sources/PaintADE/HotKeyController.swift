@@ -34,6 +34,17 @@ private func GetEventDispatcherTarget() -> OpaquePointer?
 @_silgen_name("GetApplicationEventTarget")
 private func GetApplicationEventTarget() -> OpaquePointer?
 
+@_silgen_name("GetEventParameter")
+private func GetEventParameter(
+    _ inEvent: OpaquePointer?,
+    _ inName: UInt32,
+    _ inDesiredType: UInt32,
+    _ outActualType: UnsafeMutablePointer<UInt32>?,
+    _ inBufferSize: UInt32,
+    _ outActualSize: UnsafeMutablePointer<UInt32>?,
+    _ outData: UnsafeMutableRawPointer?
+) -> Int32
+
 @_silgen_name("InstallEventHandler")
 private func InstallEventHandler(
     _ inTarget: OpaquePointer?,
@@ -50,15 +61,36 @@ private func RemoveEventHandler(_ inRef: OpaquePointer?) -> Int32
 private func hotKeyHandler(_ nextHandler: OpaquePointer?, _ event: OpaquePointer?, _ userData: UnsafeMutableRawPointer?) -> Int32 {
     if let userData {
         let controller = Unmanaged<HotKeyController>.fromOpaque(userData).takeUnretainedValue()
-        DispatchQueue.main.async { controller.onFire?() }
+        var hotKeyID = EventHotKeyID(signature: 0, id: 0)
+        let status = withUnsafeMutablePointer(to: &hotKeyID) { idPointer in
+            GetEventParameter(
+                event,
+                UInt32(kEventParamDirectObject),
+                UInt32(typeEventHotKeyID),
+                nil,
+                UInt32(MemoryLayout<EventHotKeyID>.size),
+                nil,
+                UnsafeMutableRawPointer(idPointer)
+            )
+        }
+        let callback: (() -> Void)?
+        if status == 0 && hotKeyID.id == 3 {
+            callback = controller.onVoiceFire
+        } else {
+            callback = controller.onFire
+        }
+        DispatchQueue.main.async { callback?() }
     }
     return 0 // noErr
 }
 
 final class HotKeyController {
     var onFire: (() -> Void)?
+    var onVoiceFire: (() -> Void)?
     private(set) var registeredCombo = "none"
+    private(set) var registeredVoiceCombo = "none"
     private var hotKeyRef: OpaquePointer?
+    private var voiceHotKeyRef: OpaquePointer?
     private var handlerRef: OpaquePointer?
 
     /// Must be created under NSApp.run() (applicationDidFinishLaunching).
@@ -111,6 +143,24 @@ final class HotKeyController {
             }
         }
         NSLog("[HotKey] registered: \(registeredCombo)")
+
+        // Voice toggle: a separate Carbon registration keeps it available
+        // while another app (or a terminal) has focus.
+        let voiceID = EventHotKeyID(signature: 0x50544143, id: 3)
+        let voiceStatus = RegisterEventHotKey(
+            UInt32(kVK_ANSI_V),
+            UInt32(optionKey | cmdKey),
+            voiceID,
+            GetEventDispatcherTarget(),
+            0,
+            &voiceHotKeyRef
+        )
+        if voiceStatus == 0 {
+            registeredVoiceCombo = "⌥⌘V"
+            NSLog("[HotKey] voice registered: \(registeredVoiceCombo)")
+        } else {
+            NSLog("[HotKey] voice registration failed: \(voiceStatus)")
+        }
     }
 
     deinit {
@@ -121,6 +171,9 @@ final class HotKeyController {
         }
         if let hotKeyRef {
             _ = UnregisterEventHotKey(hotKeyRef)
+        }
+        if let voiceHotKeyRef {
+            _ = UnregisterEventHotKey(voiceHotKeyRef)
         }
     }
 }

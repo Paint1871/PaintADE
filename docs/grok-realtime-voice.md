@@ -1,0 +1,59 @@
+# Grok Realtime Voice in PaintADE
+
+PaintADE can use the existing Grok Build CLI OAuth session for xAI Realtime
+Voice. The long-lived OAuth credentials stay in `~/.grok/auth.json`; PaintADE
+does not copy them into `~/Library/Application Support/PaintADE/config.json`.
+
+## Setup
+
+1. Install and log in to the Grok Build CLI once (`grok login --oauth`).
+2. Open PaintADE → Command Center → Einstellungen → Stimme.
+3. Check the Grok-OAuth status and choose a voice.
+4. Click **Voice starten**. PaintADE shows an original pixel-art Voice Agent
+   in the bottom-right corner with a live speech bubble and asks for
+   microphone access when needed. `⌥Space` remains the Command Center
+   shortcut.
+
+PaintADE receives only a short-lived xAI Realtime client secret and uses it as
+the native WebSocket's `Authorization: Bearer` credential. The native macOS
+audio engine captures and plays PCM audio; URLSession carries the Realtime
+WebSocket events. No local HTTP listener or browser/WebView is involved. The
+native client exposes only the capabilities needed by the voice session:
+
+- list open agents;
+- spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
+  optional first task — no orchestrator role is required;
+- read the user inbox;
+- read/write shared PaintADE memory;
+- send a peer message, with the existing confirmation mode enforced.
+
+The configured model defaults to `grok-voice-latest`; the model alias is kept
+in PaintADE config so xAI can move the underlying voice snapshot without a
+PaintADE update. Voice usage still counts against the limits of the connected
+Grok subscription/account.
+
+## Usage protection
+
+The Voice Agent has no separate wake/sleep mode. It is started and stopped
+from the Voice menu or Settings. Internally, two minutes without detected
+speech end the Realtime WebSocket, microphone tap, and native audio engine by
+default; the character disappears and Voice can be started again normally.
+The timeout can be changed in `config.json` with
+`grokRealtimeIdleTimeoutSec` (`0` disables automatic stopping, maximum `3600`).
+
+## Credential behavior
+
+When the CLI access token is close to expiry, PaintADE uses the OIDC refresh
+metadata already present in `auth.json`, updates that same owner-only file via
+the restricted atomic writer, and never logs or displays token material. If
+the session is missing or invalid, the Settings button starts the Grok CLI
+OAuth flow.
+
+## Source reference
+
+The OAuth/session shape is informed by the MIT-licensed
+[`pi-spacexai` project](https://github.com/richardanaya/pi-spacexai) and the
+current [xAI Speech-to-Speech](https://docs.x.ai/developers/model-capabilities/audio/speech-to-speech)
+and [ephemeral-token](https://docs.x.ai/developers/model-capabilities/audio/ephemeral-tokens)
+flows. PaintADE's native audio/WebSocket client and tool bridge are implemented
+locally and are not a copy of the Pi agent runtime.

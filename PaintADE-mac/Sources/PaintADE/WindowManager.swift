@@ -1605,6 +1605,8 @@ final class WindowManager {
                 lastPeerMessageFailureMessage = message
             case .notFound:
                 lastPeerMessageFailureMessage = "\(toName) ist nicht geöffnet oder kein gültiges Peer-Ziel."
+            case .conflict(let message):
+                lastPeerMessageFailureMessage = message
             case .persistence:
                 lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht dauerhaft gespeichert werden."
             }
@@ -2134,6 +2136,14 @@ final class WindowManager {
         let message = try peerMessage(id: id, for: authority)
         if case .agent(let identity) = authority, message.targetAgentID != identity.agentID {
             throw PeerMessagingError.unauthorized
+        }
+        if case .agent = authority, message.inboxReadAt == nil {
+            throw PeerMessagingError.conflict("Zuerst paintade_inbox lesen — erst der Inbox-Pull übernimmt die Nachricht.")
+        }
+        guard PeerMessageStatus.allowsTransition(from: message.status, to: status) else {
+            throw PeerMessagingError.conflict(
+                "Ungültiger Peer-Statuswechsel: \(message.status.rawValue) → \(status.rawValue)."
+            )
         }
         let now = Date()
         let completedAt = status.isTerminal ? now : nil

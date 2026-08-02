@@ -80,8 +80,8 @@ enum BridgeProtocol {
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         guard (json["v"] as? Int) == version,
               let id = json["id"] as? String, !id.isEmpty, id.count <= 64,
-              let token = json["token"] as? String,
-              let cmd = json["cmd"] as? String else { return nil }
+              let token = json["token"] as? String, token.count <= 128,
+              let cmd = json["cmd"] as? String, !cmd.isEmpty, cmd.count <= 80 else { return nil }
         // The request id becomes a RESPONSE FILENAME — a strict charset (no
         // separators, no dots) makes path traversal via crafted ids
         // impossible before any filesystem access happens.
@@ -95,22 +95,23 @@ enum BridgeProtocol {
             // rendering paths.
             guard rawArgs.count <= 32 else { return nil }
             for (key, value) in rawArgs {
+                guard !key.isEmpty, key.count <= 80 else { return nil }
                 let stringValue: String?
                 if let string = value as? String { stringValue = string }
                 else if let number = value as? NSNumber { stringValue = number.stringValue }
-                else { stringValue = nil }
-                if let stringValue {
-                    guard stringValue.count <= 12_000 else { return nil }
-                    args[key] = stringValue
-                }
+                else { return nil }
+                guard let stringValue, stringValue.count <= 12_000 else { return nil }
+                args[key] = stringValue
             }
         }
+        let agentID = (json["agentID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard agentID.map({ $0.count <= 160 }) ?? true else { return nil }
         return Request(
             id: id,
             token: token,
             // Empty strings count as absent — shells export empty env vars
             // readily, and attribution must be exact or nil, never "".
-            agentID: (json["agentID"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            agentID: agentID,
             cmd: cmd,
             args: args,
             wantsJSON: (json["json"] as? Bool) ?? false
@@ -337,7 +338,9 @@ enum BridgeFilePermissions {
     /// artifact ever exists, even transiently.
     @discardableResult
     static func atomicWriteRestricted(_ data: Data, to destination: URL) -> Bool {
-        let temporary = destination.appendingPathExtension("tmp-\(ProcessInfo.processInfo.processIdentifier)")
+        let temporary = destination.appendingPathExtension(
+            "tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+        )
         guard writeRestricted(data, to: temporary) else {
             NSLog("[Bridge] SECURITY: could not stage \(destination.lastPathComponent)")
             return false

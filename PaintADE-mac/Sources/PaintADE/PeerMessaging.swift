@@ -16,6 +16,24 @@ enum PeerMessageStatus: String, CaseIterable, Equatable {
     var isTerminal: Bool {
         self == .complete || self == .failed
     }
+
+    /// Peer messages are durable facts. Once a receiver has completed or
+    /// failed one, a later retry must create a new message instead of
+    /// reopening the old fact. Repeating the current state stays idempotent.
+    static func allowsTransition(from: Self, to: Self) -> Bool {
+        guard from != to else { return true }
+        switch from {
+        case .queued:
+            // Inbox reads own the queued → delivered transition.
+            return false
+        case .delivered:
+            return to == .processing || to == .complete || to == .failed
+        case .processing:
+            return to == .complete || to == .failed
+        case .complete, .failed:
+            return false
+        }
+    }
 }
 
 struct PeerMessage: Equatable {
@@ -57,6 +75,7 @@ enum PeerMessagingError: Error, Equatable {
     case unauthorized
     case invalidArgs(String)
     case notFound
+    case conflict(String)
     case persistence
 }
 

@@ -1,0 +1,859 @@
+import AppKit
+import AVFoundation
+import Foundation
+
+/// Native macOS xAI Realtime Voice client.
+///
+/// The browser prototype used the same ephemeral-client-secret flow as
+/// pi-spacexai, but the product path is now entirely native: AVAudioEngine
+/// captures and plays PCM audio, URLSessionWebSocketTask carries Realtime
+/// events, and PaintADE's existing tool bridge handles agent actions.
+final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
+    typealias ToolHandler = (_ name: String, _ arguments: [String: Any]) -> [String: Any]
+
+    enum VoiceError: LocalizedError {
+        case microphoneDenied
+        case noInputDevice
+        case audioStartFailed
+        case invalidClientSecret
+        case invalidServerResponse
+        case connectionFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .microphoneDenied:
+                return "Mikrofonzugriff wurde nicht erteilt."
+            case .noInputDevice:
+                return "Kein Mikrofoneingang verfügbar."
+            case .audioStartFailed:
+                return "Native Audioengine konnte nicht gestartet werden."
+            case .invalidClientSecret:
+                return "xAI hat kein gültiges Realtime-Client-Secret geliefert."
+            case .invalidServerResponse:
+                return "xAI hat eine ungültige Realtime-Antwort geliefert."
+            case .connectionFailed:
+                return "Grok Realtime konnte nicht verbunden werden."
+            }
+        }
+    }
+
+    private let oauth: GrokOAuthStore
+    private let model: String
+    private let voice: String
+    private let idleTimeout: TimeInterval
+    private let toolHandler: ToolHandler
+    private let audioQueue = DispatchQueue(label: "com.paintade.grok-native-audio", qos: .userInitiated)
+    private let toolQueue = DispatchQueue(label: "com.paintade.grok-native-tools", qos: .userInitiated)
+
+    private var urlSession: URLSession?
+    private var socket: URLSessionWebSocketTask?
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var inputConverter: AVAudioConverter?
+    private var inputTargetFormat: AVAudioFormat?
+    private var isStarting = false
+    private var shouldRun = false
+    private var didInstallInputTap = false
+    private var transcriptBuffer = ""
+    private var idleTimer: DispatchSourceTimer?
+    private var lastSpeechAt = Date()
+
+    /// UI-facing state. All callbacks are delivered on the main queue.
+    private(set) var isRunning = false
+    var isActive: Bool { isStarting || isRunning }
+    var onStateChanged: ((String) -> Void)?
+    var onTranscript: ((String) -> Void)?
+    var onSpeakingChanged: ((Bool) -> Void)?
+    var onError: ((String) -> Void)?
+    var onStopped: (() -> Void)?
+    var onIdleTimeout: (() -> Void)?
+
+    init(
+        oauth: GrokOAuthStore = .shared,
+        model: String,
+        voice: String,
+        idleTimeout: TimeInterval = 120,
+        toolHandler: @escaping ToolHandler
+    ) {
+        self.oauth = oauth
+        self.model = model
+        self.voice = voice
+        self.idleTimeout = max(0, idleTimeout)
+        self.toolHandler = toolHandler
+        super.init()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        guard !isStarting, !isRunning else { return }
+        NSLog("[GrokNative] start requested model=\(model) voice=\(voice)")
+        isStarting = true
+        shouldRun = true
+        publishState("Mikrofon wird vorbereitet …")
+        requestMicrophoneAccess { [weak self] granted in
+            guard let self else { return }
+            guard granted else {
+                self.finishStart(with: VoiceError.microphoneDenied)
+                return
+            }
+            Task { [weak self] in
+                await self?.connect()
+            }
+        }
+    }
+
+    func stop() {
+        let wasActive = isRunning || isStarting || shouldRun
+        NSLog("[GrokNative] stop requested active=\(wasActive)")
+        shouldRun = false
+        isStarting = false
+        isRunning = false
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        stopAudio()
+        if wasActive {
+            publishState("Bereit")
+            DispatchQueue.main.async { [weak self] in self?.onStopped?() }
+        }
+    }
+
+    private func connect() async {
+        do {
+            let bearer = try await oauth.bearerToken()
+            guard shouldRun else { return }
+            let clientSecret = try await requestClientSecret(bearer: bearer)
+            guard shouldRun else { return }
+            try openSocket(clientSecret: clientSecret)
+        } catch {
+            finishStart(with: error)
+        }
+    }
+
+    private func requestClientSecret(bearer: String) async throws -> String {
+        var request = URLRequest(url: URL(string: "https://api.x.ai/v1/realtime/client_secrets")!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"expires_after":{"seconds":300}}"#.utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw VoiceError.invalidServerResponse
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw VoiceError.invalidClientSecret
+        }
+        // xAI currently returns { value, expires_at }. Accept the nested
+        // client_secret shape as a compatibility fallback for older proxies.
+        let value = (root["value"] as? String)
+            ?? ((root["client_secret"] as? [String: Any])?["value"] as? String)
+        guard let value, !value.isEmpty else { throw VoiceError.invalidClientSecret }
+        return value
+    }
+
+    private func openSocket(clientSecret: String) throws {
+        guard let url = URL(string: "wss://api.x.ai/v1/realtime?model=\(model.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? model)") else {
+            throw VoiceError.connectionFailed
+        }
+        var request = URLRequest(url: url)
+        // Native URLSession can attach the ephemeral token directly. The
+        // xai-client-secret.<token> subprotocol is reserved for browsers,
+        // which cannot set Authorization during a WebSocket handshake.
+        request.setValue("Bearer \(clientSecret)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        NSLog("[GrokNative] opening websocket model=\(model)")
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        urlSession = session
+        let task = session.webSocketTask(with: request)
+        socket = task
+        task.resume()
+        receiveNext()
+        publishState("Verbinde mit Grok Realtime …")
+    }
+
+    private func receiveNext() {
+        guard shouldRun, let socket else { return }
+        socket.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let message):
+                self.handle(message)
+                self.receiveNext()
+            case .failure(let error):
+                guard self.shouldRun else { return }
+                self.finishStart(with: error)
+            }
+        }
+    }
+
+    private func handle(_ message: URLSessionWebSocketTask.Message) {
+        let data: Data?
+        switch message {
+        case .string(let text): data = text.data(using: .utf8)
+        case .data(let value): data = value
+        @unknown default: data = nil
+        }
+        guard let data,
+              let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = event["type"] as? String else { return }
+
+        if type != "response.output_audio.delta" && type != "response.audio.delta" {
+            NSLog("[GrokNative] event=\(type)")
+        }
+
+        switch type {
+        case "response.output_audio.delta":
+            if let delta = event["delta"] as? String {
+                publishSpeaking(true)
+                playAudio(delta)
+            }
+        case "response.audio.delta":
+            if let delta = event["delta"] as? String {
+                publishSpeaking(true)
+                playAudio(delta)
+            }
+        case "conversation.item.input_audio_transcription.updated",
+             "conversation.item.input_audio_transcription.completed":
+            if let transcript = event["transcript"] as? String { publishTranscript(transcript) }
+        case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
+            if let delta = event["delta"] as? String { appendTranscript(delta) }
+        case "response.created":
+            transcriptBuffer = ""
+            publishTranscript("")
+        case "response.done":
+            publishSpeaking(false)
+        case "response.function_call_arguments.done":
+            handleToolCall(event)
+        case "error":
+            let errorObject = event["error"] as? [String: Any]
+            let message = errorObject?["message"] as? String ?? "Unbekannter Realtime-Fehler"
+            publishError(message)
+        case "session.created", "session.updated":
+            if !isRunning {
+                do {
+                    try startAudio()
+                    isStarting = false
+                    isRunning = true
+                    publishState("Verbunden · sprich los")
+                } catch {
+                    finishStart(with: error)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func sendSessionUpdate() {
+        let session: [String: Any] = [
+            "voice": voice,
+            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten und Shared Memory. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "reasoning": ["effort": "none"],
+            "audio": [
+                "input": [
+                    "format": ["type": "audio/pcm", "rate": 24_000],
+                    "transcription": ["language_hint": "de"],
+                ],
+                "output": [
+                    "format": ["type": "audio/pcm", "rate": 24_000],
+                ],
+            ],
+            "turn_detection": [
+                "type": "server_vad",
+                "threshold": 0.5,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": 600,
+            ],
+            "tools": Self.tools,
+        ]
+        send(["type": "session.update", "session": session])
+    }
+
+    private func handleToolCall(_ event: [String: Any]) {
+        guard let name = event["name"] as? String,
+              let callID = event["call_id"] as? String else { return }
+        let rawArguments = event["arguments"] as? String ?? "{}"
+        let arguments = (try? JSONSerialization.jsonObject(with: Data(rawArguments.utf8))) as? [String: Any] ?? [:]
+        toolQueue.async { [weak self] in
+            guard let self else { return }
+            let result: [String: Any]
+            if Thread.isMainThread {
+                result = self.toolHandler(name, arguments)
+            } else {
+                result = DispatchQueue.main.sync { self.toolHandler(name, arguments) }
+            }
+            self.send([
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "function_call_output",
+                    "call_id": callID,
+                    "output": Self.jsonString(result),
+                ],
+            ])
+            self.send(["type": "response.create"])
+            self.publishState(result["confirmationRequired"] as? Bool == true ? "Warte auf deine Bestätigung …" : "PaintADE verarbeitet …")
+        }
+    }
+
+    private func send(_ object: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let text = String(data: data, encoding: .utf8) else { return }
+        audioQueue.async { [weak self] in
+            self?.socket?.send(.string(text)) { [weak self] error in
+                if let error { self?.publishError(error.localizedDescription) }
+            }
+        }
+    }
+
+    private func startAudio() throws {
+        guard audioEngine == nil else { return }
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+        let input = engine.inputNode
+        guard input.inputFormat(forBus: 0).channelCount > 0 else { throw VoiceError.noInputDevice }
+        let inputFormat = input.inputFormat(forBus: 0)
+        guard let converter = AVAudioConverter(from: inputFormat, to: target) else {
+            throw VoiceError.audioStartFailed
+        }
+        engine.attach(player)
+        // Keep the player input deterministic. The mixer converts this mono
+        // 24 kHz stream to the active hardware output format; using nil here
+        // lets AppKit pick a stereo hardware format and can make scheduling a
+        // mono Realtime buffer terminate the process with an AVFAudio
+        // channel-count exception.
+        engine.connect(player, to: engine.mainMixerNode, format: target)
+        inputConverter = converter
+        inputTargetFormat = target
+        input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
+            self?.capture(buffer)
+        }
+        didInstallInputTap = true
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            didInstallInputTap = false
+            throw VoiceError.audioStartFailed
+        }
+        player.play()
+        audioEngine = engine
+        playerNode = player
+        lastSpeechAt = Date()
+        startIdleMonitor()
+    }
+
+    private func capture(_ buffer: AVAudioPCMBuffer) {
+        guard shouldRun, let converter = inputConverter, let target = inputTargetFormat else { return }
+        let ratio = target.sampleRate / max(1, buffer.format.sampleRate)
+        let capacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio)) + 1))
+        guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
+        var supplied = false
+        var conversionError: NSError?
+        converter.convert(to: converted, error: &conversionError) { _, status in
+            if supplied {
+                status.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            status.pointee = .haveData
+            return buffer
+        }
+        guard conversionError == nil, converted.frameLength > 0,
+              let floats = converted.floatChannelData?[0] else { return }
+        var pcm = [Int16](repeating: 0, count: Int(converted.frameLength))
+        var energy: Double = 0
+        for index in pcm.indices {
+            let value = max(-1, min(1, floats[index]))
+            energy += Double(value * value)
+            pcm[index] = value < 0 ? Int16(value * 32_768) : Int16(value * 32_767)
+        }
+        let rms = sqrt(energy / Double(max(1, pcm.count)))
+        let data = Data(bytes: pcm, count: pcm.count * MemoryLayout<Int16>.size)
+        let payload = data.base64EncodedString()
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            // The audio still reaches xAI for server-side VAD, but only real
+            // speech resets the local idle guard. A silent microphone must not
+            // keep a paid Realtime session alive forever.
+            if rms >= 0.012 { self.lastSpeechAt = Date() }
+            self.send(["type": "input_audio_buffer.append", "audio": payload])
+        }
+    }
+
+    private func startIdleMonitor() {
+        guard idleTimeout > 0 else { return }
+        idleTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.shouldRun, self.isRunning else { return }
+            guard Date().timeIntervalSince(self.lastSpeechAt) >= self.idleTimeout else { return }
+            self.idleTimer?.cancel()
+            self.idleTimer = nil
+            self.publishState("Voice beendet · Inaktivität")
+            DispatchQueue.main.async { [weak self] in
+                self?.onIdleTimeout?()
+            }
+        }
+        idleTimer = timer
+        timer.resume()
+    }
+
+    private func stopIdleMonitor() {
+        idleTimer?.cancel()
+        idleTimer = nil
+    }
+
+    private func playAudio(_ base64: String) {
+        guard let data = Data(base64Encoded: base64), data.count >= 2 else { return }
+        audioQueue.async { [weak self] in
+            guard let self, let player = self.playerNode else { return }
+            let samples = data.count / MemoryLayout<Int16>.size
+            let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+            guard let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(samples)),
+                  let floats = source.floatChannelData?[0] else { return }
+            source.frameLength = AVAudioFrameCount(samples)
+            data.withUnsafeBytes { raw in
+                let ints = raw.bindMemory(to: Int16.self)
+                for index in 0..<samples { floats[index] = Float(ints[index]) / 32_768.0 }
+            }
+
+            let playerFormat = player.outputFormat(forBus: 0)
+            if playerFormat.sampleRate == sourceFormat.sampleRate,
+               playerFormat.channelCount == sourceFormat.channelCount {
+                player.scheduleBuffer(source)
+                return
+            }
+
+            // Hardware devices may still negotiate a different format. Do
+            // the conversion explicitly before scheduling so AVAudioPlayerNode
+            // never receives a buffer with the wrong channel count.
+            guard let converter = AVAudioConverter(from: sourceFormat, to: playerFormat) else { return }
+            let ratio = playerFormat.sampleRate / sourceFormat.sampleRate
+            let capacity = AVAudioFrameCount(max(1, Int(ceil(Double(samples) * ratio)) + 1))
+            guard let converted = AVAudioPCMBuffer(pcmFormat: playerFormat, frameCapacity: capacity) else { return }
+            var supplied = false
+            var conversionError: NSError?
+            converter.convert(to: converted, error: &conversionError) { _, status in
+                if supplied {
+                    status.pointee = .noDataNow
+                    return nil
+                }
+                supplied = true
+                status.pointee = .haveData
+                return source
+            }
+            guard conversionError == nil, converted.frameLength > 0 else { return }
+            player.scheduleBuffer(converted)
+        }
+    }
+
+    private func stopAudio() {
+        stopIdleMonitor()
+        if let engine = audioEngine, didInstallInputTap {
+            engine.inputNode.removeTap(onBus: 0)
+            didInstallInputTap = false
+        }
+        playerNode?.stop()
+        audioEngine?.stop()
+        if let playerNode { audioEngine?.detach(playerNode) }
+        playerNode = nil
+        audioEngine = nil
+        inputConverter = nil
+        inputTargetFormat = nil
+    }
+
+    private func finishStart(with error: Error) {
+        guard shouldRun else { return }
+        isStarting = false
+        isRunning = false
+        shouldRun = false
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        stopAudio()
+        publishError(error.localizedDescription)
+        publishState("Fehler · Voice nicht verbunden")
+    }
+
+    private func requestMicrophoneAccess(completion: @escaping (Bool) -> Void) {
+        if #available(macOS 14.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: completion)
+        } else {
+            AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+        }
+    }
+
+    private func publishState(_ state: String) {
+        DispatchQueue.main.async { [weak self] in self?.onStateChanged?(state) }
+    }
+
+    private func publishTranscript(_ transcript: String) {
+        transcriptBuffer = transcript
+        DispatchQueue.main.async { [weak self] in self?.onTranscript?(transcript) }
+    }
+
+    private func appendTranscript(_ delta: String) {
+        transcriptBuffer += delta
+        let transcript = transcriptBuffer
+        DispatchQueue.main.async { [weak self] in self?.onTranscript?(transcript) }
+    }
+
+    private func publishError(_ message: String) {
+        DispatchQueue.main.async { [weak self] in self?.onError?(message) }
+    }
+
+    private func publishSpeaking(_ speaking: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.onSpeakingChanged?(speaking) }
+    }
+
+    private static func jsonString(_ value: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: []),
+              let string = String(data: data, encoding: .utf8) else { return "{}" }
+        return string
+    }
+
+    private static let tools: [[String: Any]] = [
+        ["type": "function", "name": "paintade_list_agents", "description": "Liste die geöffneten PaintADE-Agenten und ihren Zustand.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen PaintADE-Agenten. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; task ist optional und startet den Agenten direkt mit diesem Auftrag.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"]], "required": ["provider"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_inbox", "description": "Lies die letzten offenen Peer-Nachrichten im PaintADE-Postfach des Nutzers.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_memory_write", "description": "Speichere eine bewusste Nutzerentscheidung oder ein Faktum im gemeinsamen PaintADE-Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_send", "description": "Sende eine Peer-Nachricht an einen geöffneten PaintADE-Agenten. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"]], "required": ["to", "text"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_send", "description": "Bestätige oder verwerfe die zuletzt wartende Peer-Nachricht nach einem klaren Ja oder Nein.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+    ]
+
+    // MARK: URLSessionWebSocketDelegate
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol webSocketProtocol: String?) {
+        NSLog("[GrokNative] websocket opened protocol=\(webSocketProtocol ?? "none")")
+        publishState("Realtime verbunden · Audio wird gestartet …")
+        sendSessionUpdate()
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        NSLog("[GrokNative] websocket closed code=\(closeCode.rawValue)")
+        guard shouldRun else { return }
+        finishStart(with: VoiceError.connectionFailed)
+    }
+}
+
+private final class GrokVoicePanelWindow: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+private final class VoiceSpeechBubbleView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let bubble = NSRect(x: 0, y: 13, width: bounds.width - 8, height: bounds.height - 13)
+        let path = NSBezierPath(roundedRect: bubble, xRadius: 16, yRadius: 16)
+        path.append(NSBezierPath())
+        path.move(to: NSPoint(x: bubble.maxX - 30, y: bubble.minY))
+        path.line(to: NSPoint(x: bubble.maxX - 8, y: bubble.minY))
+        path.line(to: NSPoint(x: bubble.maxX - 20, y: 0))
+        path.close()
+        NSColor(calibratedWhite: 0.075, alpha: 0.96).setFill()
+        path.fill()
+        NSColor.white.withAlphaComponent(0.12).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+
+/// Four-frame pixel-art voice sprite. The PNG is a 2×2 sheet:
+/// neutral, blink, speaking, speaking+bob.
+private final class VoiceAgentSpriteView: NSImageView {
+    private var frames: [NSImage] = []
+    private var speaking = false
+    private var frameIndex = 0
+    private var timer: Timer?
+    var onActivate: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        imageScaling = .scaleProportionallyUpOrDown
+        imageAlignment = .alignCenter
+        wantsLayer = true
+        layer?.magnificationFilter = .nearest
+        layer?.minificationFilter = .nearest
+        loadFrames()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.72, repeats: true) { [weak self] _ in
+            self?.advanceFrame()
+        }
+        updateImage()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onActivate?()
+    }
+
+    func setSpeaking(_ speaking: Bool) {
+        guard self.speaking != speaking else { return }
+        self.speaking = speaking
+        frameIndex = speaking ? 2 : 0
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: speaking ? 0.16 : 0.72, repeats: true) { [weak self] _ in
+            self?.advanceFrame()
+        }
+        updateImage()
+    }
+
+    private func loadFrames() {
+        guard let url = Bundle.main.url(forResource: "voice-agent-spritesheet", withExtension: "png"),
+              let sheet = NSImage(contentsOf: url),
+              var proposed = Optional(NSRect(origin: .zero, size: sheet.size)),
+              let cgImage = sheet.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+            frames = [NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: nil) ?? NSImage()]
+            return
+        }
+        let halfWidth = cgImage.width / 2
+        let halfHeight = cgImage.height / 2
+        let crops = [
+            CGRect(x: 0, y: halfHeight, width: halfWidth, height: halfHeight),
+            CGRect(x: halfWidth, y: halfHeight, width: halfWidth, height: halfHeight),
+            CGRect(x: 0, y: 0, width: halfWidth, height: halfHeight),
+            CGRect(x: halfWidth, y: 0, width: halfWidth, height: halfHeight),
+        ]
+        frames = crops.compactMap { rect in
+            guard let crop = cgImage.cropping(to: rect) else { return nil }
+            return NSImage(cgImage: crop, size: NSSize(width: halfWidth, height: halfHeight))
+        }
+        if frames.isEmpty {
+            frames = [NSImage(cgImage: cgImage, size: sheet.size)]
+        }
+    }
+
+    private func advanceFrame() {
+        if speaking {
+            frameIndex = frameIndex == 2 ? 3 : 2
+        } else {
+            frameIndex = frameIndex == 0 ? 1 : 0
+        }
+        updateImage()
+    }
+
+    private func updateImage() {
+        image = frames[min(frameIndex, max(0, frames.count - 1))]
+    }
+}
+
+/// Bottom-right Voice Agent overlay: original pixel creature plus a live
+/// speech bubble. It never activates PaintADE or steals the focused terminal.
+final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
+    private let panel: GrokVoicePanelWindow
+    private let screenProvider: (() -> NSScreen?)?
+    private weak var attachedParent: NSWindow?
+    private let bubble = VoiceSpeechBubbleView()
+    private let stateLabel = NSTextField(labelWithString: "Bereit")
+    private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ich höre zu …")
+    private let spriteView = VoiceAgentSpriteView(frame: .zero)
+    private var closeButton: NSButton!
+    var onToggle: (() -> Void)?
+
+    init(model: String, voice: String, screenProvider: (() -> NSScreen?)? = nil) {
+        self.screenProvider = screenProvider
+        panel = GrokVoicePanelWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 350, height: 210),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+        panel.title = "Grok Voice"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        // This panel belongs to PaintADE's full-screen workspace. It must not
+        // join every macOS Space: that would make the Buddy appear over other
+        // apps after a three-finger desktop swipe.
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        panel.delegate = self
+        build(model: model, voice: voice)
+    }
+
+    var isSpeechBubbleVisible: Bool { !bubble.isHidden }
+
+    func showSpeechBubble() {
+        bubble.isHidden = false
+    }
+
+    func hideSpeechBubble() {
+        bubble.isHidden = true
+    }
+
+    func attach(to parent: NSWindow?) {
+        if attachedParent === parent { return }
+        if let attachedParent {
+            attachedParent.removeChildWindow(panel)
+        }
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        reanchorWorkspace()
+    }
+
+    func show() {
+        reanchorWorkspace()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+    }
+
+    func reanchorWorkspace() {
+        if let parentFrame = attachedParent?.frame, parentFrame.width > 0, parentFrame.height > 0 {
+            panel.setFrameOrigin(NSPoint(
+                x: parentFrame.maxX - panel.frame.width - 18,
+                y: parentFrame.minY + 18
+            ))
+            return
+        }
+        if let visible = screenProvider?()?.visibleFrame {
+            panel.setFrameOrigin(NSPoint(
+                x: visible.maxX - panel.frame.width - 18,
+                y: visible.minY + 18
+            ))
+        } else {
+            panel.setFrameOrigin(NSPoint(x: 18, y: 18))
+        }
+    }
+
+    func hide() {
+        panel.orderOut(nil)
+    }
+
+    func updateState(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.stateLabel.stringValue = text
+            self?.stateLabel.textColor = text.localizedCaseInsensitiveContains("fehler")
+                ? Accent.red.color
+                : Accent.mint.color
+        }
+    }
+
+    func updateTranscript(_ text: String) {
+        let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        DispatchQueue.main.async { [weak self] in
+            self?.transcriptLabel.stringValue = message.isEmpty ? "Ich höre zu …" : message
+        }
+    }
+
+    func updateError(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.stateLabel.stringValue = "Fehler"
+            self?.stateLabel.textColor = Accent.red.color
+            self?.transcriptLabel.stringValue = text
+        }
+    }
+
+    func setSpeaking(_ speaking: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.spriteView.setSpeaking(speaking) }
+    }
+
+    private func build(model: String, voice: String) {
+        panel.contentView = NSView()
+        guard let root = panel.contentView else { return }
+        root.wantsLayer = true
+        root.addSubview(bubble)
+        root.addSubview(spriteView)
+
+        let title = NSTextField(labelWithString: "GROK VOICE")
+        title.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        title.textColor = Theme.cursor
+        title.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(title)
+
+        let subtitle = NSTextField(labelWithString: "PaintADE Voice Agent")
+        subtitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        subtitle.textColor = Theme.text
+        subtitle.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(subtitle)
+
+        closeButton = NSButton(title: "", target: self, action: #selector(closeClicked))
+        closeButton.isBordered = false
+        closeButton.contentTintColor = Theme.text.withAlphaComponent(0.5)
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Infoblase schließen")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(closeButton)
+
+        stateLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        stateLabel.textColor = Accent.mint.color
+        stateLabel.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(stateLabel)
+
+        transcriptLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        transcriptLabel.textColor = Theme.text.withAlphaComponent(0.88)
+        transcriptLabel.maximumNumberOfLines = 3
+        transcriptLabel.preferredMaxLayoutWidth = 220
+        transcriptLabel.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(transcriptLabel)
+
+        let footer = NSTextField(labelWithString: "\(voice.uppercased()) · \(model)")
+        footer.font = NSFont.systemFont(ofSize: 9, weight: .regular)
+        footer.textColor = Theme.text.withAlphaComponent(0.34)
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        bubble.addSubview(footer)
+
+        bubble.translatesAutoresizingMaskIntoConstraints = false
+        spriteView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            bubble.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            bubble.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            bubble.widthAnchor.constraint(equalToConstant: 270),
+            bubble.heightAnchor.constraint(equalToConstant: 144),
+            spriteView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -2),
+            spriteView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -3),
+            spriteView.widthAnchor.constraint(equalToConstant: 142),
+            spriteView.heightAnchor.constraint(equalToConstant: 142),
+            title.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 16),
+            title.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 16),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+            subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 2),
+            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            closeButton.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 12),
+            closeButton.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -12),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
+            stateLabel.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 8),
+            stateLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            stateLabel.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -16),
+            transcriptLabel.topAnchor.constraint(equalTo: stateLabel.bottomAnchor, constant: 4),
+            transcriptLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            transcriptLabel.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -16),
+            footer.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            footer.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -17),
+            footer.trailingAnchor.constraint(lessThanOrEqualTo: bubble.trailingAnchor, constant: -16),
+        ])
+        spriteView.setAccessibilityElement(true)
+        spriteView.setAccessibilityRole(.button)
+        spriteView.setAccessibilityLabel("Grok Voice Agent")
+        spriteView.setAccessibilityHelp("Voice starten oder stoppen")
+        spriteView.onActivate = { [weak self] in
+            self?.onToggle?()
+        }
+    }
+
+    @objc private func closeClicked() {
+        hideSpeechBubble()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hideSpeechBubble()
+        return false
+    }
+}

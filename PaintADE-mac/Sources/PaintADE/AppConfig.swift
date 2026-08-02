@@ -97,6 +97,18 @@ struct AppConfig {
     var boardStaleAfterSec: TimeInterval = BoardCenter.defaultStaleAfter
     /// Visual appearance: "dark" or "light".
     var appearance: String
+    /// xAI Realtime model alias. The alias keeps the app on the provider's
+    /// current voice model without hard-coding a dated snapshot.
+    var grokRealtimeModel: String = "grok-voice-latest"
+    /// xAI Realtime voice (`eve`, `ara`, `leo`, `rex`, or `sal`).
+    var grokRealtimeVoice: String = "eve"
+    /// Seconds without detected speech before native Realtime Voice stops.
+    /// Zero disables the automatic idle guard; Voice can be started again from
+    /// the Voice menu or Settings.
+    var grokRealtimeIdleTimeoutSec: TimeInterval = 120
+    /// Keeps the Buddy visible on the PaintADE workspace when enabled. A
+    /// manual Voice start can still reveal it on demand.
+    var grokRealtimeBuddyEnabled: Bool = true
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -121,6 +133,7 @@ struct AppConfig {
 
     static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
     static let ttsEngines: Set<String> = ["qwen", "piper", "system"]
+    static let grokRealtimeVoices: Set<String> = ["ara", "eve", "leo", "rex", "sal"]
 
     /// Both names bypass today's confirmation gates. "yolo" is the visible,
     /// opt-in UI mode; "never" remains compatible with existing config files.
@@ -162,7 +175,11 @@ struct AppConfig {
             canvasNavigationEnabled: false,
             heavyRunsEnabled: false,
             boardStaleAfterSec: BoardCenter.defaultStaleAfter,
-            appearance: "dark"
+            appearance: "dark",
+            grokRealtimeModel: "grok-voice-latest",
+            grokRealtimeVoice: "eve",
+            grokRealtimeIdleTimeoutSec: 120,
+            grokRealtimeBuddyEnabled: true
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -271,6 +288,25 @@ struct AppConfig {
             }
             if let a = json["appearance"] as? String, a == "dark" || a == "light" {
                 config.appearance = a
+            }
+            if let model = json["grokRealtimeModel"] as? String,
+               !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               model.count <= 100 {
+                config.grokRealtimeModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let voice = json["grokRealtimeVoice"] as? String {
+                let normalized = voice.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+                if grokRealtimeVoices.contains(normalized) {
+                    config.grokRealtimeVoice = normalized
+                }
+            }
+            if let timeout = json["grokRealtimeIdleTimeoutSec"] as? Double {
+                config.grokRealtimeIdleTimeoutSec = min(3600, max(0, timeout))
+            } else if let timeout = json["grokRealtimeIdleTimeoutSec"] as? Int {
+                config.grokRealtimeIdleTimeoutSec = min(3600, max(0, TimeInterval(timeout)))
+            }
+            if let buddyEnabled = json["grokRealtimeBuddyEnabled"] as? Bool {
+                config.grokRealtimeBuddyEnabled = buddyEnabled
             }
         }
 

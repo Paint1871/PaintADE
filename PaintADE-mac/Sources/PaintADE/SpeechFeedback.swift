@@ -52,6 +52,7 @@ final class SpeechFeedback {
     private var qwen: QwenTTS?
     private var piper: PiperSpeech?
     private var primaryEngine: String
+    private(set) var isSuppressed = false
 
     /// The last spoken text and when speaking started — used by the echo
     /// guard so the mic picking up the app's own voice cannot trigger commands.
@@ -69,6 +70,17 @@ final class SpeechFeedback {
         interrupt()
         primaryEngine = config.ttsEngine
         applyEngines(from: config)
+    }
+
+    /// Grok Realtime owns the microphone/output conversation while active.
+    /// Suppress every normal PaintADE acknowledgement so two voices cannot
+    /// speak over the same interaction.
+    func setSuppressed(_ suppressed: Bool) {
+        guard isSuppressed != suppressed else { return }
+        isSuppressed = suppressed
+        if suppressed {
+            interrupt()
+        }
     }
 
     private func applyEngines(from config: AppConfig) {
@@ -116,6 +128,10 @@ final class SpeechFeedback {
     func speak(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard !isSuppressed else {
+            print("[TTS] suppressed while Grok Realtime Voice is active")
+            return
+        }
         lastUtterance = trimmed
         lastSpokeAt = Date()
 

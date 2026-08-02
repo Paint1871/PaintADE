@@ -214,6 +214,15 @@ final class SettingsPanel {
     var onSaveAPIKeys: ((_ groq: String?, _ dashscope: String?) -> Void)?
     var onSelectTTSEngine: ((String) -> Void)?
     var onTestVoice: (() -> Void)?
+    var grokOAuthStatusProvider: (() -> String)?
+    var grokRealtimeStatusProvider: (() -> String)?
+    var grokVoiceProvider: (() -> String)?
+    var grokBuddyEnabledProvider: (() -> Bool)?
+    var onConnectGrokOAuth: (() -> Void)?
+    var onStartGrokRealtime: (() -> Void)?
+    var onStopGrokRealtime: (() -> Void)?
+    var onSelectGrokVoice: ((String) -> Void)?
+    var onSelectGrokBuddyEnabled: ((Bool) -> Void)?
 
     var confirmationModeProvider: (() -> String)?
     var onSelectConfirmationMode: ((String) -> Void)?
@@ -539,6 +548,8 @@ final class SettingsPanel {
                 rows: ttsRows()
             ))
             stack.addArrangedSubview(voiceActionsCard(width: width))
+            stack.addArrangedSubview(grokRealtimeCard(width: width))
+            stack.addArrangedSubview(grokBuddyCard(width: width))
         case .security:
             stack.addArrangedSubview(sectionCard(
                 title: "App-Bestätigungen",
@@ -964,6 +975,118 @@ final class SettingsPanel {
             note.widthAnchor.constraint(equalToConstant: width - 24),
         ])
         return card
+    }
+
+    private func grokRealtimeCard(width: CGFloat) -> NSView {
+        let card = makeCardChrome()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.edgeInsets = NSEdgeInsets(top: Self.cardInset, left: 12, bottom: Self.cardInset, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        let title = NSTextField(labelWithString: "Grok Realtime Voice")
+        title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = Theme.text.withAlphaComponent(0.92)
+        title.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(title)
+
+        let subtitle = NSTextField(wrappingLabelWithString: "Native macOS Voice mit deiner bestehenden Grok-/SuperGrok-OAuth-Sitzung. Kein xAI-Token wird in PaintADEs config.json kopiert; die Voice-Nutzung läuft über dein Grok-Abo.")
+        subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        subtitle.textColor = Theme.text.withAlphaComponent(0.48)
+        subtitle.preferredMaxLayoutWidth = width - 24
+        subtitle.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(subtitle)
+
+        let oauth = NSTextField(labelWithString: "OAuth: \(grokOAuthStatusProvider?() ?? "Status unbekannt")")
+        oauth.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        oauth.textColor = Theme.text.withAlphaComponent(0.58)
+        oauth.lineBreakMode = .byTruncatingTail
+        oauth.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(oauth)
+
+        let realtime = NSTextField(labelWithString: "Realtime: \(grokRealtimeStatusProvider?() ?? "Bereit")")
+        realtime.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        realtime.textColor = Accent.mint.color.withAlphaComponent(0.82)
+        realtime.lineBreakMode = .byTruncatingTail
+        realtime.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(realtime)
+
+        let selected = grokVoiceProvider?() ?? "eve"
+        let voiceRow = NSStackView()
+        voiceRow.orientation = .horizontal
+        voiceRow.spacing = 8
+        voiceRow.translatesAutoresizingMaskIntoConstraints = false
+        for voice in ["ara", "eve", "leo", "rex", "sal"] {
+            let label = voice.capitalized
+            voiceRow.addArrangedSubview(makePillButton(title: selected == voice ? "✓ \(label)" : label, emphasis: selected == voice) { [weak self] in
+                self?.onSelectGrokVoice?(voice)
+                self?.refreshIfVisible()
+            })
+        }
+        stack.addArrangedSubview(voiceRow)
+
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        actions.addArrangedSubview(makePillButton(title: "Grok-OAuth verbinden", emphasis: false) { [weak self] in
+            self?.onConnectGrokOAuth?()
+        })
+        actions.addArrangedSubview(makePillButton(title: "Voice starten", emphasis: true) { [weak self] in
+            self?.onStartGrokRealtime?()
+        })
+        actions.addArrangedSubview(makePillButton(title: "Stoppen", emphasis: false) { [weak self] in
+            self?.onStopGrokRealtime?()
+            self?.refreshIfVisible()
+        })
+        stack.addArrangedSubview(actions)
+
+        let idleSeconds = (configProvider?() ?? AppConfig.load()).grokRealtimeIdleTimeoutSec
+        let idleLabel = idleSeconds > 0 ? "\(Int(idleSeconds / 60)) Min. Stille" : "deaktiviert"
+        let hint = NSTextField(wrappingLabelWithString: "Der Pixel-Voice-Agent erscheint unten rechts und zeigt seine Antworten in einer Sprechblase. Bei \(idleLabel) ohne Sprache wird die Realtime-Verbindung automatisch beendet. Agenten-, Memory- und Peer-Tools nutzen weiterhin PaintADEs Berechtigungen und Sicherheitsabfragen.")
+        hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        hint.textColor = Theme.text.withAlphaComponent(0.38)
+        hint.preferredMaxLayoutWidth = width - 24
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(hint)
+
+        NSLayoutConstraint.activate([
+            card.heightAnchor.constraint(equalToConstant: 246),
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            title.widthAnchor.constraint(equalToConstant: width - 24),
+            subtitle.widthAnchor.constraint(equalToConstant: width - 24),
+            oauth.widthAnchor.constraint(equalToConstant: width - 24),
+            realtime.widthAnchor.constraint(equalToConstant: width - 24),
+            voiceRow.widthAnchor.constraint(equalToConstant: width - 24),
+            actions.widthAnchor.constraint(equalToConstant: width - 24),
+            hint.widthAnchor.constraint(equalToConstant: width - 24),
+        ])
+        return card
+    }
+
+    private func grokBuddyCard(width: CGFloat) -> NSView {
+        let enabled = grokBuddyEnabledProvider?() ?? true
+        return sectionCard(
+            title: "Voice-Buddy",
+            subtitle: "Figur dauerhaft im PaintADE-Workspace anzeigen",
+            width: width,
+            rows: [
+                ("An", "Figur und Sprechblase sind sichtbar", enabled, false, { [weak self] in
+                    self?.onSelectGrokBuddyEnabled?(true)
+                    self?.refreshIfVisible()
+                }),
+                ("Aus", "Buddy komplett ausblenden; ⌥⌘V kann ihn manuell zeigen", !enabled, false, { [weak self] in
+                    self?.onSelectGrokBuddyEnabled?(false)
+                    self?.refreshIfVisible()
+                }),
+            ]
+        )
     }
 
     private func linksCard(width: CGFloat) -> NSView {

@@ -84,9 +84,27 @@ final class SessionStore {
 
     private func openDatabase() {
         let path = databaseURL.path
+        // Refuse a symlinked database path and force the SQLite file itself to
+        // owner-only permissions. The app-support directory is already 0700,
+        // but the file must remain safe if a test/import path is elsewhere.
+        var pathInfo = stat()
+        if lstat(path, &pathInfo) == 0,
+           (pathInfo.st_mode & S_IFMT) != S_IFREG {
+            log("refusing non-regular database path")
+            db = nil
+            return
+        }
         if sqlite3_open(path, &db) != SQLITE_OK {
             log("could not open database at \(path)")
             db = nil
+            return
+        }
+        guard chmod(path, mode_t(BridgeFilePermissions.fileMode)) == 0,
+              BridgeFilePermissions.mode(of: databaseURL) == BridgeFilePermissions.fileMode else {
+            log("could not restrict database file to 0600")
+            sqlite3_close(db)
+            db = nil
+            return
         }
     }
 

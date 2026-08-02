@@ -11,11 +11,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var settingsPanel = SettingsPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
+    private var grokRealtimeVoice: GrokRealtimeVoiceController?
+    private var grokRealtimePanel: GrokRealtimeVoicePanel?
+    private var pendingGrokPeerSend: (to: String, text: String)?
+    private var grokOAuthLogin: Process?
     private var bridgeServer: BridgeServer?
     private var runTickTimer: Timer?
     private let audit = AuditRecorder()
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
+    private var grokRealtimeItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
     private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
@@ -248,6 +253,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.onTestVoice = { [weak self] in
             self?.windowManager.speech.speak("PaintADE. Die Stimme ist bereit.")
         }
+        settingsPanel.grokOAuthStatusProvider = {
+            GrokOAuthStore.shared.statusLabel()
+        }
+        settingsPanel.grokRealtimeStatusProvider = { [weak self] in
+            if self?.grokRealtimeVoice?.isRunning == true { return "Läuft · native macOS Voice" }
+            if self?.grokRealtimeVoice?.isActive == true { return "Startet · native macOS Voice" }
+            return "Bereit"
+        }
+        settingsPanel.grokVoiceProvider = { [weak self] in
+            self?.config.grokRealtimeVoice ?? "eve"
+        }
+        settingsPanel.grokBuddyEnabledProvider = { [weak self] in
+            self?.config.grokRealtimeBuddyEnabled ?? true
+        }
+        settingsPanel.onConnectGrokOAuth = { [weak self] in
+            self?.startGrokOAuthLogin()
+        }
+        settingsPanel.onStartGrokRealtime = { [weak self] in
+            self?.startGrokRealtimeVoice()
+        }
+        settingsPanel.onStopGrokRealtime = { [weak self] in
+            self?.stopGrokRealtimeVoice()
+        }
+        settingsPanel.onSelectGrokVoice = { [weak self] voice in
+            self?.selectGrokRealtimeVoice(voice)
+        }
+        settingsPanel.onSelectGrokBuddyEnabled = { [weak self] enabled in
+            self?.selectGrokRealtimeBuddyEnabled(enabled)
+        }
         settingsPanel.confirmationModeProvider = commandBar.confirmationModeProvider
         settingsPanel.onSelectConfirmationMode = { [weak self] mode in
             self?.commandBar.onSelectConfirmationMode?(mode)
@@ -378,8 +412,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hotKey.onFire = { [weak self] in
             self?.popup.toggle()
         }
+        hotKey.onVoiceFire = { [weak self] in
+            self?.toggleGrokRealtimeVoice()
+        }
         self.hotKey = hotKey
         updateCommandCenterMenuShortcut(hotKey.registeredCombo)
+        updateGrokRealtimeMenuItem()
 
         // Enter full-screen; the workspace is created once we are on the full-screen Space.
         DispatchQueue.main.async { [weak self] in
@@ -403,6 +441,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // canvas application has exited.
         runTickTimer?.invalidate()
         runTickTimer = nil
+        grokRealtimeVoice?.stop()
+        grokRealtimeVoice = nil
+        grokRealtimePanel?.hide()
+        grokRealtimePanel = nil
+        grokOAuthLogin?.terminate()
+        grokOAuthLogin = nil
         bridgeServer?.stop()
         bridgeServer = nil
         windowManager.shutdownForAppTermination()
@@ -459,6 +503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             windowManager.bringAllToFront()
         }
         scheduleWorkspaceOverlayReanchor()
+        ensureGrokRealtimePanel()
     }
 
     /// Throttle state for the spoken URL refusal (every attempt is audited;
@@ -1247,6 +1292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
             case .notFound:
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Agent oder Nachricht nicht gefunden.", data: nil)
+            case .conflict(let message):
+                return bridgeResponse(request, ok: false, error: .conflict, message: message, data: nil)
             case .persistence:
                 return bridgeResponse(request, ok: false, error: .unavailable, message: "Peer-Zustand konnte nicht gespeichert werden.", data: nil)
             }
@@ -2344,6 +2391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activityOverview.reanchorWorkspace()
         runOverviewPanel.reanchorWorkspace()
         settingsPanel.reanchorWorkspace()
+        grokRealtimePanel?.reanchorWorkspace()
     }
 
     private func scheduleWorkspaceOverlayReanchor() {
@@ -2468,6 +2516,384 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.refreshIfVisible()
     }
 
+    // MARK: Grok Realtime Voice
+
+    private func selectGrokRealtimeVoice(_ voice: String) {
+        let normalized = voice.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AppConfig.grokRealtimeVoices.contains(normalized) else { return }
+        AppConfig.write { $0["grokRealtimeVoice"] = normalized }
+        config = AppConfig.load()
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func selectGrokRealtimeBuddyEnabled(_ enabled: Bool) {
+        AppConfig.write { $0["grokRealtimeBuddyEnabled"] = enabled }
+        config = AppConfig.load()
+        if enabled {
+            ensureGrokRealtimePanel(forceShow: true)
+            grokRealtimePanel?.showSpeechBubble()
+        } else {
+            if grokRealtimeVoice?.isActive == true {
+                stopGrokRealtimeVoice(showPanel: false)
+            }
+            grokRealtimePanel?.hide()
+        }
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func startGrokOAuthLogin() {
+        if grokOAuthLogin?.isRunning == true { return }
+        guard let executable = grokExecutableURL() else {
+            showGrokAlert(
+                title: "Grok CLI nicht gefunden",
+                message: "PaintADE erwartet den installierten Grok-Build-CLI unter ~/.grok/bin/grok. Installiere oder starte den CLI einmal, dann verbinde OAuth erneut."
+            )
+            return
+        }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["login", "--oauth"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.grokOAuthLogin = nil
+                self?.settingsPanel.refreshIfVisible()
+                self?.windowManager.speech.respond("Grok-OAuth wurde aktualisiert.")
+            }
+        }
+        do {
+            try process.run()
+            grokOAuthLogin = process
+            windowManager.speech.respond("Grok-OAuth-Anmeldung im Browser geöffnet.")
+        } catch {
+            showGrokAlert(title: "Grok-OAuth konnte nicht starten", message: error.localizedDescription)
+        }
+    }
+
+    private func startGrokRealtimeVoice() {
+        switch GrokOAuthStore.shared.state() {
+        case .missing, .invalid:
+            showGrokAlert(
+                title: "Grok-OAuth fehlt",
+                message: "Verbinde zuerst Grok-OAuth. PaintADE übernimmt dabei die bestehende Grok-CLI-Sitzung und speichert keinen eigenen Token."
+            )
+            return
+        case .connected, .expired:
+            break // An expired access token can still be refreshed via refresh_token.
+        }
+
+        ensureGrokRealtimePanel(forceShow: true)
+        grokRealtimeVoice?.stop()
+        let controller = GrokRealtimeVoiceController(
+            model: config.grokRealtimeModel,
+            voice: config.grokRealtimeVoice,
+            idleTimeout: config.grokRealtimeIdleTimeoutSec
+        ) { [weak self] name, arguments in
+            guard let self else { return ["ok": false, "error": "PaintADE ist nicht verfügbar."] }
+            // The native WebSocket callback runs off the main queue;
+            // WindowManager and AppKit state are main-thread-owned. Keep the
+            // bridge synchronous so each function call gets one result.
+            if Thread.isMainThread {
+                return self.handleGrokRealtimeTool(name: name, arguments: arguments)
+            }
+            return DispatchQueue.main.sync {
+                self.handleGrokRealtimeTool(name: name, arguments: arguments)
+            }
+        }
+        guard let panel = grokRealtimePanel else { return }
+        controller.onStateChanged = { [weak self, weak panel] state in
+            panel?.updateState(state)
+            self?.settingsPanel.refreshIfVisible()
+        }
+        controller.onTranscript = { [weak panel] transcript in
+            panel?.updateTranscript(transcript)
+        }
+        controller.onError = { [weak self, weak panel] message in
+            self?.windowManager.speech.setSuppressed(false)
+            panel?.updateError(message)
+        }
+        controller.onStopped = { [weak self] in
+            self?.windowManager.speech.setSuppressed(false)
+        }
+        controller.onSpeakingChanged = { [weak panel] speaking in
+            panel?.setSpeaking(speaking)
+        }
+        controller.onIdleTimeout = { [weak self] in
+            self?.stopGrokRealtimeVoice()
+        }
+        grokRealtimeVoice = controller
+        windowManager.speech.setSuppressed(true)
+        panel.showSpeechBubble()
+        panel.show()
+        controller.start()
+        settingsPanel.refreshIfVisible()
+        audit.record(AuditEvent(action: "voice.grok.realtime", source: "user", target: "xai", outcome: "started", detail: config.grokRealtimeModel))
+        updateGrokRealtimeMenuItem()
+    }
+
+    private func stopGrokRealtimeVoice(showPanel: Bool = true) {
+        grokRealtimeVoice?.stop()
+        grokRealtimeVoice = nil
+        windowManager.speech.setSuppressed(false)
+        pendingGrokPeerSend = nil
+        grokRealtimePanel?.setSpeaking(false)
+        grokRealtimePanel?.updateState("Bereit")
+        grokRealtimePanel?.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
+        if showPanel {
+            grokRealtimePanel?.show()
+        }
+        settingsPanel.refreshIfVisible()
+        updateGrokRealtimeMenuItem()
+        audit.record(AuditEvent(action: "voice.grok.realtime", source: "user", target: "xai", outcome: "stopped", detail: ""))
+    }
+
+    private func ensureGrokRealtimePanel(forceShow: Bool = false) {
+        if let panel = grokRealtimePanel {
+            panel.attach(to: backgroundWindow)
+            if forceShow || config.grokRealtimeBuddyEnabled {
+                panel.show()
+            }
+            return
+        }
+        let panel = GrokRealtimeVoicePanel(
+            model: config.grokRealtimeModel,
+            voice: config.grokRealtimeVoice,
+            screenProvider: windowManager.screenProvider
+        )
+        panel.attach(to: backgroundWindow)
+        panel.onToggle = { [weak self] in
+            self?.toggleGrokRealtimeVoice()
+        }
+        panel.updateState("Bereit")
+        panel.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
+        grokRealtimePanel = panel
+        if forceShow || config.grokRealtimeBuddyEnabled {
+            panel.show()
+        }
+    }
+
+    private func toggleGrokRealtimeVoice() {
+        if grokRealtimePanel?.isSpeechBubbleVisible == false {
+            grokRealtimePanel?.showSpeechBubble()
+            if grokRealtimeVoice?.isActive != true {
+                startGrokRealtimeVoice()
+            }
+            return
+        }
+        if grokRealtimeVoice?.isActive == true {
+            stopGrokRealtimeVoice()
+        } else {
+            startGrokRealtimeVoice()
+        }
+    }
+
+    private func grokExecutableURL() -> URL? {
+        let fm = FileManager.default
+        var candidates = [
+            fm.homeDirectoryForCurrentUser.appendingPathComponent(".grok/bin/grok"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/grok"),
+            URL(fileURLWithPath: "/usr/local/bin/grok"),
+            URL(fileURLWithPath: "/usr/bin/grok"),
+        ]
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        candidates.append(contentsOf: path.split(separator: ":").map { URL(fileURLWithPath: String($0)).appendingPathComponent("grok") })
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    private func showGrokAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func handleGrokRealtimeTool(name: String, arguments: [String: Any]) -> [String: Any] {
+        switch name {
+        case "paintade_list_agents":
+            let records = Dictionary(uniqueKeysWithValues: windowManager.agentRecords().map { ($0.id, $0) })
+            let rows = windowManager.agents().map { agent -> [String: Any] in
+                var row: [String: Any] = [
+                    "id": agent.id,
+                    "name": agent.name,
+                    "provider": agent.provider.id,
+                    "isOrchestrator": agent.isOrchestrator,
+                    "state": records[agent.id]?.state.rawValue ?? "unknown",
+                ]
+                if let workspace = agent.workspace { row["workspace"] = workspace }
+                return row
+            }
+            return ["ok": true, "agents": rows]
+
+        case "paintade_spawn_agent":
+            guard let rawProvider = cleanGrokArgument(arguments["provider"], max: 40),
+                  let provider = Provider.resolve(id: rawProvider.lowercased()),
+                  !provider.isPlainShell else {
+                return [
+                    "ok": false,
+                    "error": "Unbekannter oder nicht unterstützter Agent-Provider.",
+                    "availableProviders": providers.map(\.id),
+                ]
+            }
+            let name = cleanGrokArgument(arguments["name"], max: 80)
+            let task = cleanGrokArgument(arguments["task"], max: 12_000)
+
+            // The lightweight board is the product delivery lane when heavy
+            // runs are parked. It intentionally supports Grok/Qwen too; the
+            // older direct spawn(task:) path correctly refuses those providers
+            // because they do not expose the verified worker-MCP channel.
+            if let task, !config.heavyRunsEnabled {
+                do {
+                    let launched = try windowManager.spawnBoardAgent(
+                        provider: provider,
+                        name: name,
+                        task: task,
+                        assignedBy: "user",
+                        authority: .user
+                    )
+                    var agent: [String: Any] = [
+                        "id": launched.agentID,
+                        "name": launched.name,
+                        "provider": provider.id,
+                        "state": windowManager.agentRecord(idOrName: launched.agentID)?.state.rawValue ?? "created",
+                        "isOrchestrator": false,
+                    ]
+                    if let assignmentId = launched.assignmentId { agent["assignmentId"] = assignmentId }
+                    return [
+                        "ok": true,
+                        "message": "(launched.name) wurde mit dem Auftrag gestartet.",
+                        "agent": agent,
+                    ]
+                } catch {
+                    return [
+                        "ok": false,
+                        "error": "(provider.label) konnte mit dem Auftrag nicht gestartet werden.",
+                    ]
+                }
+            }
+            guard let result = windowManager.spawnAgent(
+                provider: provider,
+                requestedName: name,
+                task: task,
+                sourceAgentID: nil,
+                actor: .user
+            ) else {
+                return [
+                    "ok": false,
+                    "error": "(provider.label) konnte nicht gestartet werden. Prüfe, ob die Provider-CLI installiert und angemeldet ist.",
+                ]
+            }
+            var agent: [String: Any] = [
+                "id": result.agentID,
+                "name": result.name,
+                "provider": result.providerID,
+                "state": result.state.rawValue,
+                "isOrchestrator": false,
+            ]
+            if let taskID = result.taskID { agent["taskID"] = taskID }
+            return [
+                "ok": true,
+                "message": task == nil
+                    ? "(result.name) wurde geöffnet."
+                    : "(result.name) wurde mit dem Auftrag gestartet.",
+                "agent": agent,
+            ]
+
+        case "paintade_inbox":
+            let requestedLimit = (arguments["limit"] as? Int) ?? 8
+            let limit = max(1, min(requestedLimit, 20))
+            do {
+                let messages = try windowManager.peerInbox(for: .user, limit: limit)
+                return ["ok": true, "messages": messages.map { PeerMessaging.messageData($0) }]
+            } catch {
+                return ["ok": false, "error": "PaintADE-Inbox konnte nicht gelesen werden."]
+            }
+
+        case "paintade_memory_read":
+            let query = cleanGrokArgument(arguments["query"], max: 500)
+            let requestedLimit = (arguments["limit"] as? Int) ?? 8
+            let limit = max(1, min(requestedLimit, 20))
+            do {
+                let entries = try windowManager.readPeerMemory(
+                    scope: .shared,
+                    scopeID: nil,
+                    key: nil,
+                    query: query,
+                    limit: limit,
+                    authority: .user
+                )
+                return ["ok": true, "memory": entries.map { PeerMessaging.memoryData($0) }]
+            } catch {
+                return ["ok": false, "error": "Shared Memory konnte nicht gelesen werden."]
+            }
+
+        case "paintade_memory_write":
+            guard let key = cleanGrokArgument(arguments["key"], max: PeerMessaging.maxKeyLength),
+                  let value = cleanGrokArgument(arguments["value"], max: PeerMessaging.maxMemoryValueLength) else {
+                return ["ok": false, "error": "Memory-Key oder Wert fehlt bzw. ist zu lang."]
+            }
+            do {
+                let entry = try windowManager.writePeerMemory(
+                    scope: .shared,
+                    scopeID: nil,
+                    key: key,
+                    value: value,
+                    authority: .user
+                )
+                return ["ok": true, "message": "Shared Memory gespeichert.", "memory": PeerMessaging.memoryData(entry)]
+            } catch {
+                return ["ok": false, "error": "Shared Memory konnte nicht gespeichert werden."]
+            }
+
+        case "paintade_send":
+            guard let to = cleanGrokArgument(arguments["to"], max: 120),
+                  let text = cleanGrokArgument(arguments["text"], max: PeerMessaging.maxMessageLength) else {
+                return ["ok": false, "error": "Ziel oder Nachricht fehlt bzw. ist zu lang."]
+            }
+            guard windowManager.agentRecord(idOrName: to) != nil else {
+                return ["ok": false, "error": "Kein geöffneter PaintADE-Agent namens \(to).", "availableAgents": windowManager.agents().map(\.name)]
+            }
+            let needsConfirmation = config.confirmMode == "always" || SafetyGate.classify(taskText: text) != nil
+            if needsConfirmation && !config.bypassesConfirmations {
+                pendingGrokPeerSend = (to: to, text: text)
+                return [
+                    "ok": false,
+                    "confirmationRequired": true,
+                    "message": "Das Senden an \(to) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
+                ]
+            }
+            return deliverGrokPeerMessage(to: to, text: text)
+
+        case "paintade_confirm_send":
+            guard let pending = pendingGrokPeerSend else {
+                return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
+            }
+            let approved = arguments["approved"] as? Bool ?? false
+            pendingGrokPeerSend = nil
+            guard approved else {
+                return ["ok": true, "cancelled": true, "message": "Peer-Nachricht verworfen."]
+            }
+            return deliverGrokPeerMessage(to: pending.to, text: pending.text)
+
+        default:
+            return ["ok": false, "error": "Unbekanntes PaintADE-Tool."]
+        }
+    }
+
+    private func deliverGrokPeerMessage(to: String, text: String) -> [String: Any] {
+        guard let message = windowManager.sendPeerMessageFromUser(toName: to, text: text) else {
+            return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."]
+        }
+        return ["ok": true, "message": "Nachricht an \(message.targetName) eingereiht.", "peer": PeerMessaging.messageData(message)]
+    }
+
+    private func cleanGrokArgument(_ value: Any?, max: Int) -> String? {
+        guard let raw = value as? String else { return nil }
+        return PeerMessaging.clean(raw, max: max)
+    }
+
     private func selectTTSEngine(_ engine: String) {
         guard AppConfig.ttsEngines.contains(engine) else { return }
         AppConfig.write { $0["ttsEngine"] = engine }
@@ -2536,6 +2962,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // the local menu delivered a second toggle while PaintADE was active.
         commandCenterItem.keyEquivalent = ""
         commandCenterItem.keyEquivalentModifierMask = []
+    }
+
+    private func updateGrokRealtimeMenuItem() {
+        guard let grokRealtimeItem else { return }
+        let action = grokRealtimeVoice?.isActive == true ? "stoppen" : "starten"
+        let combo = hotKey?.registeredVoiceCombo ?? "⌥⌘V"
+        grokRealtimeItem.title = "Grok Voice \(action) (\(combo))"
+        grokRealtimeItem.state = grokRealtimeVoice?.isActive == true ? .on : .off
+    }
+
+    @objc private func toggleGrokRealtimeVoiceMenu(_ sender: Any?) {
+        toggleGrokRealtimeVoice()
     }
 
     // MARK: Projects
@@ -2715,6 +3153,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.target = self
         voiceMenu.addItem(item)
         dictationItem = item
+
+        let grokItem = NSMenuItem(
+            title: "Grok Voice starten (⌥⌘V)",
+            action: #selector(toggleGrokRealtimeVoiceMenu(_:)),
+            keyEquivalent: ""
+        )
+        grokItem.target = self
+        voiceMenu.addItem(grokItem)
+        grokRealtimeItem = grokItem
         let voiceMenuItem = NSMenuItem()
         voiceMenuItem.submenu = voiceMenu
         mainMenu.addItem(voiceMenuItem)

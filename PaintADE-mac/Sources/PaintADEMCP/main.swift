@@ -10,6 +10,22 @@ import Foundation
 /// CLI commands remain available for the current UI while this contract is
 /// migrated.
 enum PaintADEMCP {
+    /// The facade implements the current handshake-based MCP revision and
+    /// keeps older clients interoperable. It deliberately does not advertise
+    /// the task capability because calls are delegated synchronously to the
+    /// local bridge and have their own durable peer-message lifecycle.
+    static let preferredProtocolVersion = "2026-07-28"
+    static let supportedProtocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
+    static let peerProviderIDs: Set<String> = ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
+
+    static func negotiatedProtocolVersion(for clientVersion: String?) -> String {
+        guard let clientVersion,
+              supportedProtocolVersions.contains(clientVersion) else {
+            return preferredProtocolVersion
+        }
+        return clientVersion
+    }
+
     static func run() {
         while let line = readLine() {
             guard let data = line.data(using: .utf8),
@@ -29,10 +45,11 @@ enum PaintADEMCP {
         let params = request["params"] as? [String: Any] ?? [:]
         switch method {
         case "initialize":
+            let protocolVersion = negotiatedProtocolVersion(for: params["protocolVersion"] as? String)
             respond(id: id, result: [
-                "protocolVersion": "2025-06-18",
+                "protocolVersion": protocolVersion,
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": "paintade", "version": "1.0.0"],
+                "serverInfo": ["name": "paintade", "version": "1.1.0"],
                 "instructions": """
                 PaintADE peer workspace. Agents are equal peers: use paintade_send for direct messages, paintade_inbox to read incoming messages, and paintade_memory_read/search for shared context. Reply with paintade_send using reply_to when useful. No lead or orchestrator role is required.
                 """,
@@ -54,63 +71,85 @@ enum PaintADEMCP {
         case "paintade_list_agents":
             command = "agents"
         case "paintade_spawn":
-            guard let provider = string(input, "provider"), let worker = string(input, "name") else {
+            guard let provider = string(input, "provider", max: 40),
+                  peerProviderIDs.contains(provider),
+                  let worker = string(input, "name", max: 80) else {
                 toolResult(id, "provider and name are required", true); return
             }
             command = "peer_spawn"
             arguments = [provider, worker]
-            if let task = string(input, "task") {
+            if let task = string(input, "task", max: 12_000) {
                 arguments += ["--task", task]
             }
         case "paintade_send":
-            guard let target = string(input, "to") ?? string(input, "target"),
-                  let text = string(input, "text") else {
+            guard let target = string(input, "to", max: 80) ?? string(input, "target", max: 80),
+                  let text = string(input, "text", max: 12_000) else {
                 toolResult(id, "to and text are required", true); return
             }
             command = "peer_send"
             arguments = [target, text]
-            if let conversationID = string(input, "conversation_id") { arguments += ["--thread", conversationID] }
-            if let replyTo = string(input, "reply_to") { arguments += ["--reply-to", replyTo] }
+            if let conversationID = string(input, "conversation_id", max: 160) { arguments += ["--thread", conversationID] }
+            if let replyTo = string(input, "reply_to", max: 160) { arguments += ["--reply-to", replyTo] }
         case "paintade_inbox":
             command = "peer_inbox"
+            guard input["limit"] == nil || integer(input, "limit", min: 1, max: 50) != nil else {
+                toolResult(id, "limit must be an integer from 1 to 50", true); return
+            }
             if let limit = integer(input, "limit", min: 1, max: 50) { arguments = ["--limit", String(limit)] }
         case "paintade_get_message":
-            guard let messageID = string(input, "message_id") ?? string(input, "id") else {
+            guard let messageID = string(input, "message_id", max: 160) ?? string(input, "id", max: 160) else {
                 toolResult(id, "message_id is required", true); return
             }
             command = "peer_get"
             arguments = [messageID]
         case "paintade_complete_message":
-            guard let messageID = string(input, "message_id") ?? string(input, "id"),
-                  let status = string(input, "status"),
+            guard let messageID = string(input, "message_id", max: 160) ?? string(input, "id", max: 160),
+                  let status = string(input, "status", max: 20),
                   ["processing", "complete", "failed"].contains(status) else {
                 toolResult(id, "message_id and status (processing|complete|failed) are required", true); return
             }
             command = "peer_complete"
             arguments = [messageID, status]
-            if let error = string(input, "error") { arguments.append(error) }
+            if let error = string(input, "error", max: 2_000) { arguments.append(error) }
         case "paintade_memory_write":
-            guard let scope = string(input, "scope"),
-                  let key = string(input, "key"),
-                  let value = string(input, "value") else {
+            guard let scope = string(input, "scope", max: 20),
+                  ["shared", "thread", "agent"].contains(scope),
+                  let key = string(input, "key", max: 160),
+                  let value = string(input, "value", max: 20_000) else {
                 toolResult(id, "scope, key and value are required", true); return
             }
             command = "memory_write"
             arguments = [scope, key, value]
-            if let scopeID = string(input, "scope_id") ?? string(input, "conversation_id") { arguments += ["--scope-id", scopeID] }
+            if let scopeID = string(input, "scope_id", max: 160) ?? string(input, "conversation_id", max: 160) { arguments += ["--scope-id", scopeID] }
         case "paintade_memory_read":
             command = "memory_read"
-            if let scope = string(input, "scope") { arguments += ["--scope", scope] }
-            if let scopeID = string(input, "scope_id") ?? string(input, "conversation_id") { arguments += ["--scope-id", scopeID] }
-            if let key = string(input, "key") { arguments += ["--key", key] }
+            if input["scope"] != nil {
+                guard let scope = string(input, "scope", max: 20), ["shared", "thread", "agent"].contains(scope) else {
+                    toolResult(id, "scope must be shared, thread, or agent", true); return
+                }
+                arguments += ["--scope", scope]
+            }
+            if let scopeID = string(input, "scope_id", max: 160) ?? string(input, "conversation_id", max: 160) { arguments += ["--scope-id", scopeID] }
+            if let key = string(input, "key", max: 160) { arguments += ["--key", key] }
+            guard input["limit"] == nil || integer(input, "limit", min: 1, max: 200) != nil else {
+                toolResult(id, "limit must be an integer from 1 to 200", true); return
+            }
             if let limit = integer(input, "limit", min: 1, max: 200) { arguments += ["--limit", String(limit)] }
         case "paintade_memory_search":
-            guard let query = string(input, "query") else {
+            guard let query = string(input, "query", max: 2_000) else {
                 toolResult(id, "query is required", true); return
             }
             command = "memory_search"
             arguments = [query]
-            if let scope = string(input, "scope") { arguments += ["--scope", scope] }
+            if input["scope"] != nil {
+                guard let scope = string(input, "scope", max: 20), ["shared", "thread", "agent"].contains(scope) else {
+                    toolResult(id, "scope must be shared, thread, or agent", true); return
+                }
+                arguments += ["--scope", scope]
+            }
+            guard input["limit"] == nil || integer(input, "limit", min: 1, max: 200) != nil else {
+                toolResult(id, "limit must be an integer from 1 to 200", true); return
+            }
             if let limit = integer(input, "limit", min: 1, max: 200) { arguments += ["--limit", String(limit)] }
         default:
             toolResult(id, "Unknown PaintADE tool: \(name)", true); return
@@ -119,10 +158,10 @@ enum PaintADEMCP {
         toolResult(id, response.output, response.status != 0)
     }
 
-    private static func string(_ input: [String: Any], _ key: String) -> String? {
+    private static func string(_ input: [String: Any], _ key: String, max: Int = 12_000) -> String? {
         guard let raw = input[key] as? String else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !value.isEmpty && value.count <= 12_000 ? value : nil
+        return !value.isEmpty && value.count <= max ? value : nil
     }
 
     private static func integer(_ input: [String: Any], _ key: String, min: Int, max: Int) -> Int? {
@@ -143,7 +182,8 @@ enum PaintADEMCP {
     private static let invokeTimeoutSeconds: TimeInterval = 30
 
     private static func invoke(_ command: String, _ arguments: [String]) -> (output: String, status: Int32) {
-        guard !((ProcessInfo.processInfo.environment["PAINTADE_AGENT_TOKEN"] ?? "").isEmpty) else {
+        let environment = ProcessInfo.processInfo.environment
+        guard !((environment["PAINTADE_AGENT_TOKEN"] ?? environment["PAINTADE_TOKEN"] ?? "").isEmpty) else {
             return ("PaintADE MCP is only available inside a PaintADE agent card.", 77)
         }
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
@@ -199,7 +239,24 @@ enum PaintADEMCP {
         return (output.isEmpty ? error : output, process.terminationStatus)
     }
 
-    private static func toolResult(_ id: Any?, _ text: String, _ error: Bool) { respond(id: id, result: ["content": [["type": "text", "text": text]], "isError": error]) }
+    private static func toolResult(_ id: Any?, _ text: String, _ error: Bool) {
+        var result: [String: Any] = [
+            "content": [["type": "text", "text": text]],
+            "isError": error,
+        ]
+        // The CLI deliberately returns a stable bridge envelope. Preserve it
+        // as structuredContent as well as text so MCP clients do not need to
+        // ask the model to parse a JSON string before it can act on a result.
+        if let data = text.data(using: .utf8),
+           let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var structured: [String: Any] = [:]
+            for key in ["ok", "error", "message", "data"] where envelope[key] != nil {
+                structured[key] = envelope[key]
+            }
+            if !structured.isEmpty { result["structuredContent"] = structured }
+        }
+        respond(id: id, result: result)
+    }
     private static func respond(id: Any?, result: [String: Any]? = nil, error: [String: Any]? = nil) {
         guard let id else { return }
         var value: [String: Any] = ["jsonrpc": "2.0", "id": id]
@@ -211,6 +268,11 @@ enum PaintADEMCP {
     private static let text: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 12_000]
     private static let optionalText: [String: Any] = ["type": "string", "maxLength": 12_000]
     private static let messageID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
+    private static let agentName: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 80]
+    private static let conversationID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
+    private static let memoryKey: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
+    private static let searchQuery: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 2_000]
+    private static let errorText: [String: Any] = ["type": "string", "maxLength": 2_000]
     private static let peerProviders: [String: Any] = [
         "type": "string",
         "enum": ["claude", "codex", "gemini", "opencode", "qwen", "grok"],
@@ -225,13 +287,13 @@ enum PaintADEMCP {
         tool(
             "paintade_spawn",
             "Spawn another equal peer. No lead or orchestrator role is assigned.",
-            ["provider": peerProviders, "name": text, "task": optionalText, "conversation_id": optionalText],
+            ["provider": peerProviders, "name": agentName, "task": optionalText, "conversation_id": conversationID],
             ["provider", "name"]
         ),
         tool(
             "paintade_send",
             "Send a direct peer message. The receiver pulls it from its inbox and may reply with reply_to.",
-            ["to": text, "text": text, "conversation_id": optionalText, "reply_to": optionalText],
+            ["to": agentName, "text": text, "conversation_id": conversationID, "reply_to": messageID],
             ["to", "text"]
         ),
         tool(
@@ -249,25 +311,25 @@ enum PaintADEMCP {
         tool(
             "paintade_complete_message",
             "Mark a received message processing, complete, or failed.",
-            ["message_id": messageID, "status": ["type": "string", "enum": ["processing", "complete", "failed"]], "error": optionalText],
+            ["message_id": messageID, "status": ["type": "string", "enum": ["processing", "complete", "failed"]], "error": errorText],
             ["message_id", "status"]
         ),
         tool(
             "paintade_memory_write",
             "Write one durable shared, thread, or private-agent memory entry.",
-            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": optionalText, "conversation_id": optionalText, "key": text, "value": ["type": "string", "minLength": 1, "maxLength": 20_000]],
+            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": conversationID, "conversation_id": conversationID, "key": memoryKey, "value": ["type": "string", "minLength": 1, "maxLength": 20_000]],
             ["scope", "key", "value"]
         ),
         tool(
             "paintade_memory_read",
             "Read durable memory without injecting it into every prompt.",
-            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": optionalText, "conversation_id": optionalText, "key": optionalText, "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
+            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": conversationID, "conversation_id": conversationID, "key": memoryKey, "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
             []
         ),
         tool(
             "paintade_memory_search",
             "Search visible durable memory by key or value.",
-            ["query": text, "scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
+            ["query": searchQuery, "scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
             ["query"]
         ),
     ]
@@ -276,6 +338,16 @@ enum PaintADEMCP {
     /// reintroduce the role-bound board protocol.
     static func runSelfTest() -> Bool {
         var ok = true
+        if negotiatedProtocolVersion(for: "2026-07-28") == "2026-07-28",
+           negotiatedProtocolVersion(for: "2025-11-25") == "2025-11-25",
+           negotiatedProtocolVersion(for: "2025-06-18") == "2025-06-18",
+           negotiatedProtocolVersion(for: "future-unsupported") == preferredProtocolVersion,
+           negotiatedProtocolVersion(for: nil) == preferredProtocolVersion {
+            print("PASS  MCP protocol negotiation")
+        } else {
+            print("FAIL  MCP protocol negotiation")
+            ok = false
+        }
         if invokeTimeoutSeconds < 5 || invokeTimeoutSeconds > 120 {
             print("FAIL  MCP invoke timeout out of sane range (\(invokeTimeoutSeconds)s)")
             ok = false

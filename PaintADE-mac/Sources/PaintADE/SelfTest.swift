@@ -1211,6 +1211,18 @@ enum SelfTest {
         check("silent without prompt = idle", rec3.activity(now: Date()) == .idle)
         check("no output at all = idle", TerminalRecorder().activity(now: Date()) == .idle)
 
+        print("\nPeer message lifecycle:")
+        check("peer messages only advance until terminal",
+              PeerMessageStatus.allowsTransition(from: .delivered, to: .processing) &&
+              PeerMessageStatus.allowsTransition(from: .processing, to: .complete) &&
+              PeerMessageStatus.allowsTransition(from: .processing, to: .failed) &&
+              !PeerMessageStatus.allowsTransition(from: .complete, to: .processing) &&
+              !PeerMessageStatus.allowsTransition(from: .failed, to: .complete))
+        check("peer status transitions are idempotent",
+              PeerMessageStatus.allowsTransition(from: .queued, to: .queued) &&
+              PeerMessageStatus.allowsTransition(from: .delivered, to: .delivered) &&
+              PeerMessageStatus.allowsTransition(from: .complete, to: .complete))
+
         print("\nSessionStore round-trip:")
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("paintade-selftest-\(UUID().uuidString).db")
