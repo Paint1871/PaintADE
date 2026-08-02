@@ -161,7 +161,22 @@ final class AgentTerminalView: LocalProcessTerminalView {
         settledPromptWork?.cancel()
         settledPromptWork = nil
         notifyInputReadiness(false)
-        process.send(data: ArraySlice(Array(text.utf8)))
+        // Codex's TUI treats a large text+CR burst like pasted composer text:
+        // the visible line appears, but the CR is not interpreted as Submit.
+        // Send the payload first and the physical Return as a separate PTY
+        // event so automatic peer/task wake-ups behave like a real key press.
+        if text.hasSuffix("\r") {
+            let payload = String(text.dropLast())
+            if !payload.isEmpty {
+                process.send(data: ArraySlice(Array(payload.utf8)))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self else { return }
+                self.process.send(data: ArraySlice([UInt8(ascii: "\r")]))
+            }
+        } else {
+            process.send(data: ArraySlice(Array(text.utf8)))
+        }
     }
 
     private func observeProviderOutput(_ output: String) {

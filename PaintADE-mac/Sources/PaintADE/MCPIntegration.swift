@@ -21,7 +21,12 @@ enum PaintADEMCPSession {
         case "codex":
             let serverCommand = "mcp_servers.paintade.command = \"\(helper.path)\""
             let serverArgs = "mcp_servers.paintade.args = []"
-            return "\(base) -c \(shellQuote(serverCommand)) -c \(shellQuote(serverArgs))"
+            // An update notice is useful in a standalone Codex shell, but its
+            // interactive selector blocks a restored PaintADE card before it
+            // can receive peer wake-ups. Keep this session-local; users can
+            // still update Codex explicitly outside PaintADE.
+            let noStartupUpdatePrompt = "check_for_update_on_startup = false"
+            return "\(base) -c \(shellQuote(serverCommand)) -c \(shellQuote(serverArgs)) -c \(shellQuote(noStartupUpdatePrompt))"
         default:
             // Other installed CLIs do not expose a verified per-session MCP
             // switch.  They keep the explicit bridge fallback until their

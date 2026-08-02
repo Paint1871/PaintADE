@@ -406,23 +406,8 @@ final class VoiceCoordinator {
             reportStatus(name: nil, feedback: feedback)
 
         case .setLead(let name):
-            if isNegated(transcript) {
-                feedback.respond("Okay, mache ich nicht.")
-            } else if let target = resolve(name) {
-                // Ensure ON: if already orchestrator, leave on; else toggle once.
-                if windowManager.agents().first(where: { $0.name == target })?.isOrchestrator == true {
-                    // Re-arm wake via off→on.
-                    _ = windowManager.toggleOrchestrator(named: target)
-                    _ = windowManager.toggleOrchestrator(named: target)
-                    feedback.respond("\(target) bleibt Lead — Briefing erneut.")
-                } else if windowManager.toggleOrchestrator(named: target) == true {
-                    feedback.respond("\(target) ist jetzt Lead.")
-                } else {
-                    feedback.respond(missingAgentMessage(name))
-                }
-            } else {
-                feedback.respond(missingAgentMessage(name))
-            }
+            _ = name
+            feedback.respond("Peer-Modus: Agenten arbeiten gleichberechtigt; eine Lead-Auswahl ist deaktiviert.")
 
         case .boardCollect(let name):
             if let target = resolve(name) {
@@ -452,16 +437,18 @@ final class VoiceCoordinator {
             return
         }
         // The SAME classifier the bridge routing uses: task AND expected
-        // output are classified together, because the briefing types both
-        // into the target terminal. The question quotes everything that will
-        // actually be typed, so consent is never taken on a partial quote.
+        // output are classified together. User voice delivery now creates a
+        // durable peer message; bridged task paths keep their legacy wording.
         if SafetyGate.classify(taskText: text, expectedOutput: expectedOutput) != nil || mode == "always" {
             var quoted = "«\(text)»"
             if let expectedOutput, !expectedOutput.isEmpty {
                 quoted += " (erwartet: «\(expectedOutput)»)"
             }
+            let question = source == .voice && sourceAgentID == nil && runID == nil
+                ? "Das würde \(quoted) als Peer-Nachricht an \(target) senden. Soll ich das wirklich senden?"
+                : "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?"
             ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required), source: source),
-                question: "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?",
+                question: question,
                 feedback: feedback)
             return
         }
@@ -480,7 +467,15 @@ final class VoiceCoordinator {
             } else {
                 finalText = text
             }
-            if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
+            if source == .voice {
+                if self.windowManager.sendPeerMessageFromUser(toName: target, text: finalText) != nil {
+                    feedback.respond("Peer-Nachricht an \(target) eingereiht")
+                } else if let specific = self.windowManager.lastPeerMessageFailureMessage {
+                    feedback.respond(specific)
+                } else {
+                    feedback.respond("Peer-Nachricht an \(target) konnte nicht eingereiht werden.")
+                }
+            } else if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
                 feedback.respond("Aufgabe an \(target) gesendet")
             } else if let specific = self.windowManager.lastSendTaskFailureMessage {
                 // Single speaker: sendTask sets the message, does not speak.

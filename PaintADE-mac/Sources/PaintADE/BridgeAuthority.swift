@@ -93,6 +93,18 @@ enum BridgeAuthorityResolver {
 }
 
 extension CallerAuthority {
+    /// Role-neutral peer helpers. The peer protocol never exposes or checks
+    /// `isOrchestrator`; identity is only used for attribution and scoping.
+    var agentID: String? {
+        if case .agent(let identity) = self { return identity.agentID }
+        return nil
+    }
+
+    func agentDepth(windowManager: WindowManager) -> Int {
+        guard let agentID else { return 0 }
+        return windowManager.agentRecord(idOrName: agentID)?.depth ?? 0
+    }
+
     /// Audit attribution: the resolved agent's exact registry name, or
     /// "user" for the proven user capability. ".none" never reaches audit
     /// paths (it is refused first), but maps to "extern" defensively.

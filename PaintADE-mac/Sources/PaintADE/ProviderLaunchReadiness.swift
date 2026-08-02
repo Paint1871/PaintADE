@@ -112,8 +112,10 @@ struct ProviderLaunchReadiness: Equatable {
         if recentLines.contains(where: {
             $0.hasPrefix("use /skills") ||
             ($0.hasPrefix("tip:") && ($0.contains("/fast") || $0.contains("/skills"))) ||
-            // Footer e.g. "gpt-5.6-luna high · ~/Documents/…"
-            ($0.hasPrefix("gpt-") && $0.contains(" high") && ($0.contains("·") || $0.contains("~/") || $0.contains("/documents/"))) ||
+            // Footer e.g. "gpt-5.6-luna high/xhigh · ~/Documents/…"
+            ($0.hasPrefix("gpt-") &&
+                ($0.contains(" high") || $0.contains("xhigh") || $0.contains(" medium") || $0.contains(" low")) &&
+                ($0.contains("·") || $0.contains("~/") || $0.contains("/documents/"))) ||
             // Header box: ">_ openai codex" / "permissions: yolo mode"
             $0.contains("openai codex") ||
             $0.hasPrefix("permissions:") && ($0.contains("yolo") || $0.contains("mode"))

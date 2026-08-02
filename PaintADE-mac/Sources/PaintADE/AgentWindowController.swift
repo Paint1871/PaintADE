@@ -254,7 +254,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var titleLabel: NSTextField!
     private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
-    private var orchestratorButton: NSButton!
     private var boardStrip: NSView!
     private var boardStripHeight: NSLayoutConstraint!
     private var boardDoneButton: NSButton!
@@ -280,7 +279,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// to coalesce a current overview snapshot; it never changes task state.
     var onVisualContentChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
-    var onToggleOrchestrator: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
     /// A task that never reaches an interactive provider prompt must fail
     /// honestly; keeping it in an eternal queued state looks like delivery.
@@ -291,6 +289,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onBoardLeadWakeTimedOut: ((AgentWindowController) -> Void)?
     /// Board-tagged pending line was typed successfully (flush path).
     var onBoardDeliveryFlushed: ((AgentWindowController, String?, Bool) -> Void)?
+    /// Peer wake-up delivery receipt. `true` means the compact inbox nudge
+    /// reached the provider channel; `false` means it expired before a write.
+    var onPeerDeliveryFlushed: ((AgentWindowController, String, Bool) -> Void)?
     /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
     var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
@@ -393,22 +394,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
         titleBar.addSubview(closeButton)
-
-        orchestratorButton = NSButton(
-            image: NSImage(systemSymbolName: "person.3", accessibilityDescription: "Orchestrator umschalten")!
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .medium))!,
-            target: self,
-            action: #selector(toggleOrchestrator)
-        )
-        orchestratorButton.isBordered = false
-        orchestratorButton.bezelStyle = .regularSquare
-        orchestratorButton.contentTintColor = Theme.textDim.withAlphaComponent(0.55)
-        orchestratorButton.alphaValue = 0.28
-        orchestratorButton.toolTip = "Als Orchestrator festlegen"
-        orchestratorButton.setAccessibilityLabel("Als Orchestrator festlegen")
-        orchestratorButton.isHidden = provider.isPlainShell
-        orchestratorButton.translatesAutoresizingMaskIntoConstraints = false
-        titleBar.addSubview(orchestratorButton)
 
         let providerDot = NSView()
         providerDot.wantsLayer = true
@@ -543,12 +528,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
             titleLabel.leadingAnchor.constraint(equalTo: providerDot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: orchestratorButton.leadingAnchor, constant: -6),
-
-            orchestratorButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
-            orchestratorButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            orchestratorButton.widthAnchor.constraint(equalToConstant: 18),
-            orchestratorButton.heightAnchor.constraint(equalToConstant: 18),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -6),
 
             closeButton.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -6),
             closeButton.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
@@ -617,9 +597,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func setChromeHovering(_ hovering: Bool) {
         let alpha: CGFloat = hovering ? 1.0 : 0.28
         closeButton?.animator().alphaValue = alpha
-        // Keep orchestrator slightly more visible when it is active.
-        let orchBase: CGFloat = isOrchestrator ? max(alpha, 0.7) : alpha
-        orchestratorButton?.animator().alphaValue = provider.isPlainShell ? 0 : orchBase
     }
 
     private func launch(activate: Bool) {
@@ -763,6 +740,50 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
     }
 
+    /// Notify an agent that a durable peer message is waiting. The message
+    /// body never travels through the PTY; the agent pulls it with
+    /// `paintade_inbox` / `paintade peer_inbox`. This is only a tiny wake-up
+    /// and is not a role prompt.
+    @discardableResult
+    func wakeForPeerMessage(messageID: String) -> Bool {
+        guard !messageID.isEmpty else { return false }
+        let wake = TerminalInput.submitting(PeerMessaging.inboxWakeup)
+        switch ProviderDelivery.profile(for: provider.id).subsequentWakeup {
+        case .openCodeControl:
+            guard let openCodeControl else {
+                return enqueueOrSend(
+                    text: wake, taskID: nil, runID: nil,
+                    boardAssignmentId: nil, boardLeadWake: false,
+                    peerMessageID: messageID
+                )
+            }
+            openCodeControl.submitWakeup(PeerMessaging.inboxWakeup) { [weak self] submitted in
+                guard let self else { return }
+                self.onPeerDeliveryFlushed?(self, messageID, submitted)
+            }
+            return true
+        case .pty:
+            return enqueueOrSend(
+                text: wake, taskID: nil, runID: nil,
+                boardAssignmentId: nil, boardLeadWake: false,
+                peerMessageID: messageID
+            )
+        case .unsupported:
+            // Non-MCP providers such as Qwen/Grok still participate in the
+            // peer bus through their normal PTY. Only plain shells are kept
+            // out of the agent-to-agent protocol.
+            guard !provider.isPlainShell else {
+                onPeerDeliveryFlushed?(self, messageID, false)
+                return false
+            }
+            return enqueueOrSend(
+                text: wake, taskID: nil, runID: nil,
+                boardAssignmentId: nil, boardLeadWake: false,
+                peerMessageID: messageID
+            )
+        }
+    }
+
     /// Live delivery gate: matrix + provider-specific channel prepare
     /// (Gemini workspace lease, OpenCode config probe, Claude/Codex helper).
     func canReceiveMCPTaskDelivery() -> Bool { prepareWorkspaceMCP() }
@@ -816,9 +837,28 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         /// Board assignment receipt (design: fail-to-idle on timeout).
         let boardAssignmentId: String?
         let boardLeadWake: Bool
+        let peerMessageID: String?
         let text: String
         /// When this entry was enqueued — board tags use a longer receipt window.
         let enqueuedAt: Date
+
+        init(
+            taskID: String?,
+            runID: String?,
+            boardAssignmentId: String?,
+            boardLeadWake: Bool,
+            text: String,
+            enqueuedAt: Date,
+            peerMessageID: String? = nil
+        ) {
+            self.taskID = taskID
+            self.runID = runID
+            self.boardAssignmentId = boardAssignmentId
+            self.boardLeadWake = boardLeadWake
+            self.peerMessageID = peerMessageID
+            self.text = text
+            self.enqueuedAt = enqueuedAt
+        }
     }
     private var isReadyForInput = false
     /// A launch-ready CLI is not automatically safe to type into forever.
@@ -827,7 +867,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var isProviderInputSafe = false
     private var pendingInputs: [PendingInput] = []
     private var pendingInputTimeout: DispatchWorkItem?
+    private var pendingInputRetry: DispatchWorkItem?
     private let pendingInputTimeoutInterval: TimeInterval = 30
+    private let pendingInputRetryInterval: TimeInterval = 0.4
     /// Board envelopes must not share the silent 30s drop — 90s then failDelivery.
     private let boardPendingTimeoutInterval: TimeInterval = 90
     private var boardPendingTimeout: DispatchWorkItem?
@@ -872,7 +914,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         taskID: String?,
         runID: String?,
         boardAssignmentId: String?,
-        boardLeadWake: Bool
+        boardLeadWake: Bool,
+        peerMessageID: String? = nil
     ) -> Bool {
         let entry = PendingInput(
             taskID: taskID,
@@ -880,9 +923,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             boardAssignmentId: boardAssignmentId,
             boardLeadWake: boardLeadWake,
             text: text,
-            enqueuedAt: Date()
+            enqueuedAt: Date(),
+            peerMessageID: peerMessageID
         )
         let isBoard = boardAssignmentId != nil || boardLeadWake
+        let isPeer = peerMessageID != nil
 
         // Prefer the strict one-permit path (safe for busy TUIs).
         if isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty {
@@ -890,6 +935,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             if terminal.sendAutomaticInput(text) {
                 if isBoard {
                     onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
+                }
+                if let peerMessageID {
+                    onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
                 return true
             }
@@ -904,13 +952,36 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             if terminal.forceSendInput(text) {
                 if !isReadyForInput { isReadyForInput = true }
                 onBoardDeliveryFlushed?(self, boardAssignmentId, boardLeadWake)
+                if let peerMessageID {
+                    onPeerDeliveryFlushed?(self, peerMessageID, true)
+                }
                 NSLog("[Delivery] board force-send to \(name) (\(provider.id))")
+                return true
+            }
+        }
+
+        // A peer wake-up contains no user task content — only the instruction
+        // to pull the durable inbox. If Codex/Claude is already launched but
+        // its prompt detector missed an idle prompt, do not let the message
+        // sit behind a stale permit until it is reported as failed.
+        if isPeer,
+           pendingInputs.isEmpty,
+           terminal.hasProviderLaunched,
+           recorder.activity(now: Date()) != .busy {
+            isProviderInputSafe = false
+            if terminal.forceSendInput(text) {
+                if !isReadyForInput { isReadyForInput = true }
+                if let peerMessageID {
+                    onPeerDeliveryFlushed?(self, peerMessageID, true)
+                }
+                NSLog("[Delivery] peer force-wake to \(name) (\(provider.id))")
                 return true
             }
         }
 
         pendingInputs.append(entry)
         schedulePendingInputTimeout()
+        if isPeer { schedulePendingInputRetry() }
         if isBoard {
             scheduleBoardPendingTimeout()
         }
@@ -972,21 +1043,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if pendingInputs.isEmpty {
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
+            pendingInputRetry?.cancel()
+            pendingInputRetry = nil
         }
     }
 
-    /// The orchestrator role is application state, not terminal input. The
-    /// connected MCP tools expose that role to the provider when it needs it.
+    /// Legacy run/board state can still restore an old role internally, but it
+    /// is no longer exposed as a card control in the peer-first UI.
     func setOrchestrator(_ enabled: Bool) {
-        guard !provider.isPlainShell else { return }
         isOrchestrator = enabled
-        orchestratorButton.contentTintColor = enabled
-            ? provider.accent.color.withAlphaComponent(0.90)
-            : Theme.textDim.withAlphaComponent(0.55)
-        orchestratorButton.toolTip = enabled ? "Orchestrator deaktivieren" : "Als Orchestrator festlegen"
-        orchestratorButton.setAccessibilityLabel(orchestratorButton.toolTip ?? "Orchestrator")
-        // Active orchestrator stays readable without title-bar hover.
-        orchestratorButton.alphaValue = enabled ? 0.85 : 0.28
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
@@ -1039,10 +1104,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         onBoardUserResultRequest?(self, .failed)
     }
 
-    @objc private func toggleOrchestrator() {
-        onToggleOrchestrator?(self)
-    }
-
     @objc private func handleAppearanceChange() { retheme() }
 
     private func retheme() {
@@ -1055,9 +1116,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.03).cgColor
         titleDividerView?.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
-        orchestratorButton?.contentTintColor = isOrchestrator
-            ? provider.accent.color.withAlphaComponent(0.90)
-            : Theme.textDim.withAlphaComponent(0.55)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
 
@@ -1073,12 +1131,22 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             isProviderInputSafe = false
             wrote = terminal.sendAutomaticInput(pending.text)
         }
-        // Re-arm path for board lines stuck behind a dead permit.
+        // Re-arm path for board/peer lines stuck behind a dead permit.
         if !wrote, isBoard, terminal.hasProviderLaunched {
             isProviderInputSafe = false
             wrote = terminal.forceSendInput(pending.text)
             if wrote {
                 NSLog("[Delivery] board force-flush to \(name) (\(provider.id))")
+            }
+        }
+        if !wrote,
+           pending.peerMessageID != nil,
+           terminal.hasProviderLaunched,
+           recorder.activity(now: Date()) != .busy {
+            isProviderInputSafe = false
+            wrote = terminal.forceSendInput(pending.text)
+            if wrote {
+                NSLog("[Delivery] peer force-flush to \(name) (\(provider.id))")
             }
         }
         guard wrote else {
@@ -1092,6 +1160,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if isBoard {
             onBoardDeliveryFlushed?(self, pending.boardAssignmentId, pending.boardLeadWake)
         }
+        if let peerMessageID = pending.peerMessageID {
+            onPeerDeliveryFlushed?(self, peerMessageID, true)
+        }
         // `sendAutomaticInput` synchronously consumes the terminal permit;
         // mirror it locally so another queued task cannot slip through until
         // the provider paints a fresh prompt.
@@ -1099,10 +1170,32 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
         }
+        if pendingInputs.contains(where: { $0.peerMessageID != nil }) {
+            schedulePendingInputRetry()
+        } else {
+            pendingInputRetry?.cancel()
+            pendingInputRetry = nil
+        }
         if !pendingInputs.contains(where: { $0.boardAssignmentId != nil || $0.boardLeadWake }) {
             boardPendingTimeout?.cancel()
             boardPendingTimeout = nil
         }
+    }
+
+    /// Peer wake-ups may arrive during the last few hundred milliseconds of a
+    /// provider render. There is no guarantee that the provider emits a new
+    /// prompt/readiness callback afterwards, so retry the compact nudge while
+    /// its durable receipt remains queued.
+    private func schedulePendingInputRetry() {
+        guard pendingInputRetry == nil,
+              pendingInputs.contains(where: { $0.peerMessageID != nil }) else { return }
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingInputRetry = nil
+            self.flushNextPendingInputIfSafe()
+        }
+        pendingInputRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputRetryInterval, execute: retry)
     }
 
     private func schedulePendingInputTimeout() {
@@ -1113,6 +1206,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             // Only drop *untagged* / task / run entries on the 30s permit timer.
             // Board-tagged lines keep waiting for the 90s board receipt timer.
             let timedOutIDs = self.pendingInputs.compactMap(\.taskID)
+            let timedOutPeerIDs = self.pendingInputs
+                .filter { $0.boardAssignmentId == nil && !$0.boardLeadWake }
+                .compactMap(\.peerMessageID)
             let timedOutRunIDs = Array(Set(self.pendingInputs.compactMap(\.runID)))
             self.pendingInputs.removeAll {
                 $0.boardAssignmentId == nil && !$0.boardLeadWake
@@ -1120,12 +1216,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             if !timedOutIDs.isEmpty {
                 self.onPendingInputTimedOut?(self, timedOutIDs)
             }
+            for messageID in timedOutPeerIDs {
+                self.onPeerDeliveryFlushed?(self, messageID, false)
+            }
             for runID in timedOutRunIDs {
                 self.onRunWakeupTimedOut?(self, runID)
             }
             if self.pendingInputs.isEmpty {
                 self.boardPendingTimeout?.cancel()
                 self.boardPendingTimeout = nil
+            }
+            if !self.pendingInputs.contains(where: { $0.peerMessageID != nil }) {
+                self.pendingInputRetry?.cancel()
+                self.pendingInputRetry = nil
             }
         }
         pendingInputTimeout = timeout
@@ -1190,6 +1293,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Do not clear a mixed task/run queue and leave a run in planning.
     private func abandonPendingInputs() {
         let taskIDs = pendingInputs.compactMap(\.taskID)
+        let peerMessageIDs = pendingInputs.compactMap(\.peerMessageID)
         let runIDs = Array(Set(pendingInputs.compactMap(\.runID)))
         let boardIDs = pendingInputs.compactMap(\.boardAssignmentId)
         let hadLeadWake = pendingInputs.contains(where: \.boardLeadWake)
@@ -1198,8 +1302,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         boardPendingTimeout = nil
         pendingInputTimeout?.cancel()
         pendingInputTimeout = nil
+        pendingInputRetry?.cancel()
+        pendingInputRetry = nil
         if !taskIDs.isEmpty {
             onPendingInputTimedOut?(self, taskIDs)
+        }
+        for messageID in peerMessageIDs {
+            onPeerDeliveryFlushed?(self, messageID, false)
         }
         for runID in runIDs {
             onRunWakeupTimedOut?(self, runID)
@@ -1294,10 +1403,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             .font: NSFont.monospacedSystemFont(ofSize: max(8, 10 * displayedCanvasScale), weight: .regular),
             .foregroundColor: Theme.textDim.withAlphaComponent(missingCLI ? 0.50 : 0.62),
         ]
-        let quietMeta: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
-            .foregroundColor: Theme.textDim.withAlphaComponent(0.52),
-        ]
         let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
         result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
         result.append(NSAttributedString(string: provider.label.lowercased(), attributes: providerAttributes))
@@ -1310,9 +1415,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
                 .foregroundColor: badgeColor,
             ]))
-        }
-        if isOrchestrator {
-            result.append(NSAttributedString(string: "  ·  orch", attributes: quietMeta))
         }
         if let runBadge {
             result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [

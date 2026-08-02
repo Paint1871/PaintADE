@@ -710,7 +710,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "name": record.name,
                     "provider": record.providerID,
                     "state": record.state.rawValue,
-                    "orchestrator": record.isOrchestrator,
                 ]
                 if let workspace = record.workspace { row["workspace"] = workspace }
                 if let reason = record.failureReason { row["failureReason"] = reason }
@@ -1070,6 +1069,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .spawn, .assign, .result, .collect, .board:
             return handleBoardRequest(request, authority: authority, command: command)
 
+        case .peerSpawn, .peerSend, .peerInbox, .peerGet, .peerComplete,
+             .memoryWrite, .memoryRead, .memorySearch:
+            return handlePeerRequest(request, authority: authority, command: command)
+
         case .run:
             if !config.heavyRunsEnabled {
                 return bridgeResponse(
@@ -1081,6 +1084,174 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
             }
             return handleRunRequest(request, authority: authority)
+        }
+    }
+
+    // MARK: Role-neutral peer bridge
+
+    private func handlePeerRequest(
+        _ request: BridgeProtocol.Request,
+        authority: CallerAuthority,
+        command: BridgeProtocol.Command
+    ) -> BridgeProtocol.Response {
+        guard didCreateWorkspace else { return workspaceStarting(request) }
+        do {
+            switch command {
+            case .peerSpawn:
+                guard let providerID = cleanArg(request.args["provider"], max: 40),
+                      let provider = Provider.resolve(id: providerID),
+                      !provider.isPlainShell else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder ist unbekannt.", data: nil)
+                }
+                if case .agent(let identity) = authority {
+                    let spawned = windowManager.agentRecords().filter { $0.depth > 0 }.count
+                    guard spawned < AppDelegate.globalSpawnCeiling else {
+                        return bridgeResponse(request, ok: false, error: .conflict, message: "Globales Spawn-Limit erreicht.", data: nil)
+                    }
+                    let depth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
+                    guard depth <= RunLimits.hardMax.maxDepth else {
+                        return bridgeResponse(request, ok: false, error: .conflict, message: "Peer-Spawn-Tiefe überschritten.", data: nil)
+                    }
+                }
+                let result = windowManager.spawnAgent(
+                    provider: provider,
+                    requestedName: cleanArg(request.args["name"], max: 80),
+                    task: nil,
+                    sourceAgentID: authority.agentID,
+                    spawnDepth: authority.agentDepth(windowManager: windowManager),
+                    actor: authority.runActor
+                )
+                guard let result else {
+                    return bridgeResponse(request, ok: false, error: .unavailable, message: "Agent konnte nicht gestartet werden.", data: nil)
+                }
+                var data = agentLaunchData(result)
+                if let task = cleanArg(request.args["task"], max: PeerMessaging.maxMessageLength) {
+                    do {
+                        let message = try windowManager.sendPeerMessage(
+                            toIDOrName: result.agentID,
+                            body: task,
+                            conversationID: cleanArg(request.args["conversation_id"], max: PeerMessaging.maxConversationIDLength),
+                            replyToID: nil,
+                            authority: authority
+                        )
+                        data["message"] = PeerMessaging.messageData(message)
+                    } catch let error as PeerMessagingError {
+                        data["initialMessageError"] = String(describing: error)
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: error == .notFound ? .notFound : .unavailable,
+                            message: "\(result.name) wurde gestartet, aber die initiale Peer-Nachricht konnte nicht gespeichert werden.",
+                            data: data
+                        )
+                    } catch {
+                        data["initialMessageError"] = error.localizedDescription
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .unavailable,
+                            message: "\(result.name) wurde gestartet, aber die initiale Peer-Nachricht konnte nicht gespeichert werden.",
+                            data: data
+                        )
+                    }
+                }
+                return bridgeResponse(request, message: "\(result.name) gestartet — Peer-Nachrichten sind bereit.", data: data)
+
+            case .peerSend:
+                guard let target = cleanArg(request.args["to"], max: 80)
+                        ?? cleanArg(request.args["target"], max: 80),
+                      let text = cleanArg(request.args["text"], max: PeerMessaging.maxMessageLength) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel und Nachricht fehlen.", data: nil)
+                }
+                let message = try windowManager.sendPeerMessage(
+                    toIDOrName: target,
+                    body: text,
+                    conversationID: cleanArg(request.args["conversation_id"], max: PeerMessaging.maxConversationIDLength),
+                    replyToID: cleanArg(request.args["reply_to"], max: 160),
+                    authority: authority
+                )
+                return bridgeResponse(request, message: "Nachricht \(message.id) gespeichert.", data: PeerMessaging.messageData(message))
+
+            case .peerInbox:
+                let limit = max(
+                    1,
+                    min(
+                        Int(request.args["limit"] ?? "\(PeerMessaging.defaultInboxLimit)") ?? PeerMessaging.defaultInboxLimit,
+                        PeerMessaging.maxInboxLimit
+                    )
+                )
+                let messages = try windowManager.peerInbox(for: authority, limit: limit)
+                return bridgeResponse(
+                    request,
+                    message: messages.isEmpty ? "Posteingang ist leer." : "\(messages.count) Peer-Nachricht(en).",
+                    data: messages.map { PeerMessaging.messageData($0) }
+                )
+
+            case .peerGet:
+                guard let id = cleanArg(request.args["id"], max: 160) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id fehlt.", data: nil)
+                }
+                let message = try windowManager.peerMessage(id: id, for: authority)
+                return bridgeResponse(request, message: nil, data: PeerMessaging.messageData(message))
+
+            case .peerComplete:
+                guard let id = cleanArg(request.args["id"], max: 160),
+                      let statusRaw = cleanArg(request.args["status"], max: 20),
+                      let status = PeerMessageStatus(rawValue: statusRaw) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id und status fehlen.", data: nil)
+                }
+                let message = try windowManager.completePeerMessage(
+                    id: id,
+                    status: status,
+                    error: cleanArg(request.args["error"], max: 2_000),
+                    authority: authority
+                )
+                return bridgeResponse(request, message: "Nachricht \(status.rawValue).", data: PeerMessaging.messageData(message))
+
+            case .memoryWrite:
+                guard let scopeRaw = cleanArg(request.args["scope"], max: 20),
+                      let scope = PeerMemoryScope(rawValue: scopeRaw),
+                      let key = cleanArg(request.args["key"], max: PeerMessaging.maxKeyLength),
+                      let value = cleanArg(request.args["value"], max: PeerMessaging.maxMemoryValueLength) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope, key und value sind erforderlich.", data: nil)
+                }
+                let entry = try windowManager.writePeerMemory(
+                    scope: scope,
+                    scopeID: cleanArg(request.args["scope_id"] ?? request.args["conversation_id"], max: 160),
+                    key: key,
+                    value: value,
+                    authority: authority
+                )
+                return bridgeResponse(request, message: "Memory gespeichert.", data: PeerMessaging.memoryData(entry))
+
+            case .memoryRead, .memorySearch:
+                let scope = cleanArg(request.args["scope"], max: 20).flatMap(PeerMemoryScope.init(rawValue:))
+                let entries = try windowManager.readPeerMemory(
+                    scope: scope,
+                    scopeID: cleanArg(request.args["scope_id"] ?? request.args["conversation_id"], max: 160),
+                    key: cleanArg(request.args["key"], max: PeerMessaging.maxKeyLength),
+                    query: command == .memorySearch ? cleanArg(request.args["query"], max: 2_000) : nil,
+                    limit: max(1, min(Int(request.args["limit"] ?? "50") ?? 50, 200)),
+                    authority: authority
+                )
+                return bridgeResponse(request, message: nil, data: entries.map { PeerMessaging.memoryData($0) })
+
+            default:
+                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Peer-Befehl.", data: nil)
+            }
+        } catch let error as PeerMessagingError {
+            switch error {
+            case .unauthorized:
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Keine Berechtigung.", data: nil)
+            case .invalidArgs(let message):
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
+            case .notFound:
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Agent oder Nachricht nicht gefunden.", data: nil)
+            case .persistence:
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Peer-Zustand konnte nicht gespeichert werden.", data: nil)
+            }
+        } catch {
+            return bridgeResponse(request, ok: false, error: .unavailable, message: error.localizedDescription, data: nil)
         }
     }
 
@@ -2358,16 +2529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.resetCanvas()
     }
 
-    @objc private func toggleFocusedOrchestrator(_ sender: Any?) {
-        guard let name = windowManager.lastFocused else {
-            windowManager.speech.respond("Wähle zuerst einen Agenten aus.")
-            return
-        }
-        if windowManager.toggleOrchestrator(named: name) == nil {
-            windowManager.speech.respond("Ein normales Terminal kann kein Orchestrator sein.")
-        }
-    }
-
     private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
         guard let commandCenterItem else { return }
         commandCenterItem.title = "Spotlight-Suche (\(registeredCombo))"
@@ -2519,13 +2680,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newBrowserItem.keyEquivalentModifierMask = [.command]
         newBrowserItem.target = self
         windowMenu.addItem(newBrowserItem)
-        let orchestratorItem = NSMenuItem(
-            title: "Aktuellen Agenten als Orchestrator umschalten",
-            action: #selector(toggleFocusedOrchestrator(_:)),
-            keyEquivalent: ""
-        )
-        orchestratorItem.target = self
-        windowMenu.addItem(orchestratorItem)
         let arrangeItem = NSMenuItem(
             title: "Fenster automatisch anordnen",
             action: #selector(arrangeWindows(_:)),

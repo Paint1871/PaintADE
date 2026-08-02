@@ -11,7 +11,7 @@ enum VoiceIntent: Equatable {
     case close(name: String)
     case status(name: String?)
     case showAll
-    /// „Mach Chase zum Lead“
+    /// Legacy compatibility intent; VoiceCoordinator refuses it in peer mode.
     case setLead(name: String)
     /// „Was hat Rocky gemeldet?“ / collect
     case boardCollect(name: String)

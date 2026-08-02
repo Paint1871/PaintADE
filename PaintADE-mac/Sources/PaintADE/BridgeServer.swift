@@ -40,6 +40,17 @@ enum BridgeProtocol {
         case run
         /// Lightweight board orchestration (product path when heavy runs parked).
         case spawn, assign, result, collect, board
+        /// Role-neutral peer collaboration. These are the MCP product
+        /// commands; the board commands remain available only for legacy UI
+        /// and compatibility paths.
+        case peerSpawn = "peer_spawn"
+        case peerSend = "peer_send"
+        case peerInbox = "peer_inbox"
+        case peerGet = "peer_get"
+        case peerComplete = "peer_complete"
+        case memoryWrite = "memory_write"
+        case memoryRead = "memory_read"
+        case memorySearch = "memory_search"
     }
 
     enum ErrorCode: String, Equatable {

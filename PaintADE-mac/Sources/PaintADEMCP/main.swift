@@ -4,11 +4,11 @@ import Foundation
 /// capability-protected `paintade` client, so it cannot become a second
 /// authority or bypass the app's ACL / safety gate.
 ///
-/// Product default is **board orchestration** (heavy runs parked). Tools listed
-/// here match `paintade spawn/assign/result/collect/board`. Heavy claim/report
-/// tools are omitted so leads do not invent next_task loops against a parked
-/// stack. Flip `heavyRunsEnabled` in config and rebuild the heavy tool list
-/// when that path is re-enabled.
+/// Product default is **role-neutral peer collaboration**. The MCP surface
+/// exposes direct messages and pull-based shared memory; it does not elect a
+/// lead and does not ship a board manual into any agent context. Legacy board
+/// CLI commands remain available for the current UI while this contract is
+/// migrated.
 enum PaintADEMCP {
     static func run() {
         while let line = readLine() {
@@ -34,9 +34,7 @@ enum PaintADEMCP {
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "paintade", "version": "1.0.0"],
                 "instructions": """
-                PaintADE board loop. Lead: paintade_spawn → paintade_assign → paintade_collect (before re-assign). \
-                Worker: after assignment envelope, paintade_result with the exact assignment_id. \
-                Never invent collect results. Providers include qwen and grok.
+                PaintADE peer workspace. Agents are equal peers: use paintade_send for direct messages, paintade_inbox to read incoming messages, and paintade_memory_read/search for shared context. Reply with paintade_send using reply_to when useful. No lead or orchestrator role is required.
                 """,
             ])
         case "notifications/initialized", "notifications/cancelled": break
@@ -55,54 +53,65 @@ enum PaintADEMCP {
         switch name {
         case "paintade_list_agents":
             command = "agents"
-        case "paintade_board":
-            command = "board"
         case "paintade_spawn":
             guard let provider = string(input, "provider"), let worker = string(input, "name") else {
                 toolResult(id, "provider and name are required", true); return
             }
-            command = "spawn"
+            command = "peer_spawn"
             arguments = [provider, worker]
             if let task = string(input, "task") {
                 arguments += ["--task", task]
             }
-        case "paintade_assign":
-            guard let target = string(input, "target"), let task = string(input, "task") else {
-                toolResult(id, "target and task are required", true); return
-            }
-            command = "assign"
-            arguments = [target, task]
-        case "paintade_cancel_assignment":
-            guard let target = string(input, "target") else {
-                toolResult(id, "target is required", true); return
-            }
-            command = "assign"
-            arguments = [target, "--cancel"]
-        case "paintade_result":
-            guard let status = string(input, "status"),
-                  ["done", "blocked", "failed"].contains(status),
-                  let assignmentID = string(input, "assignment_id"),
+        case "paintade_send":
+            guard let target = string(input, "to") ?? string(input, "target"),
                   let text = string(input, "text") else {
-                toolResult(id, "status (done|blocked|failed), assignment_id and text are required", true); return
+                toolResult(id, "to and text are required", true); return
             }
-            command = "result"
-            arguments = [status, assignmentID, text]
-        case "paintade_collect":
-            guard let target = string(input, "target") else {
-                toolResult(id, "target is required", true); return
+            command = "peer_send"
+            arguments = [target, text]
+            if let conversationID = string(input, "conversation_id") { arguments += ["--thread", conversationID] }
+            if let replyTo = string(input, "reply_to") { arguments += ["--reply-to", replyTo] }
+        case "paintade_inbox":
+            command = "peer_inbox"
+            if let limit = integer(input, "limit", min: 1, max: 50) { arguments = ["--limit", String(limit)] }
+        case "paintade_get_message":
+            guard let messageID = string(input, "message_id") ?? string(input, "id") else {
+                toolResult(id, "message_id is required", true); return
             }
-            command = "collect"
-            arguments = [target]
-        // Heavy tools: explicit redirect so old prompts fail loudly.
-        case "paintade_next_task", "paintade_ack_task", "paintade_report_task",
-             "paintade_block_task", "paintade_spawn_worker", "paintade_assign_task",
-             "paintade_get_run", "paintade_run_events", "paintade_list_tasks":
-            toolResult(
-                id,
-                "Heavy run tools are parked. Use board tools: paintade_spawn, paintade_assign, paintade_result, paintade_collect, paintade_board.",
-                true
-            )
-            return
+            command = "peer_get"
+            arguments = [messageID]
+        case "paintade_complete_message":
+            guard let messageID = string(input, "message_id") ?? string(input, "id"),
+                  let status = string(input, "status"),
+                  ["processing", "complete", "failed"].contains(status) else {
+                toolResult(id, "message_id and status (processing|complete|failed) are required", true); return
+            }
+            command = "peer_complete"
+            arguments = [messageID, status]
+            if let error = string(input, "error") { arguments.append(error) }
+        case "paintade_memory_write":
+            guard let scope = string(input, "scope"),
+                  let key = string(input, "key"),
+                  let value = string(input, "value") else {
+                toolResult(id, "scope, key and value are required", true); return
+            }
+            command = "memory_write"
+            arguments = [scope, key, value]
+            if let scopeID = string(input, "scope_id") ?? string(input, "conversation_id") { arguments += ["--scope-id", scopeID] }
+        case "paintade_memory_read":
+            command = "memory_read"
+            if let scope = string(input, "scope") { arguments += ["--scope", scope] }
+            if let scopeID = string(input, "scope_id") ?? string(input, "conversation_id") { arguments += ["--scope-id", scopeID] }
+            if let key = string(input, "key") { arguments += ["--key", key] }
+            if let limit = integer(input, "limit", min: 1, max: 200) { arguments += ["--limit", String(limit)] }
+        case "paintade_memory_search":
+            guard let query = string(input, "query") else {
+                toolResult(id, "query is required", true); return
+            }
+            command = "memory_search"
+            arguments = [query]
+            if let scope = string(input, "scope") { arguments += ["--scope", scope] }
+            if let limit = integer(input, "limit", min: 1, max: 200) { arguments += ["--limit", String(limit)] }
         default:
             toolResult(id, "Unknown PaintADE tool: \(name)", true); return
         }
@@ -114,6 +123,19 @@ enum PaintADEMCP {
         guard let raw = input[key] as? String else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return !value.isEmpty && value.count <= 12_000 ? value : nil
+    }
+
+    private static func integer(_ input: [String: Any], _ key: String, min: Int, max: Int) -> Int? {
+        let value: Int?
+        if let number = input[key] as? NSNumber {
+            value = number.intValue
+        } else if let text = input[key] as? String {
+            value = Int(text)
+        } else {
+            value = nil
+        }
+        guard let value, (min...max).contains(value) else { return nil }
+        return value
     }
 
     /// Hard cap so a stalled bridge / hung `paintade` cannot freeze the host
@@ -138,6 +160,22 @@ enum PaintADEMCP {
         } catch {
             return ("PaintADE client could not start: \(error.localizedDescription)", 1)
         }
+        // Drain both pipes while the child runs. Waiting for termination
+        // before reading can deadlock when an inbox/memory response fills the
+        // OS pipe buffer.
+        let outputGroup = DispatchGroup()
+        var stdoutData = Data()
+        var stderrData = Data()
+        outputGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
+            outputGroup.leave()
+        }
+        outputGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+            outputGroup.leave()
+        }
         let waitResult = group.wait(timeout: .now() + invokeTimeoutSeconds)
         if waitResult == .timedOut {
             process.terminate()
@@ -147,14 +185,16 @@ enum PaintADEMCP {
                 process.interrupt()
                 _ = group.wait(timeout: .now() + 1)
             }
+            _ = outputGroup.wait(timeout: .now() + 2)
             return (
                 "PaintADE client timed out after \(Int(invokeTimeoutSeconds))s (\(command)). Bridge busy or app not responding.",
                 124
             )
         }
-        let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        outputGroup.wait()
+        let output = String(decoding: stdoutData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let error = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let error = String(decoding: stderrData, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (output.isEmpty ? error : output, process.terminationStatus)
     }
@@ -170,8 +210,8 @@ enum PaintADEMCP {
 
     private static let text: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 12_000]
     private static let optionalText: [String: Any] = ["type": "string", "maxLength": 12_000]
-    private static let assignmentID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 80]
-    private static let boardProviders: [String: Any] = [
+    private static let messageID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
+    private static let peerProviders: [String: Any] = [
         "type": "string",
         "enum": ["claude", "codex", "gemini", "opencode", "qwen", "grok"],
     ]
@@ -179,48 +219,61 @@ enum PaintADEMCP {
         ["name": name, "description": description, "inputSchema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false]]
     }
 
-    /// Board-first tool list (heavy stack parked by product default).
+    /// Peer-first tool list. Every agent gets the same surface.
     private static let tools: [[String: Any]] = [
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
         tool(
             "paintade_spawn",
-            "Spawn a board worker (no MCP preflight). Providers include qwen and grok.",
-            ["provider": boardProviders, "name": text, "task": optionalText],
+            "Spawn another equal peer. No lead or orchestrator role is assigned.",
+            ["provider": peerProviders, "name": text, "task": optionalText, "conversation_id": optionalText],
             ["provider", "name"]
         ),
         tool(
-            "paintade_assign",
-            "Assign a task to an open worker via board PTY envelope. Returns assignment_id in data.",
-            ["target": text, "task": text],
-            ["target", "task"]
+            "paintade_send",
+            "Send a direct peer message. The receiver pulls it from its inbox and may reply with reply_to.",
+            ["to": text, "text": text, "conversation_id": optionalText, "reply_to": optionalText],
+            ["to", "text"]
         ),
         tool(
-            "paintade_cancel_assignment",
-            "Cancel a stuck working assignment (lead/user).",
-            ["target": text],
-            ["target"]
+            "paintade_inbox",
+            "Read new durable peer messages only. Reading marks them delivered; use paintade_get_message for history.",
+            ["limit": ["type": "integer", "minimum": 1, "maximum": 50]],
+            []
         ),
         tool(
-            "paintade_result",
-            "Report a genuine board result for your open assignment. CAS on assignment_id.",
-            [
-                "status": ["type": "string", "enum": ["done", "blocked", "failed"]],
-                "assignment_id": assignmentID,
-                "text": text,
-            ],
-            ["status", "assignment_id", "text"]
+            "paintade_get_message",
+            "Read one message that you sent or received.",
+            ["message_id": messageID],
+            ["message_id"]
         ),
         tool(
-            "paintade_collect",
-            "Lead: read a worker's lastResult only — never invents content.",
-            ["target": text],
-            ["target"]
+            "paintade_complete_message",
+            "Mark a received message processing, complete, or failed.",
+            ["message_id": messageID, "status": ["type": "string", "enum": ["processing", "complete", "failed"]], "error": optionalText],
+            ["message_id", "status"]
         ),
-        tool("paintade_board", "Board snapshot / markdown overview (lead: all; worker: own row)."),
+        tool(
+            "paintade_memory_write",
+            "Write one durable shared, thread, or private-agent memory entry.",
+            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": optionalText, "conversation_id": optionalText, "key": text, "value": ["type": "string", "minLength": 1, "maxLength": 20_000]],
+            ["scope", "key", "value"]
+        ),
+        tool(
+            "paintade_memory_read",
+            "Read durable memory without injecting it into every prompt.",
+            ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": optionalText, "conversation_id": optionalText, "key": optionalText, "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
+            []
+        ),
+        tool(
+            "paintade_memory_search",
+            "Search visible durable memory by key or value.",
+            ["query": text, "scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
+            ["query"]
+        ),
     ]
 
-    /// Pins the board MCP contract so a future tools-list edit cannot silently
-    /// reintroduce heavy-only spawn enums or drop result CAS fields.
+    /// Pins the peer MCP contract so a future tools-list edit cannot silently
+    /// reintroduce the role-bound board protocol.
     static func runSelfTest() -> Bool {
         var ok = true
         if invokeTimeoutSeconds < 5 || invokeTimeoutSeconds > 120 {
@@ -230,21 +283,22 @@ enum PaintADEMCP {
             print("PASS  MCP invoke timeout (\(Int(invokeTimeoutSeconds))s)")
         }
         let names = Set(tools.compactMap { $0["name"] as? String })
-        let requiredBoard = [
-            "paintade_spawn", "paintade_assign", "paintade_result",
-            "paintade_collect", "paintade_board",
+        let requiredPeer = [
+            "paintade_list_agents", "paintade_spawn", "paintade_send",
+            "paintade_inbox", "paintade_get_message", "paintade_complete_message",
+            "paintade_memory_write", "paintade_memory_read", "paintade_memory_search",
         ]
-        for name in requiredBoard where !names.contains(name) {
-            print("FAIL  MCP missing board tool \(name)")
+        for name in requiredPeer where !names.contains(name) {
+            print("FAIL  MCP missing peer tool \(name)")
             ok = false
         }
-        // Heavy tools must not appear in the dormant product tool list.
-        let heavy = [
+        let roleBound = [
+            "paintade_assign", "paintade_result", "paintade_collect", "paintade_board",
             "paintade_next_task", "paintade_spawn_worker", "paintade_assign_task",
             "paintade_report_task", "paintade_get_run", "paintade_ack_task",
         ]
-        for name in heavy where names.contains(name) {
-            print("FAIL  MCP still advertises heavy tool \(name)")
+        for name in roleBound where names.contains(name) {
+            print("FAIL  MCP still advertises role-bound tool \(name)")
             ok = false
         }
 
@@ -258,22 +312,39 @@ enum PaintADEMCP {
         }
         let allowed = Set(["claude", "codex", "gemini", "opencode", "qwen", "grok"])
         if Set(enumValues) != allowed {
-            print("FAIL  MCP paintade_spawn provider enum != boardSpawnProviderIDs")
+            print("FAIL  MCP paintade_spawn provider enum != peer provider set")
             ok = false
         } else {
             print("PASS  MCP paintade_spawn provider enum (includes qwen/grok)")
         }
 
-        guard let result = tools.first(where: { ($0["name"] as? String) == "paintade_result" }),
-              let resultSchema = result["inputSchema"] as? [String: Any],
-              let required = resultSchema["required"] as? [String],
-              Set(required) == Set(["status", "assignment_id", "text"]) else {
-            print("FAIL  MCP paintade_result required fields")
+        guard let send = tools.first(where: { ($0["name"] as? String) == "paintade_send" }),
+              let sendSchema = send["inputSchema"] as? [String: Any],
+              let required = sendSchema["required"] as? [String],
+              Set(required) == Set(["to", "text"]) else {
+            print("FAIL  MCP paintade_send required fields")
             ok = false
             return ok
         }
-        print("PASS  MCP paintade_result assignment_id contract")
-        if ok { print("PASS  MCP board tool contract") }
+        print("PASS  MCP paintade_send peer contract")
+        if integer(["limit": 1], "limit", min: 1, max: 50) != 1 ||
+           integer(["limit": "20"], "limit", min: 1, max: 50) != 20 {
+            print("FAIL  MCP numeric limit normalization")
+            ok = false
+        } else {
+            print("PASS  MCP numeric limit normalization")
+        }
+        if let inbox = tools.first(where: { ($0["name"] as? String) == "paintade_inbox" }),
+           let schema = inbox["inputSchema"] as? [String: Any],
+           let props = schema["properties"] as? [String: Any],
+           let limit = props["limit"] as? [String: Any],
+           (limit["maximum"] as? NSNumber)?.intValue == 50 {
+            print("PASS  MCP inbox limit contract (max 50)")
+        } else {
+            print("FAIL  MCP inbox limit contract")
+            ok = false
+        }
+        if ok { print("PASS  MCP peer tool contract") }
         return ok
     }
 }

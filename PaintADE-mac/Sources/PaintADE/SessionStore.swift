@@ -401,6 +401,75 @@ final class SessionStore {
                 log("could not add task_activity.claim_trail_recorded_at — will retry on next launch")
             }
         }
+
+        if version < 11 {
+            // Peer collaboration is separate from the legacy board. Messages
+            // are durable, directly addressed, and have their own lifecycle;
+            // no lead/collect relation is encoded here.
+            var ok = sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS peer_messages (
+                    id TEXT PRIMARY KEY,
+                    sender_agent_id TEXT,
+                    sender_name TEXT NOT NULL,
+                    target_agent_id TEXT NOT NULL,
+                    target_name TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    conversation_id TEXT,
+                    reply_to_id TEXT,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    delivered_at REAL,
+                    inbox_read_at REAL,
+                    completed_at REAL,
+                    error TEXT
+                );
+                """, nil, nil, nil) == SQLITE_OK
+            ok = ok && sqlite3_exec(db, """
+                CREATE INDEX IF NOT EXISTS idx_peer_messages_target_status_created
+                ON peer_messages(target_agent_id, status, created_at);
+                """, nil, nil, nil) == SQLITE_OK
+            ok = ok && sqlite3_exec(db, """
+                CREATE INDEX IF NOT EXISTS idx_peer_messages_sender_created
+                ON peer_messages(sender_agent_id, created_at);
+                """, nil, nil, nil) == SQLITE_OK
+            ok = ok && sqlite3_exec(db, """
+                CREATE TABLE IF NOT EXISTS peer_memory (
+                    id TEXT PRIMARY KEY,
+                    scope TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    author_agent_id TEXT,
+                    author_name TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(scope, scope_id, memory_key)
+                );
+                """, nil, nil, nil) == SQLITE_OK
+            ok = ok && sqlite3_exec(db, """
+                CREATE INDEX IF NOT EXISTS idx_peer_memory_scope_updated
+                ON peer_memory(scope, scope_id, updated_at);
+                """, nil, nil, nil) == SQLITE_OK
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 11;", nil, nil, nil)
+            } else {
+                log("could not create peer collaboration tables — will retry on next launch")
+            }
+        }
+
+        if version < 12 {
+            // A wake-up reaching the provider is not the same as the agent
+            // reading its mailbox. Keep that distinction durable so messages
+            // delivered by older builds remain recoverable after the inbox
+            // switches to unread-only pulls.
+            let ok = columnExists("peer_messages", "inbox_read_at") ||
+                sqlite3_exec(db, "ALTER TABLE peer_messages ADD COLUMN inbox_read_at REAL;", nil, nil, nil) == SQLITE_OK
+            if ok {
+                sqlite3_exec(db, "PRAGMA user_version = 12;", nil, nil, nil)
+            } else {
+                log("could not add peer_messages.inbox_read_at — will retry on next launch")
+            }
+        }
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -729,6 +798,242 @@ final class SessionStore {
         if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK { return }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("task-activity save failed — rolled back")
+    }
+
+    // MARK: Peer collaboration
+
+    @discardableResult
+    func savePeerMessage(_ message: PeerMessage) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT OR REPLACE INTO peer_messages
+                (id, sender_agent_id, sender_name, target_agent_id, target_name,
+                 body, conversation_id, reply_to_id, status, created_at,
+                 delivered_at, inbox_read_at, completed_at, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            log("could not prepare peer-message save")
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindOptionalText(stmt, index: 1, value: message.id)
+        bindOptionalText(stmt, index: 2, value: message.senderAgentID)
+        bindOptionalText(stmt, index: 3, value: message.senderName)
+        bindOptionalText(stmt, index: 4, value: message.targetAgentID)
+        bindOptionalText(stmt, index: 5, value: message.targetName)
+        bindOptionalText(stmt, index: 6, value: message.body)
+        bindOptionalText(stmt, index: 7, value: message.conversationID)
+        bindOptionalText(stmt, index: 8, value: message.replyToID)
+        bindOptionalText(stmt, index: 9, value: message.status.rawValue)
+        sqlite3_bind_double(stmt, 10, message.createdAt.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 11, value: message.deliveredAt?.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 12, value: message.inboxReadAt?.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 13, value: message.completedAt?.timeIntervalSince1970)
+        bindOptionalText(stmt, index: 14, value: message.error)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            log("could not save peer message \(message.id)")
+            return false
+        }
+        return true
+    }
+
+    func loadPeerMessage(id: String) -> PeerMessage? {
+        guard let db else { return nil }
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, sender_agent_id, sender_name, target_agent_id, target_name,
+                   body, conversation_id, reply_to_id, status, created_at,
+                   delivered_at, inbox_read_at, completed_at, error
+            FROM peer_messages WHERE id = ? LIMIT 1;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bindOptionalText(stmt, index: 1, value: id)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return decodePeerMessage(stmt)
+    }
+
+    func loadPeerMessages(
+        targetAgentID: String? = nil,
+        senderAgentID: String? = nil,
+        status: PeerMessageStatus? = nil,
+        limit: Int = PeerMessaging.defaultInboxLimit,
+        unreadOnly: Bool = false
+    ) -> [PeerMessage] {
+        guard let db else { return [] }
+        var filters: [String] = []
+        var values: [String] = []
+        if let targetAgentID { filters.append("target_agent_id = ?"); values.append(targetAgentID) }
+        if let senderAgentID { filters.append("sender_agent_id = ?"); values.append(senderAgentID) }
+        if let status { filters.append("status = ?"); values.append(status.rawValue) }
+        if unreadOnly { filters.append("inbox_read_at IS NULL") }
+        var sql = """
+            SELECT id, sender_agent_id, sender_name, target_agent_id, target_name,
+                   body, conversation_id, reply_to_id, status, created_at,
+                   delivered_at, inbox_read_at, completed_at, error
+            FROM peer_messages
+            """
+        if !filters.isEmpty { sql += " WHERE " + filters.joined(separator: " AND ") }
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var bindIndex: Int32 = 1
+        for value in values {
+            bindOptionalText(stmt, index: bindIndex, value: value)
+            bindIndex += 1
+        }
+        sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, PeerMessaging.maxInboxLimit))))
+        var result: [PeerMessage] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let message = decodePeerMessage(stmt) { result.append(message) }
+        }
+        return result
+    }
+
+    @discardableResult
+    func updatePeerMessage(
+        id: String,
+        status: PeerMessageStatus,
+        deliveredAt: Date? = nil,
+        inboxReadAt: Date? = nil,
+        completedAt: Date? = nil,
+        error: String? = nil
+    ) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        let sql = """
+            UPDATE peer_messages
+            SET status = ?, delivered_at = COALESCE(?, delivered_at),
+                inbox_read_at = COALESCE(?, inbox_read_at),
+                completed_at = COALESCE(?, completed_at), error = ?
+            WHERE id = ?;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindOptionalText(stmt, index: 1, value: status.rawValue)
+        bindOptionalDouble(stmt, index: 2, value: deliveredAt?.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 3, value: inboxReadAt?.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 4, value: completedAt?.timeIntervalSince1970)
+        bindOptionalText(stmt, index: 5, value: error)
+        bindOptionalText(stmt, index: 6, value: id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        return sqlite3_changes(db) > 0
+    }
+
+    @discardableResult
+    func savePeerMemory(_ entry: PeerMemoryEntry) -> Bool {
+        guard let db else { return false }
+        var stmt: OpaquePointer?
+        let sql = """
+            INSERT INTO peer_memory
+                (id, scope, scope_id, memory_key, value, author_agent_id,
+                 author_name, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(scope, scope_id, memory_key) DO UPDATE SET
+                value = excluded.value,
+                author_agent_id = excluded.author_agent_id,
+                author_name = excluded.author_name,
+                updated_at = excluded.updated_at;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        bindOptionalText(stmt, index: 1, value: entry.id)
+        bindOptionalText(stmt, index: 2, value: entry.scope.rawValue)
+        bindOptionalText(stmt, index: 3, value: entry.scopeID)
+        bindOptionalText(stmt, index: 4, value: entry.key)
+        bindOptionalText(stmt, index: 5, value: entry.value)
+        bindOptionalText(stmt, index: 6, value: entry.authorAgentID)
+        bindOptionalText(stmt, index: 7, value: entry.authorName)
+        sqlite3_bind_double(stmt, 8, entry.createdAt.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 9, entry.updatedAt.timeIntervalSince1970)
+        return sqlite3_step(stmt) == SQLITE_DONE
+    }
+
+    func loadPeerMemory(
+        scope: PeerMemoryScope? = nil,
+        scopeID: String? = nil,
+        key: String? = nil,
+        query: String? = nil,
+        limit: Int = 50
+    ) -> [PeerMemoryEntry] {
+        guard let db else { return [] }
+        var filters: [String] = []
+        var values: [String] = []
+        if let scope { filters.append("scope = ?"); values.append(scope.rawValue) }
+        if let scopeID { filters.append("scope_id = ?"); values.append(scopeID) }
+        if let key { filters.append("memory_key = ?"); values.append(key) }
+        if let query {
+            filters.append("(memory_key LIKE ? OR value LIKE ?)")
+            values.append("%\(query)%")
+            values.append("%\(query)%")
+        }
+        var sql = """
+            SELECT id, scope, scope_id, memory_key, value, author_agent_id,
+                   author_name, created_at, updated_at
+            FROM peer_memory
+            """
+        if !filters.isEmpty { sql += " WHERE " + filters.joined(separator: " AND ") }
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var bindIndex: Int32 = 1
+        for value in values {
+            bindOptionalText(stmt, index: bindIndex, value: value)
+            bindIndex += 1
+        }
+        sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, 200))))
+        var result: [PeerMemoryEntry] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let id = optionalText(stmt, index: 0),
+                  let scopeRaw = optionalText(stmt, index: 1),
+                  let scope = PeerMemoryScope(rawValue: scopeRaw),
+                  let scopeID = optionalText(stmt, index: 2),
+                  let key = optionalText(stmt, index: 3),
+                  let value = optionalText(stmt, index: 4),
+                  let authorName = optionalText(stmt, index: 6) else { continue }
+            result.append(PeerMemoryEntry(
+                id: id,
+                scope: scope,
+                scopeID: scopeID,
+                key: key,
+                value: value,
+                authorAgentID: optionalText(stmt, index: 5),
+                authorName: authorName,
+                createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)),
+                updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
+            ))
+        }
+        return result
+    }
+
+    private func decodePeerMessage(_ statement: OpaquePointer?) -> PeerMessage? {
+        guard let id = optionalText(statement, index: 0),
+              let senderName = optionalText(statement, index: 2),
+              let targetAgentID = optionalText(statement, index: 3),
+              let targetName = optionalText(statement, index: 4),
+              let body = optionalText(statement, index: 5),
+              let statusRaw = optionalText(statement, index: 8),
+              let status = PeerMessageStatus(rawValue: statusRaw) else { return nil }
+        return PeerMessage(
+            id: id,
+            senderAgentID: optionalText(statement, index: 1),
+            senderName: senderName,
+            targetAgentID: targetAgentID,
+            targetName: targetName,
+            body: body,
+            conversationID: optionalText(statement, index: 6),
+            replyToID: optionalText(statement, index: 7),
+            status: status,
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 9)),
+            deliveredAt: optionalDouble(statement, index: 10).map { Date(timeIntervalSince1970: $0) },
+            inboxReadAt: optionalDouble(statement, index: 11).map { Date(timeIntervalSince1970: $0) },
+            completedAt: optionalDouble(statement, index: 12).map { Date(timeIntervalSince1970: $0) },
+            error: optionalText(statement, index: 13)
+        )
     }
 
     private func log(_ message: String) {

@@ -293,6 +293,11 @@ enum SelfTest {
         check("qwen MCP gate is the orchestrable flag (not a missing-name check)",
               ProviderDelivery.profile(for: "qwen").isOrchestrable == false
               && ProviderDelivery.profile(for: "claude").isOrchestrable == true)
+        check("peer wake-up names both MCP and CLI inbox paths without a role prompt",
+              PeerMessaging.inboxWakeup.contains("paintade_inbox") &&
+              PeerMessaging.inboxWakeup.contains("paintade peer_inbox") &&
+              !PeerMessaging.inboxWakeup.localizedCaseInsensitiveContains("orchestrator") &&
+              !PeerMessaging.inboxWakeup.localizedCaseInsensitiveContains("manual"))
         check("OpenCode uses launch-flag initial wake and control subsequent wake",
               ProviderDelivery.profile(for: "opencode").initialWakeup == .launchFlag("--prompt") &&
               ProviderDelivery.profile(for: "opencode").subsequentWakeup == .openCodeControl &&
@@ -792,6 +797,10 @@ enum SelfTest {
               ProviderLaunchReadiness.hasInteractivePrompt(
                 "Tip: New Use /fast to enable our fastest inference.\r\nUse /skills to list available skills\r\ngpt-5.6-luna high · ~/Documents/PaintADE-Projekte/test\r\n"
               ))
+        check("Codex xhigh footer after startup unlocks automatic input",
+              ProviderLaunchReadiness.hasInteractivePrompt(
+                "Tip: Try the Desktop app.\r\nRun /review on my current changes\r\ngpt-5.6-luna xhigh · ~/Documents/PaintADE-Projekte/test\r\n"
+              ))
         check("Codex /skills tip alone on a line unlocks",
               ProviderLaunchReadiness.hasInteractivePrompt("Use /skills to list available skills\r\n"))
         check("Claude Code bypass-permissions footer unlocks",
@@ -1257,10 +1266,97 @@ enum SelfTest {
         check("task inbox claim persists across SQLite reopen", loadedTasks.first?.claimedByAgentID == "worker-claimant" && loadedTasks.first?.claimedAt == Date(timeIntervalSince1970: 1_700_000_011))
         check("claim trail mark persists across SQLite reopen",
               loadedTasks.first?.claimTrailRecordedAt == Date(timeIntervalSince1970: 1_700_000_012))
+        let peerMessage = PeerMessage(
+            id: "msg-selftest",
+            senderAgentID: "agent-a",
+            senderName: "A",
+            targetAgentID: "agent-b",
+            targetName: "B",
+            body: "Gemeinsamer Befund",
+            conversationID: "thread-1",
+            replyToID: nil,
+            status: .queued,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_020),
+            deliveredAt: nil,
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        check("peer message persists with direct sender/target and thread ids",
+              store.savePeerMessage(peerMessage) && store.loadPeerMessage(id: peerMessage.id) == peerMessage)
+        check("peer message lifecycle records delivery and completion",
+              store.updatePeerMessage(
+                  id: peerMessage.id,
+                  status: .delivered,
+                  deliveredAt: Date(timeIntervalSince1970: 1_700_000_021),
+                  inboxReadAt: Date(timeIntervalSince1970: 1_700_000_021)
+              ) &&
+              store.updatePeerMessage(id: peerMessage.id, status: .complete, completedAt: Date(timeIntervalSince1970: 1_700_000_022)) &&
+              store.loadPeerMessage(id: peerMessage.id)?.status == .complete)
+        let legacyWake = PeerMessage(
+            id: "msg-legacy-wake",
+            senderAgentID: "agent-a",
+            senderName: "A",
+            targetAgentID: "agent-b",
+            targetName: "B",
+            body: "Wake-up wurde zugestellt, Inhalt aber noch nicht gelesen",
+            conversationID: nil,
+            replyToID: nil,
+            status: .delivered,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_023),
+            deliveredAt: Date(timeIntervalSince1970: 1_700_000_024),
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        let nextQueued = PeerMessage(
+            id: "msg-next-queued",
+            senderAgentID: "agent-a",
+            senderName: "A",
+            targetAgentID: "agent-b",
+            targetName: "B",
+            body: "Neue Nachricht",
+            conversationID: nil,
+            replyToID: nil,
+            status: .queued,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_025),
+            deliveredAt: nil,
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        _ = store.savePeerMessage(legacyWake)
+        _ = store.savePeerMessage(nextQueued)
+        let unreadBefore = store.loadPeerMessages(targetAgentID: "agent-b", limit: 20, unreadOnly: true)
+        check("peer inbox returns unread FIFO including legacy wake-delivered rows",
+              unreadBefore.map { $0.id } == [legacyWake.id, nextQueued.id])
+        check("peer inbox limit is bounded",
+              store.loadPeerMessages(targetAgentID: "agent-b", limit: 200, unreadOnly: true).count <= PeerMessaging.maxInboxLimit)
+        check("peer inbox read cursor suppresses a message after read",
+              store.updatePeerMessage(id: legacyWake.id, status: .delivered, inboxReadAt: Date(timeIntervalSince1970: 1_700_000_026)) &&
+              store.loadPeerMessages(targetAgentID: "agent-b", unreadOnly: true).map { $0.id } == [nextQueued.id])
+        let memory = PeerMemoryEntry(
+            id: "mem-selftest",
+            scope: .shared,
+            scopeID: "workspace",
+            key: "decision",
+            value: "Peer-Bus statt Lead-Board",
+            authorAgentID: "agent-a",
+            authorName: "A",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_030),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_030)
+        )
+        check("shared peer memory round-trips and is searchable",
+              store.savePeerMemory(memory) &&
+              store.loadPeerMemory(scope: .shared, scopeID: "workspace", key: "decision").first?.value == memory.value &&
+              store.loadPeerMemory(query: "Lead-Board").first?.id == memory.id)
         let reopened = SessionStore(databaseURL: tmp) // runs migrate() again
         check("migration idempotent on reopen", reopened.loadWindows().count == 2)
         check("browser migration is idempotent", reopened.loadBrowsers().count == 1)
         check("task activity migration is idempotent", reopened.loadTaskActivities().count == 1)
+        check("peer collaboration migration is idempotent",
+              reopened.loadPeerMessage(id: peerMessage.id)?.status == .complete &&
+              reopened.loadPeerMemory(scope: .shared, scopeID: "workspace", key: "decision").count == 1)
         try? FileManager.default.removeItem(at: tmp)
 
         // Legacy (pre-project) database: build the OLD schema by hand, then
@@ -2583,7 +2679,7 @@ enum SelfTest {
                       v6Store.loadWindows().first?.id == "win-1"
               }())
         let reopenedV6 = SessionStore(databaseURL: v5URL)
-        check("double-open is idempotent and bumps to version 10",
+        check("double-open is idempotent and bumps to version 12",
               {
                   var versionDB: OpaquePointer?
                   sqlite3_open(v5URL.path, &versionDB)
@@ -2594,7 +2690,7 @@ enum SelfTest {
                   }
                   sqlite3_finalize(stmt)
                   sqlite3_close(versionDB)
-                  return version == 10 && reopenedV6.loadTaskActivities().count == 1
+                  return version == 12 && reopenedV6.loadTaskActivities().count == 1
               }())
 
         // Run round-trip incl. plan/limits/security/synthesis JSON columns.

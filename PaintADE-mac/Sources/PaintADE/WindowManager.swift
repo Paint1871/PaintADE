@@ -578,9 +578,6 @@ final class WindowManager {
         controller.onDidBecomeKey = { [weak self] c in
             self?.lastFocused = c.name
         }
-        controller.onToggleOrchestrator = { [weak self] c in
-            _ = self?.toggleOrchestrator(named: c.name)
-        }
         controller.onLaunchStateChanged = { [weak self] state in
             self?.agentBecame(controller, state: state)
         }
@@ -602,6 +599,11 @@ final class WindowManager {
         }
         controller.onBoardDeliveryFlushed = { [weak self] controller, assignmentId, leadWake in
             self?.handleBoardDeliveryFlushed(controller: controller, assignmentId: assignmentId, leadWake: leadWake)
+        }
+        controller.onPeerDeliveryFlushed = { [weak self] _, messageID, delivered in
+            DispatchQueue.main.async {
+                self?.handlePeerDeliveryReceipt(messageID: messageID, delivered: delivered)
+            }
         }
         controller.onBoardUserResultRequest = { [weak self] controller, status in
             self?.promptUserBoardResult(controller: controller, status: status)
@@ -1560,7 +1562,9 @@ final class WindowManager {
         return true
     }
 
-    /// User-facing task send (voice / typed command bar).
+    /// Legacy task send for typed/bridge compatibility paths. User voice now
+    /// calls `sendPeerMessageFromUser` so it cannot fall back to lead-bound
+    /// board delivery.
     ///
     /// - **Orchestrable** providers (Claude, Codex, Gemini, OpenCode): structured
     ///   MCP inbox delivery only — same protocol as the bridge.
@@ -1575,9 +1579,44 @@ final class WindowManager {
     /// Cleared on each `sendTask` entry; set only when returning false with a
     /// user-facing reason. Callers should prefer this over a generic message.
     private(set) var lastSendTaskFailureMessage: String?
+    /// User voice delivery uses the role-neutral peer bus. Kept separate from
+    /// the legacy task failure copy so bridged/board requests remain honest.
+    private(set) var lastPeerMessageFailureMessage: String?
 
-    /// When heavy runs are parked and a board session/lead exists, voice and
-    /// typed sends use **board assign** so `paintade collect` can see results.
+    /// User-originated voice messages enter the same durable peer bus that
+    /// agents use. The body is persisted first; the provider only receives a
+    /// short inbox wake-up and pulls the message itself.
+    @discardableResult
+    func sendPeerMessageFromUser(toName: String, text: String) -> PeerMessage? {
+        lastPeerMessageFailureMessage = nil
+        do {
+            return try sendPeerMessage(
+                toIDOrName: toName,
+                body: text,
+                conversationID: nil,
+                replyToID: nil,
+                authority: .user
+            )
+        } catch let error as PeerMessagingError {
+            switch error {
+            case .unauthorized:
+                lastPeerMessageFailureMessage = "Keine Berechtigung für Peer-Nachrichten."
+            case .invalidArgs(let message):
+                lastPeerMessageFailureMessage = message
+            case .notFound:
+                lastPeerMessageFailureMessage = "\(toName) ist nicht geöffnet oder kein gültiges Peer-Ziel."
+            case .persistence:
+                lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht dauerhaft gespeichert werden."
+            }
+            return nil
+        } catch {
+            lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gesendet werden."
+            return nil
+        }
+    }
+
+    /// When heavy runs are parked and a board session/lead exists, this legacy
+    /// typed path uses **board assign** so `paintade collect` can see results.
     @discardableResult
     func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true) -> Bool {
         lastSendTaskFailureMessage = nil
@@ -1946,6 +1985,257 @@ final class WindowManager {
     /// config). Missing cards report false.
     func agentCanReceiveMCPTask(idOrName: String) -> Bool {
         controller(named: idOrName)?.canReceiveMCPTaskDelivery() ?? false
+    }
+
+    // MARK: Peer collaboration
+
+    func sendPeerMessage(
+        toIDOrName target: String,
+        body: String,
+        conversationID: String?,
+        replyToID: String?,
+        authority: CallerAuthority
+    ) throws -> PeerMessage {
+        guard authority != .none else { throw PeerMessagingError.unauthorized }
+        guard let targetRecord = agentRecord(idOrName: target) else { throw PeerMessagingError.notFound }
+        guard !(Provider.resolve(id: targetRecord.providerID)?.isPlainShell ?? false) else {
+            throw PeerMessagingError.invalidArgs("Peer-Ziel muss eine Agentenkarte sein, kein Plain-Terminal.")
+        }
+        guard let body = PeerMessaging.clean(body, max: PeerMessaging.maxMessageLength) else {
+            throw PeerMessagingError.invalidArgs("Nachricht fehlt oder ist zu lang.")
+        }
+        let conversation = conversationID.flatMap { PeerMessaging.clean($0, max: PeerMessaging.maxConversationIDLength) }
+        if conversationID != nil, conversation == nil {
+            throw PeerMessagingError.invalidArgs("conversation_id ist leer oder zu lang.")
+        }
+        let replyTo = replyToID.flatMap { PeerMessaging.clean($0, max: 160) }
+        if replyToID != nil, replyTo == nil {
+            throw PeerMessagingError.invalidArgs("reply_to ist leer oder zu lang.")
+        }
+
+        let senderAgentID: String?
+        let senderName: String
+        switch authority {
+        case .user:
+            senderAgentID = nil
+            senderName = "user"
+        case .agent(let identity):
+            senderAgentID = identity.agentID
+            senderName = identity.name
+        case .none:
+            throw PeerMessagingError.unauthorized
+        }
+        let now = Date()
+        let message = PeerMessage(
+            id: "msg_\(UUID().uuidString)",
+            senderAgentID: senderAgentID,
+            senderName: senderName,
+            targetAgentID: targetRecord.id,
+            targetName: targetRecord.name,
+            body: body,
+            conversationID: conversation,
+            replyToID: replyTo,
+            status: .queued,
+            createdAt: now,
+            deliveredAt: nil,
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        guard store.savePeerMessage(message) else { throw PeerMessagingError.persistence }
+        guard let targetController = controller(named: targetRecord.name) else {
+            _ = store.updatePeerMessage(
+                id: message.id,
+                status: .failed,
+                completedAt: now,
+                error: "Ziel-Agent ist nicht mehr geöffnet."
+            )
+            throw PeerMessagingError.notFound
+        }
+        _ = targetController.wakeForPeerMessage(messageID: message.id)
+        onActivityChanged?()
+        return store.loadPeerMessage(id: message.id) ?? message
+    }
+
+    private func handlePeerDeliveryReceipt(messageID: String, delivered: Bool) {
+        guard let message = store.loadPeerMessage(id: messageID), !message.status.isTerminal else { return }
+        if delivered {
+            // The PTY/control write only delivered the wake-up. The message
+            // becomes delivered when the agent actually reads its inbox.
+            // Keeping it unread prevents a fast wake-up from consuming the
+            // durable message before MCP/CLI can pull it.
+        } else {
+            // A failed wake-up is retryable: keep the message queued instead
+            // of turning a transport hiccup into a terminal message failure.
+            _ = store.updatePeerMessage(
+                id: messageID,
+                status: .queued,
+                error: "Peer-Wakeup konnte nicht zugestellt werden."
+            )
+        }
+        onActivityChanged?()
+    }
+
+    func peerInbox(for authority: CallerAuthority, limit: Int) throws -> [PeerMessage] {
+        switch authority {
+        case .user:
+            return store.loadPeerMessages(limit: limit)
+        case .agent(let identity):
+            var messages = store.loadPeerMessages(
+                targetAgentID: identity.agentID,
+                limit: max(1, min(limit, PeerMessaging.maxInboxLimit)),
+                unreadOnly: true
+            )
+            let readAt = Date()
+            for index in messages.indices {
+                let message = messages[index]
+                guard store.updatePeerMessage(
+                    id: message.id,
+                    status: .delivered,
+                    deliveredAt: message.deliveredAt ?? readAt,
+                    inboxReadAt: readAt,
+                    error: nil
+                ) else { throw PeerMessagingError.persistence }
+                messages[index].status = .delivered
+                messages[index].deliveredAt = message.deliveredAt ?? readAt
+                messages[index].inboxReadAt = readAt
+                messages[index].error = nil
+            }
+            return messages
+        case .none:
+            throw PeerMessagingError.unauthorized
+        }
+    }
+
+    func peerMessage(id: String, for authority: CallerAuthority) throws -> PeerMessage {
+        guard let message = store.loadPeerMessage(id: id) else { throw PeerMessagingError.notFound }
+        switch authority {
+        case .user:
+            return message
+        case .agent(let identity):
+            guard message.targetAgentID == identity.agentID || message.senderAgentID == identity.agentID else {
+                throw PeerMessagingError.unauthorized
+            }
+            return message
+        case .none:
+            throw PeerMessagingError.unauthorized
+        }
+    }
+
+    func completePeerMessage(
+        id: String,
+        status: PeerMessageStatus,
+        error: String?,
+        authority: CallerAuthority
+    ) throws -> PeerMessage {
+        guard status == .processing || status == .complete || status == .failed else {
+            throw PeerMessagingError.invalidArgs("status muss processing, complete oder failed sein.")
+        }
+        let message = try peerMessage(id: id, for: authority)
+        if case .agent(let identity) = authority, message.targetAgentID != identity.agentID {
+            throw PeerMessagingError.unauthorized
+        }
+        let now = Date()
+        let completedAt = status.isTerminal ? now : nil
+        let cleanError = error.flatMap { PeerMessaging.clean($0, max: 2_000) }
+        guard store.updatePeerMessage(
+            id: id,
+            status: status,
+            completedAt: completedAt,
+            error: cleanError
+        ) else { throw PeerMessagingError.persistence }
+        onActivityChanged?()
+        return store.loadPeerMessage(id: id) ?? message
+    }
+
+    func writePeerMemory(
+        scope: PeerMemoryScope,
+        scopeID requestedScopeID: String?,
+        key rawKey: String,
+        value rawValue: String,
+        authority: CallerAuthority
+    ) throws -> PeerMemoryEntry {
+        guard authority != .none else { throw PeerMessagingError.unauthorized }
+        guard let key = PeerMessaging.clean(rawKey, max: PeerMessaging.maxKeyLength),
+              let value = PeerMessaging.clean(rawValue, max: PeerMessaging.maxMemoryValueLength) else {
+            throw PeerMessagingError.invalidArgs("Memory-Key oder Wert fehlt bzw. ist zu lang.")
+        }
+        let scopeID: String
+        switch scope {
+        case .shared:
+            scopeID = "workspace"
+        case .thread:
+            guard let requestedScopeID = requestedScopeID.flatMap({ PeerMessaging.clean($0, max: PeerMessaging.maxConversationIDLength) }) else {
+                throw PeerMessagingError.invalidArgs("thread-Memory braucht eine conversation_id.")
+            }
+            scopeID = requestedScopeID
+        case .agent:
+            switch authority {
+            case .agent(let identity):
+                if let requestedScopeID, requestedScopeID != identity.agentID {
+                    throw PeerMessagingError.unauthorized
+                }
+                scopeID = identity.agentID
+            case .user:
+                guard let requestedScopeID = requestedScopeID.flatMap({ PeerMessaging.clean($0, max: 160) }) else {
+                    throw PeerMessagingError.invalidArgs("agent-Memory braucht eine agent_id.")
+                }
+                scopeID = requestedScopeID
+            case .none:
+                throw PeerMessagingError.unauthorized
+            }
+        }
+        let authorAgentID: String?
+        let authorName: String
+        switch authority {
+        case .user:
+            authorAgentID = nil
+            authorName = "user"
+        case .agent(let identity):
+            authorAgentID = identity.agentID
+            authorName = identity.name
+        case .none:
+            throw PeerMessagingError.unauthorized
+        }
+        let now = Date()
+        let entry = PeerMemoryEntry(
+            id: "mem_\(UUID().uuidString)",
+            scope: scope,
+            scopeID: scopeID,
+            key: key,
+            value: value,
+            authorAgentID: authorAgentID,
+            authorName: authorName,
+            createdAt: now,
+            updatedAt: now
+        )
+        guard store.savePeerMemory(entry) else { throw PeerMessagingError.persistence }
+        onActivityChanged?()
+        return store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, limit: 1).first ?? entry
+    }
+
+    func readPeerMemory(
+        scope: PeerMemoryScope?,
+        scopeID: String?,
+        key: String?,
+        query: String?,
+        limit: Int,
+        authority: CallerAuthority
+    ) throws -> [PeerMemoryEntry] {
+        guard authority != .none else { throw PeerMessagingError.unauthorized }
+        let entries = store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, query: query, limit: 200)
+        switch authority {
+        case .user:
+            return Array(entries.prefix(limit))
+        case .agent(let identity):
+            let visible = entries.filter { entry in
+                entry.scope == .shared || entry.scope == .thread ||
+                    (entry.scope == .agent && entry.scopeID == identity.agentID)
+            }
+            return Array(visible.prefix(max(1, min(limit, 200))))
+        case .none:
+            throw PeerMessagingError.unauthorized
+        }
     }
 
     func nextAssignedTask(forAgentID agentID: String) -> TaskActivity? {

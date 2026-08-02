@@ -38,6 +38,12 @@ OPTIONAL_MODE=0
 BROWSER_TASK_VALUE=""
 TASK_VALUE=""
 CANCEL_MODE=0
+THREAD_VALUE=""
+REPLY_TO_VALUE=""
+LIMIT_VALUE=""
+SCOPE_VALUE=""
+SCOPE_ID_VALUE=""
+KEY_VALUE=""
 
 usage() {
   cat <<'EOF'
@@ -105,6 +111,16 @@ Desktop:
   paintade browser [https-url] --task <task-id>
                                       Open a research card bound to a task
   paintade focus <agent-id|name>      Bring a card to the front
+
+Peer collaboration (role-neutral MCP path):
+  paintade peer_spawn <provider> <name> [--task "<first message>"]
+  paintade peer_send <agent-id|name> "<message>" [--thread <id>] [--reply-to <id>]
+  paintade peer_inbox [--limit <n>]
+  paintade peer_get <message-id>
+  paintade peer_complete <message-id> <processing|complete|failed> ["<error>"]
+  paintade memory_write <shared|thread|agent> <key> "<value>" [--scope-id <id>]
+  paintade memory_read [--scope <scope>] [--scope-id <id>] [--key <key>] [--limit <n>]
+  paintade memory_search "<query>" [--scope <scope>] [--limit <n>]
 
 Flags:
   --expect "<text>"                   Expected result for agent/task
@@ -274,7 +290,9 @@ bridge_call() {
   trap - EXIT
 
   waited=0
-  while [ ! -f "$res" ] && [ "$waited" -lt 100 ]; do
+  # Keep the shell client timeout aligned with the MCP facade (30 seconds).
+  # These are polling iterations, not a message/command batch size.
+  while [ ! -f "$res" ] && [ "$waited" -lt 300 ]; do
     sleep 0.1
     waited=$((waited + 1))
   done
@@ -374,7 +392,7 @@ while [ "$remaining" -gt 0 ]; do
       shift
       remaining=$((remaining - 1))
       ;;
-    --expect|--next|--run|--after|--task)
+    --expect|--next|--run|--after|--task|--thread|--reply-to|--limit|--scope|--scope-id|--key)
       if [ "$remaining" -lt 2 ]; then
         echo "$1 braucht einen Wert." >&2
         exit 2
@@ -391,6 +409,12 @@ while [ "$remaining" -gt 0 ]; do
         # --task is dual-use: browser bind id OR board spawn first assignment.
         # Browser command still requires the flag; spawn/assign read TASK_VALUE.
         --task) BROWSER_TASK_VALUE=$value; TASK_VALUE=$value ;;
+        --thread) THREAD_VALUE=$value ;;
+        --reply-to) REPLY_TO_VALUE=$value ;;
+        --limit) LIMIT_VALUE=$value ;;
+        --scope) SCOPE_VALUE=$value ;;
+        --scope-id) SCOPE_ID_VALUE=$value ;;
+        --key) KEY_VALUE=$value ;;
       esac
       ;;
     --optional)
@@ -526,6 +550,48 @@ case "$command" in
   focus)
     [ "$#" -ge 1 ] || { usage >&2; exit 2; }
     bridge_call focus "$(args_object "name=$1")"
+    ;;
+  peer_spawn)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    provider=$1
+    name=$2
+    shift 2
+    task="${TASK_VALUE:-$*}"
+    bridge_call peer_spawn "$(args_object "provider=$provider" "name=$name" "task=$task" "conversation_id=$THREAD_VALUE")"
+    ;;
+  peer_send)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    to=$1
+    shift
+    bridge_call peer_send "$(args_object "to=$to" "text=$*" "conversation_id=$THREAD_VALUE" "reply_to=$REPLY_TO_VALUE")"
+    ;;
+  peer_inbox)
+    bridge_call peer_inbox "$(args_object "limit=$LIMIT_VALUE")"
+    ;;
+  peer_get)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call peer_get "$(args_object "id=$1")"
+    ;;
+  peer_complete)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    id=$1
+    status=$2
+    shift 2
+    bridge_call peer_complete "$(args_object "id=$id" "status=$status" "error=$*")"
+    ;;
+  memory_write)
+    [ "$#" -ge 3 ] || { usage >&2; exit 2; }
+    scope=$1
+    key=$2
+    shift 2
+    bridge_call memory_write "$(args_object "scope=$scope" "scope_id=$SCOPE_ID_VALUE" "key=$key" "value=$*")"
+    ;;
+  memory_read)
+    bridge_call memory_read "$(args_object "scope=$SCOPE_VALUE" "scope_id=$SCOPE_ID_VALUE" "key=$KEY_VALUE" "limit=$LIMIT_VALUE")"
+    ;;
+  memory_search)
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
+    bridge_call memory_search "$(args_object "query=$1" "scope=$SCOPE_VALUE" "limit=$LIMIT_VALUE")"
     ;;
   run)
     # --run is swallowed by the global flag loop but only agent/task read

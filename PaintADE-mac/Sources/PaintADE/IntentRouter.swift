@@ -132,7 +132,7 @@ enum IntentRouter {
         Regeln:
         - "target" ist EXAKT der Name eines offenen Agenten aus der Liste (notfalls den ähnlichsten wählen), sonst null.
         - "text" übernimmt den Aufgabentext/Diktat-Text WÖRTLICH aus der Äußerung. Entferne nur Höflichkeitsfüllungen am Anfang (bitte, mal, kannst du). Keine Umschreibungen.
-        - "send_task" nur mit nichtleerem "text". Ohne "target" geht die Aufgabe an den zuletzt fokussierten Agenten.
+        - "send_task" nur mit nichtleerem "text". Die Voice-Nachricht geht als Peer-Nachricht an den Zielagenten. Ohne "target" geht sie an den zuletzt fokussierten Agenten.
         - "dictate" wie send_task, aber für Diktat/„tippe das rein"/„schreib ihm" ohne Aufgaben-Umschreibung.
         - "open" mit "provider" und optionalem "target" als Wunschname.
         - "status" für "was macht X / wie weit ist X"; "show_all" für "wer ist da / welche Agenten laufen".
