@@ -2167,6 +2167,7 @@ enum SelfTest {
         WorkspaceMCPConfiguration.release(crashLease)
 
         print("\nSystem speech profile:")
+        check("Grok TTS is a selectable engine", AppConfig.ttsEngines.contains("grok"))
         check("system speech keeps ordinary feedback intact",
               SystemSpeechProfile.speakable("Chase ist fertig.") == "Chase ist fertig.")
         check("system speech spells technical initialisms",

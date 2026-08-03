@@ -5,7 +5,7 @@ import AppKit
 /// Pipeline:
 ///   utterance → pending-gate → IntentParser (command fast path)
 ///            → Fusion LLM router (command | dictate | converse | clarify)
-///            → SafetyGate → WindowManager tools → SpeechFeedback (Qwen TTS)
+///            → SafetyGate → WindowManager tools → SpeechFeedback (selected TTS)
 ///
 /// Conversation tools (`status`, `show_all`, focus/open/send via intents) are
 /// the only side effects — the LLM never writes a PTY itself.

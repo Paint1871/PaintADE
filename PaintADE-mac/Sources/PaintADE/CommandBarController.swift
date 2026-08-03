@@ -43,6 +43,76 @@ private final class CommandBarContainer: NSView {
     }
 }
 
+/// A small pixel-HUD surface for the command rail. It deliberately avoids the
+/// stock rounded macOS capsule so the persistent control strip reads as part
+/// of PaintADE's pixel workspace instead of as a second system dock.
+private final class PixelCommandRail: NSView {
+    override var isOpaque: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.28
+        layer?.shadowRadius = 8
+        layer?.shadowOffset = CGSize(width: 0, height: -3)
+        retheme()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func retheme() {
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let notch: CGFloat = 6
+
+        let surface = NSBezierPath()
+        surface.move(to: NSPoint(x: rect.minX + notch, y: rect.minY))
+        surface.line(to: NSPoint(x: rect.maxX - notch, y: rect.minY))
+        surface.line(to: NSPoint(x: rect.maxX, y: rect.minY + notch))
+        surface.line(to: NSPoint(x: rect.maxX, y: rect.maxY - notch))
+        surface.line(to: NSPoint(x: rect.maxX - notch, y: rect.maxY))
+        surface.line(to: NSPoint(x: rect.minX + notch, y: rect.maxY))
+        surface.line(to: NSPoint(x: rect.minX, y: rect.maxY - notch))
+        surface.line(to: NSPoint(x: rect.minX, y: rect.minY + notch))
+        surface.close()
+
+        Theme.card.withAlphaComponent(Theme.appearance == .dark ? 0.46 : 0.78).setFill()
+        surface.fill()
+
+        // The rail is one surface, not a top hairline with loose controls
+        // hanging off its right edge. Keep a complete, quiet pixel outline
+        // around the capsule so the settings control has a real end-stop.
+        Theme.cursor.withAlphaComponent(Theme.appearance == .dark ? 0.46 : 0.64).setStroke()
+        surface.lineWidth = 1
+        surface.stroke()
+
+        NSColor.white.withAlphaComponent(Theme.appearance == .dark ? 0.035 : 0.22).setStroke()
+        let grid = NSBezierPath()
+        for x in stride(from: rect.minX + 16, to: rect.maxX - 8, by: 16) {
+            grid.move(to: NSPoint(x: x, y: rect.minY + 4))
+            grid.line(to: NSPoint(x: x, y: rect.maxY - 4))
+        }
+        for y in stride(from: rect.minY + 8, to: rect.maxY - 4, by: 8) {
+            grid.move(to: NSPoint(x: rect.minX + 4, y: y))
+            grid.line(to: NSPoint(x: rect.maxX - 4, y: y))
+        }
+        grid.lineWidth = 0.5
+        grid.stroke()
+
+        Theme.cursor.withAlphaComponent(0.72).setFill()
+        NSRect(x: rect.minX + 3, y: rect.maxY - 5, width: 2, height: 2).fill()
+        NSRect(x: rect.maxX - 5, y: rect.minY + 3, width: 2, height: 2).fill()
+    }
+}
+
 // MARK: - Mic status (idle symbol / listening dot + pulse ring)
 
 final class MicStatusView: NSView {
@@ -57,7 +127,7 @@ final class MicStatusView: NSView {
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
         wantsLayer = true
-        layer?.cornerRadius = 13
+        layer?.cornerRadius = 6
 
         icon.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Diktat")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
@@ -207,7 +277,7 @@ final class CommandField: NSTextField {
         font = Theme.mono(13)
         textColor = Theme.text
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 5
         layer?.borderWidth = 1
         layer?.borderColor = NSColor.clear.cgColor
         delegate = self
@@ -436,7 +506,7 @@ private final class ProjectTriggerView: NSView {
 final class CommandBarController {
     let panel: CommandBarPanel
     private let container: CommandBarContainer
-    private let capsule: NSView
+    private let capsule: PixelCommandRail
     private let mic: MicStatusView
     let field: CommandField
     private let projectTrigger: BarButton
@@ -485,8 +555,8 @@ final class CommandBarController {
     /// falling back to the primary display.
     private var workspaceFrameResolver = WorkspaceFrameResolver()
 
-    private static let capsuleW: CGFloat = 600
-    private static let capsuleH: CGFloat = 30
+    private static let capsuleW: CGFloat = 594
+    private static let capsuleH: CGFloat = 40
 
     init() {
         panel = CommandBarPanel(
@@ -510,31 +580,37 @@ final class CommandBarController {
         container = CommandBarContainer(frame: NSRect(origin: .zero, size: NSSize(width: Self.capsuleW, height: Self.capsuleH)))
         panel.contentView = container
 
-        capsule = Theme.makeGlass(cornerRadius: 9, tintAlpha: Theme.glassAlphaBar)
+        capsule = PixelCommandRail(frame: NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH))
         capsule.frame = NSRect(x: 0, y: 0, width: Self.capsuleW, height: Self.capsuleH)
         container.addSubview(capsule)
 
         // Zones left→right inside the compact capsule.
         mic = MicStatusView()
-        mic.frame = NSRect(x: 3, y: 2, width: 26, height: 26)
+        mic.frame = NSRect(x: 6, y: 5, width: 30, height: 30)
         capsule.addSubview(mic)
 
         let hairline = NSView()
         hairline.wantsLayer = true
         hairline.layer?.backgroundColor = Theme.border.cgColor
-        hairline.frame = NSRect(x: 33, y: 6, width: 1, height: 18)
+        hairline.frame = NSRect(x: 44, y: 8, width: 1, height: 24)
         capsule.addSubview(hairline)
         barHairline = hairline
 
         field = CommandField()
-        field.frame = NSRect(x: 40, y: 1, width: 280, height: 28)
+        field.frame = NSRect(x: 52, y: 4, width: 292, height: 32)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 326, y: 1, width: 118, height: 28), cornerRadius: 5, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 350, y: 4, width: 112, height: 32), cornerRadius: 4, accessibilityLabel: "Projekt wechseln")
         capsule.addSubview(projectTrigger)
+
+        let actionDivider = NSView()
+        actionDivider.wantsLayer = true
+        actionDivider.layer?.backgroundColor = Theme.border.cgColor
+        actionDivider.frame = NSRect(x: 468, y: 8, width: 1, height: 24)
+        capsule.addSubview(actionDivider)
 
         let iconCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         let iconTint = Theme.text.withAlphaComponent(0.72)
@@ -545,7 +621,7 @@ final class CommandBarController {
         search.contentTintColor = iconTint
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 450, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Spotlight-Suche")
+        searchButton = BarButton(content: search, frame: NSRect(x: 476, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Spotlight-Suche")
         searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
         capsule.addSubview(searchButton)
         searchIcon = search
@@ -556,7 +632,7 @@ final class CommandBarController {
         arrange.contentTintColor = iconTint
         arrange.imageScaling = .scaleNone
         arrange.imageAlignment = .alignCenter
-        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 480, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Fenster anordnen")
+        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 504, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Fenster anordnen")
         arrangeButton.toolTip = "Fenster anordnen"
         capsule.addSubview(arrangeButton)
         arrangeIcon = arrange
@@ -567,7 +643,7 @@ final class CommandBarController {
         plus.contentTintColor = iconTint
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 510, y: 1, width: 26, height: 28), cornerRadius: 5, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 532, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Neues Fenster")
         capsule.addSubview(plusButton)
         plusIcon = plus
 
@@ -577,7 +653,7 @@ final class CommandBarController {
         settings.contentTintColor = iconTint
         settings.imageScaling = .scaleNone
         settings.imageAlignment = .alignCenter
-        settingsButton = BarButton(content: settings, frame: NSRect(x: 540, y: 1, width: 28, height: 28), cornerRadius: 5, accessibilityLabel: "Einstellungen")
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 560, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Einstellungen")
         settingsButton.toolTip = "Einstellungen"
         capsule.addSubview(settingsButton)
         settingsIcon = settings
@@ -611,6 +687,7 @@ final class CommandBarController {
 
     private func retheme() {
         let tint = Theme.text.withAlphaComponent(0.72)
+        capsule.retheme()
         searchIcon?.contentTintColor = tint
         arrangeIcon?.contentTintColor = tint
         plusIcon?.contentTintColor = tint

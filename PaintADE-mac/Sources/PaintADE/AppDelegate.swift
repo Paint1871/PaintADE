@@ -25,6 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
+    private var startupFullscreenAttempts = 0
+    private var fullscreenTransitionPending = false
     /// Finder / shell URL events can arrive before the full-screen workspace
     /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
     private var pendingDesktopURLs: [URL] = []
@@ -454,19 +456,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Enter PaintADE's dedicated full-screen Space. The in-app command
         // dock remains part of that workspace; the separate Spotlight palette
-        // is hidden until its hotkey is used.
+        // is hidden until its hotkey is used. Workspace creation waits for the
+        // Space transition so restored cards cannot be born on the old Space.
         DispatchQueue.main.async { [weak self] in
-            self?.backgroundWindow?.toggleFullScreen(nil)
-        }
-
-        // Safety net if the full-screen transition takes longer than usual.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.ensureWorkspace()
+            self?.requestStartupFullscreen()
         }
     }
 
     // Keep the app alive (the dock persists) even when all agent windows are closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    // PaintADE owns workspace persistence through SessionStore/WindowManager.
+    // Letting AppKit restore its own window archive as well can resurrect an
+    // unidentified pre-fullscreen window during launch and split the cards
+    // across Spaces. Native state restoration is therefore deliberately off;
+    // the saved Canvas is the single source of truth.
+    @objc(applicationShouldRestoreState:)
+    func applicationShouldRestoreState(_ app: NSApplication) -> Bool {
+        false
+    }
+
+    @objc(applicationShouldSaveState:)
+    private func applicationShouldSaveState(_ app: NSApplication) -> Bool {
         false
     }
 
@@ -518,10 +531,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: NSWindowDelegate
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        guard let backgroundWindow,
+              (notification.object as AnyObject?) === backgroundWindow else { return }
+        fullscreenTransitionPending = false
+        startupFullscreenAttempts = 0
         // Create (or re-show) the workspace now that we are on the full-screen Space,
         // so the windows are born on the same Space as the background.
-        popup.attach(to: backgroundWindow)
+        popup.attach(to: self.backgroundWindow)
         ensureWorkspace()
+        // AppKit can deliver the notification just before the new Space is
+        // active. One deferred pass makes the auxiliary cards follow the
+        // background even on slower Space transitions.
+        DispatchQueue.main.async { [weak self] in
+            self?.windowManager.bringAllToFront()
+            self?.reanchorWorkspaceOverlays()
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard let backgroundWindow,
+              (notification.object as AnyObject?) === backgroundWindow else { return }
+        // Keep the normal-window escape hatch usable too; cards must never
+        // remain stranded in the former full-screen Space.
+        windowManager.bringAllToFront()
+        reanchorWorkspaceOverlays()
+    }
+
+    private func requestStartupFullscreen() {
+        guard let backgroundWindow else { return }
+        if backgroundWindow.styleMask.contains(.fullScreen) {
+            ensureWorkspace()
+            return
+        }
+        guard !fullscreenTransitionPending else { return }
+
+        // A launch can briefly race AppKit's activation. Retry once after the
+        // transition window instead of constructing cards on the wrong Space.
+        guard startupFullscreenAttempts < 2 else {
+            NSLog("[Workspace] fullscreen unavailable after startup retries; restoring cards in the current space")
+            ensureWorkspace()
+            windowManager.bringAllToFront()
+            return
+        }
+
+        startupFullscreenAttempts += 1
+        fullscreenTransitionPending = true
+        NSApp.activate(ignoringOtherApps: true)
+        backgroundWindow.makeKeyAndOrderFront(nil)
+        backgroundWindow.toggleFullScreen(nil)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self else { return }
+            self.fullscreenTransitionPending = false
+            if self.backgroundWindow?.styleMask.contains(.fullScreen) == true {
+                self.ensureWorkspace()
+            } else {
+                self.requestStartupFullscreen()
+            }
+        }
     }
 
     private func ensureWorkspace() {
@@ -2392,6 +2459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         background.backgroundColor = .clear
         background.hasShadow = false
         background.isReleasedWhenClosed = false
+        background.isRestorable = false
         background.collectionBehavior = [.fullScreenPrimary]
         background.delegate = self
 
@@ -2571,6 +2639,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard AppConfig.grokRealtimeVoices.contains(normalized) else { return }
         AppConfig.write { $0["grokRealtimeVoice"] = normalized }
         config = AppConfig.load()
+        // The standalone TTS fallback shares this voice id with Realtime;
+        // hot-reload both paths when the user changes it in Settings.
+        windowManager.applySpeechConfig(config)
         settingsPanel.refreshIfVisible()
     }
 
@@ -2952,6 +3023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         reloadVoiceConfigFromDisk()
         let label: String
         switch engine {
+        case "grok": label = "Grok Voice"
         case "qwen": label = "Qwen"
         case "piper": label = "Piper"
         default: label = "System"

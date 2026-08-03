@@ -673,7 +673,7 @@ enum IntentParser {
                 if let openName = knownNames.first(where: { $0.lowercased() == word }) {
                     return .focus(name: openName)
                 }
-                if let poolName = namePool.first(where: { $0.lowercased() == word }) {
+                if let poolName = recognizedNamePool.first(where: { $0.lowercased() == word }) {
                     return .open(providerID: nil, name: poolName)
                 }
                 break // only the first content word counts
@@ -730,7 +730,7 @@ enum IntentParser {
            let exact = knownNames.first(where: { kn in words.contains(kn.lowercased()) }) {
             return .focus(name: exact)
         }
-        let pool = namePool + knownNames
+        let pool = recognizedNamePool + knownNames
         let meaningful = words.filter { !bareNameFillers.contains($0) && !stopWords.contains($0) }
         guard (1...2).contains(meaningful.count) else { return nil }
         guard let name = bareFuzzyMatch(meaningful[0], in: pool) else { return nil }
@@ -819,7 +819,7 @@ enum IntentParser {
         if let open = Phonetics.resolve(word, in: knownNames) {
             return open
         }
-        return Phonetics.resolve(word, in: namePool)
+        return Phonetics.resolve(word, in: recognizedNamePool)
     }
 
     /// Exact two-token match against open agent names only ("Rocky Dean").

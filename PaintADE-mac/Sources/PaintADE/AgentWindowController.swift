@@ -585,6 +585,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch(activate: activate)
     }
 
+    /// Reattach a card to the active PaintADE Space after the background
+    /// window completes its native fullscreen transition. The flag is scoped
+    /// to this recovery pass so background workers still remain user-space
+    /// neutral when they are spawned from another application.
+    func bringToCurrentWorkspace() {
+        let originalBehavior = window.collectionBehavior
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.window.collectionBehavior = originalBehavior
+        }
+    }
+
     /// Canvas navigation deliberately does not scale terminal typography or
     /// chrome. A card is a stable detail surface; zoom changes its location
     /// in the team atlas, not the editor's cursor, line wrapping or text.

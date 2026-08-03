@@ -26,7 +26,7 @@ enum SpeechVocabulary {
         \(glossary). \
         Qwen wird Qwen geschrieben und klingt wie Kwen. \
         Codex, Claude, Gemini, Grok und OpenCode sind Agenten-CLIs. \
-        Chase plant die Architektur. Marshall recherchiert. Skye wartet. \
+        Piko plant die Architektur. Keno recherchiert. Tavi wartet. \
         Ein neuer Qwen-Agent startet. Codex und Claude sind geöffnet.
         """
     }
@@ -42,6 +42,15 @@ enum SpeechVocabulary {
     /// Whole-word replacements after STT. Keys are lowercase.
     /// Values keep the canonical casing we want downstream parsers to see.
     static let transcriptAliases: [String: String] = [
+        // PaintADE callsigns — keep casing stable when STT returns lowercase.
+        "piko": "Piko",
+        "keno": "Keno",
+        "tavi": "Tavi",
+        "rumi": "Rumi",
+        "zeno": "Zeno",
+        "nemi": "Nemi",
+        "lumo": "Lumo",
+        "bimo": "Bimo",
         // Qwen (Chinese /kwɛn/ — Whisper invents many German spellings)
         "quen": "Qwen",
         "kwen": "Qwen",

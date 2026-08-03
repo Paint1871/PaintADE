@@ -640,6 +640,9 @@ final class SettingsPanel {
         let cfg = configProvider?() ?? AppConfig.load()
         let current = cfg.ttsEngine
         return [
+            ("Grok Voice", "OAuth · gleiche Stimme wie Realtime (\(cfg.grokRealtimeVoice))", current == "grok", false, { [weak self] in
+                self?.onSelectTTSEngine?("grok"); self?.refreshIfVisible()
+            }),
             ("System", "Immer verfügbar (Mac)", current == "system" || !AppConfig.ttsEngines.contains(current), false, { [weak self] in
                 self?.onSelectTTSEngine?("system"); self?.refreshIfVisible()
             }),
@@ -1133,7 +1136,7 @@ final class SettingsPanel {
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Native macOS Voice mit deiner bestehenden Grok-/SuperGrok-OAuth-Sitzung. Kein xAI-Token wird in PaintADEs config.json kopiert; die Voice-Nutzung läuft über dein Grok-Abo.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Realtime Voice und eigenständige Sprachrückmeldungen mit deiner bestehenden Grok-/SuperGrok-OAuth-Sitzung. Beide Pfade nutzen dieselbe Stimme; kein xAI-Token wird in PaintADEs config.json kopiert.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = Theme.text.withAlphaComponent(0.48)
         subtitle.preferredMaxLayoutWidth = width - 24
@@ -1223,7 +1226,7 @@ final class SettingsPanel {
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Verbindet deine bestehende Grok-/SuperGrok-Sitzung für Realtime Voice. PaintADE speichert dabei keinen xAI-Token in config.json.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Verbindet deine bestehende Grok-/SuperGrok-Sitzung für Realtime Voice und TTS. PaintADE speichert dabei keinen xAI-Token in config.json.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = Theme.text.withAlphaComponent(0.48)
         subtitle.preferredMaxLayoutWidth = width - 24

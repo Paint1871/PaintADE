@@ -270,6 +270,19 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         }
     }
 
+    /// Reattach a browser card to the active PaintADE Space after a native
+    /// fullscreen transition without making worker-originated cards globally
+    /// follow unrelated Spaces.
+    func bringToCurrentWorkspace() {
+        let originalBehavior = window.collectionBehavior
+        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.window.collectionBehavior = originalBehavior
+        }
+    }
+
     func close() {
         guard !isClosed else { return }
         isClosed = true

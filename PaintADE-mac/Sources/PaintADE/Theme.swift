@@ -580,4 +580,14 @@ let providers: [Provider] = [
     Provider(id: "opencode", label: "OpenCode", command: "opencode", accent: .cyan,   symbol: "terminal.fill"),
 ]
 
-let namePool = ["Chase", "Marshall", "Skye", "Rocky", "Zuma", "Rubble", "Everest", "Tracker"]
+/// Short, voice-friendly PaintADE callsigns. These are display names only;
+/// agent identity and MCP routing continue to use the stable UUID.
+let namePool = ["Piko", "Keno", "Tavi", "Rumi", "Zeno", "Nemi", "Lumo", "Bimo"]
+
+/// Names from older PaintADE sessions remain parseable as a migration
+/// courtesy, but are never selected for new agents or shown in the voice
+/// glossary. Persisted windows keep their original display name until the
+/// user explicitly renames them.
+let legacyNamePool = ["Chase", "Marshall", "Skye", "Rocky", "Zuma", "Rubble", "Everest", "Tracker"]
+
+let recognizedNamePool = namePool + legacyNamePool

@@ -40,15 +40,17 @@ enum SystemSpeechProfile {
 /// Spoken feedback for agent actions.
 ///
 /// Engine preference (Fusion voice out):
-/// 1. **Qwen TTS** (DashScope cloud) — natural German butler voice
-/// 2. **Piper** (local) — offline natural voice when configured
-/// 3. **System AVSpeech** — always-available last resort
+/// 1. **Grok TTS** (xAI OAuth) — the same voice id as Realtime Voice
+/// 2. **Qwen TTS** (DashScope cloud) — natural German butler voice
+/// 3. **Piper** (local) — offline natural voice when configured
+/// 4. **System AVSpeech** — always-available last resort
 ///
 /// On failure the next engine in the chain is tried so a network blip never
 /// silences a safety confirmation.
 final class SpeechFeedback {
     private let synthesizer = AVSpeechSynthesizer()
     private let systemVoice: AVSpeechSynthesisVoice?
+    private var grok: GrokTTS?
     private var qwen: QwenTTS?
     private var piper: PiperSpeech?
     private var primaryEngine: String
@@ -84,6 +86,8 @@ final class SpeechFeedback {
     }
 
     private func applyEngines(from config: AppConfig) {
+        grok = GrokTTS(voice: config.grokRealtimeVoice)
+
         if config.usesDashScope, let key = config.dashscopeApiKey {
             qwen = QwenTTS(
                 apiKey: key,
@@ -109,6 +113,8 @@ final class SpeechFeedback {
         }
 
         switch config.ttsEngine {
+        case "grok":
+            print("[TTS] primary=Grok TTS (OAuth / voice \(config.grokRealtimeVoice))")
         case "qwen" where qwen != nil:
             print("[TTS] primary=Qwen (\(config.qwenTtsModel) / \(config.qwenTtsVoice) / \(config.qwenTtsRegion))")
         case "piper" where piper != nil:
@@ -116,6 +122,9 @@ final class SpeechFeedback {
         default:
             let selected = systemVoice.map { "\($0.name) [\($0.quality)]" } ?? "Systemstandard"
             print("[TTS] primary=system voice: \(selected)")
+        }
+        if config.ttsEngine != "grok" {
+            print("[TTS] Grok TTS available as selectable engine (OAuth / voice \(config.grokRealtimeVoice))")
         }
         if qwen != nil && config.ttsEngine != "qwen" {
             print("[TTS] Qwen available as fallback")
@@ -137,6 +146,14 @@ final class SpeechFeedback {
 
         // Prefer the configured primary engine, then cascade.
         switch primaryEngine {
+        case "grok":
+            speakWithGrok(trimmed, then: { [weak self] in
+                self?.speakWithQwen(trimmed, then: { [weak self] in
+                    self?.speakWithPiper(trimmed, then: { [weak self] in
+                        self?.speakWithSystem(trimmed)
+                    })
+                })
+            })
         case "qwen":
             speakWithQwen(trimmed, then: { [weak self] in
                 self?.speakWithPiper(trimmed, then: { [weak self] in
@@ -160,6 +177,7 @@ final class SpeechFeedback {
     /// Barge-in: cut the current utterance short.
     func interrupt() {
         synthesizer.stopSpeaking(at: .immediate)
+        grok?.stopPlayback()
         qwen?.stopPlayback()
         piper?.stopPlayback()
     }
@@ -173,6 +191,19 @@ final class SpeechFeedback {
     }
 
     // MARK: - Engines
+
+    private func speakWithGrok(_ text: String, then onFailure: @escaping () -> Void) {
+        guard let grok else {
+            print("[TTS] Grok TTS unavailable — cascading")
+            onFailure()
+            return
+        }
+        print("[TTS] speaking via Grok TTS…")
+        grok.speak(text) {
+            print("[TTS] Grok TTS failed — cascading fallback")
+            onFailure()
+        }
+    }
 
     private func speakWithQwen(_ text: String, then onFailure: @escaping () -> Void) {
         guard let qwen else {

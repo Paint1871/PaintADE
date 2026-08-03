@@ -15,8 +15,9 @@ struct AppConfig {
     /// Alibaba DashScope / Model Studio key — used for Qwen TTS (and later
     /// optional Omni Realtime on the converse lane only).
     var dashscopeApiKey: String?
-    /// "qwen" (DashScope Qwen3-TTS), "piper" (local), or "system" (AVSpeech).
-    /// Fallback chain on failure: requested engine → piper (if configured) → system.
+    /// "grok" (xAI OAuth TTS, same voice id as Realtime), "qwen"
+    /// (DashScope Qwen3-TTS), "piper" (local), or "system" (AVSpeech).
+    /// Fallback chain on failure always ends in an available local voice.
     var ttsEngine: String
     var piperBinary: String?
     var piperModel: String?
@@ -132,7 +133,7 @@ struct AppConfig {
     }
 
     static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
-    static let ttsEngines: Set<String> = ["qwen", "piper", "system"]
+    static let ttsEngines: Set<String> = ["grok", "qwen", "piper", "system"]
     static let grokRealtimeVoices: Set<String> = ["ara", "eve", "leo", "rex", "sal"]
 
     /// Both names bypass today's confirmation gates. "yolo" is the visible,

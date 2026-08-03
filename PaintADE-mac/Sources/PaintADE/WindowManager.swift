@@ -444,7 +444,7 @@ final class WindowManager {
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
             base = requestedName.trimmingCharacters(in: .whitespaces)
         } else if provider.isPlainShell {
-            // Plain shells don't draw from the Paw Patrol pool — agent names
+            // Plain shells don't draw from the agent callsign pool — names
             // double as STT vocabulary and shouldn't label dumb terminals.
             base = "Terminal"
         } else {
@@ -791,7 +791,8 @@ final class WindowManager {
             for proxy in browserOverviewProxies.values { proxy.orderFront() }
             return
         }
-        for window in canvasWindows { window.orderFront(nil) }
+        for controller in windows { controller.bringToCurrentWorkspace() }
+        for browser in browserWindows { browser.bringToCurrentWorkspace() }
     }
 
     var currentCanvasViewport: CanvasViewport { canvasViewport }
