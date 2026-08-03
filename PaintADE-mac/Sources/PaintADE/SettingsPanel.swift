@@ -1,6 +1,16 @@
 import AppKit
 import ObjectiveC
 
+/// Decorative artwork must never participate in the window's fitting size.
+/// NSImageView otherwise exposes the bitmap's intrinsic dimensions to the
+/// content host, which can make AppKit expand the settings panel to the image
+/// size during the next layout pass.
+private final class SettingsTextureView: NSImageView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+}
+
 /// Top-down document view so scroll position (0,0) is the top of the content.
 private final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
@@ -351,6 +361,16 @@ final class SettingsPanel {
         let targetW = min(Self.width, screen.width - 40)
 
         // Root: sidebar | divider | detail
+        let texture = SettingsTextureView()
+        if let textureURL = Bundle.main.url(forResource: "paintade-settings-texture", withExtension: "png") {
+            texture.image = NSImage(contentsOf: textureURL)
+        }
+        texture.imageScaling = .scaleAxesIndependently
+        texture.alphaValue = 0.16
+        texture.isEditable = false
+        texture.translatesAutoresizingMaskIntoConstraints = false
+        glass.addSubview(texture)
+
         let root = NSView(frame: .zero)
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
@@ -374,6 +394,11 @@ final class SettingsPanel {
         root.addSubview(detail)
 
         NSLayoutConstraint.activate([
+            texture.topAnchor.constraint(equalTo: glass.topAnchor),
+            texture.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            texture.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            texture.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+
             root.topAnchor.constraint(equalTo: glass.topAnchor, constant: Self.pad),
             root.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: Self.pad),
             root.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -Self.pad),
