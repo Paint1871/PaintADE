@@ -59,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.screenProvider = workspaceScreen
         commandBar.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
+        popup.attach(to: backgroundWindow)
         activityOverview.screenProvider = workspaceScreen
         settingsPanel.screenProvider = workspaceScreen
         windowManager.onCanvasViewportChanged = { [weak self] viewport in
@@ -147,6 +148,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bridgeServer = server
         windowManager.auditEvent = { [weak self] event in
             self?.audit.record(event)
+        }
+        windowManager.onUserTaskDispatched = { [weak self] task in
+            guard let self else { return }
+            guard self.config.grokRealtimeBuddyEnabled else { return }
+            self.ensureGrokRealtimePanel()
+            let targetFrame = self.windowManager.agentFrame(idOrName: task.targetAgentID ?? task.targetName)
+            self.grokRealtimePanel?.showDispatch(
+                to: task.targetName,
+                taskText: task.text,
+                targetFrame: targetFrame
+            )
+        }
+        windowManager.onUserTaskDeliveryChanged = { [weak self] task, delivered in
+            guard let self else { return }
+            if delivered {
+                self.grokRealtimePanel?.showDispatchDelivered(to: task.targetName)
+            } else if task.sourceName == "Grok Voice" {
+                self.grokRealtimePanel?.showDispatchFailed(to: task.targetName)
+            }
         }
         // Confirmed run start through the singular pending slot.
         voice.onConfirmedRunStart = { [weak self] goal in
@@ -294,6 +314,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.onSelectBackgroundScrim = { [weak self] value in
             self?.commandBar.onSelectBackgroundScrim?(value)
         }
+        settingsPanel.wallpaperProvider = { AppConfig.load().backgroundImage }
+        settingsPanel.onSelectWallpaper = { [weak self] filename in
+            self?.applyBundledWallpaper(filename: filename)
+            self?.settingsPanel.refreshIfVisible()
+        }
+        settingsPanel.onChooseCustomWallpaper = { [weak self] in
+            self?.settingsPanel.hide()
+            self?.chooseBackground(nil)
+        }
+        settingsPanel.onRemoveWallpaper = { [weak self] in
+            self?.backgroundView?.removeBackground()
+            self?.settingsPanel.refreshIfVisible()
+        }
         settingsPanel.autoArrangeModeProvider = commandBar.autoArrangeModeProvider
         settingsPanel.onSelectAutoArrangeMode = { [weak self] mode in
             self?.commandBar.onSelectAutoArrangeMode?(mode)
@@ -419,12 +452,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateCommandCenterMenuShortcut(hotKey.registeredCombo)
         updateGrokRealtimeMenuItem()
 
-        // Enter full-screen; the workspace is created once we are on the full-screen Space.
+        // Enter PaintADE's dedicated full-screen Space. The in-app command
+        // dock remains part of that workspace; the separate Spotlight palette
+        // is hidden until its hotkey is used.
         DispatchQueue.main.async { [weak self] in
             self?.backgroundWindow?.toggleFullScreen(nil)
         }
 
-        // Safety net: if full-screen does not complete, still show a usable workspace.
+        // Safety net if the full-screen transition takes longer than usual.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.ensureWorkspace()
         }
@@ -485,6 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidEnterFullScreen(_ notification: Notification) {
         // Create (or re-show) the workspace now that we are on the full-screen Space,
         // so the windows are born on the same Space as the background.
+        popup.attach(to: backgroundWindow)
         ensureWorkspace()
     }
 
@@ -2387,6 +2423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func reanchorWorkspaceOverlays() {
         _ = commandBar.reanchorWorkspace()
+        popup.attach(to: backgroundWindow)
         popup.reanchorWorkspace()
         activityOverview.reanchorWorkspace()
         runOverviewPanel.reanchorWorkspace()
@@ -2401,12 +2438,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: retry)
     }
 
-    @objc private func toggleFullScreen(_ sender: Any?) {
-        backgroundWindow?.toggleFullScreen(nil)
-    }
-
     @objc private func toggleDictation(_ sender: Any?) {
         voice?.toggleDictation()
+    }
+
+    @objc private func toggleFullScreen(_ sender: Any?) {
+        backgroundWindow?.toggleFullScreen(nil)
     }
 
     // MARK: Wallpaper
@@ -2420,6 +2457,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard response == .OK, let url = panel.url else { return }
             self?.backgroundView?.applyBackground(sourceURL: url)
         }
+    }
+
+    @objc private func selectBundledWallpaper(_ sender: NSMenuItem) {
+        guard let filename = sender.representedObject as? String else { return }
+        applyBundledWallpaper(filename: filename)
+    }
+
+    private func applyBundledWallpaper(filename: String) {
+        guard let wallpaper = PaintADEWallpaperCatalog.wallpaper(filename: filename),
+              let url = PaintADEWallpaperCatalog.url(for: wallpaper) else { return }
+        backgroundView?.applyBackground(sourceURL: url, persistName: wallpaper.persistedName)
     }
 
     @objc private func removeBackground(_ sender: Any?) {
@@ -2763,13 +2811,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if let assignmentId = launched.assignmentId { agent["assignmentId"] = assignmentId }
                     return [
                         "ok": true,
-                        "message": "(launched.name) wurde mit dem Auftrag gestartet.",
+                        "message": "\(launched.name) wurde mit dem Auftrag gestartet.",
                         "agent": agent,
                     ]
                 } catch {
                     return [
                         "ok": false,
-                        "error": "(provider.label) konnte mit dem Auftrag nicht gestartet werden.",
+                        "error": "\(provider.label) konnte mit dem Auftrag nicht gestartet werden.",
                     ]
                 }
             }
@@ -2782,7 +2830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) else {
                 return [
                     "ok": false,
-                    "error": "(provider.label) konnte nicht gestartet werden. Prüfe, ob die Provider-CLI installiert und angemeldet ist.",
+                    "error": "\(provider.label) konnte nicht gestartet werden. Prüfe, ob die Provider-CLI installiert und angemeldet ist.",
                 ]
             }
             var agent: [String: Any] = [
@@ -2796,8 +2844,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return [
                 "ok": true,
                 "message": task == nil
-                    ? "(result.name) wurde geöffnet."
-                    : "(result.name) wurde mit dem Auftrag gestartet.",
+                    ? "\(result.name) wurde geöffnet."
+                    : "\(result.name) wurde mit dem Auftrag gestartet.",
                 "agent": agent,
             ]
 
@@ -2861,19 +2909,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return [
                     "ok": false,
                     "confirmationRequired": true,
-                    "message": "Das Senden an \(to) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
+                    "message": "Die Aufgabe an \(to) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
                 ]
             }
             return deliverGrokPeerMessage(to: to, text: text)
 
         case "paintade_confirm_send":
             guard let pending = pendingGrokPeerSend else {
-                return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
+                return ["ok": false, "error": "Es wartet keine Agentenaufgabe auf Bestätigung."]
             }
             let approved = arguments["approved"] as? Bool ?? false
             pendingGrokPeerSend = nil
             guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Peer-Nachricht verworfen."]
+                return ["ok": true, "cancelled": true, "message": "Agentenaufgabe verworfen."]
             }
             return deliverGrokPeerMessage(to: pending.to, text: pending.text)
 
@@ -2883,10 +2931,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func deliverGrokPeerMessage(to: String, text: String) -> [String: Any] {
-        guard let message = windowManager.sendPeerMessageFromUser(toName: to, text: text) else {
-            return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."]
+        guard let task = windowManager.dispatchTaskFromUser(toName: to, text: text, sourceName: "Grok Voice") else {
+            return ["ok": false, "error": windowManager.lastTaskDispatchFailureMessage ?? "Aufgabe konnte nicht gesendet werden."]
         }
-        return ["ok": true, "message": "Nachricht an \(message.targetName) eingereiht.", "peer": PeerMessaging.messageData(message)]
+        return [
+            "ok": true,
+            "message": "Aufgabe an \(task.targetName) gesendet.",
+            "task": taskData(task, fullText: false),
+        ]
     }
 
     private func cleanGrokArgument(_ value: Any?, max: Int) -> String? {
@@ -3097,6 +3149,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         removeBgItem.target = self
         viewMenu.addItem(removeBgItem)
         removeBackgroundItem = removeBgItem
+
+        viewMenu.addItem(NSMenuItem.separator())
+        let wallpaperMenu = NSMenu(title: "PaintADE Pixel-Wallpaper")
+        for wallpaper in PaintADEWallpaperCatalog.all {
+            let item = NSMenuItem(
+                title: wallpaper.title,
+                action: #selector(selectBundledWallpaper(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = wallpaper.filename
+            wallpaperMenu.addItem(item)
+        }
+        let wallpaperMenuItem = NSMenuItem(title: "Pixel-Wallpaper", action: nil, keyEquivalent: "")
+        wallpaperMenuItem.submenu = wallpaperMenu
+        viewMenu.addItem(wallpaperMenuItem)
 
         let viewMenuItem = NSMenuItem()
         viewMenuItem.submenu = viewMenu

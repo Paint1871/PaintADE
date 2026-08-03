@@ -1,5 +1,15 @@
 import AppKit
 
+/// Small, human-readable hand-off envelope for user-originated delegation.
+/// It deliberately carries only the source, a short correlation id and the
+/// user's task — never an MCP manual or a second orchestration prompt.
+enum DirectTaskEnvelope {
+    static func make(source: String, taskID: String, text: String) -> String {
+        let shortID = String(taskID.prefix(8))
+        return "PaintADE-Aufgabe von \(source) [\(shortID)]:\n\(text)\nWenn nötig, delegiere selbst an weitere Agenten und melde danach das Ergebnis."
+    }
+}
+
 /// Presentation policy for cards created by an already-running agent. A
 /// background delegation must be visible in its own workspace without
 /// stealing the user's active application/Space.
@@ -312,6 +322,12 @@ final class WindowManager {
     private var workspaceFrameResolver = WorkspaceFrameResolver()
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
+    /// User-facing delegations are surfaced separately from agent-to-agent
+    /// inbox traffic so the Buddy can animate the actual dispatch.
+    var onUserTaskDispatched: ((TaskActivity) -> Void)?
+    /// Fired once a direct task envelope has physically reached the provider
+    /// composer and the task can move from assigned to acknowledged.
+    var onUserTaskDeliveryChanged: ((TaskActivity, Bool) -> Void)?
     /// Compact, content-free audit trail (wired to the app's AuditRecorder).
     var auditEvent: ((AuditEvent) -> Void)?
 
@@ -603,6 +619,11 @@ final class WindowManager {
         controller.onPeerDeliveryFlushed = { [weak self] _, messageID, delivered in
             DispatchQueue.main.async {
                 self?.handlePeerDeliveryReceipt(messageID: messageID, delivered: delivered)
+            }
+        }
+        controller.onDirectTaskInputFlushed = { [weak self] controller, taskID in
+            DispatchQueue.main.async {
+                self?.handleDirectTaskInputFlushed(controller: controller, taskID: taskID)
             }
         }
         controller.onBoardUserResultRequest = { [weak self] controller, status in
@@ -1562,9 +1583,9 @@ final class WindowManager {
         return true
     }
 
-    /// Legacy task send for typed/bridge compatibility paths. User voice now
-    /// calls `sendPeerMessageFromUser` so it cannot fall back to lead-bound
-    /// board delivery.
+    /// Legacy task send for typed/bridge compatibility paths. User voice uses
+    /// `dispatchTaskFromUser` so it cannot fall back to lead-bound board or
+    /// MCP inbox delivery.
     ///
     /// - **Orchestrable** providers (Claude, Codex, Gemini, OpenCode): structured
     ///   MCP inbox delivery only — same protocol as the bridge.
@@ -1579,13 +1600,87 @@ final class WindowManager {
     /// Cleared on each `sendTask` entry; set only when returning false with a
     /// user-facing reason. Callers should prefer this over a generic message.
     private(set) var lastSendTaskFailureMessage: String?
-    /// User voice delivery uses the role-neutral peer bus. Kept separate from
-    /// the legacy task failure copy so bridged/board requests remain honest.
+    /// Legacy peer-bus failure copy, kept separate from the direct user-task
+    /// failure copy so bridged/board requests remain honest.
     private(set) var lastPeerMessageFailureMessage: String?
+    /// Failure copy for the direct user-to-agent dispatch path.
+    private(set) var lastTaskDispatchFailureMessage: String?
 
-    /// User-originated voice messages enter the same durable peer bus that
-    /// agents use. The body is persisted first; the provider only receives a
-    /// short inbox wake-up and pulls the message itself.
+    /// User/Voice dispatch path: persist a normal task activity, then place a
+    /// short labeled envelope into the target provider's composer. This is not
+    /// an MCP inbox pull; MCP remains available to the receiving agent for
+    /// tools, spawning and reporting after the task is visible in its TUI.
+    @discardableResult
+    func dispatchTaskFromUser(
+        toName: String,
+        text: String,
+        sourceName: String = "Grok Voice"
+    ) -> TaskActivity? {
+        lastTaskDispatchFailureMessage = nil
+        guard let controller = controller(named: toName) else {
+            lastTaskDispatchFailureMessage = "\(toName) ist nicht geöffnet oder kein gültiges Agentenziel."
+            return nil
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastTaskDispatchFailureMessage = "Die Aufgabe ist leer."
+            return nil
+        }
+        guard !controller.isProviderMissing else {
+            lastTaskDispatchFailureMessage = "\(controller.name): Die \(controller.provider.label)-CLI fehlt. Aufgabe nicht gesendet."
+            return nil
+        }
+        let source = PeerMessaging.clean(sourceName, max: 80) ?? "PaintADE"
+        guard let activity = makeAssignedTask(
+            for: controller,
+            text: trimmed,
+            sourceName: source,
+            sourceAgentID: nil,
+            expectedOutput: nil,
+            runID: nil,
+            depth: 0,
+            required: true,
+            planEntryID: nil
+        ) else {
+            lastTaskDispatchFailureMessage = "\(controller.name) konnte die Aufgabe gerade nicht übernehmen."
+            return nil
+        }
+
+        // The actual write is readiness-gated and can remain queued while the
+        // provider is booting; a later timeout marks the same durable row as
+        // failed. Persistence happens first so the UI and receipt handler have
+        // a stable correlation id even when the provider is already ready.
+        let envelope = DirectTaskEnvelope.make(
+            source: source,
+            taskID: activity.id,
+            text: trimmed
+        )
+        recordAssignedTask(activity, to: controller, actor: .user)
+        onUserTaskDispatched?(activity)
+        _ = controller.sendDirectTaskInput(
+            TerminalInput.submitting(envelope),
+            taskID: activity.id
+        )
+        return activity
+    }
+
+    /// The agent-card frame is exposed read-only for workspace overlays such
+    /// as the Buddy's dispatch packet animation.
+    func agentFrame(idOrName: String) -> NSRect? {
+        controller(named: idOrName)?.window.frame
+    }
+
+    private func handleDirectTaskInputFlushed(
+        controller: AgentWindowController,
+        taskID: String
+    ) {
+        guard let acknowledged = acknowledgeTask(id: taskID, actorName: controller.name) else { return }
+        onUserTaskDeliveryChanged?(acknowledged, true)
+    }
+
+    /// Legacy user-originated peer messages enter the same durable peer bus
+    /// that agents use. The body is persisted first; the provider only
+    /// receives a short inbox wake-up and pulls the message itself.
     @discardableResult
     func sendPeerMessageFromUser(toName: String, text: String) -> PeerMessage? {
         lastPeerMessageFailureMessage = nil
@@ -2584,9 +2679,16 @@ final class WindowManager {
     private func failQueuedTasks(_ taskIDs: [String], reason: String) {
         for taskID in Set(taskIDs) {
             settleTaskReceipt(taskID)
-            _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
-                task.result = reason
-                task.resultOrigin = .appDeliveryFailure
+            if let failed = transitionTask(
+                id: taskID,
+                to: .failed,
+                actor: .app,
+                mutate: { task in
+                    task.result = reason
+                    task.resultOrigin = .appDeliveryFailure
+                }
+            ) {
+                onUserTaskDeliveryChanged?(failed, false)
             }
         }
     }
@@ -2596,9 +2698,16 @@ final class WindowManager {
         reason: String = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
     ) {
         settleTaskReceipt(taskID)
-        _ = transitionTask(id: taskID, to: .failed, actor: .app) { task in
-            task.result = reason
-            task.resultOrigin = .appDeliveryFailure
+        if let failed = transitionTask(
+            id: taskID,
+            to: .failed,
+            actor: .app,
+            mutate: { task in
+                task.result = reason
+                task.resultOrigin = .appDeliveryFailure
+            }
+        ) {
+            onUserTaskDeliveryChanged?(failed, false)
         }
     }
 

@@ -438,14 +438,15 @@ final class VoiceCoordinator {
         }
         // The SAME classifier the bridge routing uses: task AND expected
         // output are classified together. User voice delivery now creates a
-        // durable peer message; bridged task paths keep their legacy wording.
+        // durable direct task envelope; bridged task paths keep their legacy
+        // wording and MCP receipt semantics.
         if SafetyGate.classify(taskText: text, expectedOutput: expectedOutput) != nil || mode == "always" {
             var quoted = "«\(text)»"
             if let expectedOutput, !expectedOutput.isEmpty {
                 quoted += " (erwartet: «\(expectedOutput)»)"
             }
             let question = source == .voice && sourceAgentID == nil && runID == nil
-                ? "Das würde \(quoted) als Peer-Nachricht an \(target) senden. Soll ich das wirklich senden?"
+                ? "Das würde \(quoted) als Aufgabe an \(target) senden. Soll ich das wirklich senden?"
                 : "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?"
             ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required), source: source),
                 question: question,
@@ -468,12 +469,12 @@ final class VoiceCoordinator {
                 finalText = text
             }
             if source == .voice {
-                if self.windowManager.sendPeerMessageFromUser(toName: target, text: finalText) != nil {
-                    feedback.respond("Peer-Nachricht an \(target) eingereiht")
-                } else if let specific = self.windowManager.lastPeerMessageFailureMessage {
+                if self.windowManager.dispatchTaskFromUser(toName: target, text: finalText) != nil {
+                    feedback.respond("Aufgabe an \(target) gesendet")
+                } else if let specific = self.windowManager.lastTaskDispatchFailureMessage {
                     feedback.respond(specific)
                 } else {
-                    feedback.respond("Peer-Nachricht an \(target) konnte nicht eingereiht werden.")
+                    feedback.respond("Aufgabe an \(target) konnte nicht gesendet werden.")
                 }
             } else if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
                 feedback.respond("Aufgabe an \(target) gesendet")

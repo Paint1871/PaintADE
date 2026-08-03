@@ -24,11 +24,14 @@ private final class SearchField: NSTextField {
         isBordered = false
         drawsBackground = false
         focusRingType = .none
-        font = Theme.mono(15)
+        font = Theme.mono(14)
         textColor = Theme.text
         placeholderAttributedString = NSAttributedString(
             string: "Suchen oder eingeben …",
-            attributes: [.font: Theme.mono(15), .foregroundColor: Theme.textDim]
+            attributes: [
+                .font: Theme.mono(14),
+                .foregroundColor: Theme.textDim
+            ]
         )
         delegate = self
     }
@@ -76,8 +79,12 @@ private final class ResultRowView: NSView {
     init(title: String, subtitle: String, hint: String, symbol: String, accent: Accent, selected: Bool) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 6
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = selected
+            ? Theme.cursor.withAlphaComponent(0.13).cgColor
+            : .clear
+        layer?.borderWidth = selected ? 1 : 0
+        layer?.borderColor = Theme.cursor.withAlphaComponent(0.22).cgColor
 
         selectionMarker.wantsLayer = true
         selectionMarker.layer?.cornerRadius = 1
@@ -139,7 +146,10 @@ private final class ResultRowView: NSView {
     }
 
     func setSelected(_ selected: Bool) {
-        layer?.backgroundColor = (selected ? NSColor.white.withAlphaComponent(0.07) : .clear).cgColor
+        layer?.backgroundColor = selected
+            ? Theme.cursor.withAlphaComponent(0.13).cgColor
+            : .clear
+        layer?.borderWidth = selected ? 1 : 0
         selectionMarker.isHidden = !selected
     }
 
@@ -228,10 +238,14 @@ final class CommandCenterPopup {
     /// Uses the workspace display instead of jumping to the primary display
     /// when PaintADE is running on a second monitor.
     var screenProvider: (() -> NSScreen?)?
+    /// Keeps the palette in PaintADE's full-screen Space. A floating panel
+    /// that only knows about NSScreen can otherwise remain behind when the
+    /// user changes desktop with a three-finger swipe.
+    private weak var attachedParent: NSWindow?
 
     private static let width: CGFloat = 560
-    private static let searchRowH: CGFloat = 40
-    private static let rowH: CGFloat = 38
+    private static let searchRowH: CGFloat = 44
+    private static let rowH: CGFloat = 40
     private static let maxRows = 6
 
     init() {
@@ -246,13 +260,13 @@ final class CommandCenterPopup {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
 
-        glass = Theme.makeGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaPopup)
+        glass = Theme.makePixelGlass(cornerRadius: 10, tintAlpha: Theme.glassAlphaLauncher)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: Self.searchRowH))
         panel.contentView = glass
 
@@ -273,12 +287,12 @@ final class CommandCenterPopup {
         glass.addSubview(rowsContainer)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 14),
+            icon.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 16),
             icon.centerYAnchor.constraint(equalTo: glass.topAnchor, constant: Self.searchRowH / 2),
             icon.widthAnchor.constraint(equalToConstant: 20),
 
             searchField.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 9),
-            searchField.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -14),
+            searchField.trailingAnchor.constraint(equalTo: glass.trailingAnchor, constant: -16),
             searchField.centerYAnchor.constraint(equalTo: glass.topAnchor, constant: Self.searchRowH / 2),
 
             rowsContainer.leadingAnchor.constraint(equalTo: glass.leadingAnchor, constant: 6),
@@ -307,6 +321,24 @@ final class CommandCenterPopup {
     }
 
     // MARK: Show / hide
+
+    func attach(to parent: NSWindow?) {
+        // Re-attach even when the object is the same. AppKit can detach or
+        // re-space child panels while the primary window enters a fullscreen
+        // Space; a fresh child relationship keeps the palette with PaintADE.
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        if wantsPresentation {
+            _ = sizeAndPosition(rowsVisible: rowViews.count)
+        } else {
+            // Adding a child window can order it above its parent even before
+            // the first explicit show(). The palette must stay invisible until
+            // the Spotlight hotkey or menu item requests it.
+            panel.orderOut(nil)
+            panel.alphaValue = 0
+        }
+    }
 
     var isVisible: Bool { isPresented }
 
@@ -352,10 +384,17 @@ final class CommandCenterPopup {
         isPresented = true
         installDismissObservers()
         panel.alphaValue = 0
+        // Activate the owning full-screen window first. Activating the child
+        // panel by itself can place it on whichever desktop currently owns
+        // keyboard focus instead of PaintADE's fullscreen Space.
+        if let attachedParent {
+            attachedParent.makeKeyAndOrderFront(nil)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         // A key-capable panel reliably accepts input after a mouse click,
         // hot key, or menu action. The palette, not the command bar, owns
         // keyboard focus while it is visible.
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(searchField)
         Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut), changes: { [weak self] in
@@ -488,11 +527,19 @@ final class CommandCenterPopup {
 
     @discardableResult
     private func sizeAndPosition(rowsVisible: Int) -> Bool {
-        guard let screen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
+        let workspaceFrame: NSRect?
+        if let parentFrame = attachedParent?.frame,
+           parentFrame.width > 0,
+           parentFrame.height > 0 {
+            workspaceFrame = parentFrame
+        } else {
+            workspaceFrame = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
+        }
+        guard let workspaceFrame else { return false }
         let rowsH = CGFloat(rowsVisible) * Self.rowH + (rowsVisible > 0 ? 8 : 0)
         let height = Self.searchRowH + rowsH
-        let x = screen.midX - Self.width / 2
-        let topY = screen.maxY - screen.height * 0.20 // Spotlight measures ~18-20% down
+        let x = workspaceFrame.midX - Self.width / 2
+        let topY = workspaceFrame.maxY - workspaceFrame.height * 0.20 // Spotlight measures ~18-20% down
         panel.setFrame(NSRect(x: x, y: topY - height, width: Self.width, height: height), display: false)
         glass.frame = NSRect(origin: .zero, size: NSSize(width: Self.width, height: height))
         layoutRows()

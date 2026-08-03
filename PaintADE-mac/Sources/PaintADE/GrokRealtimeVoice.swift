@@ -523,11 +523,11 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private static let tools: [[String: Any]] = [
         ["type": "function", "name": "paintade_list_agents", "description": "Liste die geöffneten PaintADE-Agenten und ihren Zustand.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen PaintADE-Agenten. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; task ist optional und startet den Agenten direkt mit diesem Auftrag.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"]], "required": ["provider"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_inbox", "description": "Lies die letzten offenen Peer-Nachrichten im PaintADE-Postfach des Nutzers.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_inbox", "description": "Lies die letzten offenen PaintADE-Rückmeldungen und Peer-Nachrichten.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_write", "description": "Speichere eine bewusste Nutzerentscheidung oder ein Faktum im gemeinsamen PaintADE-Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_send", "description": "Sende eine Peer-Nachricht an einen geöffneten PaintADE-Agenten. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"]], "required": ["to", "text"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_send", "description": "Bestätige oder verwerfe die zuletzt wartende Peer-Nachricht nach einem klaren Ja oder Nein.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_send", "description": "Übergib eine Aufgabe als normale Texteingabe an einen geöffneten PaintADE-Agenten. PaintADE speichert sie sicher und zeigt die Zustellung im Buddy an. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"]], "required": ["to", "text"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_send", "description": "Bestätige oder verwerfe die zuletzt wartende Agentenaufgabe nach einem klaren Ja oder Nein.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
     ]
 
     // MARK: URLSessionWebSocketDelegate
@@ -649,6 +649,58 @@ private final class VoiceAgentSpriteView: NSImageView {
     }
 }
 
+private final class VoiceDispatchPacketWindow: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// A tiny, non-interactive task capsule that travels from the Buddy to the
+/// receiving agent card. It is intentionally restrained: the actual task is
+/// still readable in the target terminal and the Activity overview.
+private final class VoiceDispatchPacketView: NSView {
+    private let dot = NSView()
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 0.96).cgColor
+        layer?.borderColor = Theme.cursor.withAlphaComponent(0.45).cgColor
+        layer?.borderWidth = 1
+
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.layer?.backgroundColor = Theme.cursor.cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(dot)
+
+        label.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        label.textColor = Theme.text
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(targetName: String) {
+        label.stringValue = "→ \(targetName)"
+    }
+}
+
 /// Bottom-right Voice Agent overlay: original pixel creature plus a live
 /// speech bubble. It never activates PaintADE or steals the focused terminal.
 final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
@@ -659,6 +711,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private let stateLabel = NSTextField(labelWithString: "Bereit")
     private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ich höre zu …")
     private let spriteView = VoiceAgentSpriteView(frame: .zero)
+    private var dispatchPacketWindow: VoiceDispatchPacketWindow?
+    private var dispatchPacketView: VoiceDispatchPacketView?
+    private var dispatchGeneration = 0
+    private var currentStateText = "Bereit"
     private var closeButton: NSButton!
     var onToggle: (() -> Void)?
 
@@ -701,9 +757,15 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         if attachedParent === parent { return }
         if let attachedParent {
             attachedParent.removeChildWindow(panel)
+            if let dispatchPacketWindow {
+                attachedParent.removeChildWindow(dispatchPacketWindow)
+            }
         }
         attachedParent = parent
         parent?.addChildWindow(panel, ordered: .above)
+        if let dispatchPacketWindow {
+            parent?.addChildWindow(dispatchPacketWindow, ordered: .above)
+        }
         reanchorWorkspace()
     }
 
@@ -733,11 +795,13 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        dispatchPacketWindow?.orderOut(nil)
         panel.orderOut(nil)
     }
 
     func updateState(_ text: String) {
         DispatchQueue.main.async { [weak self] in
+            self?.currentStateText = text
             self?.stateLabel.stringValue = text
             self?.stateLabel.textColor = text.localizedCaseInsensitiveContains("fehler")
                 ? Accent.red.color
@@ -762,6 +826,121 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
     func setSpeaking(_ speaking: Bool) {
         DispatchQueue.main.async { [weak self] in self?.spriteView.setSpeaking(speaking) }
+    }
+
+    /// Show the user-facing dispatch moment without stealing focus from the
+    /// agent terminal. The packet is a visual acknowledgement of the app-side
+    /// hand-off; the task itself is persisted and delivered independently.
+    func showDispatch(to targetName: String, taskText: String, targetFrame: NSRect?) {
+        let summary = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = "Delegiert an \(targetName)"
+            self.stateLabel.textColor = Accent.cyan.color
+            self.transcriptLabel.stringValue = "→ \(targetName): \(String(summary.prefix(110)))"
+            self.panel.orderFrontRegardless()
+
+            self.dispatchGeneration += 1
+            let generation = self.dispatchGeneration
+            let (packet, packetView) = self.makeDispatchPacket()
+            packetView.configure(targetName: targetName)
+
+            let source = NSPoint(
+                x: self.panel.frame.maxX - 52,
+                y: self.panel.frame.minY + 72
+            )
+            let destination = targetFrame.map {
+                NSPoint(x: $0.midX, y: min($0.maxY - 24, $0.midY + 18))
+            } ?? NSPoint(x: source.x - 110, y: source.y + 90)
+            let packetWidth: CGFloat = 164
+            let startFrame = NSRect(x: source.x - packetWidth / 2, y: source.y - 18, width: packetWidth, height: 36)
+            let endFrame = NSRect(x: destination.x - packetWidth / 2, y: destination.y - 18, width: packetWidth, height: 36)
+            packet.setFrame(startFrame, display: true)
+            packet.alphaValue = 0
+            packet.orderFrontRegardless()
+
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.56
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                packet.animator().alphaValue = 1
+                packet.animator().setFrame(endFrame, display: true)
+            } completionHandler: { [weak self, weak packet] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.18
+                    packet?.animator().alphaValue = 0
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+                    guard let self, generation == self.dispatchGeneration else { return }
+                    self.stateLabel.stringValue = self.currentStateText
+                    self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                        ? Accent.red.color
+                        : Accent.mint.color
+                }
+            }
+        }
+    }
+
+    func showDispatchDelivered(to targetName: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = "Zustellung bestätigt"
+            self.stateLabel.textColor = Accent.mint.color
+            self.transcriptLabel.stringValue = "PaintADE hat die Aufgabe an \(targetName) übergeben."
+            let generation = self.dispatchGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                self.stateLabel.stringValue = self.currentStateText
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    ? Accent.red.color
+                    : Accent.mint.color
+            }
+        }
+    }
+
+    func showDispatchFailed(to targetName: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = "Zustellung fehlgeschlagen"
+            self.stateLabel.textColor = Accent.red.color
+            self.transcriptLabel.stringValue = "Aufgabe an \(targetName) konnte nicht zugestellt werden."
+            let generation = self.dispatchGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                self.stateLabel.stringValue = self.currentStateText
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    ? Accent.red.color
+                    : Accent.mint.color
+            }
+        }
+    }
+
+    private func makeDispatchPacket() -> (VoiceDispatchPacketWindow, VoiceDispatchPacketView) {
+        if let dispatchPacketWindow, let dispatchPacketView {
+            return (dispatchPacketWindow, dispatchPacketView)
+        }
+        let packetView = VoiceDispatchPacketView(frame: NSRect(x: 0, y: 0, width: 164, height: 36))
+        let packet = VoiceDispatchPacketWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 164, height: 36),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        packet.isOpaque = false
+        packet.backgroundColor = .clear
+        packet.hasShadow = true
+        packet.isReleasedWhenClosed = false
+        packet.level = .floating
+        packet.ignoresMouseEvents = true
+        packet.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        packet.contentView = packetView
+        attachedParent?.addChildWindow(packet, ordered: .above)
+        dispatchPacketWindow = packet
+        dispatchPacketView = packetView
+        return (packet, packetView)
     }
 
     private func build(model: String, voice: String) {

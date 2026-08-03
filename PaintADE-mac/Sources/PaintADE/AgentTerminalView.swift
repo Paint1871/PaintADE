@@ -1,12 +1,129 @@
 import AppKit
 import SwiftTerm
 
+/// Removes explicit ANSI background attributes from Codex output before it
+/// reaches SwiftTerm. SwiftTerm's public color model is intentionally opaque,
+/// so a transparent `nativeBackgroundColor` cannot affect a `48;...` cell
+/// background after parsing. Rewriting the provider's own SGR stream keeps the
+/// terminal text and foreground colors intact while letting PaintADE's pixel
+/// surface show through.
+struct CodexANSIBackgroundRewriter {
+    private var pendingSequence: [UInt8] = []
+
+    mutating func reset() {
+        pendingSequence.removeAll(keepingCapacity: true)
+    }
+
+    mutating func rewrite(_ input: ArraySlice<UInt8>) -> [UInt8] {
+        var output: [UInt8] = []
+        output.reserveCapacity(input.count)
+
+        for byte in input {
+            consume(byte, into: &output)
+        }
+        return output
+    }
+
+    private mutating func consume(_ byte: UInt8, into output: inout [UInt8]) {
+        if pendingSequence.isEmpty {
+            if byte == 0x1B {
+                pendingSequence = [byte]
+            } else {
+                output.append(byte)
+            }
+            return
+        }
+
+        if pendingSequence.count == 1 {
+            if byte == 0x5B { // CSI introducer: ESC [
+                pendingSequence.append(byte)
+            } else {
+                output.append(contentsOf: pendingSequence)
+                pendingSequence.removeAll(keepingCapacity: true)
+                consume(byte, into: &output)
+            }
+            return
+        }
+
+        pendingSequence.append(byte)
+        guard byte >= 0x40 && byte <= 0x7E else {
+            // A malformed/unbounded control sequence must never become a
+            // memory sink. Preserve it verbatim and resume normal output.
+            if pendingSequence.count > 256 {
+                output.append(contentsOf: pendingSequence)
+                pendingSequence.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
+        if byte == 0x6D { // SGR
+            output.append(contentsOf: Self.rewriteSGR(pendingSequence))
+        } else {
+            output.append(contentsOf: pendingSequence)
+        }
+        pendingSequence.removeAll(keepingCapacity: true)
+    }
+
+    private static func rewriteSGR(_ sequence: [UInt8]) -> [UInt8] {
+        guard sequence.count >= 3 else { return sequence }
+        let body = String(decoding: sequence[2..<(sequence.count - 1)], as: UTF8.self)
+        guard !body.isEmpty else { return sequence }
+
+        let rawParameters = body.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
+        var parameters: [String] = []
+        parameters.reserveCapacity(rawParameters.count)
+
+        var index = 0
+        while index < rawParameters.count {
+            let parameter = rawParameters[index]
+            let colonParts = parameter.split(separator: ":", omittingEmptySubsequences: false)
+            if parameter.contains(":"),
+               let first = Int(colonParts.first ?? ""), first == 48 {
+                // Colon form: 48:5:n or 48:2:r:g:b.
+                index += 1
+                continue
+            }
+
+            guard let code = Int(parameter) else {
+                parameters.append(parameter)
+                index += 1
+                continue
+            }
+
+            switch code {
+            case 40...49, 100...107:
+                // 40–49 and 100–107 are the ANSI background/reset family.
+                if code == 48 {
+                    if index + 1 < rawParameters.count,
+                       rawParameters[index + 1] == "5" {
+                        index += 3 // 48;5;n
+                    } else if index + 1 < rawParameters.count,
+                              rawParameters[index + 1] == "2" {
+                        index += 5 // 48;2;r;g;b
+                    } else {
+                        index += 1
+                    }
+                } else {
+                    index += 1
+                }
+            default:
+                parameters.append(parameter)
+                index += 1
+            }
+        }
+
+        guard !parameters.isEmpty else { return [] }
+        return Array("\u{001B}[\(parameters.joined(separator: ";"))m".utf8)
+    }
+}
+
 /// A terminal view that launches a provider CLI inside its shell once the shell is
 /// alive and has started drawing its prompt. For provider CLIs we then wait for
 /// the provider's *own* first output before releasing queued work. A shell
 /// prompt proves only that zsh is ready, not that `codex`, `agy`, etc. is.
 final class AgentTerminalView: LocalProcessTerminalView {
     private var launchCommand: String?
+    private var codexANSIRewriter = CodexANSIBackgroundRewriter()
     private var readiness = ProviderLaunchReadiness()
     /// Captured immediately after forkpty. This pins process-tree cleanup to
     /// the exact shell instance, not merely a PID that macOS may later reuse.
@@ -16,6 +133,15 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// compositing path so its intentionally translucent background can reveal
     /// the glass/window layers underneath.
     override var isOpaque: Bool { false }
+
+    /// Codex paints its editor/composer as a full-width ANSI background row.
+    /// That row is meaningful inside a conventional opaque terminal, but it
+    /// reads as a gray stripe when the terminal is composited over PaintADE's
+    /// pixel surface. Keep this narrowly scoped to Codex; other providers may
+    /// use full-width background rows as part of their own UI.
+    private var shouldRewriteCodexBackgrounds: Bool {
+        launchCommand?.localizedCaseInsensitiveContains("codex") == true
+    }
 
     /// Keeps glyphs fully opaque while making only SwiftTerm's *default cell
     /// background* translucent. SwiftTerm maps that default through
@@ -28,6 +154,15 @@ final class AgentTerminalView: LocalProcessTerminalView {
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.opacity = 1
         alphaValue = 1
+    }
+
+    /// SwiftTerm reapplies its native layer colour during some layout passes.
+    /// Keep the backing layer clear so the dark-mode default cell plane cannot
+    /// turn back into an opaque rectangle after a resize or font recalculation.
+    override func layout() {
+        super.layout()
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     /// Fired once the plain shell is ready, or once the launched provider CLI
@@ -58,6 +193,7 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// nil = plain shell (no CLI to launch).
     func setLaunchCommand(_ command: String?) {
         launchCommand = command
+        codexANSIRewriter.reset()
         readiness.configure(command: command)
         promptEvidence.reset()
         requiresVisibleCursorForAutomaticInput = command?.lowercased().contains("opencode") == true
@@ -103,7 +239,10 @@ final class AgentTerminalView: LocalProcessTerminalView {
     override func dataReceived(slice: ArraySlice<UInt8>) {
         let output = String(decoding: slice, as: UTF8.self)
         onOutput?(slice)
-        super.dataReceived(slice: slice)
+        let renderSlice = shouldRewriteCodexBackgrounds
+            ? ArraySlice(codexANSIRewriter.rewrite(slice))
+            : slice
+        super.dataReceived(slice: renderSlice)
         switch readiness.receivedOutput(output) {
         case .none:
             if providerHasLaunched {

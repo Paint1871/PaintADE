@@ -14,6 +14,7 @@ BUNDLE_DIR="$APP_NAME.app"
 CONTENTS="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
+WALLPAPERS_DIR="$RESOURCES_DIR/Wallpapers"
 
 echo "==> Building ($CONFIG)..."
 swift build -c "$CONFIG"
@@ -32,12 +33,14 @@ fi
 echo "==> Assembling $BUNDLE_DIR..."
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$WALLPAPERS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 cp "Tools/paintade" "$RESOURCES_DIR/paintade"
 chmod 755 "$RESOURCES_DIR/paintade"
 cp "$MCP_BIN_PATH" "$RESOURCES_DIR/paintade-mcp"
 chmod 755 "$RESOURCES_DIR/paintade-mcp"
 cp "Assets/voice-agent-spritesheet.png" "$RESOURCES_DIR/voice-agent-spritesheet.png"
+cp Assets/Wallpapers/*.png "$WALLPAPERS_DIR/"
 
 cat > "$CONTENTS/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

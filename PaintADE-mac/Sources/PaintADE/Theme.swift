@@ -32,6 +32,7 @@ enum Theme {
         let glassAlphaCard: CGFloat
         let glassAlphaBar: CGFloat
         let glassAlphaPopup: CGFloat
+        let glassAlphaLauncher: CGFloat
         let terminalTextPlaneAlpha: CGFloat
     }
 
@@ -52,7 +53,9 @@ enum Theme {
         glassAlphaBar: 0.16,
         // Popovers (settings) should read as solid glass, not washed wallpaper.
         glassAlphaPopup: 0.48,
-        terminalTextPlaneAlpha: 0.14
+        // The command palette is a lightweight launcher, not a modal sheet.
+        glassAlphaLauncher: 0.05,
+        terminalTextPlaneAlpha: 0.04
     )
 
     private static let lightPalette = Palette(
@@ -69,6 +72,7 @@ enum Theme {
         glassAlphaCard: 0.60,
         glassAlphaBar: 0.65,
         glassAlphaPopup: 0.78,
+        glassAlphaLauncher: 0.20,
         terminalTextPlaneAlpha: 0.85
     )
 
@@ -87,10 +91,17 @@ enum Theme {
     static var glassAlphaCard: CGFloat { palette.glassAlphaCard }
     static var glassAlphaBar: CGFloat { palette.glassAlphaBar }
     static var glassAlphaPopup: CGFloat { palette.glassAlphaPopup }
+    static var glassAlphaLauncher: CGFloat { palette.glassAlphaLauncher }
     /// Default-cell ink plane alpha for SwiftTerm. Glyphs are painted
     /// independently and stay fully opaque, so this stays translucent in
     /// every appearance (the self-test pins it below 0.46).
     static var terminalTextPlaneAlpha: CGFloat { palette.terminalTextPlaneAlpha }
+    /// Dark terminals use the glass surface underneath as their default cell
+    /// plane. Explicit ANSI/TUI backgrounds remain visible; only the default
+    /// empty terminal canvas is cleared so the wallpaper can breathe through.
+    static var terminalTextPlaneColor: NSColor {
+        appearance == .dark ? .clear : palette.terminalInk.withAlphaComponent(palette.terminalTextPlaneAlpha)
+    }
 
     /// Switch appearance at runtime: update the active palette, optionally
     /// persist, and broadcast so live surfaces re-theme without a relaunch.
@@ -127,7 +138,21 @@ enum Theme {
     /// content view). Rebuilds must call `clearContent()` so chrome is never
     /// torn down. The glass/rim auto-resize with the container.
     static func makeGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.32, clipsToBounds: Bool = true) -> GlassSurface {
-        GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds)
+        GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds, style: .liquid)
+    }
+
+    /// Lightweight workspace surface for the pixel-art canvas. It deliberately
+    /// avoids NSGlassEffectView's dense native material so wallpaper remains a
+    /// first-class part of terminal cards and command surfaces.
+    static func makePixelGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.025, clipsToBounds: Bool = true) -> GlassSurface {
+        GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds, style: .pixel)
+    }
+
+    /// Terminal surface with a very light backdrop blur. The terminal text
+    /// plane remains transparent, so this only gives the card enough separation
+    /// from the pixel wallpaper to improve readability.
+    static func makeTerminalGlass(cornerRadius: CGFloat, tintAlpha: CGFloat = 0.07, clipsToBounds: Bool = true) -> GlassSurface {
+        GlassSurface(cornerRadius: cornerRadius, tintAlpha: tintAlpha, clipsToBounds: clipsToBounds, style: .terminal)
     }
 
     /// Borderless NSWindows still cast a rectangular system shadow. Cards use
@@ -197,18 +222,25 @@ private final class RoundedCardShadowView: NSView {
 // MARK: - Glass surface
 
 final class GlassSurface: NSView {
+    enum Style {
+        case liquid, pixel, terminal
+    }
+
     private var glassEffectView: NSView?
+    private var blurEffectView: NSVisualEffectView?
     /// Stable host for caller content. Never torn down by `clearContent()`.
     /// On macOS 26 this is the `NSGlassEffectView` content view; elsewhere it
     /// is a full-bleed sibling above the chrome layers.
     private let contentHost = NSView(frame: .zero)
     private let tintAlpha: CGFloat
     private let reduceTransparency: Bool
+    private let style: Style
     private var tintLayerView: NSView?
 
-    init(cornerRadius: CGFloat, tintAlpha: CGFloat, clipsToBounds: Bool = true) {
+    init(cornerRadius: CGFloat, tintAlpha: CGFloat, clipsToBounds: Bool = true, style: Style = .liquid) {
         self.tintAlpha = tintAlpha
         self.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        self.style = style
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
@@ -218,7 +250,7 @@ final class GlassSurface: NSView {
         layer?.masksToBounds = clipsToBounds
         contentHost.wantsLayer = false
 
-        if #available(macOS 26.0, *), !reduceTransparency {
+        if style == .liquid, #available(macOS 26.0, *), !reduceTransparency {
             // True liquid glass: the effect view encloses the content host.
             let glass = NSGlassEffectView()
             glass.cornerRadius = cornerRadius
@@ -236,16 +268,32 @@ final class GlassSurface: NSView {
         } else if reduceTransparency {
             // Fully opaque anthracite instead of blur.
             layer?.backgroundColor = Theme.bg.cgColor
+        } else if style == .pixel {
+            // Pixel surfaces should expose the actual artwork beneath them.
+            // A plain alpha tint is intentionally used instead of a blur
+            // material, which otherwise turns the card into a grey slab.
+            let tint = NSView(frame: bounds)
+            tint.wantsLayer = true
+            tint.layer?.backgroundColor = Theme.card.withAlphaComponent(tintAlpha).cgColor
+            tint.layer?.cornerRadius = cornerRadius
+            tint.autoresizingMask = [.width, .height]
+            super.addSubview(tint)
+            self.tintLayerView = tint
         } else {
             let blur = NSVisualEffectView(frame: bounds)
-            blur.material = .hudWindow
+            blur.material = .underWindowBackground
             blur.blendingMode = .behindWindow
             blur.state = .active
+            // Keep the blur atmospheric rather than turning the terminal into
+            // another opaque panel. The card tint supplies the small amount of
+            // contrast that remains after the blur is composited.
+            blur.alphaValue = 0.24
             blur.autoresizingMask = [.width, .height]
             blur.wantsLayer = true
             blur.layer?.cornerRadius = cornerRadius
             blur.layer?.masksToBounds = true
             super.addSubview(blur)
+            self.blurEffectView = blur
 
             let tint = NSView(frame: bounds)
             tint.wantsLayer = true
@@ -256,16 +304,16 @@ final class GlassSurface: NSView {
             self.tintLayerView = tint
         }
 
-        layer?.borderColor = (reduceTransparency
-            ? NSColor.white.withAlphaComponent(0.15)
-            : Theme.border).cgColor
+        layer?.borderColor = borderColor.cgColor
         layer?.borderWidth = 1
 
-        // Inner specular rim — visual only, never steals hits from content.
-        let rim = RimView()
-        rim.rimCornerRadius = cornerRadius
-        rim.autoresizingMask = [.width, .height]
-        super.addSubview(rim)
+        if style == .liquid {
+            // Inner specular rim — visual only, never steals hits from content.
+            let rim = RimView()
+            rim.rimCornerRadius = cornerRadius
+            rim.autoresizingMask = [.width, .height]
+            super.addSubview(rim)
+        }
 
         // Non-glass-effect paths: host sits above chrome so content is visible
         // and clickable. (macOS 26 already embedded it as glass.contentView.)
@@ -299,10 +347,14 @@ final class GlassSurface: NSView {
 
     @objc private func handleAppearanceChange() { applyAppearance() }
 
+    private var borderColor: NSColor {
+        if reduceTransparency { return NSColor.white.withAlphaComponent(0.15) }
+        if style == .pixel { return Theme.cursor.withAlphaComponent(0.22) }
+        return Theme.border
+    }
+
     private func applyAppearance() {
-        layer?.borderColor = (reduceTransparency
-            ? NSColor.white.withAlphaComponent(0.15)
-            : Theme.border).cgColor
+        layer?.borderColor = borderColor.cgColor
         if reduceTransparency {
             layer?.backgroundColor = Theme.bg.cgColor
         } else if let tintLayerView {

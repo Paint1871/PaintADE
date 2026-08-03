@@ -177,6 +177,17 @@ enum SelfTest {
         )
         check("MCP wake-up keeps human task content server-side",
               !MCPTaskWakeup.prompt.contains(humanTask.text))
+        let directEnvelope = DirectTaskEnvelope.make(
+            source: "Grok Voice",
+            taskID: "task-direct-123456",
+            text: humanTask.text
+        )
+        check("direct voice dispatch is a compact normal-text task envelope",
+              directEnvelope.contains("PaintADE-Aufgabe von Grok Voice") &&
+              directEnvelope.contains(humanTask.text) &&
+              directEnvelope.contains("delegiere selbst") &&
+              !directEnvelope.contains("paintade_inbox") &&
+              directEnvelope.count < 400)
         let openCodeControl = OpenCodeTUIControl(port: 47_863, password: "test-password")
         check("OpenCode launch owns a loopback-only, session-local control endpoint",
               openCodeControl.launchArguments == "--hostname 127.0.0.1 --port 47863" &&
@@ -2004,6 +2015,18 @@ enum SelfTest {
               FuzzyMatcher.rank("", in: ["a", "b"]) { $0 }.count == 2)
 
         print("\nTerminal input:")
+        var codexANSIRewriter = CodexANSIBackgroundRewriter()
+        let codexANSIInput = Array("\u{001B}[38;2;120;220;240;48;5;236mCodex\u{001B}[0m".utf8)
+        let codexANSIOutput = codexANSIRewriter.rewrite(ArraySlice(codexANSIInput))
+        let codexANSIOutputText = String(decoding: codexANSIOutput, as: UTF8.self)
+        check("Codex ANSI filter keeps foreground and removes background",
+              codexANSIOutputText.contains("[38;2;120;220;240mCodex") &&
+              !codexANSIOutputText.contains("48;5;236"))
+        var splitANSIRewriter = CodexANSIBackgroundRewriter()
+        let splitPrefix = splitANSIRewriter.rewrite(ArraySlice(Array("\u{001B}[48;5".utf8)))
+        let splitSuffix = splitANSIRewriter.rewrite(ArraySlice(Array(";236mstripe".utf8)))
+        check("Codex ANSI filter handles split PTY escape sequences",
+              String(decoding: splitPrefix + splitSuffix, as: UTF8.self) == "stripe")
         check("agent task uses carriage-return submit byte",
               TerminalInput.submitting("über die Weltwirtschaft recherchieren") == "über die Weltwirtschaft recherchieren\r")
         check("agent task does not duplicate carriage return",

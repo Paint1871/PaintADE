@@ -292,6 +292,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Peer wake-up delivery receipt. `true` means the compact inbox nudge
     /// reached the provider channel; `false` means it expired before a write.
     var onPeerDeliveryFlushed: ((AgentWindowController, String, Bool) -> Void)?
+    /// A user-facing delegation was physically written into the provider
+    /// composer. This is deliberately separate from the peer wake-up receipt:
+    /// an inbox nudge is not the same thing as a direct task envelope.
+    var onDirectTaskInputFlushed: ((AgentWindowController, String) -> Void)?
     /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
     var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
@@ -370,7 +374,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let shadow = Theme.makeCardShadow(cornerRadius: 16)
         shadow.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(shadow)
-        let card = Theme.makeGlass(cornerRadius: 16, tintAlpha: Theme.glassAlphaCard)
+        let card = Theme.makeTerminalGlass(cornerRadius: 12, tintAlpha: 0.07)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -454,7 +458,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // Barely-there ink under the terminal — wallpaper should read through.
         let scrim = NSView()
         scrim.wantsLayer = true
-        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.03).cgColor
+        scrim.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.008).cgColor
         scrim.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(scrim)
         scrimView = scrim
@@ -467,7 +471,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // The background cells are translucent, but foreground glyphs remain
         // fully white. This gives us material depth without dimming code.
         terminal.applyTextPreservingGlass(
-            background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
+            background: Theme.terminalTextPlaneColor
         )
         NotificationCenter.default.addObserver(self, selector: #selector(handleAppearanceChange), name: Theme.Appearance.changed, object: nil)
         terminal.processDelegate = self
@@ -838,6 +842,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let boardAssignmentId: String?
         let boardLeadWake: Bool
         let peerMessageID: String?
+        /// Non-nil only for a direct user task envelope. MCP task wake-ups use
+        /// `taskID` for their own timeout/receipt path and must not be marked
+        /// acknowledged merely because the compact wake-up was typed.
+        let directTaskID: String?
         let text: String
         /// When this entry was enqueued — board tags use a longer receipt window.
         let enqueuedAt: Date
@@ -849,13 +857,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             boardLeadWake: Bool,
             text: String,
             enqueuedAt: Date,
-            peerMessageID: String? = nil
+            peerMessageID: String? = nil,
+            directTaskID: String? = nil
         ) {
             self.taskID = taskID
             self.runID = runID
             self.boardAssignmentId = boardAssignmentId
             self.boardLeadWake = boardLeadWake
             self.peerMessageID = peerMessageID
+            self.directTaskID = directTaskID
             self.text = text
             self.enqueuedAt = enqueuedAt
         }
@@ -877,6 +887,23 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     @discardableResult
     func sendInput(_ text: String, taskID: String? = nil) -> Bool {
         enqueueOrSend(text: text, taskID: taskID, runID: nil, boardAssignmentId: nil, boardLeadWake: false)
+    }
+
+    /// Deliver a compact, user-originated task envelope as normal provider
+    /// input. It still uses the same readiness gate and pending queue as every
+    /// other automatic input, but its receipt is distinct from an MCP inbox
+    /// wake-up so the app can acknowledge the task when the text is written.
+    @discardableResult
+    func sendDirectTaskInput(_ text: String, taskID: String) -> Bool {
+        guard !taskID.isEmpty else { return false }
+        return enqueueOrSend(
+            text: text,
+            taskID: taskID,
+            runID: nil,
+            boardAssignmentId: nil,
+            boardLeadWake: false,
+            directTaskID: taskID
+        )
     }
 
     /// Board assign / lead-wake path: tagged so timeouts call board fail paths.
@@ -915,7 +942,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         runID: String?,
         boardAssignmentId: String?,
         boardLeadWake: Bool,
-        peerMessageID: String? = nil
+        peerMessageID: String? = nil,
+        directTaskID: String? = nil
     ) -> Bool {
         let entry = PendingInput(
             taskID: taskID,
@@ -924,10 +952,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             boardLeadWake: boardLeadWake,
             text: text,
             enqueuedAt: Date(),
-            peerMessageID: peerMessageID
+            peerMessageID: peerMessageID,
+            directTaskID: directTaskID
         )
         let isBoard = boardAssignmentId != nil || boardLeadWake
         let isPeer = peerMessageID != nil
+        let isDirectTask = directTaskID != nil
 
         // Prefer the strict one-permit path (safe for busy TUIs).
         if isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty {
@@ -938,6 +968,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 }
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
+                }
+                if let directTaskID {
+                    onDirectTaskInputFlushed?(self, directTaskID)
                 }
                 return true
             }
@@ -955,6 +988,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
+                if let directTaskID {
+                    onDirectTaskInputFlushed?(self, directTaskID)
+                }
                 NSLog("[Delivery] board force-send to \(name) (\(provider.id))")
                 return true
             }
@@ -964,7 +1000,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // to pull the durable inbox. If Codex/Claude is already launched but
         // its prompt detector missed an idle prompt, do not let the message
         // sit behind a stale permit until it is reported as failed.
-        if isPeer,
+        if (isPeer || isDirectTask),
            pendingInputs.isEmpty,
            terminal.hasProviderLaunched,
            recorder.activity(now: Date()) != .busy {
@@ -974,14 +1010,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
-                NSLog("[Delivery] peer force-wake to \(name) (\(provider.id))")
+                if let directTaskID {
+                    onDirectTaskInputFlushed?(self, directTaskID)
+                }
+                NSLog("[Delivery] peer/direct force-wake to \(name) (\(provider.id))")
                 return true
             }
         }
 
         pendingInputs.append(entry)
         schedulePendingInputTimeout()
-        if isPeer { schedulePendingInputRetry() }
+        if isPeer || isDirectTask { schedulePendingInputRetry() }
         if isBoard {
             scheduleBoardPendingTimeout()
         }
@@ -1111,10 +1150,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             terminal.nativeForegroundColor = Theme.text
             terminal.caretColor = Theme.cursor
             terminal.applyTextPreservingGlass(
-                background: Theme.terminalInk.withAlphaComponent(Theme.terminalTextPlaneAlpha)
+                background: Theme.terminalTextPlaneColor
             )
         }
-        scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.03).cgColor
+        scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.008).cgColor
         titleDividerView?.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
     }
@@ -1125,6 +1164,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard isReadyForInput, !pendingInputs.isEmpty else { return }
         let pending = pendingInputs[0]
         let isBoard = pending.boardAssignmentId != nil || pending.boardLeadWake
+        let isDirectTask = pending.directTaskID != nil
 
         var wrote = false
         if isProviderInputSafe {
@@ -1140,7 +1180,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
         if !wrote,
-           pending.peerMessageID != nil,
+           (pending.peerMessageID != nil || isDirectTask),
            terminal.hasProviderLaunched,
            recorder.activity(now: Date()) != .busy {
             isProviderInputSafe = false
@@ -1163,6 +1203,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if let peerMessageID = pending.peerMessageID {
             onPeerDeliveryFlushed?(self, peerMessageID, true)
         }
+        if let directTaskID = pending.directTaskID {
+            onDirectTaskInputFlushed?(self, directTaskID)
+        }
         // `sendAutomaticInput` synchronously consumes the terminal permit;
         // mirror it locally so another queued task cannot slip through until
         // the provider paints a fresh prompt.
@@ -1170,7 +1213,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
         }
-        if pendingInputs.contains(where: { $0.peerMessageID != nil }) {
+        if pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) {
             schedulePendingInputRetry()
         } else {
             pendingInputRetry?.cancel()
@@ -1188,7 +1231,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// its durable receipt remains queued.
     private func schedulePendingInputRetry() {
         guard pendingInputRetry == nil,
-              pendingInputs.contains(where: { $0.peerMessageID != nil }) else { return }
+              pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) else { return }
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingInputRetry = nil
@@ -1226,7 +1269,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 self.boardPendingTimeout?.cancel()
                 self.boardPendingTimeout = nil
             }
-            if !self.pendingInputs.contains(where: { $0.peerMessageID != nil }) {
+            if !self.pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) {
                 self.pendingInputRetry?.cancel()
                 self.pendingInputRetry = nil
             }

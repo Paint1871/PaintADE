@@ -2,6 +2,34 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
+struct PaintADEWallpaper {
+    let filename: String
+    let title: String
+
+    var persistedName: String { "\(filename).png" }
+}
+
+enum PaintADEWallpaperCatalog {
+    static let all: [PaintADEWallpaper] = [
+        PaintADEWallpaper(filename: "paintade-pixel-observatory", title: "Neon-Observatorium"),
+        PaintADEWallpaper(filename: "paintade-circuit-garden", title: "Circuit-Garten"),
+        PaintADEWallpaper(filename: "paintade-terminal-forest", title: "Terminal-Wald"),
+        PaintADEWallpaper(filename: "paintade-arcade-city", title: "Arcade-City"),
+    ]
+
+    static func wallpaper(filename: String) -> PaintADEWallpaper? {
+        all.first { $0.filename == filename }
+    }
+
+    static func url(for wallpaper: PaintADEWallpaper) -> URL? {
+        Bundle.main.url(
+            forResource: wallpaper.filename,
+            withExtension: "png",
+            subdirectory: "Wallpapers"
+        )
+    }
+}
+
 // MARK: - Background window (full-screen primary; the agent windows float above it)
 
 final class DesktopBackgroundWindow: NSWindow {}
@@ -312,14 +340,17 @@ final class DesktopBackgroundView: NSView {
     /// Menu / drag & drop entry point: copy to the canonical app-owned
     /// location, then composite + persist on success. (NSOpenPanel absolute
     /// paths do not survive relaunch — only the filename is stored.)
-    func applyBackground(sourceURL: URL) {
+    func applyBackground(sourceURL: URL, persistName: String? = nil) {
         do {
             try FileManager.default.createDirectory(at: Self.backgroundsDirectory, withIntermediateDirectories: true)
             let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
-            let dest = Self.backgroundsDirectory.appendingPathComponent("background.\(ext)")
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: sourceURL, to: dest)
-            compositeAndInstall(url: dest, persistName: "background.\(ext)", scrimAlpha: AppConfig.load().backgroundScrim)
+            let destinationName = persistName ?? "background.\(ext)"
+            let dest = Self.backgroundsDirectory.appendingPathComponent(destinationName)
+            if sourceURL.standardizedFileURL != dest.standardizedFileURL {
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.copyItem(at: sourceURL, to: dest)
+            }
+            compositeAndInstall(url: dest, persistName: destinationName, scrimAlpha: AppConfig.load().backgroundScrim)
         } catch {
             NSLog("[Background] could not adopt wallpaper: \(error)")
             showNote("Bild konnte nicht übernommen werden.")
