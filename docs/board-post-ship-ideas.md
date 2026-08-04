@@ -9,6 +9,13 @@
 | **Design SoT** | `docs/lightweight-board-orchestration-design.md` |
 | **Code** | `PaintADE-mac/` (`BoardCenter`, `BoardOrchestration`, `BoardModel`, MCP board tools, Arbeitsübersicht BOARD strip) |
 
+> **Historischer Strategie-Stand (2026-08-04):** Die Board-Ideen bleiben als
+> Entscheidungs- und Entwicklungsgeschichte erhalten. Für den aktuellen
+> Produktvertrag gilt der Peer-first-Pfad ohne Orchestrator; siehe
+> [`docs/current-state.md`](./current-state.md). Die Empfehlungen unten sind
+> keine Anweisung für neue Agents und dürfen nicht mit dem aktiven MCP-/Voice-
+> Verhalten verwechselt werden.
+
 ---
 
 ## Framing

@@ -1,5 +1,10 @@
 # PaintADE Audit — MCP Stability & Voice Pipeline
 
+> **Historische Momentaufnahme vom 2026-08-01.** Findings und Testzahlen
+> bleiben unverändert als Audit-Spur. Für den aktuellen Vertrag siehe
+> [`docs/current-state.md`](./current-state.md); insbesondere ist der Peer-Bus
+> heute rollenneutral und Grok Realtime bereits implementiert.
+
 | Field | Value |
 | --- | --- |
 | **Date** | 2026-08-01 |

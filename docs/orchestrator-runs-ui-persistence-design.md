@@ -1,5 +1,10 @@
 # Orchestrator Runs — UI Model & Persistence Design
 
+> **Historisches/optionales UI-Modell:** Das Canvas-Run-Modell bleibt für den
+> explizit aktivierten Legacy-Run-Pfad dokumentiert. Der normale PaintADE-
+> Produktpfad ist heute Peer-first und rollenneutral; siehe
+> [`docs/current-state.md`](./current-state.md).
+
 Scope: the Canvas run/team view **as a data model**, the run panel that consumes
 it, edges/badges between the native floating windows, run clustering compatible
 with auto-arrange + world-frame persistence, and the **SQLite v6 schema** with a

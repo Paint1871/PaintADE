@@ -53,7 +53,10 @@ extension WindowManager {
         guard let launched = spawnAgent(
             provider: provider,
             requestedName: name,
-            task: nil
+            task: nil,
+            sourceAgentID: authority.agentID,
+            spawnDepth: authority.agentDepth(windowManager: self),
+            actor: authority.runActor
         ) else {
             throw BoardError.undelivered
         }

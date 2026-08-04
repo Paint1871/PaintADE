@@ -2,16 +2,18 @@
 
 PaintADE is a local Agent Desktop Environment for running and controlling cloud-based CLI agents from one native macOS app.
 
-The core idea: keep the LLMs in their existing cloud CLIs, but wrap them in a native desktop shell with named agent sessions, floating windows, a dock, voice commands, and spoken feedback.
+The core idea: keep the LLMs in their existing cloud CLIs, but wrap them in a native desktop shell with named agent sessions, floating windows, an in-app dock, voice commands, and spoken feedback.
+
+For the current implementation and contributor handoff, read [`docs/current-state.md`](./docs/current-state.md) first.
 
 ## Product Goal
 
 A native Mac app where the user can say things like:
 
 ```text
-Open a new Codex agent named Chase.
-Tell Chase to plan the voice-control architecture.
-Focus Chase.
+Open a new Codex agent named Rumi.
+Tell Rumi to plan the voice-control architecture.
+Focus Rumi.
 Show all running agents.
 ```
 
@@ -24,7 +26,7 @@ PaintADE starts or controls the right terminal session, updates the layout, and 
 - Language: Swift (SwiftPM)
 - Local state: SQLite (system library, no extra dependency)
 - Speech-to-text: Groq Whisper (cloud, optional) with on-device `SFSpeechRecognizer` fallback
-- Text-to-speech: **Qwen TTS** (DashScope cloud, preferred) with [Piper](https://github.com/rhasspy/piper) and `AVSpeechSynthesizer` fallbacks
+- Text-to-speech: configurable **Grok TTS** (xAI OAuth, same voice id as Realtime), Qwen TTS, [Piper](https://github.com/rhasspy/piper), or `AVSpeechSynthesizer` fallbacks
 - Voice coordinator: **Fusion** lanes (command / dictate / converse / clarify) — parser first, LLM router second, SafetyGate always
 - Voice setup: see [VOICE-SETUP.md](./PaintADE-mac/VOICE-SETUP.md)
 
@@ -39,30 +41,31 @@ The native desktop is working:
 - Freely draggable + resizable agent windows with a subtle top-right close control (rather than prominent traffic lights), each running a real PTY shell; closing asks for confirmation unless disabled in the safety settings, and a missing provider CLI is shown quietly in that window's title
 - **Command bar** at the bottom (replaces the old icon dock): a compact, flat glass toolbar with mic status, typed input, project dropdown, Spotlight trigger, a "+" menu for the six CLIs plus plain terminals, and a gear menu for safety settings. **YOLO** is an explicit opt-in mode that automatically accepts the app's current task/close confirmations.
 - **Spotlight-style launcher** via **⌥Space** (no extra permissions): compact fuzzy search over open agents, CLIs, terminals, projects and actions — ↑↓/Enter/Esc/Tab, ⌘Enter sends the raw text. It closes on Esc, click outside, or app switch; its global hotkey is isolated from the local menu to avoid a double-toggle race.
-- **Typed input** shares the voice pipeline: Enter dispatches smart — intent first ("fokussiere Chase"), then provider shortcut ("codex" → Codex CLI, "agy" → Gemini), then the LLM router, then chat-fallback to the focused agent; the SafetyGate covers typed input too
+- **Typed input** shares the voice pipeline: Enter dispatches smart — intent first ("fokussiere Rumi"), then provider shortcut ("codex" → Codex CLI, "agy" → Gemini), then the LLM router, then chat-fallback to the focused agent; the SafetyGate covers typed input too
 - **Projects**: a project is a folder — new ones land in `~/Documents/PaintADE-Projekte/<name>` (or open any existing folder); new agent windows start inside the current project, and each window remembers its own folder across relaunches
 - **Plain terminals**: first-class windows with a bare shell (Fenster ▸ Neues Terminal, or type "terminal")
-- Push-to-talk voice control: **hold Control** to speak, release to send (a beep confirms; pressing another key cancels, so Ctrl+C & co. keep working). The Voice menu item (⌃⇧⌘V) toggles dictation as an alternative. Barge-in: pressing Control stops the app mid-sentence.
-- Natural German voice commands — inflected verbs ("Sagt Marshall, er soll …"), polite wrappers ("Kannst du bei Chase mal reintippen, dass …"), recipients anywhere in the sentence, pronouns ("Sag ihm, er soll …"), bare names ("Chase" → focus), with tiered fuzzy name matching incl. Kölner phonetics ("Ski" → Skye)
-- Conversation layer: what the keyword parser can't resolve goes to a Groq-hosted LLM intent router — novel phrasings work, greetings get a spoken answer ("Hallo!" → "Chase und Marshall sind offen — was kann ich für dich tun?"), and cut-off sentences can be finished in the next turn
+- **Two voice paths:** Fusion push-to-talk uses **hold Control** and release-to-send; native Grok Realtime Voice starts/stops with **⌥⌘V** or the Pixel-Buddy. Barge-in stops normal TTS; while Realtime is active, normal PaintADE confirmations are suppressed so two voices do not overlap.
+- Natural German voice commands — inflected verbs ("Sagt Rumi, er soll …"), polite wrappers ("Kannst du bei Keno mal reintippen, dass …"), recipients anywhere in the sentence, pronouns ("Sag ihm, er soll …"), bare names ("Rumi" → focus), with tiered fuzzy name matching
+- Conversation layer: what the keyword parser can't resolve goes to a Groq-hosted LLM intent router — novel phrasings work, greetings get a spoken answer ("Hallo!" → "Rumi und Keno sind offen — was kann ich für dich tun?"), and cut-off sentences can be finished in the next turn
 - Safety: dangerous task text (`rm`, `git push`, `sudo`, `löschen`, …) and closing agents ask for spoken confirmation first ("Ja, mach." / "Nein") — the spec's Sicherheitsmodell
-- Agent awareness: real status answers from terminal activity ("Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort")
+- Agent awareness: real status answers from terminal activity ("Rumi arbeitet noch — zuletzt: …", "Keno ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
 - **Canvas arrangement policy:** settings offers `Manuell` (default), `Bei neuen Karten` (only the incoming agent gets a layout slot), and `Automatisch` (reflows agents on open/close). The explicit `Fenster ▸ Fenster automatisch anordnen` command always remains available. Every policy preserves the current Canvas camera.
 - **Canvas navigation:** Agent and browser cards now retain canonical world frames, projected through a persisted camera. Scroll on empty desktop space pans all cards together; pinch zooms around the workspace center (**28–200%**); and `Fenster ▸ Canvas zentrieren` (⌘0) restores a clear deterministic view without corrupting card positions. The grid, camera and world frames persist across relaunches and adapt to the current display.
 - **In-app research browser:** open it from `+`, `Fenster ▸ Neuer Browser`, Spotlight, typed `Browser`, or voice („Öffne einen Browser“); it has an address bar, search handling, back/forward, reload and native web gestures, and moves/zooms with the Canvas. URL, title and card geometry persist across relaunches; only HTTP/HTTPS pages are accepted. A browser launched through an agent's local client is visibly and persistently attributed to that agent, without saving cookies or page contents.
-- **Multi-agent collaboration (peer product path):** agents are equal peers. No agent must be elected as orchestrator, and no large orchestration manual is injected. Every provider card gets the `paintade` client in `PATH` over the **token-protected bridge**. Voice messages now enter the same peer bus as agent messages. Peer messages persist as `queued → delivered → processing → complete|failed`; a wake-up only signals availability, while `paintade_inbox` returns unread messages once (default 20, hard cap 50) and history is addressed with `paintade_get_message`. Shared, thread-scoped and agent-scoped memory persist in SQLite (schema v12).
+- **Multi-agent collaboration (peer product path):** agents are equal peers. No agent must be elected as orchestrator, and no large orchestration manual is injected. Every provider card gets the `paintade` client in `PATH` over the **token-protected bridge**. Voice messages now enter the same peer bus as agent messages. Peer messages persist as `queued → delivered → processing → complete|failed`; a wake-up only signals availability, while `paintade_inbox` returns unread messages once (default 20, hard cap 50) and history is addressed with `paintade_get_message`. Shared, thread-scoped and agent-scoped memory persist in SQLite (schema v12). Delegated spawns inherit the PaintADE workspace anchor so new cards stay in the PaintADE Space.
   - Peer CLI: `paintade peer_spawn <provider> [name] [--task "…"]` · `paintade peer_send <name-or-id> "…"` · `paintade peer_inbox` · `paintade peer_get <message-id>` · `paintade peer_complete <message-id> <processing|complete|failed>` · `paintade memory_write/read/search`
   - MCP peer tools: `paintade_list_agents`, `paintade_spawn`, `paintade_send`, `paintade_inbox`, `paintade_get_message`, `paintade_complete_message`, `paintade_memory_write`, `paintade_memory_read`, `paintade_memory_search`.
   - The old board commands remain only as a compatibility path for existing UI/state; they are not advertised by the MCP server and still retain their legacy lead ACL.
   - **Capability model:** provider agent cards authenticate with per-card tokens (`PAINTADE_AGENT_TOKEN`) and may send peer messages, read their own inbox, complete messages addressed to them, and use shared/thread memory. Plain terminals and external shells authenticate as the real user via the per-launch capability in `session.json`. A claimed agent id is advisory only (mismatches are audited as `bridge.identity-mismatch`); an absent identity grants *nothing* — stripping env vars makes calls fail instead of escalating. Documented boundary: the user login session — 0700/0600 keep other accounts and casual browsing out, a determined same-user process can still read `session.json` (that process has the user's powers anyway)
   - Tasks carry stable UUIDs and real state transitions (assigned → acknowledged → done/blocked/failed, retry with counter, cancel); a done report without a result text is refused
 - **Controlled browser research:** agents open research cards and see their status (`paintade status <researchID>`), but page content reaches them only through an explicit user release — the paperplane button opens a dialog with target agent, optional task reference and an editable summary. No DOM access, nothing automatic; released cards are badged FREIGEGEBEN
+- **Grok Realtime tools:** the native Voice Agent can list/spawn agents without an orchestrator, close agents with a confirmation step, send peer tasks, read current reports/messages/open tasks for a summary, and read/write shared memory.
 - **Two separate YOLO settings:** *App-YOLO* (safety menu) skips PaintADE's own task/close confirmations; *CLI-YOLO* (agent-rights menu) applies provider permission flags to new windows only — session-scoped, never written into provider configs, and Codex is loudly badged `YOLO · UNSANDBOXED`. External delegation stays gate-protected by default on every entry path
 - **Audit trail:** every external action (bridge calls, rejected attempts, spawns/failures, releases, YOLO toggles) is logged compactly — who/what/outcome/time, never task text or page content — to `~/Library/Application Support/PaintADE/audit.jsonl`, with the newest events shown in the Arbeitsübersicht
 - **Arbeitsübersicht:** settings menu „Arbeitsübersicht anzeigen" opens a compact, read-only team map: agents with launch state (bereit/startet/CLI fehlt), recent tasks with reports and blockers, research cards with release state, and the latest audit events. Task source/target/status and browser attribution persist locally; terminal output and web-page content do not
 - Session persistence: the desktop layout (open windows incl. stable agent ids, positions, sizes) is saved to SQLite (schema v5) and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`, 625 checks)
+- Headless self-test (`swift run PaintADE --selftest`): current debug-bundle run 633 passed / 2 existing launch-command assertions pending; MCP helper self-test green
 
 The Swift app lives in `PaintADE-mac/`.
 
@@ -94,3 +97,4 @@ open PaintADE.app
 - [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
 - [MCP / Voice Audit](./docs/mcp-voice-audit-2026-08-01.md)
 - [Handoff](./HANDOFF.md) — operational state for contributors
+- [Current State](./docs/current-state.md) — canonical current implementation and agent handoff

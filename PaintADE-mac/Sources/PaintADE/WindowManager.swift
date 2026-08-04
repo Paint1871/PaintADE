@@ -316,6 +316,10 @@ final class WindowManager {
     /// All floating UI follows the desktop/full-screen display rather than
     /// accidentally jumping to `NSScreen.main` on a multi-display setup.
     var screenProvider: (() -> NSScreen?)?
+    /// Physical window anchor for agent cards. Unlike an active-Space move,
+    /// parent-child ownership keeps background delegations in PaintADE's own
+    /// full-screen Space when the user is currently on another monitor.
+    var workspaceWindowProvider: (() -> NSWindow?)?
     /// A spawn may arrive while the full-screen window is between Spaces and
     /// AppKit momentarily reports no screen. Keep the actual workspace frame
     /// rather than silently moving the card to the primary display.
@@ -578,6 +582,7 @@ final class WindowManager {
             workspace: workspace,
             permissionMode: agentPermissionMode
         )
+        controller.attachToWorkspaceAnchor(workspaceWindowProvider?())
         controller.setCanvasZoom(canvasViewport.zoom)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onCloseRequest = { [weak self] c in self?.requestClose(c) }

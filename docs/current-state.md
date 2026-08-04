@@ -1,0 +1,151 @@
+# PaintADE — Aktueller Übergabestand
+
+**Stand:** 2026-08-04
+**Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
+Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
+Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
+überschreiben.
+
+## Produktmodell
+
+PaintADE ist eine native macOS-App für mehrere CLI-Agenten. Die App verwaltet
+Fenster, PTYs, Agent-Identitäten, Projekte, Voice, Persistenz und den lokalen
+Bridge-/MCP-Zugang. Die Agenten bleiben eigenständige Peers.
+
+Wichtig: Für den normalen Peer-Pfad braucht niemand die Rolle eines
+Orchestrators. Ein Agent kann bei Bedarf selbst `paintade_spawn` beziehungsweise
+`paintade peer_spawn` benutzen. Der alte Orchestrator-/Board-/Run-Pfad bleibt als
+Kompatibilitätspfad im Code, ist aber nicht der MCP-Produktvertrag.
+
+## Peer-Kommunikation und Memory
+
+Der aktuelle MCP-Vertrag ist peer-first und role-neutral:
+
+- `paintade_list_agents`
+- `paintade_spawn`
+- `paintade_send`
+- `paintade_inbox`
+- `paintade_get_message`
+- `paintade_complete_message`
+- `paintade_memory_write`
+- `paintade_memory_read`
+- `paintade_memory_search`
+
+Die gleichwertigen CLI-Verben sind `peer_spawn`, `peer_send`, `peer_inbox`,
+`peer_get`, `peer_complete`, `memory_write`, `memory_read` und
+`memory_search`. Der lokale MCP-Server ist nur eine Facade über die
+capability-geschützte `paintade`-CLI; er ist keine zweite Autorität und kein
+Reasoning-Orchestrator.
+
+`peer_inbox` ist ein Pull-Kanal:
+
+- Standardlimit: 20; hartes Limit: 50.
+- Nur ungelesene Nachrichten werden geliefert.
+- Ein erfolgreicher Pull markiert sie als gelesen/zugestellt; eine reine
+  Wake-up-Nachricht verbraucht sie nicht.
+- Alte Nachrichten werden gezielt mit `peer_get` gelesen, nicht durch erneutes
+  Abrufen einer großen Inbox.
+- Shared-, Thread- und Agent-Memory wird nur bei Bedarf über Tools gelesen und
+  nicht pauschal in jeden Prompt kopiert.
+
+## Voice: zwei bewusst getrennte Pfade
+
+1. **Grok Realtime Voice:** native xAI-Realtime-WebSocket-Verbindung über die
+   bestehende Grok-/SuperGrok-OAuth-Sitzung in `~/.grok/auth.json`. Standard:
+   Modellalias `grok-voice-latest`, Stimme `eve`, Idle-Abschaltung nach 120 s.
+   Der Pixel-Buddy sitzt im PaintADE-Workspace; die Infoblase ist transparentes
+   Pixel-Glass. `⌥⌘V` startet oder stoppt Realtime Voice.
+2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste
+   (Groq Whisper, lokaler macOS-Fallback, Parser/LLM-Router, SafetyGate).
+   Dieser Pfad ist für kurze Sprachbefehle und Diktat gedacht.
+
+Wenn Grok Realtime aktiv ist, unterdrückt PaintADE seine normalen TTS-
+Bestätigungen, damit nicht zwei Stimmen gleichzeitig sprechen. Außerhalb der
+Realtime-Session kann Grok TTS mit derselben Stimme als normale
+Bestätigungsstimme verwendet werden; danach greifen Qwen, Piper oder die
+macOS-Systemstimme als Fallbacks.
+
+Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
+
+- Agenten auflisten und öffnen/spawnen — ohne Orchestrator-Zwang.
+- `paintade_send` für direkte Textaufgaben mit Confirmation-Gate.
+- `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
+- `paintade_inbox` für eine benutzerfreundliche Zusammenfassung von aktuellen
+  Agent-Reports, Peer-Nachrichten und offenen Aufgaben.
+- Shared Memory lesen/schreiben.
+
+## Workspace und Fenster
+
+Das PaintADE-Hintergrundfenster ist die physische Fullscreen-/Space-Ankerung.
+Agent-Karten und der Buddy werden als Child Windows daran befestigt. Ein
+delegierter Spawn soll dadurch im PaintADE-Space erscheinen, auch wenn der
+Aufruf aus einem Agenten kommt, während der Benutzer gerade auf einem anderen
+Monitor oder Desktop arbeitet.
+
+Der aktuelle Arbeitsstand enthält zusätzlich die Spawn-Weitergabe von
+Quell-Agent, Spawn-Tiefe und Actor-Identität. Das verhindert, dass ein
+Agent-Spawn versehentlich als unabhängiger Main-Screen-Spawn behandelt wird.
+
+UI-Orientierung:
+
+- Fullscreen-PaintADE mit wählbarem Pixel-Wallpaper.
+- Translucente Terminal-Karten mit leichtem Blur/Tint.
+- In-App-Command-Dock unten.
+- Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
+- Pixel-Buddy unten rechts; die Infoblase kann separat geschlossen werden.
+
+## Sicherheit und Identität
+
+Die Bridge leitet die Identität serverseitig aus dem Token ab. Agent-Tokens
+liegen nur in den jeweiligen Provider-Prozessen; die User-Capability liegt in
+der geschützten `session.json`. Fehlende oder falsche Identität gewährt keine
+User-Rechte. Die Grenze bleibt ehrlich: Ein bösartiger Prozess unter demselben
+macOS-Login kann lokale User-Dateien lesen.
+
+App-YOLO (`confirmMode`) und Provider-/CLI-YOLO
+(`agentPermissionMode`) sind getrennt. Agent-Schließen und gefährliche
+Textaufgaben fragen standardmäßig nach Bestätigung.
+
+## Branch- und Arbeitsablauf
+
+- `codex/paintade-work`: experimenteller Arbeitsbranch für Änderungen und
+  Tests.
+- `develop`: geprüfte Zwischenstände.
+- `main`: releasefähiger Stand.
+
+Wer an PaintADE arbeitet, soll zuerst `git status` und den aktuellen Branch
+prüfen, keine fremden Änderungen überschreiben und vor einem Release den
+Build/Selftest sowie die App-Oberfläche prüfen. Die untracked Datei
+`docs/gauntlet-loop-racing-game-prompt.md` gehört nicht zum PaintADE-Handoff.
+
+## Verifikation
+
+```bash
+cd /Users/lennox/Documents/PaintADE/PaintADE-mac
+./build_app.sh debug
+./PaintADE.app/Contents/MacOS/PaintADE --selftest
+swift run PaintADEMCP --selftest
+```
+
+Der aktuelle Debug-Bundle-Lauf ergibt **633 bestandene und 2 fehlgeschlagene
+PaintADE-Selftests**. Beide Fehler liegen in bestehenden Erwartungen an die
+Provider-Launch-Zeile (`ProviderCommandBuilder`): Der Bundle-Helper wird nun
+korrekt eingefügt, während die alten Assertions noch die nackte CLI-Zeile
+erwarten. Der separate MCP-Selftest ist grün. Live-Provider- und Mikrofonläufe
+bleiben ohnehin separate manuelle Tests; ein grüner Selftest beweist nicht
+automatisch eine echte OAuth-, PTY- oder Audio-Session.
+
+## Wichtige Dateien
+
+- `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — App-Wiring, Voice-Tools,
+  Workspace-Anker, Bridge und Menüs.
+- `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` — Realtime-Client,
+  Tool-Schemas, Buddy und Infoblase.
+- `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — Peer-Statusmaschine,
+  Inbox-Limits und Memory-Datenmodell.
+- `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — Agenten, Fenster,
+  Spawn, Close, Workspace-Vererbung.
+- `PaintADE-mac/Sources/PaintADE/BoardOrchestration.swift` — Legacy-
+  Board-/Lead-Kompatibilität; nicht mit dem peer-first MCP-Vertrag verwechseln.
+- `PaintADE-mac/Sources/PaintADEMCP/main.swift` — MCP-Facade und Tool-Liste.
+- `PaintADE-mac/Tools/paintade` — CLI-Vertrag.

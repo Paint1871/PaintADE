@@ -1,5 +1,9 @@
 # PaintADE Intent Router — Hybrid LLM Design
 
+> **Aktueller Hinweis:** Dieses Design beschreibt nur den Fusion-Intent-Router.
+> Es ist nicht der Grok-Realtime-Voice-Pfad und macht keinen Orchestrator nötig.
+> Für die Gesamtarchitektur [`docs/current-state.md`](./current-state.md) lesen.
+
 **Stance:** *Hybrid LLM intent router.* The keyword parser (`IntentParser.swift`) stays as the
 deterministic, offline, zero-latency fast path. Anything it cannot resolve is routed to a
 Groq-hosted fast LLM that sees the transcript **plus live desktop context** (open agents,

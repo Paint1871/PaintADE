@@ -1,5 +1,13 @@
 # Local Agent Desktop Environment mit Voice Control
 
+> **Aktueller Implementierungs-Hinweis (2026-08-04):** Dies ist die ursprüngliche
+> Produkt-/Anforderungsskizze. Für den tatsächlich laufenden Stand zuerst
+> [`docs/current-state.md`](docs/current-state.md) lesen. PaintADE ist aktuell
+> eine native Swift/AppKit-Anwendung mit einem rollenneutralen Peer-Bus; der
+> frühere Orchestrator-zentrierte Wortlaut unten ist keine Voraussetzung. Grok
+> Realtime Voice ist implementiert, der Fusion-Voice-Pfad bleibt separat, und
+> der alte Board-/Run-Stack ist nur Kompatibilität.
+
 ## Kurzbeschreibung
 
 Eine lokale Desktop-App, die mehrere Cloud-LLM-CLI-Agenten wie Codex, Claude, Gemini, Grok oder OpenCode in eingebetteten Terminal-Fenstern verwaltet. Jeder Agent bekommt einen Namen, ein Projekt, eine Rolle und ein sichtbares Fenster. Die App kann per Voice gesteuert werden und gibt per Audio Feedback zurueck.
@@ -416,4 +424,3 @@ Eine lokale App, in der man per Voice benannte CLI-Agenten starten, fokussieren 
 ```
 
 Das ist der zentrale Produkt-Moment. Sobald das funktioniert, kann der Rest schrittweise ausgebaut werden: bessere Layouts, bessere Awareness, bessere Summaries, bessere Workspaces und spaeter komplexere Agent-Orchestrierung.
-

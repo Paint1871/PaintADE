@@ -9,10 +9,10 @@ does not copy them into `~/Library/Application Support/PaintADE/config.json`.
 1. Install and log in to the Grok Build CLI once (`grok login --oauth`).
 2. Open PaintADE → Command Center → Einstellungen → Stimme.
 3. Check the Grok-OAuth status and choose a voice.
-4. Click **Voice starten**. PaintADE shows an original pixel-art Voice Agent
-   in the bottom-right corner with a live speech bubble and asks for
-   microphone access when needed. `⌥Space` remains the Command Center
-   shortcut.
+4. Click **Voice starten** or use `⌥⌘V`. PaintADE shows an original pixel-art
+   Voice Agent in the bottom-right corner with a live speech bubble and asks
+   for microphone access when needed. `⌥Space` remains the Command Center
+   shortcut; the Buddy can also start/stop the connection.
 
 PaintADE receives only a short-lived xAI Realtime client secret and uses it as
 the native WebSocket's `Authorization: Bearer` credential. The native macOS
@@ -23,9 +23,18 @@ native client exposes only the capabilities needed by the voice session:
 - list open agents;
 - spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
   optional first task — no orchestrator role is required;
-- read the user inbox;
+- read the current user-facing inbox summary (reports, peer messages and open
+  tasks);
 - read/write shared PaintADE memory;
-- send a peer message, with the existing confirmation mode enforced.
+- send a peer message, with the existing confirmation mode enforced;
+- close an agent, with an explicit confirmation step.
+
+The Realtime inbox summary is intentionally different from the raw MCP peer
+inbox: an agent's `paintade_inbox` returns its unread peer messages once
+(default 20, hard cap 50), while the voice tool gives the user a compact
+summary of reports, messages and open work. Historical message bodies are
+read explicitly with `paintade_get_message`; a PTY wake-up never consumes a
+message.
 
 The configured model defaults to `grok-voice-latest`; the model alias is kept
 in PaintADE config so xAI can move the underlying voice snapshot without a
@@ -35,7 +44,7 @@ Grok subscription/account.
 ## Usage protection
 
 The Voice Agent has no separate wake/sleep mode. It is started and stopped
-from the Voice menu or Settings. Internally, two minutes without detected
+from the Buddy, the Voice menu or `⌥⌘V`. Internally, two minutes without detected
 speech end the Realtime WebSocket, microphone tap, and native audio engine by
 default; the character disappears and Voice can be started again normally.
 The timeout can be changed in `config.json` with

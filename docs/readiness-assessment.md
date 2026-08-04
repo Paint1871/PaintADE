@@ -1,5 +1,9 @@
 # PaintADE Readiness Assessment — Multi-Agent Orchestration
 
+> **Historische Momentaufnahme.** Dieses Readiness-Dokument bewertet einen
+> früheren Orchestrierungsstand. Für den aktuellen Peer-first- und Realtime-
+> Voice-Vertrag zuerst [`docs/current-state.md`](./current-state.md) lesen.
+
 | Field | Value |
 | --- | --- |
 | **Date** | 2026-07-31 |

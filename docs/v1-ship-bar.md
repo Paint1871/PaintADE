@@ -2,21 +2,27 @@
 
 | Field | Value |
 | --- | --- |
-| **Status** | Product SoT for “good enough to test → ship” |
+| **Status** | Release-planning baseline; current implementation SoT: [`docs/current-state.md`](./current-state.md) |
 | **Date** | 2026-08-01 |
 | **Audience** | Owner (Lennox) + anyone implementing polish |
 | **Pricing target** | **Lifetime 25–50 USD** (anchor test: **39 $**, launch promo: **29 $**) |
 | **Business model** | One-time license · **BYOK** (user brings CLIs + API keys) · no PaintADE subscription |
-| **Related** | `docs/first-session.md`, `docs/gate-a-run-log.md`, `docs/mcp-voice-audit-2026-08-01.md`, `docs/readiness-assessment.md`, `README.md` |
+| **Related** | `docs/current-state.md`, `docs/first-session.md`, `docs/gate-a-run-log.md`, `docs/mcp-voice-audit-2026-08-01.md`, `docs/readiness-assessment.md`, `README.md` |
 | **Gate A** | In progress — automated selftest green; live 10× script = owner (`docs/gate-a-run-log.md`) |
 
 This doc is the **cut line**. Features that don’t serve the Happy Path wait. Architecture that doesn’t serve the Happy Path doesn’t expand.
+
+> **Current-state override (2026-08-04):** Older sections in this release plan
+> use “Lead”, “Board” and “Orchestrator” because they were written before the
+> peer-first collaboration path shipped. The supported default is now direct
+> peer messaging, pull inbox, scoped memory and Grok Realtime tools; no agent
+> role is required. The old Board/Run path remains optional compatibility.
 
 ---
 
 ## 1. One-sentence product
 
-> **PaintADE is a native Mac desktop for your existing agent CLIs** — named windows, board loop, optional German voice — **lifetime license, bring your own keys, no extra subscription from us.**
+> **PaintADE is a native Mac desktop for your existing agent CLIs** — named windows, direct peer collaboration, optional German voice — **lifetime license, bring your own keys, no extra subscription from us.**
 
 Not: hosted models, multi-tenant cloud, “CNVS but cheaper with everything”, or another monthly AI plan.
 
@@ -28,7 +34,10 @@ Not: hosted models, multi-tenant cloud, “CNVS but cheaper with everything”, 
 | Monthly SaaS | Subscription fatigue (Netflix + Spotify + tools…) | **No PaintADE sub** |
 | Bundled model usage | You become a COGS company | **BYOK** — Claude/Codex/Groq/… stay the user’s bills |
 
-**Support boundary (required for cheap lifetime):** Mac-only, German-first, board product path only, best-effort updates within the major line, no custom provider consulting at 29 $. Docs + selftest + clear “supported Happy Path” instead.
+**Support boundary (required for cheap lifetime):** Mac-only, German-first,
+peer product path with optional legacy Board/Run compatibility, best-effort
+updates within the major line, no custom provider consulting at 29 $. Docs +
+selftest + clear “supported Happy Path” instead.
 
 ---
 
@@ -56,7 +65,7 @@ You can run the **Happy Path script (§4) ten times in a row** on a clean mornin
 - zero unexplained empty collects after a worker actually finished,  
 - zero ghost `working` after close/timeout,  
 - voice *or* typed bar for the same five commands,  
-- German errors when something is missing (CLI, key, lead).
+  - German errors when something is missing (CLI, key, peer or OAuth session).
 
 **Exit:** short screen recording + checklist log. No public users yet.
 
@@ -84,50 +93,49 @@ Gate B stable for ≥2 weeks of small fixes, plus:
 
 ---
 
-## 4. Happy Path v1 (the only supported story)
+## 4. Happy Path v1 (the supported default story)
 
 **Duration:** 15–25 minutes.  
 **Language:** German UI/voice.  
-**Orchestration:** lightweight **board** only (`heavyRunsEnabled: false` — do not unpark heavy for v1).
+**Collaboration:** direct **peer** path by default; `paintade_send`, pull
+`paintade_inbox`, `paintade_get_message` and scoped memory. The legacy Board
+path is only for explicit compatibility tests.
 
 ### Supported cast
 
 | Role | Provider | Why |
 | --- | --- | --- |
-| **Lead** | **Claude or Codex** | MCP board tools + session inject reliable enough |
-| **Worker A** | Same family or the other of {Claude, Codex} | Report via `paintade_result` / CLI |
-| **Worker B (optional)** | **Qwen or Grok** | First-class board spawn; report friction **expected** — user override allowed |
+| **Peer A** | Any installed provider CLI | Opens as a named PaintADE card |
+| **Peer B** | Any second installed provider CLI | Receives a normal text task via the peer bus |
+| **Voice peer** | Grok Realtime (optional) | Lists, spawns, sends, closes and summarizes honestly |
 
-Out of Happy Path for v1 polish priority: Gemini/OpenCode as *required* lead, 6+ workers, browser research releases, heavy runs.
+Out of Happy Path for v1 polish priority: 6+ worker swarms, browser research
+releases and heavy runs.
 
 ### Script (must be boring)
 
 ```text
 1. Open PaintADE.app (signed bundle if using voice).
-2. Open Lead (Claude or Codex) → crown = Orchestrator → Lead-Briefing visible/spoken.
-3. Open Worker A (Codex/Claude) and optional Worker B (Qwen).
-4. Assign short, SAFE task to Worker A
+2. Open Peer A and Peer B from the in-app dock; no crown or Orchestrator briefing.
+3. Send Peer B a short, SAFE task through the command bar or `paintade_send`
    (no rm/sudo/git push — avoid SafetyGate noise in demos).
-5. Worker finishes and reports
-   - MCP/CLI: paintade result done <id> "…"
-   - or user voice: „<Name> ist fertig: <Kurzfassung>“
-6. Lead / user: collect → real text on board (or honest “noch nichts”).
-7. Second assign only after collect shows a result (or cancel).
-8. Voice or bar: focus, status, send one more small task.
-9. Close one worker with confirmation; board marks closed cleanly.
+4. Peer B liest `paintade_inbox`, arbeitet und antwortet mit `paintade_send`.
+5. Der Nutzer oder Grok Realtime fragt eine Zusammenfassung an; Reports,
+   Peer-Nachrichten und offene Aufgaben werden ehrlich angezeigt.
+6. Historie wird mit `paintade_get_message` gelesen; kein großes Inbox-Polling.
+7. Follow-up senden oder einen Peer mit Bestätigung schließen.
 ```
 
 ### Voice / bar phrases that must work (DE)
 
 | Intent | Example |
 | --- | --- |
-| Open | „Öffne Codex als Chase“ / bar `+` |
-| Focus | „Fokussiere Chase“ |
-| Send / assign | „Sag Chase, er soll die README in drei Punkten zusammenfassen“ |
-| Status | „Was macht Chase?“ / „Wer ist da?“ |
-| Lead | „Mach Chase zum Lead“ |
-| Collect | „Was hat Rocky gemeldet?“ |
-| User result | „Rocky ist fertig: Kurzfassung …“ |
+| Open | „Öffne Codex als Rumi“ / bar `+` |
+| Focus | „Fokussiere Rumi“ |
+| Send | „Sag Rumi, er soll die README in drei Punkten zusammenfassen“ |
+| Status | „Was macht Rumi?“ / „Wer ist da?“ |
+| Summary | „Was haben die Agents gemacht?“ |
+| Close | „Schließe Rumi“ |
 | Confirm gate | „Ja, mach.“ / „Nein.“ |
 
 Typed command bar must do the **same job** if mic/keys fail (voice is power feature, not sole path).
@@ -136,7 +144,7 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 
 | Need | Required for | Optional |
 | --- | --- | --- |
-| At least one of: `claude`, `codex` on PATH | Happy Path lead | — |
+| At least one provider CLI on PATH | Peer session | — |
 | PaintADE.app from `build_app.sh` | Mic permissions | `swift run` without voice |
 | Groq API key | Good STT + intent router | On-device STT + system TTS |
 | DashScope key | Nice Qwen TTS | Piper / system voice |
@@ -148,9 +156,8 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 
 ### In scope (polish only if it serves Happy Path)
 
-- Board loop reliability: assign → report → collect → cancel  
-- Lead wake after elect + after relaunch  
-- Clear German copy when CLI missing, MCP missing, assign queued/timeout  
+- Peer loop reliability: spawn → send → inbox → reply → history
+- Clear German copy when CLI, MCP bridge or OAuth is missing
 - Voice + typed parity for §4 phrases  
 - SafetyGate defaults (`dangerous`) — no silent shell danger  
 - Arbeitsübersicht BOARD strip readable during the script  
@@ -167,7 +174,7 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 | Wake word / global PTT when app backgrounded | Needs Accessibility story |
 | Hosted models or PaintADE API credits | Breaks BYOK / lifetime economics |
 | Windows/Linux | Mac-only is the identity |
-| Soft-elect lead / invent collect results | Honesty is the brand |
+| Required orchestrator role / invent summaries | Peer autonomy and honesty are the brand |
 | Matching every CNVS feature | Different product; cheaper means narrower |
 | Perfect MCP for every provider | Dual-path: tools where they work, PTY + override elsewhere |
 
@@ -181,10 +188,10 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 
 | ID | Work | Done when |
 | --- | --- | --- |
-| P0.1 | Report path for supported cast: MCP `paintade_result` works; Qwen/Grok has **one** obvious path (CLI line in envelope **or** voice user-result **or** tiny card action) | 10/10 script runs show collect text after real finish |
-| P0.2 | No ghost `working`: close / 90s timeout / cancel all leave idle + visible reason | Manual close mid-queue never leaves stuck strip |
-| P0.3 | Lead wake reliable on elect + relaunch | Crown → briefing without re-debug |
-| P0.4 | Loud failures: missing CLI, missing helper, assign undelivered | User never stares at silence |
+| P0.1 | Peer report path: `paintade_send` / `paintade_inbox` / `paintade_get_message` stay honest across providers | 10/10 scripts show the real reply or a clear pending state |
+| P0.2 | No ghost peer work: close / timeout / failure leave an explicit state | Manual close mid-task never leaves an unexplained active peer |
+| P0.3 | Workspace anchoring survives delegated spawn and relaunch | New cards stay in the PaintADE Space |
+| P0.4 | Loud failures: missing CLI, missing bridge, missing OAuth or undelivered peer message | User never stares at silence |
 | P0.5 | Stale local config: document intent models / no silent llama if user file pins dead model | Fresh + existing configs both route or say why not |
 
 ### P1 — Feel “not weird” (Gate B)
@@ -194,8 +201,8 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 | P1.1 | First-session card: 5 steps, supported providers, BYOK | Tester needs no Discord call |
 | P1.2 | Voice: circuit breaker / degrade to parser-only on Groq fail | No death spiral of “passt zu keinem Befehl” |
 | P1.3 | SafetyGate vs rewrite: no consent drift (re-gate or rewrite-before-gate) | Confirmed text ≈ typed text |
-| P1.4 | BOARD strip labels consistent DE | No random EN tokens in UI strip |
-| P1.5 | Reminder / envelope not silently dropped | Open assignment gets a fair chance to report |
+| P1.4 | Peer inbox and Realtime summary labels consistent DE | No random EN tokens in the user-facing summary |
+| P1.5 | Wake-up is never mistaken for delivery | A peer can always pull the actual message or see why it is pending |
 
 ### P2 — Nice for paid v1 (Gate C polish)
 
@@ -211,7 +218,7 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 
 - Mission mode / unpark heavy  
 - Multi-board UI, plan graphs  
-- Realtime duplex voice  
+- Alternative Omni-based realtime voice (Grok Realtime is the active implementation)
 - Soft mandatory collect-before-reassign server gate (revisit after Gate B if leads still loop)  
 - Marketing site beyond a single landing page  
 
@@ -222,9 +229,9 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 ### Daily smoke (10 min)
 
 1. Launch bundle.  
-2. Lead + one worker.  
-3. One assign → one result → one collect.  
-4. One voice focus + one status.  
+2. Peer A + Peer B.
+3. One send → one inbox pull → one reply/history read.
+4. One voice focus + one status or Realtime summary.
 5. Quit cleanly.
 
 ### Gate A battery (before any external tester)
@@ -250,7 +257,7 @@ Only “broken” items can jump the queue ahead of §6.
 
 **Headline:** Your agent CLIs. One Mac desktop. Lifetime.
 
-**Sub:** PaintADE is a local agent room — floating terminals, a simple board loop, optional German voice. You bring Claude, Codex, and your API keys. We don’t add another subscription.
+**Sub:** PaintADE is a local agent room — floating terminals, direct peer collaboration, optional German voice. You bring Claude, Codex, and your API keys. We don’t add another subscription.
 
 **Price line:** Lifetime license · 29–39 USD early · BYOK.
 
@@ -263,8 +270,8 @@ Only “broken” items can jump the queue ahead of §6.
 | Decision | Choice | Rationale |
 | --- | --- | --- |
 | Price | Lifetime 25–50 $, test 39 / promo 29 | Low barrier; no sub fatigue; matches BYOK tool not studio suite |
-| v1 orchestration | Board only | One mental model; heavy stays parked |
-| v1 lead | Claude or Codex | MCP attach + tools credible |
+| v1 collaboration | Peer-first | Direct messaging; Board/Run remains optional compatibility |
+| v1 peer | Any installed provider CLI | MCP/CLI capability bridge with honest delivery |
 | Voice | Power feature, bar parity required | Mic/keys optional; product still usable |
 | Scope discipline | Happy Path only | Affordable lifetime cannot fund infinite surface |
 
@@ -272,8 +279,8 @@ Only “broken” items can jump the queue ahead of §6.
 
 ## 10. Immediate next actions (engineering order)
 
-1. Run Gate A battery once; file only P0 breaks.  
-2. Implement **P0.1 → P0.4** until 10/10 script is boring.  
+1. Run the peer Gate A battery once; file only P0 breaks.
+2. Implement **P0.1 → P0.4** until the peer script is boring.
 3. Write one-page **First Session** (or tighten README “first 20 minutes”) for Gate B.  
 4. Invite 5 testers with the script + feedback form.  
 5. Freeze features; fix broken only for 2 weeks → Gate C prep.

@@ -1,5 +1,12 @@
 # Orchestrator-Runs: Autorisierung, Grenzen, Isolation
 
+> **Legacy-Dokument (Stand 2026-08-04).** Dieses Dokument beschreibt die
+> autorisierten schweren Runs und den Board-Kompatibilitätspfad. Beide sind im
+> Code weiterhin vorhanden, aber standardmäßig geparkt. Neue Agents lesen für
+> die aktuelle Produktwahrheit [`docs/current-state.md`](./current-state.md):
+> Peer-Kommunikation ist rollenneutral, Inbox/Memory sind direkt nutzbar, und
+> kein Agent muss zum Orchestrator gemacht werden.
+
 Stand: nach der Orchestrierungs-Runde (Run-Modell, Event-Spur, Bridge-Verben,
 Run-Übersicht). Dieses Dokument beschreibt die Autorisierungsregeln, die
 ehrlichen Sicherheitsgrenzen und den Skizzenpfad für echte Isolation.

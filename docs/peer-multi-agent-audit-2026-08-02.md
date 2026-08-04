@@ -1,5 +1,10 @@
 # PaintADE Multi-Agent Audit — Peer Bus, MCP, Voice and Inbox
 
+> **Historische Momentaufnahme vom 2026-08-02.** Die Analyse bleibt als
+> Begründung der Peer-first-Entscheidung erhalten. Für die heute gültige
+> Implementierung und Bedienung [`docs/current-state.md`](./current-state.md)
+> lesen.
+
 | Field | Value |
 | --- | --- |
 | Date | 2026-08-02 |

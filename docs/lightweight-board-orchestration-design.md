@@ -8,6 +8,13 @@
 | **Audience** | Senior engineers implementing multi-agent orchestration |
 | **Related** | `docs/architecture.md`, `docs/runs.md`, `docs/orchestrator-runs-ui-persistence-design.md`, `docs/run-system-compatibility-audit.md` |
 
+> **Einordnung (2026-08-04):** Dieses Dokument ist ein historisches Board-
+> Design und beschreibt weiterhin implementierte Kompatibilität. Der aktuelle
+> Standard ist der rollenneutrale Peer-Bus mit direkter Zustellung und scoped
+> Memory; siehe [`docs/current-state.md`](./current-state.md). Agents dürfen
+> aus diesem Dokument keine Pflicht ableiten, einen Lead/Orchestrator zu wählen
+> oder MCP als alleinigen Zustellweg zu verwenden.
+
 ---
 
 ## Overview

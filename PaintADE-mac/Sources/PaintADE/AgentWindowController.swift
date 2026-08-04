@@ -269,6 +269,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var recentLaunchOutput = ""
     private var displayedCanvasScale: CGFloat = 1
     private(set) var isOrchestrator = false
+    /// The full-screen PaintADE background is the physical Space anchor for
+    /// every card. A child window follows that Space even when a worker is
+    /// spawned while the user is looking at another monitor or desktop.
+    private weak var workspaceAnchorWindow: NSWindow?
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
     /// they terminate the underlying CLI process. Process termination itself
@@ -585,6 +589,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         launch(activate: activate)
     }
 
+    /// Attach this card to PaintADE's background window. This is deliberately
+    /// separate from `bringToCurrentWorkspace()`: moving a window to the
+    /// *active* Space is wrong when an agent delegates in the background.
+    func attachToWorkspaceAnchor(_ anchor: NSWindow?) {
+        guard let anchor, anchor !== window else { return }
+        guard workspaceAnchorWindow !== anchor else { return }
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = anchor
+        anchor.addChildWindow(window, ordered: .above)
+    }
+
     /// Reattach a card to the active PaintADE Space after the background
     /// window completes its native fullscreen transition. The flag is scoped
     /// to this recovery pass so background workers still remain user-space
@@ -694,6 +709,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard !isClosed else { return }
         isClosed = true
         stopRuntimeResources()
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = nil
         window.close()
         onClose?(self)
     }
@@ -706,6 +723,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard !isClosed else { return }
         isClosed = true
         stopRuntimeResources()
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = nil
         window.close()
     }
 

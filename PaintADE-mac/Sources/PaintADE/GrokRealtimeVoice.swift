@@ -251,7 +251,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate() {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten und Shared Memory. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten, Task-Reports und Shared Memory. Wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten fragt, rufe paintade_inbox auf und fasse die gelieferten Reports und Nachrichten zusammen. Zum Beenden eines Agents nutze paintade_close_agent; bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
@@ -523,7 +523,9 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private static let tools: [[String: Any]] = [
         ["type": "function", "name": "paintade_list_agents", "description": "Liste die geöffneten PaintADE-Agenten und ihren Zustand.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen PaintADE-Agenten. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; task ist optional und startet den Agenten direkt mit diesem Auftrag.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"]], "required": ["provider"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_inbox", "description": "Lies die letzten offenen PaintADE-Rückmeldungen und Peer-Nachrichten.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_agent", "description": "Beende einen geöffneten PaintADE-Agenten. Wenn PaintADE confirmationRequired zurückgibt, frage den Nutzer nach Ja oder Nein und bestätige danach mit paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden eines Agents.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_inbox", "description": "Lies aktuelle Agent-Reports, Peer-Nachrichten und offene Aufgaben aus PaintADE. Dieses Tool immer verwenden, wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten der Agents fragt.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_write", "description": "Speichere eine bewusste Nutzerentscheidung oder ein Faktum im gemeinsamen PaintADE-Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_send", "description": "Übergib eine Aufgabe als normale Texteingabe an einen geöffneten PaintADE-Agenten. PaintADE speichert sie sicher und zeigt die Zustellung im Buddy an. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"]], "required": ["to", "text"], "additionalProperties": false]],
@@ -560,9 +562,13 @@ private final class VoiceSpeechBubbleView: NSView {
         path.line(to: NSPoint(x: bubble.maxX - 8, y: bubble.minY))
         path.line(to: NSPoint(x: bubble.maxX - 20, y: 0))
         path.close()
-        NSColor(calibratedWhite: 0.075, alpha: 0.96).setFill()
+        // Keep the info bubble in the same visual language as the terminal
+        // cards: a light pixel-glass tint that lets the wallpaper and grid
+        // breathe through instead of creating a dark, opaque slab.
+        let fillAlpha: CGFloat = Theme.appearance == .dark ? 0.28 : 0.52
+        Theme.card.withAlphaComponent(fillAlpha).setFill()
         path.fill()
-        NSColor.white.withAlphaComponent(0.12).setStroke()
+        NSColor.white.withAlphaComponent(Theme.appearance == .dark ? 0.18 : 0.26).setStroke()
         path.lineWidth = 1
         path.stroke()
     }

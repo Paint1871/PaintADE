@@ -66,16 +66,21 @@ Each session should track:
 - recent terminal output
 - layout position
 
-### Voice Pipeline (Fusion)
+### Voice Pipelines
 
-The voice pipeline has four stages:
+PaintADE has two separate voice paths. They share the app authority and
+confirmation gates, but they are not the same transport:
+
+#### Fusion Voice
+
+The short command/dictation pipeline has four stages:
 
 1. Capture audio (push-to-talk).
 2. Transcribe speech to text (Groq Whisper, on-device fallback).
 3. Route into a **Fusion lane** — command / dictate / converse / clarify  
    (keyword parser first, LLM intent router on miss).
-4. Execute only through app tools + SafetyGate, then speak via **Qwen TTS**  
-   (Piper / system fallbacks).
+4. Execute only through app tools + SafetyGate, then speak through the
+   configured TTS cascade (Grok TTS, Qwen, Piper, system fallback).
 
 Lanes:
 
@@ -84,14 +89,29 @@ Lanes:
 - **converse** — questions / smalltalk; `status` / `show_all` run as real tools
 - **clarify** — short spoken follow-up
 
-The command router produces structured intents instead of blindly typing recognized text into terminals. Realtime duplex (Omni) is reserved for a future converse-only path and must never replace SafetyGate.
+The command router produces structured intents instead of blindly typing
+recognized text into terminals.
 
-Example:
+#### Grok Realtime Voice
+
+Grok Realtime is the native voice-to-voice path. It uses the existing OAuth
+session in `~/.grok/auth.json`, the `grok-voice-latest` model alias and `eve`
+voice by default. It is started/stopped with `⌥⌘V` or the Pixel-Buddy and uses
+native macOS audio plus a WebSocket; no browser/WebView is part of the current
+path. Its mutating tools remain app-owned and gated: list/spawn agents, send
+peer work, confirmed close, reports/messages/open-task summary, and scoped
+memory read/write. It is role-neutral: no orchestrator needs to be elected.
+
+While Realtime is active, normal TTS confirmations are suppressed to prevent
+two voices speaking at once. `qwen3.5-omni-flash-realtime` is not the current
+implementation.
+
+Fusion intent example:
 
 ```json
 {
   "action": "send_task",
-  "target": "Chase",
+  "target": "Rumi",
   "text": "Plan the voice-control architecture."
 }
 ```

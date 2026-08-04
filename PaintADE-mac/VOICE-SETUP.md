@@ -1,22 +1,48 @@
-# Voice-Setup (Fusion: Groq STT + Qwen TTS)
+# Voice-Setup (Fusion + Grok Realtime Voice)
 
-PaintADE nutzt einen **Fusion-Voice-Koordinator**:
+PaintADE hat zwei getrennte Voice-Pfade:
 
-1. **STT** — Groq Whisper (cloud) mit `SFSpeechRecognizer`-Fallback  
-2. **Verstehen** — Keyword-Parser (schnell) → LLM-Intent-Router (Fusion-Lanes)  
-3. **Handeln** — nur erlaubte App-Aktionen + SafetyGate  
-4. **Sprechen** — **Qwen TTS** (natürlich), optional Piper, sonst Mac-Stimme  
+1. **Fusion Voice** — Groq Whisper mit `SFSpeechRecognizer`-Fallback, Parser /
+   LLM-Router, SafetyGate und konfigurierbare TTS-Kaskade.
+2. **Grok Realtime Voice** — native xAI-Realtime-Verbindung über die bestehende
+   Grok-/SuperGrok-OAuth-Sitzung. Dieser Pfad ist ein Voice-to-Voice-Agent mit
+   App-Tools und Pixel-Buddy.
 
 ## Fusion-Lanes
 
 | Lane | Bedeutung | Beispiel |
 |------|-----------|----------|
-| **command** | Steuerbefehl | „Fokussiere Chase“ |
-| **dictate** | Rohtext in Agent-Terminal | „Schreib Chase: refactor auth“ |
-| **converse** | Frage / Smalltalk / Status | „Was macht Marshall?“ |
+| **command** | Steuerbefehl | „Fokussiere Rumi“ |
+| **dictate** | Rohtext in Agent-Terminal | „Schreib Rumi: refactor auth“ |
+| **converse** | Frage / Smalltalk / Status | „Was macht Keno?“ |
 | **clarify** | Unklar → Rückfrage | abgebrochene Sätze |
 
-Realtime-Duplex (Qwen Omni) ist **noch nicht** verdrahtet. Wenn es kommt, nur für die Converse-Lane — nie als Ersatz für Parser/SafetyGate.
+Grok Realtime ersetzt nicht die Sicherheitslogik der Fusion-Pipeline. Seine
+mutierenden App-Tools laufen ebenfalls durch PaintADEs Confirmation-Gates.
+
+## Grok Realtime Voice
+
+1. Installiere die Grok Build CLI und melde dich einmal mit der vorhandenen
+   OAuth-Sitzung an. PaintADE liest dafür `~/.grok/auth.json`; Tokens werden
+   nicht in PaintADEs `config.json` kopiert.
+2. Öffne PaintADE → Einstellungen → Verbindungen und prüfe **Grok-OAuth**.
+3. Öffne Einstellungen → Voice und wähle Stimme/Buddy. Standard ist Modellalias
+   `grok-voice-latest` und Stimme `eve`.
+4. Starte/stoppe Realtime Voice mit `⌥⌘V` oder durch Klick auf den Pixel-Buddy.
+   Der Buddy bleibt im PaintADE-Fullscreen-Space; die Infoblase kann separat
+   geschlossen werden.
+
+Der Realtime-Agent kann Agenten auflisten und spawnen, Aufgaben senden, Agents
+mit Bestätigung schließen, den aktuellen Agent-Posteingang für Reports und
+Nachrichten zusammenfassen sowie Shared Memory lesen/schreiben. Für einfache
+Peer-Agenten ist kein Orchestrator erforderlich.
+
+Der Realtime-Pfad beendet sich standardmäßig nach 120 Sekunden ohne erkannte
+Sprache. Das lässt sich mit `grokRealtimeIdleTimeoutSec` ändern; `0` schaltet
+die automatische Abschaltung aus, maximal sind 3600 Sekunden.
+
+Wenn Realtime läuft, unterdrückt PaintADE die normalen TTS-Bestätigungen, damit
+Realtime-Stimme und Qwen/Grok/Piper/System-TTS nicht gleichzeitig sprechen.
 
 ## 1. Config-Datei
 
@@ -166,10 +192,22 @@ Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
 
 ## 4. Bedienung
 
-- **Control halten** = sprechen, loslassen = senden  
-- Menü Voice / ⌃⇧⌘V = Toggle-Diktat  
-- Barge-in: Control während die App spricht → bricht Qwen/Piper/System ab  
-- Logs im Terminal: `[Speech]`, `[TTS]`, `[Fusion] lane=…`, `[Router]`
+PaintADE hat zwei absichtlich getrennte Bedienmodelle:
+
+- **Fusion Voice:** `Control` halten = sprechen, loslassen = senden. Das ist
+  der kurze STT-/Intent-/SafetyGate-Pfad für Diktat und Desktop-Befehle.
+- **Grok Realtime Voice:** `⌥⌘V` oder den Pixel-Buddy anklicken = Verbindung
+  starten/stoppen. Das ist der längere Voice-to-Voice-Pfad mit den aktuellen
+  Peer- und Memory-Tools.
+- Der Buddy kann in den Einstellungen unabhängig vom Realtime-Status ein- oder
+  ausgeblendet werden; die Infoblase lässt sich separat schließen.
+- Während Grok Realtime aktiv ist, werden normale TTS-Bestätigungen unterdrückt.
+  Außerhalb davon gilt die normale Kaskade: konfiguriertes Grok-TTS, Qwen,
+  Piper oder Mac-Systemstimme.
+- Barge-in im Fusion-Pfad: Control während die App spricht bricht die lokale
+  TTS-Ausgabe ab.
+- Relevante Logs: `[Speech]`, `[TTS]`, `[Fusion] lane=…`, `[Router]`,
+  `[GrokRealtime]`.
 
 ## 5. Diagnose
 
@@ -180,8 +218,16 @@ Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
 | Kein Mic | Bundle starten (`./build_app.sh` + `open PaintADE.app`), nicht nur `swift run` |
 | Router stumm | `llmRouting` + `groqApiKey` |
 
-## 6. Architektur-Notiz (Phase 5 — Realtime später)
+## 6. Aktive Realtime-Architektur
 
-Optional später: `qwen3.5-omni-flash-realtime` **nur** für längere Converse-Sessions.  
-Commands und Safety bleiben utterance-basiert (STT → Parser/Router → Gate).  
-Kein Full-Replace des Fusion-Stacks.
+Grok Realtime ist in PaintADE nativ implementiert: OAuth-/OIDC-Sitzung aus
+`~/.grok/auth.json`, kurzlebiges Realtime-Secret, native macOS-Audioengine und
+WebSocket. `grok-voice-latest` und `eve` sind die Defaults. Der Pfad unterstützt
+Agent-Liste, Peer-Spawn, Peer-Send, bestätigtes Schließen, Inbox-/Report-
+Zusammenfassung und Shared Memory.
+
+`qwen3.5-omni-flash-realtime` ist **nicht** der aktuelle Realtime-Pfad. Die
+Fusion-Pipeline (Whisper → Parser/LLM-Router → SafetyGate) bleibt als separater
+kurzer Command-/Diktatpfad bestehen. Normale TTS-Ausgabe bleibt der Fallback,
+wenn Grok Realtime nicht aktiv ist; sie darf während einer laufenden Realtime-
+Session nicht parallel sprechen.

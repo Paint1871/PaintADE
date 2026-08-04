@@ -1,110 +1,114 @@
-# PaintADE — Erste Session (Happy Path, ~20 Min)
+# PaintADE — Erste Session (aktueller Peer-first-Happy-Path)
 
-| Field | Value |
+| Feld | Wert |
 | --- | --- |
-| **Für** | Dich / Closed-Test (Gate B) |
-| **Ziel** | Ein Lead + 1–2 Worker, assign → Ergebnis → collect |
-| **Preis-Story** | Lifetime, BYOK — siehe `docs/v1-ship-bar.md` |
+| **Für** | Neue Agents und Closed-Test-Nutzer |
+| **Ziel** | PaintADE öffnen, Peers starten, direkte Aufgaben senden, Ergebnisse lesen |
+| **Produktmodell** | Rollenneutraler Peer-Bus; kein Lead und kein Orchestrator nötig |
+| **Kanontischer Stand** | [`docs/current-state.md`](./current-state.md) |
 
----
+Dieses Runbook beschreibt den aktuellen Standardpfad. Die ältere Board-/Lead-
+Demo bleibt als Kompatibilitätspfad erhalten und steht separat in
+[`docs/board-runbook.md`](./board-runbook.md). Begriffe wie „Krone“, „Lead“
+oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
 
 ## Vor dem Start
 
-1. **Mac** mit installierten CLIs (mindestens eines):
-   - Lead: `claude` **oder** `codex` im PATH  
-   - Optional Worker: nochmal Claude/Codex und/oder `qwen` / `grok`
-2. App als **Bundle** starten (für Mic/Voice):
+1. App und mindestens eine Provider-CLI installieren (`codex`, `claude`,
+   `gemini`, `grok`, `qwen` oder `opencode`).
+2. PaintADE als Bundle starten, damit Mic, globale Hotkeys und Workspace-
+   Fenster korrekt funktionieren:
+
    ```bash
-   cd PaintADE-mac && ./build_app.sh && open PaintADE.app
+   cd /Users/lennox/Documents/PaintADE/PaintADE-mac
+   ./build_app.sh debug
+   open PaintADE.app
    ```
-3. Optional besserer Voice-Stack: Groq-Key in  
-   `~/Library/Application Support/PaintADE/config.json` → `groqApiKey`  
-   (ohne Key: getippte Command Bar reicht für den Happy Path)
 
----
+3. Optional Grok Realtime aktivieren: In Grok Build CLI einloggen, dann in
+   PaintADE unter **Einstellungen → Verbindungen** den OAuth-Status prüfen.
+   PaintADE liest `~/.grok/auth.json` und kopiert keinen Token in die
+   PaintADE-Konfiguration.
 
-## Script (langweilig = gut)
+## Schnelltest in der Oberfläche
 
-### 1. Lead öffnen
+1. Unten im In-App-Dock **+** wählen und z. B. Codex öffnen. PaintADE vergibt
+   einen eindeutigen, leicht aussprechbaren Namen wie `Rumi`, `Keno` oder
+   `Piko`.
+2. Noch einmal **+** wählen und einen zweiten Peer öffnen, zum Beispiel
+   `Keno` mit Claude oder Codex. Ein Orchestrator-Schalter ist nicht nötig.
+3. In der Command Bar eine Nachricht an einen Peer senden:
 
-- Unten **+** → Claude oder Codex  
-- In der Titelzeile der Karte: **Person-Icon (Krone/Orchestrator)** anklicken  
-- Du solltest ein **Lead-Briefing** im Terminal sehen (spawn/assign/collect/board)
+   ```text
+   Sag Keno: Recherchiere die aktuelle Architektur und schicke mir eine kurze Zusammenfassung.
+   ```
 
-### 2. Worker öffnen
+4. Das Zielterminal erhält eine normale Textaufgabe. Die Kommunikation ist
+   kein schwerer Run- oder MCP-Claim-Workflow.
 
-- Nochmal **+** → z. B. Codex als zweiter Worker, optional Qwen  
-- Beide Karten sichtbar auf dem Desktop
+## Peer-CLI-Test
 
-### 3. Aufgabe zuweisen (sicher, kurz)
+Aus einem Agent-Terminal oder einer autorisierten PaintADE-Shell:
 
-**Getippt** in der Command Bar (Beispiel):
-
-```text
-Sag Chase, er soll in einem Satz erklären was eine README ist
+```bash
+paintade peer_spawn codex Keno --task "Prüfe die aktuelle README-Struktur."
+paintade peer_send Keno "Bitte nenne die drei wichtigsten Verbesserungen."
+paintade peer_inbox
+paintade peer_get <message-id>
+paintade peer_complete <message-id> processing
+paintade peer_complete <message-id> complete
+paintade memory_search "README" --scope shared
 ```
 
-Oder Lead im Terminal:
+Die MCP-Namen sind die entsprechenden `paintade_*`-Tools:
+`paintade_list_agents`, `paintade_spawn`, `paintade_send`, `paintade_inbox`,
+`paintade_get_message`, `paintade_complete_message`,
+`paintade_memory_write`, `paintade_memory_read` und
+`paintade_memory_search`.
 
-```text
-paintade assign Chase "Erkläre in einem Satz was eine README ist"
-```
+### Inbox-Semantik
 
-- Gefährliche Wörter (`rm`, `sudo`, `git push`, …) lösen eine **Sicherheitsfrage** aus — für den Erstlauf vermeiden.
-- Bei offener Board-Aufgabe erscheint in der Karte ein Streifen mit **Fertig / Block / Fail**.
+- `peer_inbox` liefert standardmäßig 20 ungelesene Peer-Nachrichten, maximal
+  50, und markiert sie bei diesem Abruf als gelesen.
+- Ein PTY-Wakeup ist nur ein Hinweis und verbraucht keine Nachricht.
+- Bereits gelesene Inhalte werden mit `peer_get` über die Message-ID geladen.
+- Die Grok-Realtime-Voice-Zusammenfassung ist absichtlich breiter: Sie fasst
+  Reports, Peer-Nachrichten und offene Aufgaben für den Menschen zusammen.
 
-### 4. Ergebnis melden
+## Grok Realtime Voice testen
 
-| Worker-Typ | So reportest du |
+Mit `⌥⌘V` oder einem Klick auf den Pixel-Buddy starten und beispielsweise sagen:
+
+- „Welche Agents sind offen?“
+- „Öffne Keno mit Codex und gib ihm die Aufgabe, die README zu prüfen.“
+- „Was haben die Agents gemacht?“
+- „Schließe Keno.“
+
+Spawn, Senden und Schließen laufen über die App-Tools. Das Schließen verlangt
+eine Bestätigung. Während Realtime aktiv ist, unterdrückt PaintADE normales
+TTS, damit nicht zwei Stimmen gleichzeitig sprechen. Nach standardmäßig 120
+Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
+`grokRealtimeIdleTimeoutSec`.
+
+## Erwartetes Ergebnis
+
+- Beide Agenten sind im PaintADE-Fullscreen-Space sichtbar.
+- Ein delegierter Spawn bleibt an den Workspace des aufrufenden Agents
+  gekoppelt; er darf nicht auf dem normalen Main-Screen landen.
+- Die Aufgabe steht als Text im Zielterminal.
+- Peer-Nachrichten und Reports sind über Inbox bzw. Realtime-Zusammenfassung
+  nachvollziehbar; nichts wird als erledigt erfunden.
+- Shared-, Thread- und Agent-Memory bleiben in SQLite scoped und dauerhaft.
+
+## Wenn es hakt
+
+| Symptom | Prüfung |
 | --- | --- |
-| Claude/Codex (MCP/CLI) | Tool `paintade_result` **oder** Terminal: `paintade result done <id> "…"` |
-| Qwen/Grok / fauler Worker | Karte **Fertig** antippen und Kurztext **oder** Voice: `Rocky ist fertig: Kurzfassung` |
+| „CLI fehlt“ | `command -v codex`, `command -v claude` usw. und den Bundle-Start verwenden |
+| Realtime startet nicht | OAuth in `~/.grok/auth.json`, Einstellungen → Verbindungen und Mic-Rechte prüfen |
+| Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen |
+| Historische Nachricht gesucht | `paintade peer_get <message-id>` statt erneutem Inbox-Poll |
+| Agent auf falschem Bildschirm | App neu als Bundle starten; Workspace-Anker und Child-Window-Vererbung prüfen |
+| Normale Sprache doppelt | Realtime-Verbindung stoppen oder prüfen, ob die normale TTS-Ausgabe unterdrückt wird |
 
-**Wichtig:** Freitext nur im Chat zählt **nicht** für collect. Ohne Report bleibt collect leer — das ist Absicht (ehrlich).
-
-### 5. Collect
-
-Voice oder Bar:
-
-```text
-Was hat Chase gemeldet?
-```
-
-Erwartung:
-
-- Mit Report → Status + Text  
-- Ohne Report → „arbeitet noch — kein Ergebnis“ oder ehrlich leer — **nie erfundenes Ergebnis**
-
-### 6. Aufräumen
-
-- Optional zweite kurze Aufgabe **nach** collect  
-- Worker schließen (Bestätigung) → Board: geschlossen / idle, keine hängende `working`-Geisterzeile  
-
----
-
-## Die 8 Phrasen (Voice **oder** Bar)
-
-| | Phrase |
-|---|---|
-| Open | `Öffne Codex als Chase` |
-| Focus | `Fokussiere Chase` |
-| Send | `Sag Chase, er soll …` |
-| Status | `Was macht Chase?` |
-| Lead | `Mach Chase zum Lead` |
-| Collect | `Was hat Chase gemeldet?` |
-| User-Result | `Chase ist fertig: …` |
-| Gate | `Ja, mach.` / `Nein.` |
-
----
-
-## Wenn’s hakt
-
-| Symptom | Check |
-| --- | --- |
-| „CLI fehlt“ | Provider-CLI im Terminal: `which claude` / `codex` |
-| Collect leer | Worker hat nicht `paintade result` / Fertig / Voice-Override genutzt |
-| Lead stumm | Orchestrator-Icon nochmal umschalten (max. 3 Wake-Versuche) |
-| Keine Mic-Rechte | Bundle nutzen, nicht nur `swift run` |
-| Router tot | `intentModel` in config.json: Default ist `openai/gpt-oss-120b` (kein altes llama) |
-
-Mehr: `PaintADE-mac/VOICE-SETUP.md`, `docs/v1-ship-bar.md`.
+Für den Fusion-Voice-Pfad siehe [`PaintADE-mac/VOICE-SETUP.md`](../PaintADE-mac/VOICE-SETUP.md).

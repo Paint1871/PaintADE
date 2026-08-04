@@ -1,5 +1,9 @@
 # PaintADE Hardening Audit — 2026-08-02
 
+> **Historische Momentaufnahme vom 2026-08-02.** Dieses Audit dokumentiert den
+> damaligen Prüfstand. Aktuelle Architektur, Voice-Tools und Inbox-Semantik
+> stehen in [`docs/current-state.md`](./current-state.md).
+
 ## Ergebnis
 
 Der Peer-/MCP-Pfad ist nach dem Audit build- und laufzeitgeprüft. Es gibt keinen festen Orchestrator im Peer-Vertrag, keine große Rollen-Anleitung im MCP-Handshake und keinen Orchestrator-Button in der getesteten Oberfläche.

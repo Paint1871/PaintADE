@@ -1,5 +1,9 @@
 # Board Orchestration PR1 Review
 
+> **Historischer Review.** Dieser PR-Stand beschreibt den Board-Pfad. Neue
+> Agents verwenden für den aktuellen rollenneutralen Peer-Vertrag
+> [`docs/current-state.md`](./current-state.md).
+
 | Field | Value |
 | --- | --- |
 | **Reviewer** | Grok Build (code review) |

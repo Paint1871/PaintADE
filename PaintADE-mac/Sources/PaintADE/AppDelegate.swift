@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var grokRealtimeVoice: GrokRealtimeVoiceController?
     private var grokRealtimePanel: GrokRealtimeVoicePanel?
     private var pendingGrokPeerSend: (to: String, text: String)?
+    private var pendingGrokCloseAgent: String?
     private var grokOAuthLogin: Process?
     private var bridgeServer: BridgeServer?
     private var runTickTimer: Timer?
@@ -59,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return displays.first { $0.frame == frame }
         }
         windowManager.screenProvider = workspaceScreen
+        windowManager.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
         commandBar.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
         popup.attach(to: backgroundWindow)
@@ -2920,12 +2922,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "agent": agent,
             ]
 
+        case "paintade_close_agent":
+            guard let rawName = cleanGrokArgument(arguments["name"], max: 120),
+                  let target = windowManager.resolveAgentName(rawName) else {
+                return [
+                    "ok": false,
+                    "error": "Kein geöffneter PaintADE-Agent namens \(cleanGrokArgument(arguments["name"], max: 120) ?? "diesem Namen").",
+                    "availableAgents": windowManager.agents().map(\.name),
+                ]
+            }
+            guard pendingGrokCloseAgent == nil else {
+                return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Beenden eines Agents."]
+            }
+            if !config.bypassesConfirmations {
+                pendingGrokCloseAgent = target
+                return [
+                    "ok": false,
+                    "confirmationRequired": true,
+                    "action": "close_agent",
+                    "agent": target,
+                    "message": "Soll ich \(target) wirklich beenden? Frage den Nutzer nach Ja oder Nein.",
+                ]
+            }
+            guard windowManager.closeAgent(named: target) else {
+                return ["ok": false, "error": "\(target) konnte nicht beendet werden."]
+            }
+            return ["ok": true, "message": "\(target) wurde beendet.", "agent": target]
+
+        case "paintade_confirm_close":
+            guard let target = pendingGrokCloseAgent else {
+                return ["ok": false, "error": "Es wartet keine Bestätigung zum Beenden eines Agents."]
+            }
+            pendingGrokCloseAgent = nil
+            let approved = arguments["approved"] as? Bool ?? false
+            guard approved else {
+                return ["ok": true, "cancelled": true, "message": "Das Beenden von \(target) wurde verworfen."]
+            }
+            guard windowManager.closeAgent(named: target) else {
+                return ["ok": false, "error": "\(target) konnte nicht beendet werden."]
+            }
+            return ["ok": true, "message": "\(target) wurde beendet.", "agent": target]
+
         case "paintade_inbox":
             let requestedLimit = (arguments["limit"] as? Int) ?? 8
             let limit = max(1, min(requestedLimit, 20))
             do {
-                let messages = try windowManager.peerInbox(for: .user, limit: limit)
-                return ["ok": true, "messages": messages.map { PeerMessaging.messageData($0) }]
+                // The old tool exposed only the peer-message table. Normal
+                // agent reports live in TaskActivity, so the voice agent saw
+                // an empty inbox even though workers had finished tasks.
+                let allMessages = try windowManager.peerInbox(for: .user, limit: PeerMessaging.maxInboxLimit)
+                let messages = Array(allMessages.suffix(limit))
+                let reports = TaskActivity.recentAgentResponses(from: windowManager.tasks(), limit: limit)
+                let openTasks = windowManager.tasks()
+                    .filter { $0.state == .assigned || $0.state == .acknowledged }
+                    .sorted { lhs, rhs in
+                        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                        return lhs.id > rhs.id
+                    }
+                    .prefix(limit)
+
+                var summaryLines: [String] = []
+                summaryLines.append(contentsOf: reports.map {
+                    "\($0.targetName): \($0.state.title) — \($0.result ?? "ohne Bericht")"
+                })
+                summaryLines.append(contentsOf: messages.map {
+                    "Nachricht von \($0.senderName): \($0.body)"
+                })
+                if summaryLines.isEmpty {
+                    summaryLines.append(contentsOf: openTasks.map {
+                        "\($0.targetName): \($0.state.title) — Aufgabe läuft: \($0.text)"
+                    })
+                }
+                let summary = summaryLines.isEmpty
+                    ? "Keine aktuellen Agent-Rückmeldungen oder offenen Aufgaben."
+                    : String(summaryLines.joined(separator: "\n").prefix(8_000))
+
+                return [
+                    "ok": true,
+                    "summary": summary,
+                    "messages": messages.map { PeerMessaging.messageData($0, fullBody: false) },
+                    "reports": reports.map { taskData($0, fullText: false) },
+                    "openTasks": openTasks.map { taskData($0, fullText: false) },
+                ]
             } catch {
                 return ["ok": false, "error": "PaintADE-Inbox konnte nicht gelesen werden."]
             }

@@ -1,16 +1,49 @@
 # PaintADE Handoff
 
+## READ FIRST — aktueller Stand (2026-08-04)
+
+Der aktuelle, kompakte Übergabestand steht in
+[`docs/current-state.md`](./docs/current-state.md). Dieses Dokument ist die
+operative Quelle für Agenten, die jetzt an PaintADE weiterarbeiten.
+
+Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
+
+- Der normale MCP-Vertrag ist **peer-first und rollenneutral**. Kein Agent muss
+  zum Orchestrator gemacht werden. `paintade_spawn`/`paintade peer_spawn`,
+  `paintade_send`/`peer_send`, Pull-Inbox und scoped Memory bilden den aktuellen
+  Kollaborationspfad.
+- `paintade_inbox` im MCP-Pfad liest ungelesene Peer-Nachrichten einmalig
+  (Standard 20, Maximum 50). Historie wird mit `paintade_get_message` gelesen;
+  Wake-ups sind keine Zustellung.
+- Der Grok-Realtime-Voice-Agent ist nativ über die vorhandene
+  `~/.grok/auth.json`-OAuth-Sitzung angebunden. Er kann Agenten öffnen,
+  schließen (mit Confirmation), Nachrichten senden, die Realtime-Inbox samt
+  Reports zusammenfassen und Shared Memory lesen/schreiben.
+- PaintADEs Fullscreen-Hintergrundfenster ist der Space-Anker für Agent-Karten
+  und Buddy. Delegierte Spawns erben den Workspace, damit sie nicht auf dem
+  Main-Monitor landen.
+- Der alte Orchestrator-/Board-/Heavy-Run-Pfad bleibt als Kompatibilität im
+  Code, ist aber nicht die aktuelle MCP-Produktannahme.
+
+Der Arbeitsstand dieser Übergabe liegt auf `codex/paintade-work`. Vor einem
+Commit immer `git status` prüfen; die aktuelle untracked Gauntlet-Datei gehört
+nicht zu dieser Arbeit.
+
 ## Context
 
 You are taking over PaintADE, a local Agent Desktop Environment for controlling cloud-based CLI agents from one **native macOS app**.
 
-The product direction is captured in:
+The product direction and current implementation are captured in:
 
 - `local-agent-desktop-environment-spec.md`
 - `docs/architecture.md`
 - `docs/mvp-roadmap.md`
+- `docs/current-state.md` (aktuelle operative Wahrheit)
 
-Do not rewrite those docs unless the user asks. Use this handoff as the operational continuation point.
+Use `docs/current-state.md` and this top section for current behavior. The
+chronological audit entries below are historical evidence, not a second source
+of truth; their old test counts and queued recommendations must not be treated
+as current.
 
 ## Important: Stack Pivot
 

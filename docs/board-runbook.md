@@ -1,5 +1,13 @@
 # Board Orchestration — Kurzes Runbook
 
+> **Legacy-Kompatibilitätspfad (Stand 2026-08-04).** Dieses Runbook beschreibt
+> den alten Board-/Lead-Workflow, nicht den aktuellen Produktstandard. Für neue
+> Agents zuerst [`docs/current-state.md`](./current-state.md) und
+> [`docs/first-session.md`](./first-session.md) lesen. Peer-Spawns, Peer-Send,
+> Inbox und Memory brauchen keine Orchestrator-Rolle. Diesen Ablauf nur nutzen,
+> wenn `heavyRunsEnabled` bzw. die Board-Kompatibilität ausdrücklich aktiviert
+> wurde.
+
 ## Demo (supervised, 2–3 Worker)
 
 1. App starten, einen Agenten per **Krone** zum Lead machen (Board-Briefing erscheint).
