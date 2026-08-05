@@ -2,25 +2,70 @@ import AppKit
 
 /// A quiet, name-first switcher for the temporary focus presentation.
 ///
-/// The live terminal stays in the normal agent window. This rail is only
-/// navigation chrome: it never mirrors PTY pixels and therefore stays legible
-/// when a workspace contains more agents than fit on screen.
+/// The live terminal or browser stays in the large primary card. This rail is
+/// only navigation chrome: it never mirrors PTY/WebView pixels and therefore
+/// stays legible when a workspace contains more cards than fit on screen.
+enum FocusRailTarget: Equatable {
+    case agent(String)
+    case browser(String)
+}
+
 final class FocusAgentRail: NSObject {
-    struct Entry: Equatable {
-        let id: String
-        let name: String
-        let provider: String
-        let providerColor: NSColor
-        let activity: AgentActivity
-        let launchState: AgentLaunchState
+    struct Entry {
+        enum Kind {
+            case agent
+            case browser
+        }
+
+        let target: FocusRailTarget
+        let title: String
+        let detail: String
+        let accentColor: NSColor
+        let kind: Kind
+        let activity: AgentActivity?
+        let launchState: AgentLaunchState?
     }
 
     private final class DocumentView: NSView {
         override var isFlipped: Bool { true }
     }
 
+    private final class SectionHeader: NSView {
+        init(title: String) {
+            super.init(frame: .zero)
+            translatesAutoresizingMaskIntoConstraints = false
+
+            let label = NSTextField(labelWithString: title)
+            label.font = Theme.mono(8)
+            label.textColor = Theme.textDim.withAlphaComponent(0.72)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+
+            let divider = NSView()
+            divider.wantsLayer = true
+            divider.layer?.backgroundColor = Theme.border.withAlphaComponent(0.22).cgColor
+            divider.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(divider)
+
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 27),
+                label.leadingAnchor.constraint(equalTo: leadingAnchor),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+                divider.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 9),
+                divider.trailingAnchor.constraint(equalTo: trailingAnchor),
+                divider.centerYAnchor.constraint(equalTo: centerYAnchor),
+                divider.heightAnchor.constraint(equalToConstant: 0.5),
+            ])
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) is not supported")
+        }
+    }
+
     private final class AgentRow: NSView {
         private let entry: Entry
+        let target: FocusRailTarget
         private let statusDot = NSView()
         private let divider = NSView()
         private let nameLabel: NSTextField
@@ -35,8 +80,9 @@ final class FocusAgentRail: NSObject {
 
         init(entry: Entry) {
             self.entry = entry
-            nameLabel = NSTextField(labelWithString: entry.name)
-            providerLabel = NSTextField(labelWithString: entry.provider.uppercased())
+            target = entry.target
+            nameLabel = NSTextField(labelWithString: entry.title)
+            providerLabel = NSTextField(labelWithString: entry.detail.uppercased())
             super.init(frame: .zero)
 
             wantsLayer = true
@@ -66,8 +112,14 @@ final class FocusAgentRail: NSObject {
             addSubview(divider)
 
             setAccessibilityRole(.button)
-            setAccessibilityLabel("Agent \(entry.name), \(entry.provider)")
-            setAccessibilityHelp("Agentenfokus öffnen")
+            switch entry.kind {
+            case .agent:
+                setAccessibilityLabel("Agent \(entry.title), \(entry.detail)")
+                setAccessibilityHelp("Agentenfokus öffnen")
+            case .browser:
+                setAccessibilityLabel("Browser \(entry.title), \(entry.detail)")
+                setAccessibilityHelp("Browserfokus öffnen")
+            }
 
             NSLayoutConstraint.activate([
                 heightAnchor.constraint(equalToConstant: 36),
@@ -125,14 +177,19 @@ final class FocusAgentRail: NSObject {
         }
 
         private var statusColor: NSColor {
-            if entry.launchState == .failed { return Accent.red.color }
-            switch entry.activity {
-            case .busy: return Accent.cyan.color
-            case .waiting: return Accent.amber.color
-            case .idle:
-                return entry.launchState == .created
-                    ? entry.providerColor.withAlphaComponent(0.82)
-                    : Theme.textDim.withAlphaComponent(0.86)
+            switch entry.kind {
+            case .browser:
+                return entry.accentColor
+            case .agent:
+                if entry.launchState == .failed { return Accent.red.color }
+                switch entry.activity ?? .idle {
+                case .busy: return Accent.cyan.color
+                case .waiting: return Accent.amber.color
+                case .idle:
+                    return entry.launchState == .created
+                        ? entry.accentColor.withAlphaComponent(0.82)
+                        : Theme.textDim.withAlphaComponent(0.86)
+                }
             }
         }
     }
@@ -146,7 +203,7 @@ final class FocusAgentRail: NSObject {
     private let stack = NSStackView()
     private var entries: [Entry] = []
 
-    var onSelect: ((String) -> Void)?
+    var onSelect: ((FocusRailTarget) -> Void)?
     var isVisible: Bool { window.isVisible }
 
     override init() {
@@ -250,21 +307,40 @@ final class FocusAgentRail: NSObject {
         parent.addChildWindow(window, ordered: .above)
     }
 
-    func update(frame: NSRect, entries: [Entry]) {
-        self.entries = entries
-        countLabel.stringValue = entries.isEmpty ? "" : "\(entries.count)"
+    func update(frame: NSRect, agentEntries: [Entry], browserEntries: [Entry]) {
+        countLabel.stringValue = agentEntries.isEmpty ? "" : "\(agentEntries.count)"
+        entries.removeAll(keepingCapacity: true)
         stack.arrangedSubviews.forEach {
             stack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        for entry in entries {
-            let row = AgentRow(entry: entry)
-            row.onActivate = { [weak self] in self?.onSelect?(entry.id) }
-            row.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        var agentRows: [AgentRow] = []
+        for entry in agentEntries {
+            agentRows.append(addRow(entry))
+        }
+        if !browserEntries.isEmpty {
+            if let lastAgentRow = agentRows.last {
+                stack.setCustomSpacing(9, after: lastAgentRow)
+            }
+            let header = SectionHeader(title: "BROWSER  ·  \(browserEntries.count)")
+            stack.addArrangedSubview(header)
+            header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            for entry in browserEntries {
+                addRow(entry)
+            }
         }
         window.setFrame(frame, display: true)
+    }
+
+    @discardableResult
+    private func addRow(_ entry: Entry) -> AgentRow {
+        let row = AgentRow(entry: entry)
+        row.onActivate = { [weak self] in self?.onSelect?(entry.target) }
+        row.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        entries.append(entry)
+        return row
     }
 
     func orderFront() {

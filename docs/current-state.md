@@ -86,8 +86,10 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 - `paintade_focus_agent` und `paintade_exit_focus` für die temporäre
   Spotlight-Ansicht: Der gewählte Agent bleibt als echtes interaktives
   Terminal groß sichtbar, die übrigen Agenten erscheinen rechts in einer
-  schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots; beim
-  Verlassen wird das normale Canvas-Layout wiederhergestellt.
+  schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter
+  stehen vorhandene Browserkarten in denselben klickbaren Zeilen; ein Klick
+  wechselt die große Primärkarte zwischen Terminal und Browser. Beim Verlassen
+  wird das normale Canvas-Layout wiederhergestellt.
 - `paintade_send` für direkte Textaufgaben mit Confirmation-Gate.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
   Der Name ist optional: Bei „schließ den/ihn/diesen Agenten“ verwendet Grok
@@ -120,9 +122,11 @@ UI-Orientierung:
 - Browserkarten für Research und Ergebnis-Previews; lokale HTML-Previews sind
   temporär, Webkarten bleiben wie bisher als Workspace-Fenster erhalten.
 - Fokusmodus über „Fokussiere <Agent>“: große Live-Karte links, eine schmale
-  vertikale Agentenleiste rechts mit klickbaren Namen und Statuspunkten;
-  „Zeig wieder alle Agenten“ oder „Fokusmodus beenden“ stellt die vorherige
-  Anordnung wieder her.
+  vertikale Workspace-Leiste rechts mit klickbaren Agenten und Statuspunkten;
+  Browserkarten erscheinen darunter, durch eine dezente Abschnittstrennung
+  abgesetzt, im selben cleanen Zeilenstil und können
+  die große Live-Karte übernehmen. „Zeig wieder alle Agenten“ oder
+  „Fokusmodus beenden“ stellt die vorherige Anordnung wieder her.
 - Pixel-Buddy unten rechts; die Infoblase bleibt im aktuellen Produktionsmodus
   verborgen.
 - Der Image Inspector öffnet sich zunächst neben dem Buddy, lässt sich am

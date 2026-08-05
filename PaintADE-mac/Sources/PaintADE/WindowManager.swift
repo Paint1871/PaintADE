@@ -290,10 +290,10 @@ final class WindowManager {
     /// Temporary presentation state. The canonical world frames remain
     /// untouched while focus mode is active so leaving it restores the exact
     /// user layout instead of persisting a transient spotlight arrangement.
-    private var focusedAgentID: String?
+    private var focusedTarget: FocusRailTarget?
     private var isApplyingTransientPresentation = false
 
-    var isFocusModeActive: Bool { focusedAgentID != nil }
+    var isFocusModeActive: Bool { focusedTarget != nil }
 
     private let layoutMargin: CGFloat = 32
     private let layoutGap: CGFloat = 22
@@ -818,7 +818,7 @@ final class WindowManager {
 
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
-        let wasFocused = focusedAgentID == controller.agentID
+        let wasFocused = focusedTarget == .agent(controller.agentID)
         // Board: keep the row for collect, fail open assignment, revoke token separately.
         if boardCenter.hasActiveSession {
             boardCenter.markClosed(agentID: controller.agentID)
@@ -850,7 +850,7 @@ final class WindowManager {
             }
         }
         if wasFocused {
-            focusedAgentID = windows.first?.agentID
+            focusedTarget = firstFocusTarget()
             lastFocused = windows.first?.name
         }
         if isFocusModeActive {
@@ -978,9 +978,10 @@ final class WindowManager {
     }
 
     private func focusOverviewCard(_ browser: BrowserWindowController) {
-        focusCanvasDetail(worldFrame: browserWorldFrames[ObjectIdentifier(browser)])
-        browser.window.makeKeyAndOrderFront(nil)
-        activateApp()
+        if !isFocusModeActive {
+            focusCanvasDetail(worldFrame: browserWorldFrames[ObjectIdentifier(browser)])
+        }
+        _ = focus(browserID: browser.id)
     }
 
     /// Clicking a miniature is an intentional transition back into a real
@@ -1126,16 +1127,32 @@ final class WindowManager {
             localReadAccessURL: localReadAccessURL
         )
         controller.onClose = { [weak self] browser in
-            self?.browserWindows.removeAll { $0 === browser }
-            self?.browserOverviewRefreshes.removeValue(forKey: ObjectIdentifier(browser))?.cancel()
-            self?.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
-            self?.browserOverviewProxies.removeValue(forKey: ObjectIdentifier(browser))?.hide()
-            self?.saveNow()
-            self?.onActivityChanged?()
+            guard let self else { return }
+            let wasFocused = self.focusedTarget == .browser(browser.id)
+            self.browserWindows.removeAll { $0 === browser }
+            self.browserOverviewRefreshes.removeValue(forKey: ObjectIdentifier(browser))?.cancel()
+            self.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
+            self.browserOverviewProxies.removeValue(forKey: ObjectIdentifier(browser))?.hide()
+            if wasFocused {
+                self.focusedTarget = self.firstFocusTarget()
+                self.lastFocused = self.windows.first?.name
+            }
+            if self.isFocusModeActive {
+                self.applyFocusPresentation(animated: true)
+            } else if wasFocused {
+                self.focusRailRefreshTimer?.invalidate()
+                self.focusRailRefreshTimer = nil
+                self.focusAgentRail?.hide()
+                self.applyWorldFrames(animated: true)
+            }
+            self.saveNow()
+            self.onActivityChanged?()
         }
         controller.onFrameChanged = { [weak self] changed in
             guard let self else { return }
-            if !self.isApplyingCanvasProjection {
+            if !self.isApplyingCanvasProjection,
+               !self.isApplyingTransientPresentation,
+               !self.isFocusModeActive {
                 self.browserWorldFrames[ObjectIdentifier(changed)] = self.worldFrame(for: changed.window)
             }
             self.scheduleSave()
@@ -1153,7 +1170,12 @@ final class WindowManager {
             index: canvasWindows.count - 1
         )
         browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
-        controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)), activate: CanvasPresentation.shouldActivate(sourceName: sourceName))
+        if isFocusModeActive {
+            controller.window.orderOut(nil)
+            applyFocusPresentation(animated: true)
+        } else {
+            controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)), activate: CanvasPresentation.shouldActivate(sourceName: sourceName))
+        }
         saveNow()
         onActivityChanged?()
         return id
@@ -1351,24 +1373,48 @@ final class WindowManager {
         )
     }
 
-    private func focusRailEntries(excluding focused: AgentWindowController) -> [FocusAgentRail.Entry] {
+    private func focusAgentEntries(excluding focusedAgentID: String?) -> [FocusAgentRail.Entry] {
         let moment = Date()
         return windows
-            .filter { $0 !== focused }
+            .filter { $0.agentID != focusedAgentID }
             .map { controller in
                 FocusAgentRail.Entry(
-                    id: controller.agentID,
-                    name: controller.name,
-                    provider: controller.provider.label,
-                    providerColor: controller.provider.accent.color,
+                    target: .agent(controller.agentID),
+                    title: controller.name,
+                    detail: controller.provider.label,
+                    accentColor: controller.provider.accent.color,
+                    kind: .agent,
                     activity: controller.recorder.activity(now: moment),
                     launchState: agentRegistry[controller.agentID]?.state ?? .created
                 )
             }
     }
 
-    private func showFocusRail(frame: NSRect, focused: AgentWindowController, peers: [AgentWindowController]) {
-        guard !peers.isEmpty else {
+    private func focusBrowserEntries(excluding focusedBrowserID: String?) -> [FocusAgentRail.Entry] {
+        browserWindows
+            .filter { $0.id != focusedBrowserID }
+            .map { browser in
+                let title = browser.pageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let detail = browser.currentURL.host?.uppercased()
+                    ?? (browser.isLocalPreview ? "LOCAL" : "BROWSER")
+                return FocusAgentRail.Entry(
+                    target: .browser(browser.id),
+                    title: title.isEmpty ? "Browser" : title,
+                    detail: detail,
+                    accentColor: Accent.cyan.color,
+                    kind: .browser,
+                    activity: nil,
+                    launchState: nil
+                )
+            }
+    }
+
+    private func showFocusRail(
+        frame: NSRect,
+        agentEntries: [FocusAgentRail.Entry],
+        browserEntries: [FocusAgentRail.Entry]
+    ) {
+        guard !agentEntries.isEmpty || !browserEntries.isEmpty else {
             focusAgentRail?.hide()
             focusRailRefreshTimer?.invalidate()
             focusRailRefreshTimer = nil
@@ -1380,16 +1426,21 @@ final class WindowManager {
             rail = existing
         } else {
             let created = FocusAgentRail()
-            created.onSelect = { [weak self] agentID in
-                guard let self,
-                      let controller = self.windows.first(where: { $0.agentID == agentID }) else { return }
-                _ = self.focus(name: controller.name)
+            created.onSelect = { [weak self] target in
+                guard let self else { return }
+                switch target {
+                case .agent(let agentID):
+                    guard let controller = self.windows.first(where: { $0.agentID == agentID }) else { return }
+                    _ = self.focus(name: controller.name)
+                case .browser(let browserID):
+                    _ = self.focus(browserID: browserID)
+                }
             }
             focusAgentRail = created
             rail = created
         }
         rail.attach(to: workspaceWindowProvider?())
-        rail.update(frame: frame, entries: focusRailEntries(excluding: focused))
+        rail.update(frame: frame, agentEntries: agentEntries, browserEntries: browserEntries)
         rail.orderFront()
 
         if focusRailRefreshTimer == nil {
@@ -1400,31 +1451,58 @@ final class WindowManager {
     }
 
     private func refreshFocusRail() {
-        guard let focusedAgentID,
-              let focused = windows.first(where: { $0.agentID == focusedAgentID }),
+        guard let target = focusedTarget,
               let visible = workspaceVisibleFrame(),
-              let metrics = FocusLayout.metrics(count: windows.count, canvas: focusCanvas(for: visible), gap: layoutGap) else {
+              let metrics = FocusLayout.metrics(
+                  count: windows.count + browserWindows.count,
+                  canvas: focusCanvas(for: visible),
+                  gap: layoutGap
+              ) else {
             return
+        }
+        let focusedAgentID: String?
+        let focusedBrowserID: String?
+        switch target {
+        case .agent(let id):
+            guard windows.contains(where: { $0.agentID == id }) else { return }
+            focusedAgentID = id
+            focusedBrowserID = nil
+        case .browser(let id):
+            guard browserWindows.contains(where: { $0.id == id }) else { return }
+            focusedAgentID = nil
+            focusedBrowserID = id
         }
         showFocusRail(
             frame: metrics.rail,
-            focused: focused,
-            peers: windows.filter { $0 !== focused }
+            agentEntries: focusAgentEntries(excluding: focusedAgentID),
+            browserEntries: focusBrowserEntries(excluding: focusedBrowserID)
         )
     }
 
     /// Rebuild the temporary spotlight presentation without touching the
     /// canonical world frames or the user's persisted layout. The selected
-    /// card remains a real interactive PTY window; every peer is represented
-    /// by one compact, labelled row in the right rail.
+    /// terminal or browser remains a real interactive card; every peer is
+    /// represented by one compact, labelled row in the right rail.
     private func applyFocusPresentation(animated: Bool = false) {
-        guard let focusedAgentID,
-              let focused = windows.first(where: { $0.agentID == focusedAgentID }),
+        guard let target = focusedTarget,
               let visible = workspaceVisibleFrame() else { return }
 
         let canvas = focusCanvas(for: visible)
-        let peers = windows.filter { $0 !== focused }
-        guard let metrics = FocusLayout.metrics(count: windows.count, canvas: canvas, gap: layoutGap) else { return }
+        let totalCount = windows.count + browserWindows.count
+        guard let metrics = FocusLayout.metrics(count: totalCount, canvas: canvas, gap: layoutGap) else { return }
+
+        let focusedAgent: AgentWindowController?
+        let focusedBrowser: BrowserWindowController?
+        switch target {
+        case .agent(let id):
+            guard let controller = windows.first(where: { $0.agentID == id }) else { return }
+            focusedAgent = controller
+            focusedBrowser = nil
+        case .browser(let id):
+            guard let browser = browserWindows.first(where: { $0.id == id }) else { return }
+            focusedAgent = nil
+            focusedBrowser = browser
+        }
 
         isApplyingTransientPresentation = true
         defer { isApplyingTransientPresentation = false }
@@ -1436,14 +1514,21 @@ final class WindowManager {
         // them, so no terminal pixels can overlap or compete with the focus.
         for proxy in agentOverviewProxies.values { proxy.hide() }
         for proxy in browserOverviewProxies.values { proxy.hide() }
+        for controller in windows { controller.window.orderOut(nil) }
         for browser in browserWindows { browser.window.orderOut(nil) }
-        for peer in peers {
-            peer.window.orderOut(nil)
-        }
 
-        focused.window.setFrame(metrics.primary, display: true, animate: animated)
-        focused.window.orderFront(nil)
-        showFocusRail(frame: metrics.rail, focused: focused, peers: peers)
+        if let focusedAgent {
+            focusedAgent.window.setFrame(metrics.primary, display: true, animate: animated)
+            focusedAgent.window.orderFront(nil)
+        } else if let focusedBrowser {
+            focusedBrowser.window.setFrame(metrics.primary, display: true, animate: animated)
+            focusedBrowser.window.orderFront(nil)
+        }
+        showFocusRail(
+            frame: metrics.rail,
+            agentEntries: focusAgentEntries(excluding: focusedAgent?.agentID),
+            browserEntries: focusBrowserEntries(excluding: focusedBrowser?.id)
+        )
     }
 
     /// Leave the temporary spotlight presentation and restore the exact
@@ -1451,7 +1536,7 @@ final class WindowManager {
     @discardableResult
     func exitFocusMode() -> Bool {
         guard isFocusModeActive else { return false }
-        focusedAgentID = nil
+        focusedTarget = nil
         focusRailRefreshTimer?.invalidate()
         focusRailRefreshTimer = nil
         focusAgentRail?.hide()
@@ -1838,16 +1923,38 @@ final class WindowManager {
         controller(named: name)?.name
     }
 
+    private func firstFocusTarget() -> FocusRailTarget? {
+        if let controller = windows.first {
+            return .agent(controller.agentID)
+        }
+        if let browser = browserWindows.first {
+            return .browser(browser.id)
+        }
+        return nil
+    }
+
     @discardableResult
     func focus(name: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
         if let _ = workspaceVisibleFrame() {
-            focusedAgentID = controller.agentID
+            focusedTarget = .agent(controller.agentID)
             applyFocusPresentation(animated: true)
         }
         controller.window.makeKeyAndOrderFront(nil)
         activateApp()
         lastFocused = controller.name
+        return true
+    }
+
+    @discardableResult
+    private func focus(browserID: String) -> Bool {
+        guard let browser = browserWindows.first(where: { $0.id == browserID }) else { return false }
+        if let _ = workspaceVisibleFrame() {
+            focusedTarget = .browser(browser.id)
+            applyFocusPresentation(animated: true)
+        }
+        browser.window.makeKeyAndOrderFront(nil)
+        activateApp()
         return true
     }
 
@@ -3124,15 +3231,16 @@ final class WindowManager {
         store.saveWindows(stored)
         let storedBrowsers = browserWindows.filter { !$0.isLocalPreview }.map { browser in
             let world = browserWorldFrames[ObjectIdentifier(browser)] ?? worldFrame(for: browser.window)
+            let frame = isFocusModeActive ? displayFrame(for: world) : browser.window.frame
             return StoredBrowser(
                 id: browser.id,
                 url: browser.currentURL.absoluteString,
                 title: browser.pageTitle,
                 sourceName: browser.sourceName,
-                x: browser.window.frame.origin.x,
-                y: browser.window.frame.origin.y,
-                width: browser.window.frame.width,
-                height: browser.window.frame.height,
+                x: frame.origin.x,
+                y: frame.origin.y,
+                width: frame.width,
+                height: frame.height,
                 worldX: world.minX,
                 worldY: world.minY,
                 worldWidth: world.width,

@@ -1230,7 +1230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard windowManager.focus(name: resolved) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
             }
-            return bridgeResponse(request, message: "\(resolved) ist groß im Fokus; die übrigen Agenten stehen rechts in der Übersicht.", data: nil)
+            return bridgeResponse(request, message: "\(resolved) ist groß im Fokus; Agenten stehen rechts als Zeilen, Browserkarten darunter.", data: nil)
 
         case .spawn, .assign, .result, .collect, .board:
             return handleBoardRequest(request, authority: authority, command: command)
@@ -3152,7 +3152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "ok": true,
                 "mode": "focus",
                 "agent": target,
-                "message": "\(target) ist groß im Fokus; die übrigen Agenten stehen rechts in der Übersicht.",
+                "message": "\(target) ist groß im Fokus; Agenten stehen rechts als Zeilen, Browserkarten darunter.",
             ]
 
         case "paintade_exit_focus":
@@ -3162,7 +3162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "mode": "normal",
                 "restored": restored,
                 "message": restored
-                    ? "Das normale Agenten-Layout ist wiederhergestellt."
+                    ? "Das normale Workspace-Layout ist wiederhergestellt."
                     : "Der Fokusmodus war nicht aktiv.",
             ]
 
