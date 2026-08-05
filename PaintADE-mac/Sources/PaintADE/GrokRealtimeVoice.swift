@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import QuartzCore
 
 /// Resolves the target of a Grok close request when the user refers to the
 /// currently selected card instead of saying its name ("schließ den").
@@ -861,55 +862,186 @@ private final class VoiceAgentSpriteView: NSImageView, NSDraggingSource {
     }
 }
 
-private final class VoiceDispatchPacketWindow: NSPanel {
+private final class VoiceDispatchTrailWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-/// A tiny, non-interactive task capsule that travels from the Buddy to the
-/// receiving agent card. It is intentionally restrained: the actual task is
-/// still readable in the target terminal and the Activity overview.
-private final class VoiceDispatchPacketView: NSView {
-    private let dot = NSView()
-    private let label = NSTextField(labelWithString: "")
+/// A small, non-interactive shooting-star overlay for user-to-agent dispatch.
+/// The actual task remains readable in the target terminal and Activity view;
+/// this layer only communicates the hand-off spatially.
+private final class VoiceDispatchTrailView: NSView {
+    private let trailGlow = CAShapeLayer()
+    private let trailCore = CAShapeLayer()
+    private let dotGlow = CAShapeLayer()
+    private let dotCore = CAShapeLayer()
+    private let arrivalRing = CAShapeLayer()
+    private var animationID = 0
+
+    private let neonBlue = Accent.cyan.color
+    private let neonLilac = Accent.purple.color
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.075, alpha: 0.96).cgColor
-        layer?.borderColor = Theme.cursor.withAlphaComponent(0.45).cgColor
-        layer?.borderWidth = 1
+        layer?.masksToBounds = false
 
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = Theme.cursor.cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(dot)
+        trailGlow.fillColor = nil
+        trailGlow.strokeColor = neonBlue.withAlphaComponent(0.34).cgColor
+        trailGlow.lineWidth = 9
+        trailGlow.lineCap = .round
+        trailGlow.shadowColor = neonBlue.cgColor
+        trailGlow.shadowOpacity = 0.58
+        trailGlow.shadowRadius = 12
+        trailGlow.shadowOffset = .zero
 
-        label.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-        label.textColor = Theme.text
-        label.lineBreakMode = .byTruncatingTail
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
+        trailCore.fillColor = nil
+        trailCore.strokeColor = neonLilac.withAlphaComponent(0.78).cgColor
+        trailCore.lineWidth = 2.4
+        trailCore.lineCap = .round
 
-        NSLayoutConstraint.activate([
-            dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            dot.centerYAnchor.constraint(equalTo: centerYAnchor),
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
-            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+        dotGlow.fillColor = neonBlue.withAlphaComponent(0.42).cgColor
+        dotGlow.shadowColor = neonBlue.cgColor
+        dotGlow.shadowOpacity = 0.95
+        dotGlow.shadowRadius = 14
+        dotGlow.shadowOffset = .zero
+
+        dotCore.fillColor = NSColor.white.withAlphaComponent(0.96).cgColor
+        dotCore.shadowColor = neonLilac.cgColor
+        dotCore.shadowOpacity = 0.95
+        dotCore.shadowRadius = 7
+        dotCore.shadowOffset = .zero
+
+        arrivalRing.fillColor = nil
+        arrivalRing.strokeColor = neonLilac.withAlphaComponent(0.9).cgColor
+        arrivalRing.lineWidth = 1.8
+        arrivalRing.shadowColor = neonBlue.cgColor
+        arrivalRing.shadowOpacity = 0.82
+        arrivalRing.shadowRadius = 9
+        arrivalRing.shadowOffset = .zero
+
+        [trailGlow, trailCore, arrivalRing, dotGlow, dotCore].forEach { layer?.addSublayer($0) }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(targetName: String) {
-        label.stringValue = "→ \(targetName)"
+    func play(
+        path: CGPath,
+        start: NSPoint,
+        end: NSPoint,
+        duration: TimeInterval,
+        reduceMotion: Bool,
+        completion: @escaping () -> Void
+    ) {
+        animationID += 1
+        let animationID = self.animationID
+        [trailGlow, trailCore, arrivalRing, dotGlow, dotCore].forEach {
+            $0.removeAllAnimations()
+            $0.opacity = 0
+        }
+
+        trailGlow.path = path
+        trailCore.path = path
+        trailGlow.strokeStart = 0
+        trailGlow.strokeEnd = 1
+        trailCore.strokeStart = 0
+        trailCore.strokeEnd = 1
+
+        dotGlow.path = CGPath(ellipseIn: CGRect(x: -11, y: -11, width: 22, height: 22), transform: nil)
+        dotCore.path = CGPath(ellipseIn: CGRect(x: -4.5, y: -4.5, width: 9, height: 9), transform: nil)
+        arrivalRing.path = CGPath(ellipseIn: CGRect(x: -10, y: -10, width: 20, height: 20), transform: nil)
+        dotGlow.position = start
+        dotCore.position = start
+        arrivalRing.position = end
+        arrivalRing.transform = CATransform3DIdentity
+
+        if reduceMotion {
+            dotGlow.position = end
+            dotCore.position = end
+            dotGlow.opacity = 0.95
+            dotCore.opacity = 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self, self.animationID == animationID else { return }
+                self.resetLayers()
+                completion()
+            }
+            return
+        }
+
+        trailGlow.opacity = 1
+        trailCore.opacity = 1
+        dotGlow.opacity = 1
+        dotCore.opacity = 1
+
+        let timing = CAMediaTimingFunction(name: .easeInEaseOut)
+        [trailGlow, trailCore].forEach { layer in
+            let draw = CABasicAnimation(keyPath: "strokeEnd")
+            draw.fromValue = 0
+            draw.toValue = 1
+            draw.duration = duration * 0.88
+            draw.timingFunction = timing
+            layer.add(draw, forKey: "dispatch-trail")
+        }
+
+        [dotGlow, dotCore].forEach { layer in
+            let move = CAKeyframeAnimation(keyPath: "position")
+            move.path = path
+            move.calculationMode = .paced
+            move.duration = duration
+            move.timingFunction = timing
+            layer.add(move, forKey: "dispatch-flight")
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            guard let self, self.animationID == animationID else { return }
+            self.dotGlow.position = end
+            self.dotCore.position = end
+            self.dotGlow.removeAnimation(forKey: "dispatch-flight")
+            self.dotCore.removeAnimation(forKey: "dispatch-flight")
+
+            self.arrivalRing.opacity = 0
+            let arrival = CAAnimationGroup()
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.2
+            scale.toValue = 1.7
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.95
+            fade.toValue = 0
+            arrival.animations = [scale, fade]
+            arrival.duration = 0.3
+            arrival.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            self.arrivalRing.add(arrival, forKey: "dispatch-arrival")
+
+            self.fade(self.dotGlow, from: 1, to: 0, duration: 0.16)
+            self.fade(self.dotCore, from: 1, to: 0, duration: 0.12)
+            self.fade(self.trailGlow, from: 1, to: 0, duration: 0.24)
+            self.fade(self.trailCore, from: 1, to: 0, duration: 0.2)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
+                guard let self, self.animationID == animationID else { return }
+                self.resetLayers()
+                completion()
+            }
+        }
+    }
+
+    private func fade(_ layer: CALayer, from: Float, to: Float, duration: TimeInterval) {
+        layer.opacity = to
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from
+        fade.toValue = to
+        fade.duration = duration
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "dispatch-fade")
+    }
+
+    private func resetLayers() {
+        [trailGlow, trailCore, arrivalRing, dotGlow, dotCore].forEach {
+            $0.removeAllAnimations()
+            $0.opacity = 0
+        }
     }
 }
 
@@ -932,9 +1064,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private var imageArtifacts: [PaintADEImageArtifact] = []
     private var selectedArtifactID: String?
     private var artifactTrayExpanded = false
-    private var dispatchPacketWindow: VoiceDispatchPacketWindow?
-    private var dispatchPacketView: VoiceDispatchPacketView?
+    private var dispatchTrailWindow: VoiceDispatchTrailWindow?
+    private var dispatchTrailView: VoiceDispatchTrailView?
     private var dispatchGeneration = 0
+    private var dispatchStatusGeneration = 0
     private var currentStateText = "Bereit"
     private var closeButton: NSButton!
     var onToggle: (() -> Void)?
@@ -984,15 +1117,15 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         if let attachedParent {
             attachedParent.removeChildWindow(panel)
             attachedParent.removeChildWindow(imagePreview)
-            if let dispatchPacketWindow {
-                attachedParent.removeChildWindow(dispatchPacketWindow)
+            if let dispatchTrailWindow {
+                attachedParent.removeChildWindow(dispatchTrailWindow)
             }
         }
         attachedParent = parent
         parent?.addChildWindow(panel, ordered: .above)
         imagePreview.attach(to: parent)
-        if let dispatchPacketWindow {
-            parent?.addChildWindow(dispatchPacketWindow, ordered: .above)
+        if let dispatchTrailWindow {
+            parent?.addChildWindow(dispatchTrailWindow, ordered: .above)
         }
         reanchorWorkspace()
     }
@@ -1024,7 +1157,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     }
 
     func hide() {
-        dispatchPacketWindow?.orderOut(nil)
+        dispatchTrailWindow?.orderOut(nil)
         imagePreview.hide()
         panel.orderOut(nil)
     }
@@ -1120,8 +1253,8 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     }
 
     /// Show the user-facing dispatch moment without stealing focus from the
-    /// agent terminal. The packet is a visual acknowledgement of the app-side
-    /// hand-off; the task itself is persisted and delivered independently.
+    /// agent terminal. The shooting star is a visual acknowledgement of the
+    /// app-side hand-off; the task itself is persisted and delivered independently.
     func showDispatch(to targetName: String, taskText: String, targetFrame: NSRect?) {
         let summary = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.main.async { [weak self] in
@@ -1130,40 +1263,78 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.stateLabel.stringValue = "Delegiert an \(targetName)"
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = "→ \(targetName): \(String(summary.prefix(110)))"
+            self.reanchorWorkspace()
             self.panel.orderFrontRegardless()
 
             self.dispatchGeneration += 1
+            self.dispatchStatusGeneration += 1
             let generation = self.dispatchGeneration
-            let (packet, packetView) = self.makeDispatchPacket()
-            packetView.configure(targetName: targetName)
+            let statusGeneration = self.dispatchStatusGeneration
 
             let source = NSPoint(
                 x: self.panel.frame.maxX - 52,
                 y: self.panel.frame.minY + 72
             )
             let destination = targetFrame.map {
-                NSPoint(x: $0.midX, y: min($0.maxY - 24, $0.midY + 18))
+                NSPoint(x: $0.midX, y: $0.midY)
             } ?? NSPoint(x: source.x - 110, y: source.y + 90)
-            let packetWidth: CGFloat = 164
-            let startFrame = NSRect(x: source.x - packetWidth / 2, y: source.y - 18, width: packetWidth, height: 36)
-            let endFrame = NSRect(x: destination.x - packetWidth / 2, y: destination.y - 18, width: packetWidth, height: 36)
-            packet.setFrame(startFrame, display: true)
-            packet.alphaValue = 0
-            packet.orderFrontRegardless()
 
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.56
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                packet.animator().alphaValue = 1
-                packet.animator().setFrame(endFrame, display: true)
-            } completionHandler: { [weak self, weak packet] in
+            let distance = hypot(destination.x - source.x, destination.y - source.y)
+            let midpoint = NSPoint(
+                x: (source.x + destination.x) / 2,
+                y: (source.y + destination.y) / 2
+            )
+            let bend = min(max(distance * 0.08, 28), 110)
+            let normal = distance > 0
+                ? NSPoint(
+                    x: -(destination.y - source.y) / distance,
+                    y: (destination.x - source.x) / distance
+                )
+                : NSPoint(x: 0, y: 1)
+            let control = NSPoint(
+                x: midpoint.x + normal.x * bend,
+                y: midpoint.y + normal.y * bend
+            )
+            let screenPath = CGMutablePath()
+            screenPath.move(to: source)
+            screenPath.addQuadCurve(to: destination, control: control)
+
+            let padding: CGFloat = 26
+            var overlayFrame = screenPath.boundingBoxOfPath.insetBy(dx: -padding, dy: -padding)
+            overlayFrame.size.width = max(overlayFrame.width, 1)
+            overlayFrame.size.height = max(overlayFrame.height, 1)
+            var transform = CGAffineTransform(
+                translationX: -overlayFrame.minX,
+                y: -overlayFrame.minY
+            )
+            guard let localPath = screenPath.copy(using: &transform) else { return }
+
+            let (trail, trailView) = self.makeDispatchTrail()
+            trail.setFrame(overlayFrame, display: true)
+            trail.alphaValue = 1
+            trail.orderFrontRegardless()
+            let localStart = NSPoint(
+                x: source.x - overlayFrame.minX,
+                y: source.y - overlayFrame.minY
+            )
+            let localEnd = NSPoint(
+                x: destination.x - overlayFrame.minX,
+                y: destination.y - overlayFrame.minY
+            )
+            let duration = min(max(0.48 + distance / 2_400, 0.48), 0.78)
+            trailView.play(
+                path: localPath,
+                start: localStart,
+                end: localEnd,
+                duration: duration,
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            ) { [weak self, weak trail] in
                 guard let self, generation == self.dispatchGeneration else { return }
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.18
-                    packet?.animator().alphaValue = 0
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
-                    guard let self, generation == self.dispatchGeneration else { return }
+                trail?.orderOut(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self,
+                          generation == self.dispatchGeneration,
+                          statusGeneration == self.dispatchStatusGeneration else { return }
                     self.stateLabel.stringValue = self.currentStateText
                     self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
                         ? Accent.red.color
@@ -1176,13 +1347,14 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     func showDispatchDelivered(to targetName: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.dispatchStatusGeneration += 1
+            let statusGeneration = self.dispatchStatusGeneration
             self.showSpeechBubble()
             self.stateLabel.stringValue = "Zustellung bestätigt"
             self.stateLabel.textColor = Accent.mint.color
             self.transcriptLabel.stringValue = "PaintADE hat die Aufgabe an \(targetName) übergeben."
-            let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
-                guard let self, generation == self.dispatchGeneration else { return }
+                guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
                 self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
                     ? Accent.red.color
@@ -1194,13 +1366,14 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     func showDispatchFailed(to targetName: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.dispatchStatusGeneration += 1
+            let statusGeneration = self.dispatchStatusGeneration
             self.showSpeechBubble()
             self.stateLabel.stringValue = "Zustellung fehlgeschlagen"
             self.stateLabel.textColor = Accent.red.color
             self.transcriptLabel.stringValue = "Aufgabe an \(targetName) konnte nicht zugestellt werden."
-            let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
-                guard let self, generation == self.dispatchGeneration else { return }
+                guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
                 self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
                     ? Accent.red.color
@@ -1209,29 +1382,29 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         }
     }
 
-    private func makeDispatchPacket() -> (VoiceDispatchPacketWindow, VoiceDispatchPacketView) {
-        if let dispatchPacketWindow, let dispatchPacketView {
-            return (dispatchPacketWindow, dispatchPacketView)
+    private func makeDispatchTrail() -> (VoiceDispatchTrailWindow, VoiceDispatchTrailView) {
+        if let dispatchTrailWindow, let dispatchTrailView {
+            return (dispatchTrailWindow, dispatchTrailView)
         }
-        let packetView = VoiceDispatchPacketView(frame: NSRect(x: 0, y: 0, width: 164, height: 36))
-        let packet = VoiceDispatchPacketWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 164, height: 36),
+        let trailView = VoiceDispatchTrailView(frame: .zero)
+        let trail = VoiceDispatchTrailWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        packet.isOpaque = false
-        packet.backgroundColor = .clear
-        packet.hasShadow = true
-        packet.isReleasedWhenClosed = false
-        packet.level = .floating
-        packet.ignoresMouseEvents = true
-        packet.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
-        packet.contentView = packetView
-        attachedParent?.addChildWindow(packet, ordered: .above)
-        dispatchPacketWindow = packet
-        dispatchPacketView = packetView
-        return (packet, packetView)
+        trail.isOpaque = false
+        trail.backgroundColor = .clear
+        trail.hasShadow = false
+        trail.isReleasedWhenClosed = false
+        trail.level = .floating
+        trail.ignoresMouseEvents = true
+        trail.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        trail.contentView = trailView
+        attachedParent?.addChildWindow(trail, ordered: .above)
+        dispatchTrailWindow = trail
+        dispatchTrailView = trailView
+        return (trail, trailView)
     }
 
     private func build(model: String, voice: String) {
