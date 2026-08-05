@@ -161,6 +161,71 @@ enum WindowLayout {
     }
 }
 
+/// A temporary presentation layout for voice- or launcher-driven focus.
+///
+/// The first frame belongs to the selected live card. The right side is a
+/// deliberately narrow navigation rail; it contains names and status only,
+/// never terminal pixels. The rail width is capped so it cannot grow into a
+/// second wall of miniature cards on wide displays.
+enum FocusLayout {
+    struct Metrics {
+        let primary: NSRect
+        let rail: NSRect
+    }
+
+    static func metrics(count: Int, canvas: NSRect, gap: CGFloat = 18) -> Metrics? {
+        guard count > 0 else { return nil }
+
+        let usable = canvas.insetBy(dx: 22, dy: 22)
+        func rect(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat) -> NSRect {
+            NSRect(x: x, y: y, width: max(1, width), height: max(1, height)).integral
+        }
+
+        if count == 1 {
+            let width = min(usable.width, max(minWindowSize.width, usable.width * 0.76))
+            let height = min(usable.height, max(minWindowSize.height, usable.height * 0.88))
+            return Metrics(
+                primary: rect(usable.midX - width / 2, usable.midY - height / 2, width, height),
+                rail: .zero
+            )
+        }
+
+        // The rail is intentionally capped. At a normal 16:9 workspace this
+        // is roughly 250–300pt: enough for names and provider labels, never
+        // enough room for a distracting second terminal wall.
+        let maximumRailWidth = max(1, usable.width - gap - 160)
+        let railWidth = min(maximumRailWidth, min(320, max(236, usable.width * 0.22)))
+        let primaryWidth = max(1, usable.width - railWidth - gap)
+        let primary = rect(usable.minX, usable.minY, primaryWidth, usable.height)
+        let rail = rect(primary.maxX + gap, usable.minY, railWidth, usable.height)
+        return Metrics(primary: primary, rail: rail)
+    }
+
+    /// Returns deterministic row-sized frames for geometry tests and callers
+    /// that still need one rectangle per agent. The actual focus UI uses only
+    /// `metrics`; `FocusAgentRail` owns the scrollable row content.
+    static func frames(count: Int, canvas: NSRect, gap: CGFloat = 18) -> [NSRect] {
+        guard let metrics = metrics(count: count, canvas: canvas, gap: gap) else { return [] }
+        guard count > 1 else { return [metrics.primary] }
+
+        let peerCount = count - 1
+        let rowGap = min(8, max(2, gap * 0.35))
+        let rowHeight = max(1, (metrics.rail.height - CGFloat(peerCount - 1) * rowGap) / CGFloat(peerCount))
+        var result = [metrics.primary]
+        result.reserveCapacity(count)
+        for index in 0..<peerCount {
+            let y = metrics.rail.maxY - CGFloat(index + 1) * rowHeight - CGFloat(index) * rowGap
+            result.append(NSRect(
+                x: metrics.rail.minX,
+                y: y,
+                width: metrics.rail.width,
+                height: rowHeight
+            ).integral)
+        }
+        return result
+    }
+}
+
 final class WindowManager {
     private var windows: [AgentWindowController] = []
     private var browserWindows: [BrowserWindowController] = []
@@ -216,7 +281,19 @@ final class WindowManager {
     /// never indefinitely frozen while its real card keeps working.
     private var agentOverviewRefreshes: [ObjectIdentifier: DispatchWorkItem] = [:]
     private var browserOverviewRefreshes: [ObjectIdentifier: DispatchWorkItem] = [:]
+    /// Focus mode uses one compact navigation surface instead of one proxy
+    /// window per peer. The timer only refreshes tiny status dots while the
+    /// rail is visible; it never snapshots terminal content.
+    private var focusAgentRail: FocusAgentRail?
+    private var focusRailRefreshTimer: Timer?
     private var isApplyingCanvasProjection = false
+    /// Temporary presentation state. The canonical world frames remain
+    /// untouched while focus mode is active so leaving it restores the exact
+    /// user layout instead of persisting a transient spotlight arrangement.
+    private var focusedAgentID: String?
+    private var isApplyingTransientPresentation = false
+
+    var isFocusModeActive: Bool { focusedAgentID != nil }
 
     private let layoutMargin: CGFloat = 32
     private let layoutGap: CGFloat = 22
@@ -526,8 +603,12 @@ final class WindowManager {
         }
         let shouldActivate = CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
         controller.show(frame: displayFrame(for: world), activate: shouldActivate)
-        if usesCanvasOverview { applyWorldFrames() }
-        if autoArrangeMode == .automatic { arrangeWindows() }
+        if isFocusModeActive {
+            applyFocusPresentation(animated: true)
+        } else {
+            if usesCanvasOverview { applyWorldFrames() }
+            if autoArrangeMode == .automatic { arrangeWindows() }
+        }
         saveNow()
         // Background delegation must not rewrite the target behind pronouns
         // such as "sag ihm …" or influence automatic lead selection.
@@ -595,7 +676,9 @@ final class WindowManager {
         }
         controller.onFrameChanged = { [weak self] changed in
             guard let self else { return }
-            if !self.isApplyingCanvasProjection {
+            if !self.isApplyingCanvasProjection,
+               !self.isApplyingTransientPresentation,
+               !self.isFocusModeActive {
                 self.agentWorldFrames[ObjectIdentifier(changed)] = self.worldFrame(for: changed.window)
             }
             self.scheduleSave()
@@ -735,6 +818,7 @@ final class WindowManager {
 
     private func remove(_ controller: AgentWindowController) {
         let name = controller.name
+        let wasFocused = focusedAgentID == controller.agentID
         // Board: keep the row for collect, fail open assignment, revoke token separately.
         if boardCenter.hasActiveSession {
             boardCenter.markClosed(agentID: controller.agentID)
@@ -765,7 +849,22 @@ final class WindowManager {
                 auditEvent?(AuditEvent(action: "run.coordinator-lost", source: "app", target: active.id, outcome: active.status == .planning ? "failed" : "blocked"))
             }
         }
-        if autoArrangeMode == .automatic { arrangeWindows() }
+        if wasFocused {
+            focusedAgentID = windows.first?.agentID
+            lastFocused = windows.first?.name
+        }
+        if isFocusModeActive {
+            applyFocusPresentation(animated: true)
+        } else if wasFocused {
+            // The last focused card was closed. Restore the normal canvas and
+            // any browser cards that were temporarily hidden by focus mode.
+            focusRailRefreshTimer?.invalidate()
+            focusRailRefreshTimer = nil
+            focusAgentRail?.hide()
+            applyWorldFrames(animated: true)
+        } else if autoArrangeMode == .automatic {
+            arrangeWindows()
+        }
         interruptOpenTasks(of: controller)
         saveNow()
         onActivityChanged?()
@@ -781,6 +880,9 @@ final class WindowManager {
     func shutdownForAppTermination() {
         saveWorkItem?.cancel()
         saveWorkItem = nil
+        focusRailRefreshTimer?.invalidate()
+        focusRailRefreshTimer = nil
+        focusAgentRail?.hide()
         // Save the current projection before closing auxiliary NSWindows. The
         // controller collection intentionally remains intact until process
         // exit, so this persists the real Canvas rather than an empty one.
@@ -798,6 +900,10 @@ final class WindowManager {
     }
 
     func bringAllToFront() {
+        if isFocusModeActive {
+            applyFocusPresentation()
+            return
+        }
         if usesCanvasOverview {
             for proxy in agentOverviewProxies.values { proxy.orderFront() }
             for proxy in browserOverviewProxies.values { proxy.orderFront() }
@@ -865,7 +971,9 @@ final class WindowManager {
     }
 
     private func focusOverviewCard(_ controller: AgentWindowController) {
-        focusCanvasDetail(worldFrame: agentWorldFrames[ObjectIdentifier(controller)])
+        if !isFocusModeActive {
+            focusCanvasDetail(worldFrame: agentWorldFrames[ObjectIdentifier(controller)])
+        }
         _ = focus(name: controller.name)
     }
 
@@ -900,7 +1008,7 @@ final class WindowManager {
         let work = DispatchWorkItem { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.agentOverviewRefreshes.removeValue(forKey: key)
-            guard self.usesCanvasOverview,
+            guard (self.usesCanvasOverview || self.isFocusModeActive),
                   self.agentOverviewProxies[key]?.isVisible == true else { return }
             _ = self.agentOverviewProxies[key]?.refresh(snapshotFrom: controller.window)
         }
@@ -914,7 +1022,7 @@ final class WindowManager {
         let work = DispatchWorkItem { [weak self, weak browser] in
             guard let self, let browser else { return }
             self.browserOverviewRefreshes.removeValue(forKey: key)
-            guard self.usesCanvasOverview,
+            guard (self.usesCanvasOverview || self.isFocusModeActive),
                   self.browserOverviewProxies[key]?.isVisible == true else { return }
             _ = self.browserOverviewProxies[key]?.refresh(snapshotFrom: browser.window)
         }
@@ -941,6 +1049,12 @@ final class WindowManager {
     }
 
     private func applyWorldFrames(animated: Bool = false) {
+        // Focus mode owns the visible presentation until it is explicitly
+        // exited. Canvas camera changes and persistence continue to operate on
+        // the canonical world frames, but must not pull the live cards back
+        // over the temporary spotlight layout.
+        guard !isFocusModeActive else { return }
+        focusAgentRail?.hide()
         isApplyingCanvasProjection = true
         defer { isApplyingCanvasProjection = false }
         for controller in windows {
@@ -1196,6 +1310,7 @@ final class WindowManager {
     /// The escape hatch for a workspace panned away from the screen: restore
     /// default navigation and apply the deterministic team layout.
     func resetCanvas() {
+        exitFocusMode()
         canvasViewport.reset()
         arrangeWindows()
         for (index, browser) in browserWindows.enumerated() {
@@ -1210,8 +1325,134 @@ final class WindowManager {
     /// Explicit user-facing reflow. Open/close events deliberately do not call
     /// this: a Canvas camera must stay where the user left it.
     func arrangeWindowsNow() {
+        exitFocusMode()
         arrangeWindows()
         saveNow()
+    }
+
+    private func focusCanvas(for visible: NSRect) -> NSRect {
+        NSRect(
+            x: visible.minX + layoutMargin,
+            y: visible.minY + layoutBottomInset,
+            width: max(minWindowSize.width, visible.width - layoutMargin * 2),
+            height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
+        )
+    }
+
+    private func focusRailEntries(excluding focused: AgentWindowController) -> [FocusAgentRail.Entry] {
+        let moment = Date()
+        return windows
+            .filter { $0 !== focused }
+            .map { controller in
+                FocusAgentRail.Entry(
+                    id: controller.agentID,
+                    name: controller.name,
+                    provider: controller.provider.label,
+                    providerColor: controller.provider.accent.color,
+                    activity: controller.recorder.activity(now: moment),
+                    launchState: agentRegistry[controller.agentID]?.state ?? .created
+                )
+            }
+    }
+
+    private func showFocusRail(frame: NSRect, focused: AgentWindowController, peers: [AgentWindowController]) {
+        guard !peers.isEmpty else {
+            focusAgentRail?.hide()
+            focusRailRefreshTimer?.invalidate()
+            focusRailRefreshTimer = nil
+            return
+        }
+
+        let rail: FocusAgentRail
+        if let existing = focusAgentRail {
+            rail = existing
+        } else {
+            let created = FocusAgentRail()
+            created.onSelect = { [weak self] agentID in
+                guard let self,
+                      let controller = self.windows.first(where: { $0.agentID == agentID }) else { return }
+                _ = self.focus(name: controller.name)
+            }
+            focusAgentRail = created
+            rail = created
+        }
+        rail.attach(to: workspaceWindowProvider?())
+        rail.update(frame: frame, entries: focusRailEntries(excluding: focused))
+        rail.orderFront()
+
+        if focusRailRefreshTimer == nil {
+            focusRailRefreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.refreshFocusRail()
+            }
+        }
+    }
+
+    private func refreshFocusRail() {
+        guard let focusedAgentID,
+              let focused = windows.first(where: { $0.agentID == focusedAgentID }),
+              let visible = workspaceVisibleFrame(),
+              let metrics = FocusLayout.metrics(count: windows.count, canvas: focusCanvas(for: visible), gap: layoutGap) else {
+            return
+        }
+        showFocusRail(
+            frame: metrics.rail,
+            focused: focused,
+            peers: windows.filter { $0 !== focused }
+        )
+    }
+
+    /// Rebuild the temporary spotlight presentation without touching the
+    /// canonical world frames or the user's persisted layout. The selected
+    /// card remains a real interactive PTY window; every peer is represented
+    /// by one compact, labelled row in the right rail.
+    private func applyFocusPresentation(animated: Bool = false) {
+        guard let focusedAgentID,
+              let focused = windows.first(where: { $0.agentID == focusedAgentID }),
+              let visible = workspaceVisibleFrame() else { return }
+
+        let canvas = focusCanvas(for: visible)
+        let peers = windows.filter { $0 !== focused }
+        guard let metrics = FocusLayout.metrics(count: windows.count, canvas: canvas, gap: layoutGap) else { return }
+
+        isApplyingTransientPresentation = true
+        defer { isApplyingTransientPresentation = false }
+
+        // Canvas overview proxies and research cards belong to the normal
+        // workspace presentation. Hide them while the spotlight owns the
+        // screen; applyWorldFrames restores them on exit. Peers are hidden as
+        // live windows too: the rail is the only visible representation of
+        // them, so no terminal pixels can overlap or compete with the focus.
+        for proxy in agentOverviewProxies.values { proxy.hide() }
+        for proxy in browserOverviewProxies.values { proxy.hide() }
+        for browser in browserWindows { browser.window.orderOut(nil) }
+        for peer in peers {
+            peer.window.orderOut(nil)
+        }
+
+        focused.window.setFrame(metrics.primary, display: true, animate: animated)
+        focused.window.orderFront(nil)
+        showFocusRail(frame: metrics.rail, focused: focused, peers: peers)
+    }
+
+    /// Leave the temporary spotlight presentation and restore the exact
+    /// normal canvas projection. Returns false when there was no focus mode.
+    @discardableResult
+    func exitFocusMode() -> Bool {
+        guard isFocusModeActive else { return false }
+        focusedAgentID = nil
+        focusRailRefreshTimer?.invalidate()
+        focusRailRefreshTimer = nil
+        focusAgentRail?.hide()
+        applyWorldFrames(animated: true)
+        saveNow()
+        return true
+    }
+
+    /// Re-anchor the temporary focus rail and primary card after the
+    /// workspace background completes a fullscreen/display transition.
+    func reanchorFocusPresentation() {
+        guard isFocusModeActive else { return }
+        applyFocusPresentation()
     }
 
     func setAutoArrangeMode(_ mode: AutoArrangeMode) {
@@ -1226,6 +1467,7 @@ final class WindowManager {
     /// coordinates before storage so an overview zoom cannot make a reflow
     /// look like a no-op.
     private func arrangeWindows() {
+        guard !isFocusModeActive else { return }
         let frames = arrangedWorldFrames(count: windows.count)
         for (controller, frame) in zip(windows, frames) {
             agentWorldFrames[ObjectIdentifier(controller)] = frame
@@ -1587,8 +1829,9 @@ final class WindowManager {
     @discardableResult
     func focus(name: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
-        if usesCanvasOverview {
-            focusCanvasDetail(worldFrame: agentWorldFrames[ObjectIdentifier(controller)])
+        if let _ = workspaceVisibleFrame() {
+            focusedAgentID = controller.agentID
+            applyFocusPresentation(animated: true)
         }
         controller.window.makeKeyAndOrderFront(nil)
         activateApp()
@@ -2850,13 +3093,14 @@ final class WindowManager {
     private func saveNow() {
         let stored = windows.map { controller in
             let world = agentWorldFrames[ObjectIdentifier(controller)] ?? worldFrame(for: controller.window)
+            let frame = isFocusModeActive ? displayFrame(for: world) : controller.window.frame
             return StoredWindow(
                 providerID: controller.provider.id,
                 name: controller.name,
-                x: controller.window.frame.origin.x,
-                y: controller.window.frame.origin.y,
-                width: controller.window.frame.width,
-                height: controller.window.frame.height,
+                x: frame.origin.x,
+                y: frame.origin.y,
+                width: frame.width,
+                height: frame.height,
                 workspace: controller.workspace,
                 worldX: world.minX,
                 worldY: world.minY,

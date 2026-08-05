@@ -71,6 +71,11 @@ macOS-Systemstimme als Fallbacks.
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
 - Agenten auflisten und öffnen/spawnen — ohne Orchestrator-Zwang.
+- `paintade_focus_agent` und `paintade_exit_focus` für die temporäre
+  Spotlight-Ansicht: Der gewählte Agent bleibt als echtes interaktives
+  Terminal groß sichtbar, die übrigen Agenten erscheinen rechts in einer
+  schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots; beim
+  Verlassen wird das normale Canvas-Layout wiederhergestellt.
 - `paintade_send` für direkte Textaufgaben mit Confirmation-Gate.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
 - `paintade_inbox` für eine benutzerfreundliche Zusammenfassung von aktuellen
@@ -96,6 +101,10 @@ UI-Orientierung:
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
   sichtbarem Grok-Realtime-Statusschalter.
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
+- Fokusmodus über „Fokussiere <Agent>“: große Live-Karte links, eine schmale
+  vertikale Agentenleiste rechts mit klickbaren Namen und Statuspunkten;
+  „Zeig wieder alle Agenten“ oder „Fokusmodus beenden“ stellt die vorherige
+  Anordnung wieder her.
 - Pixel-Buddy unten rechts; die Infoblase bleibt im aktuellen Produktionsmodus
   verborgen.
 

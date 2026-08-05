@@ -1845,6 +1845,24 @@ enum SelfTest {
             check("layout \(count) keeps windows separate", !hasOverlap)
         }
 
+        print("\nFocusLayout:")
+        for count in 1...18 {
+            let frames = FocusLayout.frames(count: count, canvas: layoutCanvas)
+            check("focus layout \(count) returns one frame per card", frames.count == count)
+            check("focus layout \(count) stays inside the workspace", frames.allSatisfy(layoutCanvas.contains))
+            let hasOverlap = frames.enumerated().contains { index, frame in
+                frames.dropFirst(index + 1).contains { frame.intersects($0) }
+            }
+            check("focus layout \(count) keeps cards separate", !hasOverlap)
+            if count > 1 {
+                check("focus layout \(count) keeps the primary card dominant", frames[0].width > frames[1].width)
+                if let metrics = FocusLayout.metrics(count: count, canvas: layoutCanvas) {
+                    check("focus layout \(count) keeps the navigation rail compact", metrics.rail.width <= 320)
+                    check("focus layout \(count) separates primary and rail", metrics.primary.maxX < metrics.rail.minX)
+                }
+            }
+        }
+
         print("\nProvider capabilities table:")
         check("capability flags match the launched commands (no drift)",
               {

@@ -1227,7 +1227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard windowManager.focus(name: resolved) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
             }
-            return bridgeResponse(request, message: "\(resolved) im Fokus.", data: nil)
+            return bridgeResponse(request, message: "\(resolved) ist groß im Fokus; die übrigen Agenten stehen rechts in der Übersicht.", data: nil)
 
         case .spawn, .assign, .result, .collect, .board:
             return handleBoardRequest(request, authority: authority, command: command)
@@ -2505,6 +2505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func reanchorWorkspaceOverlays() {
+        windowManager.reanchorFocusPresentation()
         _ = commandBar.reanchorWorkspace()
         popup.attach(to: backgroundWindow)
         popup.reanchorWorkspace()
@@ -3001,6 +3002,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "agent": agent,
             ]
 
+        case "paintade_focus_agent":
+            guard let rawName = cleanGrokArgument(arguments["name"], max: 120),
+                  let target = windowManager.resolveAgentName(rawName) else {
+                return [
+                    "ok": false,
+                    "error": "Kein geöffneter PaintADE-Agent namens \(cleanGrokArgument(arguments["name"], max: 120) ?? "diesem Namen").",
+                    "availableAgents": windowManager.agents().map(\.name),
+                ]
+            }
+            guard windowManager.focus(name: target) else {
+                return ["ok": false, "error": "\(target) konnte nicht fokussiert werden."]
+            }
+            return [
+                "ok": true,
+                "mode": "focus",
+                "agent": target,
+                "message": "\(target) ist groß im Fokus; die übrigen Agenten stehen rechts in der Übersicht.",
+            ]
+
+        case "paintade_exit_focus":
+            let restored = windowManager.exitFocusMode()
+            return [
+                "ok": true,
+                "mode": "normal",
+                "restored": restored,
+                "message": restored
+                    ? "Das normale Agenten-Layout ist wiederhergestellt."
+                    : "Der Fokusmodus war nicht aktiv.",
+            ]
+
         case "paintade_close_agent":
             guard let rawName = cleanGrokArgument(arguments["name"], max: 120),
                   let target = windowManager.resolveAgentName(rawName) else {
@@ -3232,6 +3263,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.arrangeWindowsNow()
     }
 
+    @objc private func exitFocusMode(_ sender: Any?) {
+        guard windowManager.exitFocusMode() else { return }
+        windowManager.speech.respond("Fokusmodus beendet.")
+    }
+
     @objc private func resetCanvas(_ sender: Any?) {
         windowManager.resetCanvas()
     }
@@ -3415,6 +3451,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newBrowserItem.keyEquivalentModifierMask = [.command]
         newBrowserItem.target = self
         windowMenu.addItem(newBrowserItem)
+        let exitFocusItem = NSMenuItem(
+            title: "Fokusmodus beenden",
+            action: #selector(exitFocusMode(_:)),
+            keyEquivalent: ""
+        )
+        exitFocusItem.target = self
+        windowMenu.addItem(exitFocusItem)
         let arrangeItem = NSMenuItem(
             title: "Fenster automatisch anordnen",
             action: #selector(arrangeWindows(_:)),

@@ -353,7 +353,7 @@ final class VoiceCoordinator {
             if isNegated(transcript) {
                 feedback.respond("Okay, mache ich nicht.")
             } else if let target = resolve(name), windowManager.focus(name: target) {
-                feedback.respond("\(target) im Fokus")
+                feedback.respond("\(target) ist groß im Fokus")
             } else {
                 feedback.respond(missingAgentMessage(name))
             }
@@ -403,6 +403,7 @@ final class VoiceCoordinator {
             reportStatus(name: name, feedback: feedback)
 
         case .showAll:
+            _ = windowManager.exitFocusMode()
             reportStatus(name: nil, feedback: feedback)
 
         case .setLead(let name):

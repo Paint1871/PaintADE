@@ -14,8 +14,19 @@ final class CanvasOverviewProxy {
         }
     }
 
+    private final class ClickableOverlayView: NSView {
+        var onActivate: (() -> Void)?
+        override func mouseDown(with event: NSEvent) { onActivate?() }
+        override func accessibilityPerformPress() -> Bool {
+            onActivate?()
+            return true
+        }
+    }
+
     private let window: FloatingWindow
     private let imageView = ClickableImageView()
+    private let titleOverlay = ClickableOverlayView()
+    private let titleLabel = NSTextField(labelWithString: "")
     var isVisible: Bool { window.isVisible }
 
     init(onActivate: @escaping () -> Void) {
@@ -62,6 +73,23 @@ final class CanvasOverviewProxy {
         imageView.onActivate = onActivate
         imageView.translatesAutoresizingMaskIntoConstraints = false
         window.contentView?.addSubview(imageView)
+
+        titleOverlay.wantsLayer = true
+        titleOverlay.layer?.cornerRadius = 7
+        titleOverlay.layer?.masksToBounds = true
+        titleOverlay.layer?.backgroundColor = Theme.card.withAlphaComponent(0.78).cgColor
+        titleOverlay.setAccessibilityRole(.button)
+        titleOverlay.setAccessibilityLabel("Agentenkarte im Überblick – zum Fokussieren klicken")
+        titleOverlay.onActivate = onActivate
+        titleOverlay.isHidden = true
+        titleOverlay.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = Theme.mono(10)
+        titleLabel.textColor = Theme.text
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleOverlay.addSubview(titleLabel)
+        window.contentView?.addSubview(titleOverlay)
         if let content = window.contentView {
             NSLayoutConstraint.activate([
                 shadow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Theme.cardExteriorInset),
@@ -80,8 +108,29 @@ final class CanvasOverviewProxy {
                 imageView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
                 imageView.topAnchor.constraint(equalTo: content.topAnchor),
                 imageView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+
+                titleOverlay.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 17),
+                titleOverlay.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -17),
+                titleOverlay.topAnchor.constraint(equalTo: content.topAnchor, constant: 17),
+                titleOverlay.heightAnchor.constraint(equalToConstant: 21),
+                titleLabel.leadingAnchor.constraint(equalTo: titleOverlay.leadingAnchor, constant: 7),
+                titleLabel.trailingAnchor.constraint(equalTo: titleOverlay.trailingAnchor, constant: -7),
+                titleLabel.centerYAnchor.constraint(equalTo: titleOverlay.centerYAnchor),
             ])
         }
+    }
+
+    /// Adds the compact name chip used by the temporary focus rail. Normal
+    /// canvas overviews leave it empty so the snapshot stays unobstructed.
+    func setTitle(_ title: String?) {
+        let value = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        titleLabel.stringValue = value
+        titleOverlay.isHidden = value.isEmpty
+        let accessibility = value.isEmpty
+            ? "Agentenkarte im Überblick – zum Fokussieren klicken"
+            : "\(value) – Agentenkarte im Überblick – zum Fokussieren klicken"
+        imageView.setAccessibilityLabel(accessibility)
+        titleOverlay.setAccessibilityLabel(accessibility)
     }
 
     /// Returns false when AppKit cannot make a snapshot.  Callers must leave
@@ -117,6 +166,7 @@ final class CanvasOverviewProxy {
     func hide() {
         window.orderOut(nil)
         imageView.image = nil
+        setTitle(nil)
     }
 
     func orderFront() {
