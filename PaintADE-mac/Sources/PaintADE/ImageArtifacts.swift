@@ -352,19 +352,74 @@ final class PaintADEImageArtifactTrayView: NSView {
     }
 }
 
+private final class PaintADEImagePreviewDragHandle: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+private final class PaintADEImagePreviewResizeHandle: NSView {
+    static let minimumSize = NSSize(width: 260, height: 210)
+    static let maximumSize = NSSize(width: 900, height: 760)
+
+    private var initialScreenPoint: NSPoint = .zero
+    private var initialFrame: NSRect = .zero
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let b = bounds
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: b.maxX - 13, y: b.minY + 4))
+        path.addLine(to: CGPoint(x: b.maxX - 4, y: b.minY + 13))
+        path.move(to: CGPoint(x: b.maxX - 8, y: b.minY + 4))
+        path.addLine(to: CGPoint(x: b.maxX - 4, y: b.minY + 8))
+        ctx.setLineWidth(1.2)
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: -1)
+        ctx.addPath(path)
+        ctx.setStrokeColor(Theme.gripShadow.cgColor)
+        ctx.strokePath()
+        ctx.restoreGState()
+        ctx.addPath(path)
+        ctx.setStrokeColor(Theme.gripStroke.cgColor)
+        ctx.strokePath()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        initialScreenPoint = NSEvent.mouseLocation
+        initialFrame = window?.frame ?? .zero
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, initialFrame.width > 0, initialFrame.height > 0 else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - initialScreenPoint.x
+        let dy = current.y - initialScreenPoint.y
+        let width = min(Self.maximumSize.width, max(Self.minimumSize.width, initialFrame.width + dx))
+        let height = min(Self.maximumSize.height, max(Self.minimumSize.height, initialFrame.height - dy))
+        let origin = NSPoint(x: initialFrame.minX, y: initialFrame.maxY - height)
+        window.setFrame(
+            NSRect(origin: origin, size: NSSize(width: width, height: height)),
+            display: true
+        )
+    }
+}
+
 /// A small in-app image inspector. It is a child of the PaintADE workspace,
 /// so it follows the app between Spaces just like the Buddy and its tray.
-final class PaintADEImagePreviewPanel: NSPanel {
-    private static let fixedSize = NSSize(width: 360, height: 286)
+final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
+    private static let defaultSize = NSSize(width: 360, height: 286)
     private let imageView = NSImageView(frame: .zero)
     private let titleLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
     private weak var attachedParent: NSWindow?
+    private var applyingAnchor = false
+    private var hasCustomPosition = false
 
     init() {
         super.init(
-            contentRect: NSRect(origin: .zero, size: Self.fixedSize),
-            styleMask: [.borderless],
+            contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -375,10 +430,12 @@ final class PaintADEImagePreviewPanel: NSPanel {
         level = .floating
         ignoresMouseEvents = false
         collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
-        minSize = Self.fixedSize
-        maxSize = Self.fixedSize
+        isMovableByWindowBackground = false
+        minSize = PaintADEImagePreviewResizeHandle.minimumSize
+        maxSize = PaintADEImagePreviewResizeHandle.maximumSize
+        delegate = self
 
-        let root = NSView(frame: NSRect(origin: .zero, size: Self.fixedSize))
+        let root = NSView(frame: NSRect(origin: .zero, size: Self.defaultSize))
         root.autoresizingMask = [.width, .height]
         root.wantsLayer = true
         root.layer?.backgroundColor = Theme.card.withAlphaComponent(0.76).cgColor
@@ -398,6 +455,10 @@ final class PaintADEImagePreviewPanel: NSPanel {
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLabel)
+
+        let dragHandle = PaintADEImagePreviewDragHandle()
+        dragHandle.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(dragHandle)
 
         closeButton.isBordered = false
         closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Vorschau schließen")?
@@ -422,6 +483,10 @@ final class PaintADEImagePreviewPanel: NSPanel {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(imageView)
 
+        let resizeHandle = PaintADEImagePreviewResizeHandle()
+        resizeHandle.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(resizeHandle)
+
         NSLayoutConstraint.activate([
             eyebrow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             eyebrow.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
@@ -433,17 +498,26 @@ final class PaintADEImagePreviewPanel: NSPanel {
             closeButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
             closeButton.widthAnchor.constraint(equalToConstant: 22),
             closeButton.heightAnchor.constraint(equalToConstant: 22),
+            dragHandle.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            dragHandle.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            dragHandle.topAnchor.constraint(equalTo: root.topAnchor),
+            dragHandle.bottomAnchor.constraint(equalTo: imageView.topAnchor, constant: -4),
             imageView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             imageView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             imageView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
             imageView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            resizeHandle.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            resizeHandle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            resizeHandle.widthAnchor.constraint(equalToConstant: 26),
+            resizeHandle.heightAnchor.constraint(equalToConstant: 26),
         ])
-        setContentSize(Self.fixedSize)
+        setContentSize(Self.defaultSize)
         orderOut(nil)
     }
 
     func attach(to parent: NSWindow?) {
         if attachedParent === parent { return }
+        hasCustomPosition = false
         orderOut(nil)
         if let attachedParent {
             attachedParent.removeChildWindow(self)
@@ -459,7 +533,6 @@ final class PaintADEImagePreviewPanel: NSPanel {
     func show(artifact: PaintADEImageArtifact) {
         imageView.image = artifact.previewImage
         titleLabel.stringValue = artifact.displayName
-        setContentSize(Self.fixedSize)
         orderFrontRegardless()
     }
 
@@ -468,6 +541,7 @@ final class PaintADEImagePreviewPanel: NSPanel {
     }
 
     func reanchor(near anchorFrame: NSRect? = nil) {
+        guard !hasCustomPosition else { return }
         guard let parentFrame = attachedParent?.frame,
               parentFrame.width > 0,
               parentFrame.height > 0 else { return }
@@ -480,7 +554,15 @@ final class PaintADEImagePreviewPanel: NSPanel {
             x = max(parentFrame.minX + 18, parentFrame.maxX - frame.width - 18)
             y = parentFrame.minY + 18
         }
+        applyingAnchor = true
         setFrameOrigin(NSPoint(x: x, y: y))
+        applyingAnchor = false
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if !applyingAnchor {
+            hasCustomPosition = true
+        }
     }
 
     @objc private func closeClicked() {
