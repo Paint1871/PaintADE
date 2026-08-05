@@ -51,7 +51,7 @@ enum PaintADEMCP {
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "paintade", "version": "1.1.0"],
                 "instructions": """
-                PaintADE peer workspace. Agents are equal peers: use paintade_send for direct messages, paintade_inbox to read incoming messages, and paintade_memory_read/search for shared context. Reply with paintade_send using reply_to when useful. No lead or orchestrator role is required.
+                PaintADE peer workspace. Agents are equal peers: use paintade_send for direct messages, paintade_inbox to read incoming messages, paintade_memory_read/search for shared context, and paintade_preview to present an HTML result or local dev server. For paintade_preview provide exactly one of url or a relative path to an .html/.htm file. Reply with paintade_send using reply_to when useful. No lead or orchestrator role is required.
                 """,
             ])
         case "notifications/initialized", "notifications/cancelled": break
@@ -70,6 +70,21 @@ enum PaintADEMCP {
         switch name {
         case "paintade_list_agents":
             command = "agents"
+        case "paintade_preview":
+            let rawURL = string(input, "url")
+            let relativePath = string(input, "path", max: 1_000)
+            guard (rawURL != nil) != (relativePath != nil) else {
+                toolResult(id, "Exactly one of url or path is required", true); return
+            }
+            command = "preview"
+            if let rawURL {
+                arguments = [rawURL]
+            } else if let relativePath {
+                arguments = ["--path", relativePath]
+            }
+            if let title = string(input, "title", max: 160) {
+                arguments += ["--title", title]
+            }
         case "paintade_spawn":
             guard let provider = string(input, "provider", max: 40),
                   peerProviderIDs.contains(provider),
@@ -277,6 +292,8 @@ enum PaintADEMCP {
         "type": "string",
         "enum": ["claude", "codex", "gemini", "opencode", "qwen", "grok"],
     ]
+    private static let previewPath: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 1_000]
+    private static let previewTitle: [String: Any] = ["type": "string", "maxLength": 160]
     private static func tool(_ name: String, _ description: String, _ properties: [String: Any] = [:], _ required: [String] = []) -> [String: Any] {
         ["name": name, "description": description, "inputSchema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false]]
     }
@@ -284,6 +301,12 @@ enum PaintADEMCP {
     /// Peer-first tool list. Every agent gets the same surface.
     private static let tools: [[String: Any]] = [
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
+        tool(
+            "paintade_preview",
+            "Open a result preview in the PaintADE workspace. Provide exactly one of url (http/https, including a local dev server) or path (a relative .html/.htm file in the agent workspace).",
+            ["url": optionalText, "path": previewPath, "title": previewTitle],
+            []
+        ),
         tool(
             "paintade_spawn",
             "Spawn another equal peer. No lead or orchestrator role is assigned.",
@@ -362,6 +385,24 @@ enum PaintADEMCP {
         ]
         for name in requiredPeer where !names.contains(name) {
             print("FAIL  MCP missing peer tool \(name)")
+            ok = false
+        }
+        if names.contains("paintade_preview") {
+            print("PASS  MCP preview tool")
+        } else {
+            print("FAIL  MCP missing preview tool")
+            ok = false
+        }
+        if let preview = tools.first(where: { ($0["name"] as? String) == "paintade_preview" }),
+           let schema = preview["inputSchema"] as? [String: Any],
+           let properties = schema["properties"] as? [String: Any],
+           properties["url"] is [String: Any],
+           properties["path"] is [String: Any],
+           properties["title"] is [String: Any],
+           (schema["required"] as? [String])?.isEmpty == true {
+            print("PASS  MCP preview schema (url/path/title)")
+        } else {
+            print("FAIL  MCP preview schema")
             ok = false
         }
         let roleBound = [

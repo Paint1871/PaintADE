@@ -22,6 +22,7 @@ Kompatibilitätspfad im Code, ist aber nicht der MCP-Produktvertrag.
 Der aktuelle MCP-Vertrag ist peer-first und role-neutral:
 
 - `paintade_list_agents`
+- `paintade_preview`
 - `paintade_spawn`
 - `paintade_send`
 - `paintade_inbox`
@@ -31,11 +32,20 @@ Der aktuelle MCP-Vertrag ist peer-first und role-neutral:
 - `paintade_memory_read`
 - `paintade_memory_search`
 
-Die gleichwertigen CLI-Verben sind `peer_spawn`, `peer_send`, `peer_inbox`,
+Die gleichwertigen CLI-Verben sind `preview`, `peer_spawn`, `peer_send`, `peer_inbox`,
 `peer_get`, `peer_complete`, `memory_write`, `memory_read` und
 `memory_search`. Der lokale MCP-Server ist nur eine Facade über die
 capability-geschützte `paintade`-CLI; er ist keine zweite Autorität und kein
 Reasoning-Orchestrator.
+
+`paintade_preview` ist die kleine Präsentationsfläche für Agent-Ergebnisse:
+Es akzeptiert genau eine `http`/`https`-URL (auch einen lokalen Dev-Server) oder
+einen relativen `.html`/`.htm`-Pfad. Bei Agent-Aufrufen wird der Pfad gegen den
+Workspace des aufrufenden Agents geprüft und die Browserkarte mit dessen Namen
+attribuiert; eine alte Task-ID ist dafür nicht nötig. Lokale Datei-Previews
+bleiben auf die laufende Sitzung beschränkt und werden nicht als Browserkarten
+persistiert. Die Karte extrahiert keinen DOM-Inhalt und öffnet keine beliebigen
+Datei- oder Custom-Scheme-URLs.
 
 `peer_inbox` ist ein Pull-Kanal:
 
@@ -71,6 +81,8 @@ macOS-Systemstimme als Fallbacks.
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
 - Agenten auflisten und öffnen/spawnen — ohne Orchestrator-Zwang.
+- `paintade_preview` zum Präsentieren einer HTML-Datei aus dem aktuellen
+  Projekt-Workspace oder einer `http`/`https`-URL.
 - `paintade_focus_agent` und `paintade_exit_focus` für die temporäre
   Spotlight-Ansicht: Der gewählte Agent bleibt als echtes interaktives
   Terminal groß sichtbar, die übrigen Agenten erscheinen rechts in einer
@@ -105,12 +117,18 @@ UI-Orientierung:
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
   sichtbarem Grok-Realtime-Statusschalter.
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
+- Browserkarten für Research und Ergebnis-Previews; lokale HTML-Previews sind
+  temporär, Webkarten bleiben wie bisher als Workspace-Fenster erhalten.
 - Fokusmodus über „Fokussiere <Agent>“: große Live-Karte links, eine schmale
   vertikale Agentenleiste rechts mit klickbaren Namen und Statuspunkten;
   „Zeig wieder alle Agenten“ oder „Fokusmodus beenden“ stellt die vorherige
   Anordnung wieder her.
 - Pixel-Buddy unten rechts; die Infoblase bleibt im aktuellen Produktionsmodus
   verborgen.
+- Der Image Inspector öffnet sich zunächst neben dem Buddy, lässt sich am
+  Kopfbereich frei verschieben und über den Griff unten rechts zwischen
+  260×210 und 900×760 Pixeln skalieren; Position und Größe bleiben während
+  der Session erhalten.
 
 ## Sicherheit und Identität
 
@@ -123,6 +141,8 @@ macOS-Login kann lokale User-Dateien lesen.
 App-YOLO (`confirmMode`) und Provider-/CLI-YOLO
 (`agentPermissionMode`) sind getrennt. Agent-Schließen und gefährliche
 Textaufgaben fragen standardmäßig nach Bestätigung.
+Eine Preview-Anfrage ist keine Agentenaufgabe und benötigt keine Task-ID; bei
+lokalen Dateien begrenzt PaintADE den Zugriff auf den jeweiligen Workspace.
 
 ## Branch- und Arbeitsablauf
 
@@ -180,7 +200,7 @@ erhalten; nur die Selftest-Fläche wurde an den peer-first-Vertrag angepasst.
 Wer Heavy Runs reaktiviert, muss die zugehörigen Pure-Tests gezielt wieder
 aufbauen — die alte Suite war Historie, kein aktueller Produktvertrag.
 
-Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 579 passed, 0 failed**;
+Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 584 passed, 0 failed**;
 `PaintADEMCP --selftest` bleibt grün.
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
@@ -192,6 +212,8 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
   Workspace-Anker, Bridge und Menüs.
 - `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` — Realtime-Client,
   Tool-Schemas, Buddy und Infoblase.
+- `PaintADE-mac/Sources/PaintADE/BrowserNavigation.swift` und
+  `BrowserWindowController.swift` — URL-/Workspace-Prüfung und Browserkarten.
 - `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — Peer-Statusmaschine,
   Inbox-Limits und Memory-Datenmodell.
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — Agenten, Fenster,

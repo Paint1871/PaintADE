@@ -1187,6 +1187,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             return bridgeResponse(request, message: "Aufgabe abgebrochen.", data: taskData(task, fullText: false))
 
+        case .preview:
+            return handlePreviewRequest(request, authority: authority)
+
         case .browser:
             guard didCreateWorkspace else { return workspaceStarting(request) }
             guard let taskReference = cleanArg(request.args["task_id"], max: 80),
@@ -2399,6 +2402,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return trimmed
     }
 
+    private struct PreviewLaunch {
+        let researchID: String
+        let kind: String
+        let url: URL?
+        let path: String?
+    }
+
+    private enum PreviewOutcome {
+        case invalid(String)
+        case unavailable(String)
+        case opened(PreviewLaunch)
+    }
+
+    /// Peer-neutral presentation entry point. A URL preview is useful for a
+    /// running local dev server; a relative path keeps the common static HTML
+    /// case inside the caller's own workspace without exposing file:// as a
+    /// general-purpose bridge command.
+    private func handlePreviewRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
+        guard didCreateWorkspace else { return workspaceStarting(request) }
+
+        let rawURL = cleanArg(request.args["url"], max: 12_000)
+        let relativePath = cleanArg(request.args["path"], max: 1_000)
+        let title = cleanArg(request.args["title"], max: 160) ?? "Preview"
+        let sourceName: String?
+        let sourceAgentID: String?
+        switch authority {
+        case .agent(let identity):
+            sourceName = identity.name
+            sourceAgentID = identity.agentID
+        case .user:
+            sourceName = nil
+            sourceAgentID = nil
+        case .none:
+            sourceName = nil
+            sourceAgentID = nil
+        }
+
+        switch launchPreview(
+            rawURL: rawURL,
+            relativePath: relativePath,
+            title: title,
+            sourceName: sourceName,
+            sourceAgentID: sourceAgentID
+        ) {
+        case .invalid(let message):
+            return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
+        case .unavailable(let message):
+            return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
+        case .opened(let launch):
+            var data: [String: Any] = ["researchID": launch.researchID, "kind": launch.kind]
+            if let url = launch.url { data["url"] = url.absoluteString }
+            if let path = launch.path { data["path"] = path }
+            return bridgeResponse(request, message: "Preview geöffnet.", data: data)
+        }
+    }
+
+    private func launchPreview(
+        rawURL: String?,
+        relativePath: String?,
+        title: String,
+        sourceName: String?,
+        sourceAgentID: String?
+    ) -> PreviewOutcome {
+        guard (rawURL != nil) != (relativePath != nil) else {
+            return .invalid("Preview braucht genau eine http/https-URL oder einen relativen HTML-Pfad.")
+        }
+
+        if let rawURL {
+            guard let url = URL(string: rawURL), BrowserNavigation.isWebURL(url) else {
+                return .invalid("Preview erlaubt nur http/https-Adressen.")
+            }
+            guard let researchID = windowManager.openBrowser(url: url, title: title, sourceName: sourceName) else {
+                return .unavailable("Preview konnte nicht geöffnet werden.")
+            }
+            return .opened(PreviewLaunch(researchID: researchID, kind: "url", url: url, path: nil))
+        }
+
+        let workspace: String?
+        if let sourceAgentID {
+            workspace = windowManager.agentRecord(idOrName: sourceAgentID)?.workspace
+        } else {
+            workspace = windowManager.currentProject?.path
+        }
+        guard let relativePath,
+              let workspace,
+              let local = BrowserNavigation.resolveLocalPreview(relativePath: relativePath, workspace: workspace) else {
+            return .invalid("HTML-Preview muss auf eine vorhandene .html/.htm-Datei im Workspace zeigen.")
+        }
+        guard let researchID = windowManager.openBrowser(
+            url: local.fileURL,
+            title: title,
+            sourceName: sourceName,
+            localReadAccessURL: local.readAccessURL
+        ) else {
+            return .unavailable("HTML-Preview konnte nicht geöffnet werden.")
+        }
+        return .opened(PreviewLaunch(researchID: researchID, kind: "file", url: nil, path: relativePath))
+    }
+
     private func bridgeResponse(_ request: BridgeProtocol.Request, ok: Bool = true, error: BridgeProtocol.ErrorCode? = nil, message: String?, data: Any?) -> BridgeProtocol.Response {
         var dataJSON: String?
         if let data, let encoded = try? JSONSerialization.data(withJSONObject: data) {
@@ -2932,6 +3034,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var result: [String: Any] = ["ok": true, "agents": rows]
             if let focusedName { result["focusedAgent"] = focusedName }
             return result
+
+        case "paintade_preview":
+            let rawURL = cleanGrokArgument(arguments["url"], max: 12_000)
+            let relativePath = cleanGrokArgument(arguments["path"], max: 1_000)
+            let title = cleanGrokArgument(arguments["title"], max: 160) ?? "Preview"
+            switch launchPreview(
+                rawURL: rawURL,
+                relativePath: relativePath,
+                title: title,
+                sourceName: nil,
+                sourceAgentID: nil
+            ) {
+            case .invalid(let message):
+                return ["ok": false, "error": message]
+            case .unavailable(let message):
+                return ["ok": false, "error": message]
+            case .opened(let launch):
+                var result: [String: Any] = [
+                    "ok": true,
+                    "message": "Preview geöffnet.",
+                    "researchID": launch.researchID,
+                    "kind": launch.kind,
+                ]
+                if let url = launch.url { result["url"] = url.absoluteString }
+                if let path = launch.path { result["path"] = path }
+                return result
+            }
 
         case "paintade_spawn_agent":
             guard let rawProvider = cleanGrokArgument(arguments["provider"], max: 40),

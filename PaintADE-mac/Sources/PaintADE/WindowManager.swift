@@ -1096,9 +1096,9 @@ final class WindowManager {
         }
     }
 
-    /// Opens a persisted research card. It is still intentionally one tab per
-    /// card; that maps directly to a task/research context without importing a
-    /// browser's private profile, cookies, or arbitrary history.
+    /// Opens a research card. Web cards are persisted; local HTML previews are
+    /// intentionally session-scoped because their workspace path may move or
+    /// disappear after the agent finishes.
     /// Returns the stable research-card id (for the bridge), nil when the URL
     /// was rejected.
     @discardableResult
@@ -1109,10 +1109,22 @@ final class WindowManager {
         sourceName: String? = nil,
         taskID: String? = nil,
         runID: String? = nil,
-        frame: NSRect? = nil
+        frame: NSRect? = nil,
+        localReadAccessURL: URL? = nil
     ) -> String? {
-        guard BrowserNavigation.isWebURL(url) else { return nil }
-        let controller = BrowserWindowController(id: id, url: url, title: title, sourceName: sourceName, taskID: taskID, runID: runID)
+        guard BrowserNavigation.isWebURL(url)
+                || (url.isFileURL && localReadAccessURL.map { BrowserNavigation.isAllowedLocalPreviewURL(url, within: $0) } ?? false) else {
+            return nil
+        }
+        let controller = BrowserWindowController(
+            id: id,
+            url: url,
+            title: title,
+            sourceName: sourceName,
+            taskID: taskID,
+            runID: runID,
+            localReadAccessURL: localReadAccessURL
+        )
         controller.onClose = { [weak self] browser in
             self?.browserWindows.removeAll { $0 === browser }
             self?.browserOverviewRefreshes.removeValue(forKey: ObjectIdentifier(browser))?.cancel()
@@ -3110,7 +3122,7 @@ final class WindowManager {
             )
         }
         store.saveWindows(stored)
-        let storedBrowsers = browserWindows.map { browser in
+        let storedBrowsers = browserWindows.filter { !$0.isLocalPreview }.map { browser in
             let world = browserWorldFrames[ObjectIdentifier(browser)] ?? worldFrame(for: browser.window)
             return StoredBrowser(
                 id: browser.id,

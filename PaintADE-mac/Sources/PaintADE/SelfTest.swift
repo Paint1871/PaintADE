@@ -123,6 +123,38 @@ enum SelfTest {
               BrowserNavigation.resolve("https://example.com/research") == URL(string: "https://example.com/research"))
         check("browser rejects local-file URLs",
               BrowserNavigation.resolve("file:///etc/passwd") == nil)
+        let previewRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-preview-\(UUID().uuidString)", isDirectory: true)
+        let previewHTML = previewRoot.appendingPathComponent("dist/index.html")
+        let previewText = previewRoot.appendingPathComponent("dist/notes.txt")
+        do {
+            try FileManager.default.createDirectory(
+                at: previewHTML.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data("<html><body>Preview</body></html>".utf8).write(to: previewHTML)
+            try Data("not a preview".utf8).write(to: previewText)
+            let resolvedRoot = previewRoot.standardizedFileURL.resolvingSymlinksInPath()
+            let local = BrowserNavigation.resolveLocalPreview(
+                relativePath: "dist/index.html",
+                workspace: previewRoot.path
+            )
+            check("local HTML preview resolves inside the workspace",
+                  local?.fileURL.path == previewHTML.standardizedFileURL.resolvingSymlinksInPath().path &&
+                  local?.readAccessURL.path == resolvedRoot.path)
+            check("local HTML preview rejects traversal",
+                  BrowserNavigation.resolveLocalPreview(relativePath: "../index.html", workspace: previewRoot.path) == nil)
+            check("local HTML preview rejects non-HTML files",
+                  BrowserNavigation.resolveLocalPreview(relativePath: "dist/notes.txt", workspace: previewRoot.path) == nil)
+            check("local preview URL policy rejects paths outside the workspace",
+                  !BrowserNavigation.isAllowedLocalPreviewURL(
+                      previewRoot.deletingLastPathComponent().appendingPathComponent("outside.html"),
+                      within: resolvedRoot
+                  ))
+        } catch {
+            check("local HTML preview fixtures can be created", false)
+        }
+        try? FileManager.default.removeItem(at: previewRoot)
 
         print("\nWorker MCP inbox & peer wake-up:")
         var workerTask = TaskActivity(
@@ -1440,6 +1472,10 @@ enum SelfTest {
         let inboxRequest = BridgeProtocol.Request(id: "req-inbox", token: tokenA, agentID: "worker-1", cmd: "peer_inbox", args: [:], wantsJSON: true)
         check("worker peer inbox command is an authenticated bridge verb",
               BridgeProtocol.validate(inboxRequest, expectedToken: tokenA) == nil)
+        let previewRequest = BridgeProtocol.Request(id: "req-preview", token: tokenA, agentID: "worker-1", cmd: "preview", args: ["path": "dist/index.html"], wantsJSON: true)
+        check("peer preview command is an authenticated bridge verb",
+              BridgeProtocol.Command(rawValue: "preview") == .preview &&
+              BridgeProtocol.validate(previewRequest, expectedToken: tokenA) == nil)
         check("validation accepts a well-formed authenticated request",
               BridgeProtocol.validate(sampleRequest, expectedToken: tokenA) == nil)
         let sampleResponse = BridgeProtocol.Response(

@@ -36,6 +36,8 @@ RUN_VALUE=""
 AFTER_VALUE=""
 OPTIONAL_MODE=0
 BROWSER_TASK_VALUE=""
+PREVIEW_PATH_VALUE=""
+PREVIEW_TITLE_VALUE=""
 TASK_VALUE=""
 CANCEL_MODE=0
 THREAD_VALUE=""
@@ -110,6 +112,8 @@ Orchestrator runs (parked when heavyRunsEnabled=false):
 Desktop:
   paintade browser [https-url] --task <task-id>
                                       Open a research card bound to a task
+  paintade preview [https-url] [--path <relative.html>] [--title <label>]
+                                      Open a peer-neutral result preview
   paintade focus <agent-id|name>      Bring a card to the front
 
 Peer collaboration (role-neutral MCP path):
@@ -392,7 +396,7 @@ while [ "$remaining" -gt 0 ]; do
       shift
       remaining=$((remaining - 1))
       ;;
-    --expect|--next|--run|--after|--task|--thread|--reply-to|--limit|--scope|--scope-id|--key)
+    --expect|--next|--run|--after|--task|--path|--title|--thread|--reply-to|--limit|--scope|--scope-id|--key)
       if [ "$remaining" -lt 2 ]; then
         echo "$1 braucht einen Wert." >&2
         exit 2
@@ -409,6 +413,8 @@ while [ "$remaining" -gt 0 ]; do
         # --task is dual-use: browser bind id OR board spawn first assignment.
         # Browser command still requires the flag; spawn/assign read TASK_VALUE.
         --task) BROWSER_TASK_VALUE=$value; TASK_VALUE=$value ;;
+        --path) PREVIEW_PATH_VALUE=$value ;;
+        --title) PREVIEW_TITLE_VALUE=$value ;;
         --thread) THREAD_VALUE=$value ;;
         --reply-to) REPLY_TO_VALUE=$value ;;
         --limit) LIMIT_VALUE=$value ;;
@@ -546,6 +552,14 @@ case "$command" in
   browser)
     [ -n "$BROWSER_TASK_VALUE" ] || { echo "browser braucht --task <task-id>." >&2; exit 2; }
     bridge_call browser "$(args_object "url=${1:-}" "task_id=$BROWSER_TASK_VALUE")"
+    ;;
+  preview)
+    if [ -n "$PREVIEW_PATH_VALUE" ]; then
+      [ "$#" -eq 0 ] || { echo "preview mit --path darf keine zusätzliche URL enthalten." >&2; exit 2; }
+    else
+      [ "$#" -le 1 ] || { echo "preview erwartet höchstens eine URL." >&2; exit 2; }
+    fi
+    bridge_call preview "$(args_object "url=${1:-}" "path=$PREVIEW_PATH_VALUE" "title=$PREVIEW_TITLE_VALUE")"
     ;;
   focus)
     [ "$#" -ge 1 ] || { usage >&2; exit 2; }

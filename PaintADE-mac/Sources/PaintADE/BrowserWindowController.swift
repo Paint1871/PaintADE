@@ -50,9 +50,11 @@ private final class BrowserToolbarButton: NSButton {
 final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDelegate {
     let id: String
     private(set) var window: FloatingWindow!
-    private let webView = WKWebView(frame: .zero)
+    private let webView: WKWebView
     private let titleLabel = NSTextField(labelWithString: "browser  /  RESEARCH")
     private let addressField = BrowserAddressField()
+    private let localReadAccessURL: URL?
+    let isLocalPreview: Bool
     private var isClosed = false
     private(set) var currentURL: URL
     private(set) var pageTitle: String
@@ -78,13 +80,20 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// explicit release dialog.
     var onReleaseRequested: ((BrowserWindowController) -> Void)?
 
-    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil, taskID: String? = nil, runID: String? = nil) {
+    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil, taskID: String? = nil, runID: String? = nil, localReadAccessURL: URL? = nil) {
         self.id = id
         self.currentURL = url
         self.pageTitle = title
         self.sourceName = sourceName
         self.taskID = taskID
         self.runID = runID
+        self.localReadAccessURL = localReadAccessURL
+        self.isLocalPreview = url.isFileURL && localReadAccessURL != nil
+        let configuration = WKWebViewConfiguration()
+        // Browser cards are presentation surfaces, not a shared login
+        // profile. Keep cookies and web caches in memory for this session only.
+        configuration.websiteDataStore = .nonPersistent()
+        self.webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         build()
         navigate(to: url)
@@ -300,6 +309,15 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     }
 
     private func navigate(to url: URL) {
+        if url.isFileURL {
+            guard let root = localReadAccessURL,
+                  BrowserNavigation.isAllowedLocalPreviewURL(url, within: root) else { return }
+            currentURL = url
+            addressField.stringValue = url.path
+            webView.loadFileURL(url, allowingReadAccessTo: root)
+            onNavigationChanged?(self)
+            return
+        }
         guard BrowserNavigation.isWebURL(url) else { return }
         currentURL = url
         addressField.stringValue = url.absoluteString
@@ -312,6 +330,22 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     @objc private func reloadPage() { webView.reload() }
     @objc private func requestRelease() { onReleaseRequested?(self) }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel)
+            return
+        }
+        if BrowserNavigation.isWebURL(url) {
+            decisionHandler(.allow)
+        } else if let root = localReadAccessURL,
+                  BrowserNavigation.isAllowedLocalPreviewURL(url, within: root) {
+            decisionHandler(.allow)
+        } else {
+            // Keep mailto:, custom schemes and file escapes out of the card.
+            decisionHandler(.cancel)
+        }
+    }
+
     /// Called by the app shell after a successful explicit release.
     func markReleased() {
         releasedCount += 1
@@ -322,11 +356,13 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let url = webView.url, BrowserNavigation.isWebURL(url) {
+        if let url = webView.url,
+           BrowserNavigation.isWebURL(url) || (localReadAccessURL.map { BrowserNavigation.isAllowedLocalPreviewURL(url, within: $0) } ?? false) {
             currentURL = url
-            addressField.stringValue = url.absoluteString
+            addressField.stringValue = url.isFileURL ? url.path : url.absoluteString
         }
-        pageTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Research"
+        let loadedTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        pageTitle = loadedTitle.isEmpty ? (isLocalPreview ? "Preview" : "Research") : loadedTitle
         titleLabel.stringValue = titleText()
         onNavigationChanged?(self)
     }
