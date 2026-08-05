@@ -144,6 +144,7 @@ final class DesktopBackgroundView: NSView {
     /// terminal cards keep their normal selection, drag, and scroll behavior.
     var onCanvasPan: ((NSPoint) -> Void)?
     var onCanvasMagnify: ((CGFloat) -> Void)?
+    var onImageDrop: ((URL) -> Bool)?
     private var canvasViewport = CanvasViewport()
 
     private let imageLayer = CALayer()
@@ -449,8 +450,8 @@ final class DesktopBackgroundView: NSView {
         guard let url = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL) else {
             return false
         }
-        applyBackground(sourceURL: url)
-        return true
+        guard PaintADEImageArtifactStore.isImage(url) else { return false }
+        return onImageDrop?(url) ?? false
     }
 
     // MARK: Transient note pill

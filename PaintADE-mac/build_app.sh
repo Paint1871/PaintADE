@@ -40,6 +40,8 @@ chmod 755 "$RESOURCES_DIR/paintade"
 cp "$MCP_BIN_PATH" "$RESOURCES_DIR/paintade-mcp"
 chmod 755 "$RESOURCES_DIR/paintade-mcp"
 cp "Assets/voice-agent-spritesheet.png" "$RESOURCES_DIR/voice-agent-spritesheet.png"
+cp "Assets/voice-agent-holding-hands.png" "$RESOURCES_DIR/voice-agent-holding-hands.png"
+cp "Assets/voice-agent-holding-spritesheet.png" "$RESOURCES_DIR/voice-agent-holding-spritesheet.png"
 cp "Assets/paintade-settings-texture.png" "$RESOURCES_DIR/paintade-settings-texture.png"
 cp Assets/Wallpapers/*.png "$WALLPAPERS_DIR/"
 

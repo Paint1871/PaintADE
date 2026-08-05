@@ -128,6 +128,8 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// Captured immediately after forkpty. This pins process-tree cleanup to
     /// the exact shell instance, not merely a PID that macOS may later reuse.
     private var rootProcessStart: String?
+    var onImageDrop: ((URL) -> Bool)?
+    private var isImageDropTarget = false
 
     /// SwiftTerm draws over a photo-backed desktop. Opt out of AppKit's opaque
     /// compositing path so its intentionally translucent background can reveal
@@ -154,6 +156,39 @@ final class AgentTerminalView: LocalProcessTerminalView {
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.opacity = 1
         alphaValue = 1
+    }
+
+    func installImageDropSupport() {
+        registerForDraggedTypes([.fileURL])
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let url = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL,
+              PaintADEImageArtifactStore.isImage(url) else {
+            return []
+        }
+        isImageDropTarget = true
+        layer?.borderWidth = 1.5
+        layer?.borderColor = Theme.cursor.withAlphaComponent(0.72).cgColor
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        isImageDropTarget = false
+        layer?.borderWidth = 0
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer {
+            isImageDropTarget = false
+            layer?.borderWidth = 0
+        }
+        guard let url = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self])?.first as? URL,
+              PaintADEImageArtifactStore.isImage(url) else {
+            return false
+        }
+        return onImageDrop?(url) ?? false
     }
 
     /// SwiftTerm reapplies its native layer colour during some layout passes.

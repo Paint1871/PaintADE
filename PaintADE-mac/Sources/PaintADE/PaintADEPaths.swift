@@ -41,4 +41,8 @@ enum PaintADEPaths {
     static var boardsDirectory: URL {
         root.appendingPathComponent("boards", isDirectory: true)
     }
+
+    static var imageArtifactsDirectory: URL {
+        root.appendingPathComponent("image-artifacts", isDirectory: true)
+    }
 }

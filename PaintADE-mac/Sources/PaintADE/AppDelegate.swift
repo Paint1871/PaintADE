@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var voice: VoiceCoordinator?
     private var grokRealtimeVoice: GrokRealtimeVoiceController?
     private var grokRealtimePanel: GrokRealtimeVoicePanel?
+    private let imageArtifacts = PaintADEImageArtifactStore()
     private var pendingGrokPeerSend: (to: String, text: String)?
     private var pendingGrokCloseAgent: String?
     private var grokOAuthLogin: Process?
@@ -75,7 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         backgroundView?.onCanvasMagnify = { [weak self] magnification in
             self?.windowManager.magnifyCanvas(by: magnification)
         }
+        backgroundView?.onImageDrop = { [weak self] url in
+            self?.ingestImageArtifact(url) ?? false
+        }
         backgroundView?.setCanvasViewport(windowManager.currentCanvasViewport)
+        imageArtifacts.onChanged = { [weak self] artifacts in
+            self?.grokRealtimePanel?.updateImageArtifacts(artifacts)
+        }
 
         let voice = VoiceCoordinator(windowManager: windowManager, config: config)
         voice.onListeningChanged = { [weak self] listening in
@@ -171,6 +178,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if task.sourceName == "Grok Voice" {
                 self.grokRealtimePanel?.showDispatchFailed(to: task.targetName)
             }
+        }
+        windowManager.onImageDropped = { [weak self] controller, url in
+            self?.deliverImageArtifact(url, to: controller) ?? false
         }
         // Confirmed run start through the singular pending slot.
         voice.onConfirmedRunStart = { [weak self] goal in
@@ -2772,6 +2782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func ensureGrokRealtimePanel(forceShow: Bool = false) {
         if let panel = grokRealtimePanel {
             panel.attach(to: backgroundWindow)
+            panel.updateImageArtifacts(imageArtifacts.artifacts)
             if forceShow || config.grokRealtimeBuddyEnabled {
                 panel.show()
             }
@@ -2786,11 +2797,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.onToggle = { [weak self] in
             self?.toggleGrokRealtimeVoice()
         }
+        panel.onDeleteImageArtifact = { [weak self] artifact in
+            self?.imageArtifacts.remove(artifact)
+        }
+        panel.updateImageArtifacts(imageArtifacts.artifacts)
         panel.updateState("Bereit")
         panel.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
         grokRealtimePanel = panel
         if forceShow || config.grokRealtimeBuddyEnabled {
             panel.show()
+        }
+    }
+
+    @discardableResult
+    private func ingestImageArtifact(_ url: URL) -> Bool {
+        guard let artifact = imageArtifacts.ingest(sourceURL: url) else {
+            return false
+        }
+        guard config.grokRealtimeBuddyEnabled else { return true }
+        ensureGrokRealtimePanel(forceShow: true)
+        grokRealtimePanel?.showImageCaptured(name: artifact.displayName, count: imageArtifacts.artifacts.count)
+        return true
+    }
+
+    @discardableResult
+    private func deliverImageArtifact(_ url: URL, to controller: AgentWindowController) -> Bool {
+        let artifact = imageArtifacts.artifact(storedAt: url) ?? imageArtifacts.ingest(sourceURL: url)
+        guard let artifact else { return false }
+
+        do {
+            let materializedURL = try imageArtifacts.materializedURL(for: artifact, workspace: controller.workspace)
+            let task = """
+            Bild-Artefakt aus PaintADE:
+            Datei: \(materializedURL.path)
+            Anzeigename: \(artifact.displayName)
+
+            Bitte öffne und analysiere diese Bilddatei im Rahmen der aktuellen Aufgabe. Die Datei liegt im Workspace und kann von dir direkt gelesen werden.
+            """
+            let delivered = windowManager.sendTask(
+                toName: controller.name,
+                text: task,
+                sourceName: "PaintADE Bild",
+                sourceAgentID: nil,
+                expectedOutput: "Bild analysiert",
+                required: true
+            )
+            if delivered {
+                imageArtifacts.remove(artifact)
+                if config.grokRealtimeBuddyEnabled {
+                    ensureGrokRealtimePanel()
+                    grokRealtimePanel?.showImageDelivered(to: controller.name, name: artifact.displayName)
+                }
+            }
+            return delivered
+        } catch {
+            return false
         }
     }
 

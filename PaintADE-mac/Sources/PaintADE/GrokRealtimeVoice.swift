@@ -576,12 +576,19 @@ private final class VoiceSpeechBubbleView: NSView {
 
 /// Four-frame pixel-art voice sprite. The PNG is a 2×2 sheet:
 /// neutral, blink, speaking, speaking+bob.
-private final class VoiceAgentSpriteView: NSImageView {
+private final class VoiceAgentSpriteView: NSImageView, NSDraggingSource {
     private var frames: [NSImage] = []
+    private var holdingFrames: [NSImage] = []
     private var speaking = false
     private var frameIndex = 0
     private var timer: Timer?
+    private var heldImage: NSImage?
+    private var heldImageURL: URL?
+    private var heldImageCount = 0
+    private var heldHandsOverlay: NSImage?
+    private var heldMouseDownPoint: NSPoint?
     var onActivate: (() -> Void)?
+    var onHeldImageActivate: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -591,6 +598,8 @@ private final class VoiceAgentSpriteView: NSImageView {
         layer?.magnificationFilter = .nearest
         layer?.minificationFilter = .nearest
         loadFrames()
+        loadHoldingFrames()
+        loadHeldHandsOverlay()
         timer = Timer.scheduledTimer(withTimeInterval: 0.72, repeats: true) { [weak self] _ in
             self?.advanceFrame()
         }
@@ -602,7 +611,69 @@ private final class VoiceAgentSpriteView: NSImageView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        onActivate?()
+        let point = convert(event.locationInWindow, from: nil)
+        if heldImage != nil, heldImageRect.contains(point) {
+            heldMouseDownPoint = point
+        } else {
+            onActivate?()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let heldMouseDownPoint, let heldImageURL else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard hypot(point.x - heldMouseDownPoint.x, point.y - heldMouseDownPoint.y) > 4 else { return }
+        self.heldMouseDownPoint = nil
+
+        let item = NSPasteboardItem()
+        item.setString(heldImageURL.absoluteString, forType: .fileURL)
+        let draggingItem = NSDraggingItem(pasteboardWriter: item)
+        draggingItem.setDraggingFrame(heldImageRect, contents: heldImage ?? NSImage())
+        beginDraggingSession(with: [draggingItem], event: event, source: self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard heldMouseDownPoint != nil else { return }
+        heldMouseDownPoint = nil
+        onHeldImageActivate?()
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func ignoreModifierKeys(for session: NSDraggingSession) -> Bool {
+        true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        // The holding sprite's opening is intentionally transparent. Draw
+        // the thumbnail into that opening after the sprite so it cannot be
+        // cleared by NSImageView's own image pass and remains visibly held.
+        if let heldImage {
+            drawHeldImage(heldImage, in: heldImageRect)
+        }
+
+        // Fallback for an older app bundle that has the original overlay but
+        // not the integrated holding spritesheet yet.
+        if heldImage != nil, holdingFrames.isEmpty {
+            drawLegacyHandsFallback(in: heldImageRect)
+        }
+
+        guard heldImage != nil, heldImageCount > 1 else { return }
+        let imageRect = heldImageRect
+        let badge = NSRect(x: imageRect.maxX - 13, y: imageRect.maxY - 11, width: 12, height: 10)
+        NSColor(calibratedWhite: 0.02, alpha: 0.92).setFill()
+        NSBezierPath(rect: badge).fill()
+        ("\(min(heldImageCount, 99))" as NSString).draw(
+            in: badge.offsetBy(dx: 2, dy: -1),
+            withAttributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 7, weight: .bold),
+                .foregroundColor: Accent.cyan.color,
+            ]
+        )
     }
 
     func setSpeaking(_ speaking: Bool) {
@@ -614,6 +685,57 @@ private final class VoiceAgentSpriteView: NSImageView {
             self?.advanceFrame()
         }
         updateImage()
+    }
+
+    func setHeldImage(_ image: NSImage?, url: URL?, count: Int) {
+        heldImage = image
+        heldImageURL = url
+        heldImageCount = count
+        updateImage()
+        needsDisplay = true
+    }
+
+    private var heldImageRect: NSRect {
+        // The integrated arms sit in the lower third of the 142pt Buddy
+        // frame. Keeping the thumbnail inside this opening makes it read as
+        // an object held between both hands instead of a floating overlay.
+        NSRect(x: bounds.midX - 25, y: 12, width: 50, height: 34)
+    }
+
+    private func drawHeldImage(_ heldImage: NSImage, in imageRect: NSRect) {
+        let shadowColor = NSColor(calibratedWhite: 0.03, alpha: 0.92)
+        shadowColor.setFill()
+        NSBezierPath(rect: imageRect.offsetBy(dx: 2, dy: -2)).fill()
+        NSColor(calibratedWhite: 0.02, alpha: 0.94).setFill()
+        NSBezierPath(rect: imageRect).fill()
+        let size = heldImage.size
+        let scale = min((imageRect.width - 4) / max(size.width, 1), (imageRect.height - 4) / max(size.height, 1))
+        let drawSize = NSSize(width: size.width * scale, height: size.height * scale)
+        let drawRect = NSRect(
+            x: imageRect.midX - drawSize.width / 2,
+            y: imageRect.midY - drawSize.height / 2,
+            width: drawSize.width,
+            height: drawSize.height
+        )
+        heldImage.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1)
+    }
+
+    private func drawLegacyHandsFallback(in imageRect: NSRect) {
+        let shadowColor = NSColor(calibratedWhite: 0.03, alpha: 0.92)
+        if let heldHandsOverlay {
+            let overlayRect = NSRect(x: 0, y: 18, width: bounds.width, height: 116)
+            heldHandsOverlay.draw(in: overlayRect, from: .zero, operation: .sourceOver, fraction: 1)
+            return
+        }
+        let handColor = Accent.mint.color.withAlphaComponent(0.96)
+        shadowColor.setFill()
+        NSBezierPath(rect: NSRect(x: imageRect.minX - 6, y: imageRect.minY + 7, width: 7, height: 13)).fill()
+        NSBezierPath(rect: NSRect(x: imageRect.maxX - 1, y: imageRect.minY + 7, width: 7, height: 13)).fill()
+        handColor.setFill()
+        NSBezierPath(rect: NSRect(x: imageRect.minX - 4, y: imageRect.minY + 9, width: 6, height: 11)).fill()
+        NSBezierPath(rect: NSRect(x: imageRect.maxX - 2, y: imageRect.minY + 9, width: 6, height: 11)).fill()
+        NSBezierPath(rect: NSRect(x: imageRect.minX - 1, y: imageRect.minY + 4, width: 5, height: 7)).fill()
+        NSBezierPath(rect: NSRect(x: imageRect.maxX - 4, y: imageRect.minY + 4, width: 5, height: 7)).fill()
     }
 
     private func loadFrames() {
@@ -641,6 +763,34 @@ private final class VoiceAgentSpriteView: NSImageView {
         }
     }
 
+    private func loadHoldingFrames() {
+        guard let url = Bundle.main.url(forResource: "voice-agent-holding-spritesheet", withExtension: "png"),
+              let sheet = NSImage(contentsOf: url),
+              var proposed = Optional(NSRect(origin: .zero, size: sheet.size)),
+              let cgImage = sheet.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+            return
+        }
+        let halfWidth = cgImage.width / 2
+        let halfHeight = cgImage.height / 2
+        let crops = [
+            CGRect(x: 0, y: halfHeight, width: halfWidth, height: halfHeight),
+            CGRect(x: halfWidth, y: halfHeight, width: halfWidth, height: halfHeight),
+            CGRect(x: 0, y: 0, width: halfWidth, height: halfHeight),
+            CGRect(x: halfWidth, y: 0, width: halfWidth, height: halfHeight),
+        ]
+        holdingFrames = crops.compactMap { rect in
+            guard let crop = cgImage.cropping(to: rect) else { return nil }
+            return NSImage(cgImage: crop, size: NSSize(width: halfWidth, height: halfHeight))
+        }
+    }
+
+    private func loadHeldHandsOverlay() {
+        guard let url = Bundle.main.url(forResource: "voice-agent-holding-hands", withExtension: "png") else {
+            return
+        }
+        heldHandsOverlay = NSImage(contentsOf: url)
+    }
+
     private func advanceFrame() {
         if speaking {
             frameIndex = frameIndex == 2 ? 3 : 2
@@ -648,10 +798,12 @@ private final class VoiceAgentSpriteView: NSImageView {
             frameIndex = frameIndex == 0 ? 1 : 0
         }
         updateImage()
+        needsDisplay = true
     }
 
     private func updateImage() {
-        image = frames[min(frameIndex, max(0, frames.count - 1))]
+        let activeFrames = heldImage == nil || holdingFrames.isEmpty ? frames : holdingFrames
+        image = activeFrames[min(frameIndex, max(0, activeFrames.count - 1))]
     }
 }
 
@@ -710,6 +862,9 @@ private final class VoiceDispatchPacketView: NSView {
 /// Bottom-right Voice Agent overlay: original pixel creature plus a live
 /// speech bubble. It never activates PaintADE or steals the focused terminal.
 final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
+    // Keep the speech-bubble implementation available for a future compact
+    // mode, but keep the current production surface Buddy-only.
+    private let speechBubbleEnabled = false
     private let panel: GrokVoicePanelWindow
     private let screenProvider: (() -> NSScreen?)?
     private weak var attachedParent: NSWindow?
@@ -717,17 +872,24 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private let stateLabel = NSTextField(labelWithString: "Bereit")
     private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ich höre zu …")
     private let spriteView = VoiceAgentSpriteView(frame: .zero)
+    private let artifactTray = PaintADEImageArtifactTrayView(frame: .zero)
+    private let imagePreview = PaintADEImagePreviewPanel()
+    private var artifactTrayHeightConstraint: NSLayoutConstraint!
+    private var imageArtifacts: [PaintADEImageArtifact] = []
+    private var selectedArtifactID: String?
+    private var artifactTrayExpanded = false
     private var dispatchPacketWindow: VoiceDispatchPacketWindow?
     private var dispatchPacketView: VoiceDispatchPacketView?
     private var dispatchGeneration = 0
     private var currentStateText = "Bereit"
     private var closeButton: NSButton!
     var onToggle: (() -> Void)?
+    var onDeleteImageArtifact: ((PaintADEImageArtifact) -> Void)?
 
     init(model: String, voice: String, screenProvider: (() -> NSScreen?)? = nil) {
         self.screenProvider = screenProvider
         panel = GrokVoicePanelWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 350, height: 210),
+            contentRect: NSRect(x: 0, y: 0, width: 390, height: 300),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -749,9 +911,13 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         build(model: model, voice: voice)
     }
 
-    var isSpeechBubbleVisible: Bool { !bubble.isHidden }
+    var isSpeechBubbleVisible: Bool { speechBubbleEnabled && !bubble.isHidden }
 
     func showSpeechBubble() {
+        guard speechBubbleEnabled else {
+            bubble.isHidden = true
+            return
+        }
         bubble.isHidden = false
     }
 
@@ -763,12 +929,14 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         if attachedParent === parent { return }
         if let attachedParent {
             attachedParent.removeChildWindow(panel)
+            attachedParent.removeChildWindow(imagePreview)
             if let dispatchPacketWindow {
                 attachedParent.removeChildWindow(dispatchPacketWindow)
             }
         }
         attachedParent = parent
         parent?.addChildWindow(panel, ordered: .above)
+        imagePreview.attach(to: parent)
         if let dispatchPacketWindow {
             parent?.addChildWindow(dispatchPacketWindow, ordered: .above)
         }
@@ -788,6 +956,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
                 x: parentFrame.maxX - panel.frame.width - 18,
                 y: parentFrame.minY + 18
             ))
+            imagePreview.reanchor(near: panel.frame)
             return
         }
         if let visible = screenProvider?()?.visibleFrame {
@@ -802,6 +971,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
     func hide() {
         dispatchPacketWindow?.orderOut(nil)
+        imagePreview.hide()
         panel.orderOut(nil)
     }
 
@@ -832,6 +1002,67 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
     func setSpeaking(_ speaking: Bool) {
         DispatchQueue.main.async { [weak self] in self?.spriteView.setSpeaking(speaking) }
+    }
+
+    func updateImageArtifacts(_ artifacts: [PaintADEImageArtifact]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.imageArtifacts = artifacts
+            if let selectedArtifactID = self.selectedArtifactID,
+               artifacts.contains(where: { $0.id == selectedArtifactID }) {
+                // Keep the user's selected image while the inventory changes.
+            } else {
+                self.selectedArtifactID = artifacts.first?.id
+            }
+            self.artifactTray.update(artifacts: artifacts, selectedID: self.selectedArtifactID)
+            self.refreshHeldThumbnail()
+            if let previewArtifact = self.imagePreviewArtifact,
+               !artifacts.contains(where: { $0.id == previewArtifact.id }) {
+                self.imagePreview.hide()
+                self.imagePreviewArtifact = nil
+            }
+            if artifacts.isEmpty {
+                self.setArtifactTrayExpanded(false)
+            }
+        }
+    }
+
+    func showImageDelivered(to targetName: String, name: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = "Bild an \(targetName)"
+            self.stateLabel.textColor = Accent.cyan.color
+            self.transcriptLabel.stringValue = "\(name) liegt jetzt im Agent-Workspace."
+            let generation = self.dispatchGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                self.stateLabel.stringValue = self.currentStateText
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    ? Accent.red.color
+                    : Accent.mint.color
+            }
+        }
+    }
+
+    func showImageCaptured(name: String, count: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = count > 1 ? "Bilder gehalten: \(count)" : "Bild aufgenommen"
+            self.stateLabel.textColor = Accent.cyan.color
+            self.transcriptLabel.stringValue = count > 1
+                ? "\(name) liegt beim Buddy. Thumbnail anklicken für alle Bilder."
+                : "\(name) liegt beim Buddy. Zieh es in ein Agent-Terminal."
+            let generation = self.dispatchGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                self.stateLabel.stringValue = self.currentStateText
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    ? Accent.red.color
+                    : Accent.mint.color
+            }
+        }
     }
 
     /// Show the user-facing dispatch moment without stealing focus from the
@@ -954,7 +1185,9 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         guard let root = panel.contentView else { return }
         root.wantsLayer = true
         root.addSubview(bubble)
+        bubble.isHidden = true
         root.addSubview(spriteView)
+        root.addSubview(artifactTray)
 
         let title = NSTextField(labelWithString: "GROK VOICE")
         title.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
@@ -996,15 +1229,38 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
         bubble.translatesAutoresizingMaskIntoConstraints = false
         spriteView.translatesAutoresizingMaskIntoConstraints = false
+        artifactTray.translatesAutoresizingMaskIntoConstraints = false
+        artifactTray.isHidden = true
+        artifactTray.onSelect = { [weak self] artifact in
+            self?.selectedArtifactID = artifact.id
+            self?.artifactTray.update(artifacts: self?.imageArtifacts ?? [], selectedID: artifact.id)
+            self?.refreshHeldThumbnail()
+        }
+        artifactTray.onPreview = { [weak self] artifact in
+            self?.showImagePreview(artifact)
+        }
+        artifactTray.onDelete = { [weak self] artifact in
+            self?.onDeleteImageArtifact?(artifact)
+        }
+        artifactTray.onClose = { [weak self] in
+            self?.setArtifactTrayExpanded(false)
+        }
+        artifactTrayHeightConstraint = artifactTray.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
             bubble.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
-            bubble.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 8),
+            // Center the speech bubble over the Buddy rather than leaving it
+            // at the far left of the 390pt voice panel.
+            bubble.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 104),
             bubble.widthAnchor.constraint(equalToConstant: 270),
             bubble.heightAnchor.constraint(equalToConstant: 144),
             spriteView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -2),
             spriteView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -3),
             spriteView.widthAnchor.constraint(equalToConstant: 142),
             spriteView.heightAnchor.constraint(equalToConstant: 142),
+            artifactTray.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            artifactTray.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            artifactTray.bottomAnchor.constraint(equalTo: spriteView.topAnchor, constant: 6),
+            artifactTrayHeightConstraint,
             title.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 16),
             title.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 16),
             title.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
@@ -1030,6 +1286,45 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         spriteView.setAccessibilityHelp("Voice starten oder stoppen")
         spriteView.onActivate = { [weak self] in
             self?.onToggle?()
+        }
+        spriteView.onHeldImageActivate = { [weak self] in
+            self?.setArtifactTrayExpanded(!(self?.artifactTrayExpanded ?? false))
+        }
+    }
+
+    private func refreshHeldThumbnail() {
+        guard let selectedArtifactID,
+              let artifact = imageArtifacts.first(where: { $0.id == selectedArtifactID }),
+              let image = artifact.previewImage else {
+            spriteView.setHeldImage(nil, url: nil, count: 0)
+            return
+        }
+        spriteView.setHeldImage(image, url: artifact.storedURL, count: imageArtifacts.count)
+    }
+
+    private var imagePreviewArtifact: PaintADEImageArtifact?
+
+    private func showImagePreview(_ artifact: PaintADEImageArtifact) {
+        imagePreviewArtifact = artifact
+        imagePreview.show(artifact: artifact)
+        imagePreview.reanchor(near: panel.frame)
+    }
+
+    private func setArtifactTrayExpanded(_ expanded: Bool) {
+        guard !imageArtifacts.isEmpty else { return }
+        artifactTrayExpanded = expanded
+        artifactTray.isHidden = false
+        artifactTrayHeightConstraint.constant = expanded ? 70 : 0
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.24
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            artifactTray.animator().alphaValue = expanded ? 1 : 0
+            panel.contentView?.superview?.layoutSubtreeIfNeeded()
+        } completionHandler: { [weak self] in
+            guard let self else { return }
+            if !self.artifactTrayExpanded {
+                self.artifactTray.isHidden = true
+            }
         }
     }
 

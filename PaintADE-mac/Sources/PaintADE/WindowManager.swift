@@ -332,6 +332,10 @@ final class WindowManager {
     /// Fired once a direct task envelope has physically reached the provider
     /// composer and the task can move from assigned to acknowledged.
     var onUserTaskDeliveryChanged: ((TaskActivity, Bool) -> Void)?
+    /// Called when an image is dropped into an agent terminal. The app shell
+    /// owns artifact storage and task delivery; WindowManager only routes the
+    /// event from the correct card.
+    var onImageDropped: ((AgentWindowController, URL) -> Bool)?
     /// Compact, content-free audit trail (wired to the app's AuditRecorder).
     var auditEvent: ((AuditEvent) -> Void)?
 
@@ -586,6 +590,9 @@ final class WindowManager {
         controller.setCanvasZoom(canvasViewport.zoom)
         controller.onClose = { [weak self] c in self?.remove(c) }
         controller.onCloseRequest = { [weak self] c in self?.requestClose(c) }
+        controller.onImageDrop = { [weak self] controller, url in
+            self?.onImageDropped?(controller, url) ?? false
+        }
         controller.onFrameChanged = { [weak self] changed in
             guard let self else { return }
             if !self.isApplyingCanvasProjection {

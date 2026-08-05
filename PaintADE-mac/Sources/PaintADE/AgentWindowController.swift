@@ -300,6 +300,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// composer. This is deliberately separate from the peer wake-up receipt:
     /// an inbox nudge is not the same thing as a direct task envelope.
     var onDirectTaskInputFlushed: ((AgentWindowController, String) -> Void)?
+    /// A file dropped from the Buddy's image inventory into this terminal.
+    var onImageDrop: ((AgentWindowController, URL) -> Bool)?
     /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
     var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
     var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
@@ -477,6 +479,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.applyTextPreservingGlass(
             background: Theme.terminalTextPlaneColor
         )
+        terminal.installImageDropSupport()
+        terminal.onImageDrop = { [weak self] url in
+            guard let self else { return false }
+            return self.onImageDrop?(self, url) ?? false
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(handleAppearanceChange), name: Theme.Appearance.changed, object: nil)
         terminal.processDelegate = self
         terminal.onOutput = { [weak self] slice in
@@ -574,8 +581,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
             resizeHandle.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             resizeHandle.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            resizeHandle.widthAnchor.constraint(equalToConstant: 18),
-            resizeHandle.heightAnchor.constraint(equalToConstant: 18),
+            // Keep the pixel grip visually small, but give it a forgiving
+            // hit target so resizing does not depend on catching one exact
+            // corner pixel.
+            resizeHandle.widthAnchor.constraint(equalToConstant: 30),
+            resizeHandle.heightAnchor.constraint(equalToConstant: 30),
         ])
     }
 
