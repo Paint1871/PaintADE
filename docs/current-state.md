@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-04
+**Stand:** 2026-08-05
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -108,10 +108,18 @@ Textaufgaben fragen standardmäßig nach Bestätigung.
 
 ## Branch- und Arbeitsablauf
 
-- `codex/paintade-work`: experimenteller Arbeitsbranch für Änderungen und
-  Tests.
-- `develop`: geprüfte Zwischenstände.
-- `main`: releasefähiger Stand.
+- `main`: zentraler Integrationsstand und vollständige aktuelle Codebasis.
+  Änderungen werden hier zusammengeführt und geprüft.
+- `release`: freigegebener Stand für bestätigte Änderungen. Der Branch wird
+  ausschließlich über einen bestätigten PR von `main` fortgeschrieben.
+- Aufgabenbezogene Branches dürfen bei Bedarf kurzzeitig entstehen, sind aber
+  nach dem Merge zu löschen. Dauerhaft vorgesehen sind nur `main` und
+  `release`.
+
+Der Release-Branch ist absichtlich kein separater Entwicklungszweig: Er bildet
+jeweils einen bestätigten Snapshot von `main`. Wenn einzelne Änderungen aus
+`main` noch nicht freigegeben werden sollen, müssen sie dort hinter einem
+Feature-Schalter bleiben oder vor der Freigabe getrennt werden.
 
 Wer an PaintADE arbeitet, soll zuerst `git status` und den aktuellen Branch
 prüfen, keine fremden Änderungen überschreiben und vor einem Release den
@@ -127,13 +135,38 @@ cd /Users/lennox/Documents/PaintADE/PaintADE-mac
 swift run PaintADEMCP --selftest
 ```
 
-Der aktuelle Debug-Bundle-Lauf ergibt **633 bestandene und 2 fehlgeschlagene
-PaintADE-Selftests**. Beide Fehler liegen in bestehenden Erwartungen an die
-Provider-Launch-Zeile (`ProviderCommandBuilder`): Der Bundle-Helper wird nun
-korrekt eingefügt, während die alten Assertions noch die nackte CLI-Zeile
-erwarten. Der separate MCP-Selftest ist grün. Live-Provider- und Mikrofonläufe
-bleiben ohnehin separate manuelle Tests; ein grüner Selftest beweist nicht
-automatisch eine echte OAuth-, PTY- oder Audio-Session.
+### Selftest-Zuschnitt (2026-08-05)
+
+Aus `PaintADE-mac/Sources/PaintADE/SelfTest.swift` wurden die Selftests des
+**geparkten Heavy-Run-/Orchestrator-Stacks** entfernt. Sie sicherten keinen
+aktuellen Produktpfad mehr ab (`heavyRunsEnabled` default `false`, MCP
+peer-first und rollenneutral) und blähten die Suite mit Claim-Trail,
+`next_task`/optional-ack, RunCenter, NudgeGate, Completion-Gates G1–G8,
+Run-ACL, Orchestrator-Briefing, deliveryProof/orchestrable-Matrix und
+Run-Cluster-Layout auf.
+
+**Entfernt (Beispiele):** `Orchestrator contract`, Heavy-Anteile der Worker-
+MCP-Inbox (deliveryProof, channel-honesty-Leiter, orchestrable preflight),
+Run-Join-Pins für Research-Release, Claim-Gate/Inbox-Pull/Claim-Trail,
+sämtliche Sektionen `Orchestrator runs:*` (model, MCP wake-ups, persistence,
+RunCenter, RunACL, review fixes inkl. NudgeGate), Canvas-edges/Run-Cluster.
+
+**Behalten:** Peer-Messaging/Memory, Bridge-Protokoll und Token/ACL-Kern,
+Board-PR1 (leichter CLI-Kompatibilitätspfad), Provider-Launch/YOLO/Readiness,
+IntentParser/SafetyGate/Fusion, SessionStore-Migrationen, Canvas/WindowLayout,
+CLI-Bridge-Integration, OpenCode-MCP-Readiness und peer wake-up, MCP-Helper-
+Selftest (`PaintADEMCP --selftest`).
+
+Die Heavy-Run- und Board-Produktionspfade im Code bleiben als Kompatibilität
+erhalten; nur die Selftest-Fläche wurde an den peer-first-Vertrag angepasst.
+Wer Heavy Runs reaktiviert, muss die zugehörigen Pure-Tests gezielt wieder
+aufbauen — die alte Suite war Historie, kein aktueller Produktvertrag.
+
+Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 470 passed, 0 failed**;
+`PaintADEMCP --selftest` bleibt grün.
+
+Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
+Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
 
 ## Wichtige Dateien
 

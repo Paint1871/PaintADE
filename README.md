@@ -66,7 +66,7 @@ The native desktop is working:
 - **Audit trail:** every external action (bridge calls, rejected attempts, spawns/failures, releases, YOLO toggles) is logged compactly — who/what/outcome/time, never task text or page content — to `~/Library/Application Support/PaintADE/audit.jsonl`, with the newest events shown in the Arbeitsübersicht
 - **Arbeitsübersicht:** settings menu „Arbeitsübersicht anzeigen" opens a compact, read-only team map: agents with launch state (bereit/startet/CLI fehlt), recent tasks with reports and blockers, research cards with release state, and the latest audit events. Task source/target/status and browser attribution persist locally; terminal output and web-page content do not
 - Session persistence: the desktop layout (open windows incl. stable agent ids, positions, sizes) is saved to SQLite (schema v5) and restored on launch
-- Headless self-test (`swift run PaintADE --selftest`): current debug-bundle run 633 passed / 2 existing launch-command assertions pending; MCP helper self-test green
+- Headless self-test (`swift run PaintADE --selftest`): peer/board/provider/security core; heavy-run/orchestrator suite removed (see `docs/current-state.md` § Verifikation). MCP helper self-test green
 
 The Swift app lives in `PaintADE-mac/`.
 

@@ -1,6 +1,6 @@
 # PaintADE Handoff
 
-## READ FIRST — aktueller Stand (2026-08-04)
+## READ FIRST — aktueller Stand (2026-08-05)
 
 Der aktuelle, kompakte Übergabestand steht in
 [`docs/current-state.md`](./docs/current-state.md). Dieses Dokument ist die
@@ -25,9 +25,10 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
 - Der alte Orchestrator-/Board-/Heavy-Run-Pfad bleibt als Kompatibilität im
   Code, ist aber nicht die aktuelle MCP-Produktannahme.
 
-Der Arbeitsstand dieser Übergabe liegt auf `codex/paintade-work`. Vor einem
-Commit immer `git status` prüfen; die aktuelle untracked Gauntlet-Datei gehört
-nicht zu dieser Arbeit.
+Der Arbeitsstand dieser Übergabe liegt auf `main`; der bestätigte Snapshot wird
+auf `release` veröffentlicht. Vor einem Commit immer `git status` prüfen.
+Aufgabenbezogene Branches sind kurzlebig und werden nach dem Merge entfernt;
+die aktuelle untracked Gauntlet-Datei gehört nicht zu dieser Arbeit.
 
 ## Context
 
@@ -227,7 +228,7 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
   - Self-test coverage: 211 → **256 checks** (protocol state machine, bridge codec + token rules, v5 migration, worker briefing, research release, audit log). All phases verified live against the running app (spawn/ids, full ack→block→retry→report lifecycle, invalid-token rejection, research status, audit lines).
 
 
-- **Desktop Command Center refinement (current branch `codex/desktop-command-center`, PR #7):**
+- **Desktop Command Center refinement (historical branch `codex/desktop-command-center`, PR #7):**
   - Reduced the visual chrome to match the terminal-first reference: lower glass alpha, a 28pt window title bar, true terminal transparency, a quiet top-right close `X`, and no decorative traffic-light/zoom controls.
   - Replaced the tall command-bar-plus-chip-shelf composition with a 600×34 flat toolbar: mic, typed input, project switcher, Spotlight button, and provider `+` menu. Agent focus remains available in the launcher and through the window title/accent.
   - Rebuilt Spotlight as a compact 560pt key panel (40pt search row, up to six 38pt results, one line per result). It has a low-key selection marker instead of large cards and remains visible independently of an empty/non-empty query.
