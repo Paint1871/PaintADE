@@ -729,6 +729,40 @@ enum SelfTest {
                 focusedName: "Chase",
                 openNames: ["Chase", "Marshall"]
               ) == nil)
+        let browserCandidates = [
+            GrokVoiceBrowserCloseTarget.Candidate(id: "research-1", title: "PaintADE Preview"),
+            GrokVoiceBrowserCloseTarget.Candidate(id: "research-2", title: "Example Research"),
+        ]
+        check("Grok browser close resolves an exact title",
+              GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: "PaintADE Preview",
+                focusedID: nil,
+                open: browserCandidates
+              ) == "research-1")
+        check("Grok browser close resolves a stable id",
+              GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: "research-2",
+                focusedID: nil,
+                open: browserCandidates
+              ) == "research-2")
+        check("Grok browser close resolves a fuzzy title",
+              GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: "Example Resarch",
+                focusedID: nil,
+                open: browserCandidates
+              ) == "research-2")
+        check("Grok browser close without reference uses the focused card",
+              GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: nil,
+                focusedID: "research-2",
+                open: browserCandidates
+              ) == "research-2")
+        check("Grok browser close does not guess an unknown explicit title",
+              GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: "Unknown page",
+                focusedID: "research-1",
+                open: browserCandidates
+              ) == nil)
         check("showAll (DE)",
               IntentParser.parse("zeig alle agenten") == .showAll)
         check("showAll (EN)",

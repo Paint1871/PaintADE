@@ -431,6 +431,10 @@ final class WindowManager {
     /// The most recently opened or focused window — the target for pronoun
     /// commands like "sag ihm, er soll …".
     private(set) var lastFocused: String?
+    /// Browser-specific focus memory for Realtime Voice references such as
+    /// "schließ den Browser". Kept separate so agent target semantics stay
+    /// unchanged.
+    private(set) var lastFocusedBrowserID: String?
     var currentAutoArrangeMode: AutoArrangeMode { autoArrangeMode }
     var currentAgentPermissionMode: AgentPermissionMode { agentPermissionMode }
 
@@ -1145,6 +1149,9 @@ final class WindowManager {
             self.browserOverviewRefreshes.removeValue(forKey: ObjectIdentifier(browser))?.cancel()
             self.browserWorldFrames.removeValue(forKey: ObjectIdentifier(browser))
             self.browserOverviewProxies.removeValue(forKey: ObjectIdentifier(browser))?.hide()
+            if self.lastFocusedBrowserID == browser.id {
+                self.lastFocusedBrowserID = nil
+            }
             if wasFocused {
                 self.focusedTarget = self.firstFocusTarget()
                 self.lastFocused = self.windows.first?.name
@@ -1175,6 +1182,9 @@ final class WindowManager {
             self?.scheduleSave()
             self?.scheduleOverviewRefresh(for: browser)
         }
+        controller.onDidBecomeKey = { [weak self] browser in
+            self?.lastFocusedBrowserID = browser.id
+        }
         controller.onReleaseRequested = { [weak self] browser in
             self?.presentResearchRelease(for: browser)
         }
@@ -1203,6 +1213,9 @@ final class WindowManager {
             if usesCanvasOverview { applyWorldFrames() }
             if automaticallyArrange && autoArrangeMode == .automatic { arrangeWindows() }
         }
+        if sourceName == nil {
+            lastFocusedBrowserID = controller.id
+        }
         saveNow()
         onActivityChanged?()
         return id
@@ -1211,6 +1224,39 @@ final class WindowManager {
     /// Research cards by stable id (bridge `status`, release flow).
     func researchCard(id: String) -> BrowserWindowController? {
         browserWindows.first { $0.id == id }
+    }
+
+    struct BrowserInfo {
+        let id: String
+        let title: String
+        let url: URL
+        let sourceName: String?
+        let releasedCount: Int
+        let isLocalPreview: Bool
+        let isFocused: Bool
+    }
+
+    /// Metadata-only browser snapshot for Voice. The page body and WebKit
+    /// state deliberately stay outside this contract.
+    func browserCards() -> [BrowserInfo] {
+        browserWindows.map { browser in
+            BrowserInfo(
+                id: browser.id,
+                title: browser.pageTitle,
+                url: browser.currentURL,
+                sourceName: browser.sourceName,
+                releasedCount: browser.releasedCount,
+                isLocalPreview: browser.isLocalPreview,
+                isFocused: lastFocusedBrowserID == browser.id || focusedTarget == .browser(browser.id)
+            )
+        }
+    }
+
+    @discardableResult
+    func closeBrowser(id: String) -> Bool {
+        guard let browser = browserWindows.first(where: { $0.id == id }) else { return false }
+        browser.close()
+        return true
     }
 
     // MARK: Controlled research release
@@ -1993,6 +2039,7 @@ final class WindowManager {
     @discardableResult
     private func focus(browserID: String) -> Bool {
         guard let browser = browserWindows.first(where: { $0.id == browserID }) else { return false }
+        lastFocusedBrowserID = browser.id
         if let _ = workspaceVisibleFrame() {
             focusedTarget = .browser(browser.id)
             applyFocusPresentation(animated: true)
@@ -2000,6 +2047,11 @@ final class WindowManager {
         browser.window.makeKeyAndOrderFront(nil)
         activateApp()
         return true
+    }
+
+    @discardableResult
+    func focusBrowser(id: String) -> Bool {
+        focus(browserID: id)
     }
 
     /// Legacy task send for typed/bridge compatibility paths. User voice uses

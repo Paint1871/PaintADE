@@ -83,6 +83,14 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 - Agenten auflisten und öffnen/spawnen — ohne Orchestrator-Zwang.
 - `paintade_preview` zum Präsentieren einer HTML-Datei aus dem aktuellen
   Projekt-Workspace oder einer `http`/`https`-URL.
+- `paintade_list_browsers` liefert die offenen Browserkarten als Metadaten
+  (ID, Titel, URL, Quelle und Freigabestatus), aber niemals Seiteninhalt.
+- `paintade_focus_browser` und `paintade_exit_focus` erlauben den Browser-
+  Fokus über stabile ID oder Seitentitel; ohne Referenz wird der zuletzt
+  fokussierte bzw. einzige Browser verwendet.
+- `paintade_close_browser` plus `paintade_confirm_close_browser` schließen
+  Browserkarten mit demselben Bestätigungsprinzip wie Agenten. Bei mehreren
+  Karten muss Voice eine ID oder einen eindeutigen Titel verwenden.
 - `paintade_focus_agent` und `paintade_exit_focus` für die temporäre
   Spotlight-Ansicht: Der gewählte Agent bleibt als echtes interaktives
   Terminal groß sichtbar, die übrigen Agenten erscheinen rechts in einer

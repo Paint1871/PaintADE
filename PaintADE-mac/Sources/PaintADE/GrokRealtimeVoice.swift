@@ -54,6 +54,72 @@ enum GrokVoiceCloseTarget {
     }
 }
 
+/// Resolves a browser-card reference for the Realtime Voice tools. Browser
+/// cards have stable ids, but speech is more likely to provide the visible
+/// page title (or a contextual phrase such as “den Browser”).
+enum GrokVoiceBrowserCloseTarget {
+    struct Candidate: Equatable {
+        let id: String
+        let title: String
+    }
+
+    private static let contextualReferences: Set<String> = [
+        "den", "den browser", "den browser hier", "den browser da",
+        "den browserkarte", "den browserkarten", "die browserkarte",
+        "diesen browser", "diesen browser hier", "diesen browser da",
+        "diese browserkarte", "die karte", "diese karte", "browser",
+        "browserkarte", "browserkarten", "the one", "that one", "this one", "it",
+    ]
+
+    static func resolve(
+        requestedReference: String?,
+        focusedID: String?,
+        open: [Candidate]
+    ) -> String? {
+        let rawReference = requestedReference?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawReference,
+           !rawReference.isEmpty,
+           let exactID = open.first(where: { $0.id.caseInsensitiveCompare(rawReference) == .orderedSame }) {
+            return exactID.id
+        }
+        let requested = normalized(requestedReference)
+        if let requested {
+            if let exactTitle = open.first(where: { $0.title.caseInsensitiveCompare(requested) == .orderedSame }) {
+                return exactTitle.id
+            }
+            if !contextualReferences.contains(requested),
+               let fuzzyTitle = IntentParser.fuzzyMatch(requested, in: open.map(\.title)),
+               let match = open.first(where: { $0.title == fuzzyTitle }) {
+                return match.id
+            }
+            if !contextualReferences.contains(requested) {
+                return nil
+            }
+        }
+
+        if let focusedID,
+           let focused = open.first(where: { $0.id.caseInsensitiveCompare(focusedID) == .orderedSame }) {
+            return focused.id
+        }
+        return open.count == 1 ? open[0].id : nil
+    }
+
+    static func isContextualReference(_ value: String?) -> Bool {
+        guard let normalized = normalized(value) else { return true }
+        return contextualReferences.contains(normalized)
+    }
+
+    private static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let words = value
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        guard !words.isEmpty else { return nil }
+        return words.joined(separator: " ")
+    }
+}
+
 /// Native macOS xAI Realtime Voice client.
 ///
 /// The browser prototype used the same ephemeral-client-secret flow as
@@ -303,7 +369,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate() {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten, Task-Reports und Shared Memory. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten fragt, rufe paintade_inbox auf und fasse die gelieferten Reports und Nachrichten zusammen. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent; dadurch wird dieser Agent groß angezeigt, die übrigen Agenten erscheinen rechts als beschriftete Zeilen und vorhandene Browserkarten stehen darunter im selben Fokusmodus zur Auswahl. Wenn der Nutzer wieder alle Agenten sehen möchte, nutze paintade_exit_focus. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten, Task-Reports und Shared Memory. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach offenen Browserkarten oder Research-Previews fragt, rufe paintade_list_browsers auf; es liefert Titel, URL, Quelle und Freigabestatus, aber niemals Seiteninhalt. Wenn der Nutzer eine Browserkarte fokussieren möchte, nutze paintade_focus_browser. Wenn der Nutzer wieder alle Karten sehen möchte, nutze paintade_exit_focus. Zum Beenden einer Browserkarte nutze paintade_close_browser; reference ist optional, bei „schließ den Browser“ lässt du es weg. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close_browser auf. Wenn mehrere Browserkarten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Titel oder der ID. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Browserkarten, Nachrichten, Ergebnisse oder Memory-Einträge.",
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
@@ -575,6 +641,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private static let tools: [[String: Any]] = [
         ["type": "function", "name": "paintade_list_agents", "description": "Liste die geöffneten PaintADE-Agenten und ihren Zustand.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_preview", "description": "Öffne ein Ergebnis als Vorschau im PaintADE-Workspace. Gib genau eines an: url für http/https (auch einen lokalen Dev-Server) oder path für eine relative .html/.htm-Datei im aktuellen PaintADE-Projekt.", "parameters": ["type": "object", "properties": ["url": ["type": "string", "maxLength": 12_000], "path": ["type": "string", "minLength": 1, "maxLength": 1_000], "title": ["type": "string", "maxLength": 160]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_browsers", "description": "Liste die geöffneten PaintADE-Browserkarten mit stabiler ID, Titel, URL, Quelle und Freigabestatus. Liefert niemals Seiteninhalt.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_focus_browser", "description": "Fokussiere eine geöffnete PaintADE-Browserkarte. reference kann die stabile ID oder der sichtbare Seitentitel sein; ohne reference wird der zuletzt fokussierte oder einzige Browser verwendet. Keine Bestätigung nötig.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stabile Browser-ID oder sichtbarer Seitentitel; bei einer kontextuellen Referenz weglassen."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_browser", "description": "Schließe eine geöffnete PaintADE-Browserkarte. reference kann die stabile ID oder der sichtbare Seitentitel sein; ohne reference wird der zuletzt fokussierte oder einzige Browser verwendet. Bei confirmationRequired frage nach Ja oder Nein und bestätige danach mit paintade_confirm_close_browser.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stabile Browser-ID oder sichtbarer Seitentitel; bei „den Browser“ weglassen."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close_browser", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden einer Browserkarte.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen PaintADE-Agenten. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; task ist optional und startet den Agenten direkt mit diesem Auftrag.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"]], "required": ["provider"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_focus_agent", "description": "Fokussiere einen geöffneten PaintADE-Agenten. Der Zielagent wird als großes interaktives Terminal links angezeigt; die übrigen Agenten stehen rechts als beschriftete Zeilen, vorhandene Browserkarten darunter im selben Fokusmodus. Jede Zeile kann angeklickt werden, um die große Primärkarte zu wechseln. Keine Bestätigung nötig.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_exit_focus", "description": "Beende den temporären PaintADE-Fokusmodus und stelle das normale Agenten-Layout wieder her.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],

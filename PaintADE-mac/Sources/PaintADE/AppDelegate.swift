@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let imageArtifacts = PaintADEImageArtifactStore()
     private var pendingGrokPeerSend: (to: String, text: String)?
     private var pendingGrokCloseAgent: String?
+    private var pendingGrokCloseBrowser: String?
     private var grokOAuthLogin: Process?
     private var bridgeServer: BridgeServer?
     private var runTickTimer: Timer?
@@ -2897,6 +2898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.speech.setSuppressed(false)
         pendingGrokPeerSend = nil
         pendingGrokCloseAgent = nil
+        pendingGrokCloseBrowser = nil
         grokRealtimePanel?.setSpeaking(false)
         grokRealtimePanel?.updateState("Bereit")
         grokRealtimePanel?.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
@@ -3014,6 +3016,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.runModal()
     }
 
+    private func grokBrowserRows(_ cards: [WindowManager.BrowserInfo]) -> [[String: Any]] {
+        cards.map { browser in
+            var row: [String: Any] = [
+                "id": browser.id,
+                "title": browser.title,
+                "url": browser.url.absoluteString,
+                "state": browser.releasedCount > 0 ? "released" : "open",
+                "releasedCount": browser.releasedCount,
+                "localPreview": browser.isLocalPreview,
+                "focused": browser.isFocused,
+            ]
+            if let source = browser.sourceName { row["source"] = source }
+            return row
+        }
+    }
+
+    private func resolveGrokBrowserID(reference: String?, cards: [WindowManager.BrowserInfo]) -> String? {
+        GrokVoiceBrowserCloseTarget.resolve(
+            requestedReference: reference,
+            focusedID: windowManager.lastFocusedBrowserID,
+            open: cards.map { .init(id: $0.id, title: $0.title) }
+        )
+    }
+
     private func handleGrokRealtimeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         switch name {
         case "paintade_list_agents":
@@ -3061,6 +3087,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let path = launch.path { result["path"] = path }
                 return result
             }
+
+        case "paintade_list_browsers":
+            let cards = windowManager.browserCards()
+            var result: [String: Any] = [
+                "ok": true,
+                "browsers": grokBrowserRows(cards),
+            ]
+            if let focused = cards.first(where: { $0.isFocused }) {
+                result["focusedBrowser"] = focused.id
+            }
+            return result
+
+        case "paintade_focus_browser":
+            let referenceProvided = arguments.keys.contains("reference")
+            let rawReference = cleanGrokArgument(arguments["reference"], max: 240)
+            guard !referenceProvided || rawReference != nil else {
+                return ["ok": false, "error": "Die Browser-Referenz ist ungültig."]
+            }
+            let cards = windowManager.browserCards()
+            guard let targetID = resolveGrokBrowserID(reference: rawReference, cards: cards),
+                  let target = cards.first(where: { $0.id == targetID }) else {
+                let contextual = GrokVoiceBrowserCloseTarget.isContextualReference(rawReference)
+                let referenceLabel = rawReference ?? "diesem Titel"
+                let error = contextual
+                    ? (cards.count > 1
+                        ? "Welche Browserkarte soll ich fokussieren?"
+                        : "Keine geöffnete Browserkarte zum Fokussieren.")
+                    : "Keine geöffnete Browserkarte namens \(referenceLabel) gefunden."
+                return [
+                    "ok": false,
+                    "error": error,
+                    "availableBrowsers": grokBrowserRows(cards),
+                ]
+            }
+            guard windowManager.focusBrowser(id: target.id) else {
+                return ["ok": false, "error": "\(target.title) konnte nicht fokussiert werden."]
+            }
+            return [
+                "ok": true,
+                "mode": "focus",
+                "browser": [
+                    "id": target.id,
+                    "title": target.title,
+                    "url": target.url.absoluteString,
+                ],
+                "message": "\(target.title) ist groß im Fokus.",
+            ]
+
+        case "paintade_close_browser":
+            let referenceProvided = arguments.keys.contains("reference")
+            let rawReference = cleanGrokArgument(arguments["reference"], max: 240)
+            guard !referenceProvided || rawReference != nil else {
+                return ["ok": false, "error": "Die Browser-Referenz ist ungültig."]
+            }
+            let cards = windowManager.browserCards()
+            guard let targetID = resolveGrokBrowserID(reference: rawReference, cards: cards),
+                  let target = cards.first(where: { $0.id == targetID }) else {
+                let contextual = GrokVoiceBrowserCloseTarget.isContextualReference(rawReference)
+                let referenceLabel = rawReference ?? "diesem Titel"
+                let error = contextual
+                    ? (cards.count > 1
+                        ? "Welche Browserkarte soll ich schließen?"
+                        : "Keine eindeutige Browserkarte zum Schließen ist geöffnet.")
+                    : "Keine geöffnete Browserkarte namens \(referenceLabel) gefunden."
+                return [
+                    "ok": false,
+                    "error": error,
+                    "availableBrowsers": grokBrowserRows(cards),
+                ]
+            }
+            guard pendingGrokCloseBrowser == nil else {
+                return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Schließen einer Browserkarte."]
+            }
+            if !config.bypassesConfirmations {
+                pendingGrokCloseBrowser = target.id
+                return [
+                    "ok": false,
+                    "confirmationRequired": true,
+                    "action": "close_browser",
+                    "browser": [
+                        "id": target.id,
+                        "title": target.title,
+                        "url": target.url.absoluteString,
+                    ],
+                    "message": "Soll ich die Browserkarte \(target.title) wirklich schließen? Frage den Nutzer nach Ja oder Nein.",
+                ]
+            }
+            guard windowManager.closeBrowser(id: target.id) else {
+                return ["ok": false, "error": "\(target.title) konnte nicht geschlossen werden."]
+            }
+            return [
+                "ok": true,
+                "message": "\(target.title) wurde geschlossen.",
+                "browserID": target.id,
+            ]
 
         case "paintade_spawn_agent":
             guard let rawProvider = cleanGrokArgument(arguments["provider"], max: 40),
@@ -3229,6 +3350,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return ["ok": false, "error": "\(target) konnte nicht beendet werden."]
             }
             return ["ok": true, "message": "\(target) wurde beendet.", "agent": target]
+
+        case "paintade_confirm_close_browser":
+            guard let targetID = pendingGrokCloseBrowser else {
+                return ["ok": false, "error": "Es wartet keine Bestätigung zum Schließen einer Browserkarte."]
+            }
+            pendingGrokCloseBrowser = nil
+            let approved = arguments["approved"] as? Bool ?? false
+            guard approved else {
+                return ["ok": true, "cancelled": true, "message": "Das Schließen der Browserkarte wurde verworfen."]
+            }
+            guard let target = windowManager.browserCards().first(where: { $0.id == targetID }) else {
+                return ["ok": false, "error": "Die angefragte Browserkarte ist nicht mehr geöffnet."]
+            }
+            guard windowManager.closeBrowser(id: target.id) else {
+                return ["ok": false, "error": "\(target.title) konnte nicht geschlossen werden."]
+            }
+            return [
+                "ok": true,
+                "message": "\(target.title) wurde geschlossen.",
+                "browserID": target.id,
+            ]
 
         case "paintade_inbox":
             let requestedLimit = (arguments["limit"] as? Int) ?? 8

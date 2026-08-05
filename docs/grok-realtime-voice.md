@@ -25,6 +25,9 @@ native client exposes only the capabilities needed by the voice session:
 - list open agents;
 - spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
   optional first task — no orchestrator role is required;
+- list open browser cards with metadata only (id, title, URL, source and
+  release state), focus a card by id/title, and close it with an explicit
+  confirmation step — browser page contents are never exposed;
 - read the current user-facing inbox summary (reports, peer messages and open
   tasks);
 - read/write shared PaintADE memory;
