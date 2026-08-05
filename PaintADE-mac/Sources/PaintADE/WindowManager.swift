@@ -90,6 +90,13 @@ enum WorkspaceScreenGeometry {
 /// Pure, deterministic window geometry. Keeping this separate from AppKit
 /// window ownership makes every arrangement testable without launching UI.
 enum WindowLayout {
+    /// Shared layout entry point for the two kinds of cards that live on the
+    /// PaintADE canvas. Keeping the combined count here prevents callers from
+    /// accidentally laying out agents while leaving browser cards behind.
+    static func frames(agentCount: Int, browserCount: Int, canvas: NSRect, gap: CGFloat = 20) -> [NSRect] {
+        frames(count: max(0, agentCount) + max(0, browserCount), canvas: canvas, gap: gap)
+    }
+
     /// Fleet-style tiles: leave wallpaper breathing room instead of stretching
     /// two full-height slabs across the workspace.
     static func frames(count: Int, canvas: NSRect, gap: CGFloat = 20) -> [NSRect] {
@@ -586,10 +593,10 @@ final class WindowManager {
         let initialFrame: NSRect
         switch autoArrangeMode {
         case .manual, .automatic:
-            initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
+            initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
         case .newCards:
-            initialFrame = arrangedWorldFrames(count: windows.count).last.map { displayFrame(for: $0) }
-                ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasWindows.count - 1)
+            initialFrame = arrangedWorldFrames(count: canvasCards.count).last.map { displayFrame(for: $0) }
+                ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
         }
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
@@ -1111,7 +1118,8 @@ final class WindowManager {
         taskID: String? = nil,
         runID: String? = nil,
         frame: NSRect? = nil,
-        localReadAccessURL: URL? = nil
+        localReadAccessURL: URL? = nil,
+        automaticallyArrange: Bool = true
     ) -> String? {
         guard BrowserNavigation.isWebURL(url)
                 || (url.isFileURL && localReadAccessURL.map { BrowserNavigation.isAllowedLocalPreviewURL(url, within: $0) } ?? false) else {
@@ -1144,6 +1152,8 @@ final class WindowManager {
                 self.focusRailRefreshTimer = nil
                 self.focusAgentRail?.hide()
                 self.applyWorldFrames(animated: true)
+            } else if self.autoArrangeMode == .automatic {
+                self.arrangeWindows()
             }
             self.saveNow()
             self.onActivityChanged?()
@@ -1165,16 +1175,29 @@ final class WindowManager {
             self?.presentResearchRelease(for: browser)
         }
         browserWindows.append(controller)
-        let initialFrame = frame ?? spawnCanvasFrame(
-            size: controller.window.frame.size,
-            index: canvasWindows.count - 1
-        )
+        let initialFrame: NSRect
+        if let frame {
+            initialFrame = frame
+        } else {
+            switch autoArrangeMode {
+            case .manual, .automatic:
+                initialFrame = spawnCanvasFrame(
+                    size: controller.window.frame.size,
+                    index: canvasCards.count - 1
+                )
+            case .newCards:
+                initialFrame = arrangedWorldFrames(count: canvasCards.count).last.map { displayFrame(for: $0) }
+                    ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
+            }
+        }
         browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
         if isFocusModeActive {
             controller.window.orderOut(nil)
             applyFocusPresentation(animated: true)
         } else {
             controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)), activate: CanvasPresentation.shouldActivate(sourceName: sourceName))
+            if usesCanvasOverview { applyWorldFrames() }
+            if automaticallyArrange && autoArrangeMode == .automatic { arrangeWindows() }
         }
         saveNow()
         onActivityChanged?()
@@ -1304,19 +1327,28 @@ final class WindowManager {
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
             let world = worldFrame(from: browser, legacyFrame: legacyFrame)
-            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, taskID: browser.taskID, runID: browser.runID, frame: displayFrame(for: world))
+            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, taskID: browser.taskID, runID: browser.runID, frame: displayFrame(for: world), automaticallyArrange: false)
             if let restored = browserWindows.last {
                 browserWorldFrames[ObjectIdentifier(restored)] = world
                 restored.window.setFrame(displayFrame(for: world), display: true)
             }
         }
+        // Automatic mode is also a persisted workspace policy: after all
+        // saved cards are back, give browsers the same shared layout pass as
+        // agents instead of leaving an old browser frame on top of the team.
+        if autoArrangeMode == .automatic { arrangeWindows() }
     }
 
-    private var canvasWindows: [NSWindow] {
-        windows.map(\.window) + browserWindows.map(\.window)
+    private enum CanvasCard {
+        case agent(AgentWindowController)
+        case browser(BrowserWindowController)
     }
 
-    /// Scroll on empty desktop space translates all agent cards together.
+    private var canvasCards: [CanvasCard] {
+        windows.map { .agent($0) } + browserWindows.map { .browser($0) }
+    }
+
+    /// Scroll on empty desktop space translates all canvas cards together.
     func panCanvas(by delta: NSPoint) {
         guard canvasNavigationEnabled, delta != .zero else { return }
         canvasViewport.pan(by: delta)
@@ -1347,9 +1379,6 @@ final class WindowManager {
         exitFocusMode()
         canvasViewport.reset()
         arrangeWindows()
-        for (index, browser) in browserWindows.enumerated() {
-            browserWorldFrames[ObjectIdentifier(browser)] = worldFrame(for: spawnCanvasFrame(size: browser.window.frame.size, index: windows.count + index))
-        }
         applyWorldFrames(animated: true)
         saveCanvasViewport()
         saveNow()
@@ -1559,28 +1588,39 @@ final class WindowManager {
         speech.respond("Automatische Anordnung: \(mode.title).")
     }
 
-    /// A conscious team reflow into the CURRENT visible canvas. The camera
-    /// stays exactly where it is; layout frames are converted back to world
-    /// coordinates before storage so an overview zoom cannot make a reflow
-    /// look like a no-op.
+    /// A conscious workspace-card reflow into the CURRENT visible canvas. The
+    /// camera stays exactly where it is; layout frames are converted back to
+    /// world coordinates before storage so an overview zoom cannot make a
+    /// reflow look like a no-op.
     private func arrangeWindows() {
         guard !isFocusModeActive else { return }
-        let frames = arrangedWorldFrames(count: windows.count)
-        for (controller, frame) in zip(windows, frames) {
-            agentWorldFrames[ObjectIdentifier(controller)] = frame
+        let cards = canvasCards
+        let frames = arrangedWorldFrames(agentCount: windows.count, browserCount: browserWindows.count)
+        for (card, frame) in zip(cards, frames) {
+            switch card {
+            case .agent(let controller):
+                agentWorldFrames[ObjectIdentifier(controller)] = frame
+            case .browser(let browser):
+                browserWorldFrames[ObjectIdentifier(browser)] = frame
+            }
         }
         applyWorldFrames(animated: true)
     }
 
     private func arrangedWorldFrames(count: Int) -> [NSRect] {
-        guard count > 0, let visible = workspaceVisibleFrame() else { return [] }
+        arrangedWorldFrames(agentCount: count, browserCount: 0)
+    }
+
+    private func arrangedWorldFrames(agentCount: Int, browserCount: Int) -> [NSRect] {
+        let totalCount = max(0, agentCount) + max(0, browserCount)
+        guard totalCount > 0, let visible = workspaceVisibleFrame() else { return [] }
         let canvas = NSRect(
             x: visible.minX + layoutMargin,
             y: visible.minY + layoutBottomInset,
             width: max(minWindowSize.width, visible.width - layoutMargin * 2),
             height: max(minWindowSize.height, visible.height - layoutBottomInset - layoutMargin)
         )
-        let visibleFrames = WindowLayout.frames(count: count, canvas: canvas, gap: layoutGap)
+        let visibleFrames = WindowLayout.frames(agentCount: agentCount, browserCount: browserCount, canvas: canvas, gap: layoutGap)
         guard let canvasTransform else { return visibleFrames }
         return visibleFrames.map { canvasTransform.unproject($0) }
     }

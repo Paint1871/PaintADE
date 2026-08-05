@@ -1,16 +1,18 @@
 import Foundation
 
-/// Persistent policy for placing terminal cards. The manual command remains
-/// available in every mode; this policy only decides what lifecycle events do.
+/// Persistent policy for placing PaintADE canvas cards. The manual command
+/// remains available in every mode; this policy only decides what lifecycle
+/// events do.
 enum AutoArrangeMode: String, CaseIterable, Equatable {
     /// Keep the workspace user-directed. New cards use a gentle cascade near
     /// the visible center but never derive a layout slot.
     case manual
-    /// Give only a newly opened agent the next deterministic layout slot;
-    /// existing cards retain their position and size.
+    /// Give only a newly opened agent or browser the next deterministic layout
+    /// slot; existing cards retain their position and size.
     case newCards
-    /// Reflow all agent cards on open and close. Useful for a dashboard-like
-    /// workspace, but deliberately opt-in because it changes the team view.
+    /// Reflow all agent and browser cards on open, close and restore. Useful
+    /// for a dashboard-like workspace, but deliberately opt-in because it
+    /// changes the team view.
     case automatic
 
     static let defaultMode: AutoArrangeMode = .manual

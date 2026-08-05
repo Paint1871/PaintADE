@@ -1913,6 +1913,11 @@ enum SelfTest {
             }
             check("layout \(count) keeps windows separate", !hasOverlap)
         }
+        let mixedCardFrames = WindowLayout.frames(agentCount: 2, browserCount: 1, canvas: layoutCanvas)
+        check("mixed canvas layout allocates slots for agents and browsers", mixedCardFrames.count == 3)
+        check("mixed canvas layout keeps browser cards separate", !mixedCardFrames[0].intersects(mixedCardFrames[2]))
+        let browserOnlyFrames = WindowLayout.frames(agentCount: 0, browserCount: 2, canvas: layoutCanvas)
+        check("browser-only canvas layout allocates both browser slots", browserOnlyFrames.count == 2)
 
         print("\nFocusLayout:")
         for count in 1...18 {

@@ -121,6 +121,10 @@ UI-Orientierung:
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
 - Browserkarten für Research und Ergebnis-Previews; lokale HTML-Previews sind
   temporär, Webkarten bleiben wie bisher als Workspace-Fenster erhalten.
+- Die Canvas-Anordnung gilt für Agenten- und Browserkarten gemeinsam: „Nur neue
+  Karten“ vergibt für beide Kartentypen den nächsten Layout-Slot, „Automatisch“
+  ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an; der
+  explizite Anordnen-Befehl bleibt in jedem Modus verfügbar.
 - Fokusmodus über „Fokussiere <Agent>“: große Live-Karte links, eine schmale
   vertikale Workspace-Leiste rechts mit klickbaren Agenten und Statuspunkten;
   Browserkarten erscheinen darunter, durch eine dezente Abschnittstrennung
