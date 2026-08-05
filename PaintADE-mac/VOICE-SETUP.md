@@ -28,9 +28,10 @@ mutierenden App-Tools laufen ebenfalls durch PaintADEs Confirmation-Gates.
 2. Öffne PaintADE → Einstellungen → Verbindungen und prüfe **Grok-OAuth**.
 3. Öffne Einstellungen → Voice und wähle Stimme/Buddy. Standard ist Modellalias
    `grok-voice-latest` und Stimme `eve`.
-4. Starte/stoppe Realtime Voice mit `⌥⌘V` oder durch Klick auf den Pixel-Buddy.
-   Der Buddy bleibt im PaintADE-Fullscreen-Space; die Infoblase kann separat
-   geschlossen werden.
+4. Starte/stoppe Realtime Voice mit `⌥⌘V`, durch Klick auf den Pixel-Buddy
+   oder über den Waveform-Schalter im unteren Command-Dock. Der Buddy bleibt
+   im PaintADE-Fullscreen-Space; der Dock-Schalter zeigt grau, amber, mint oder
+   rot für aus, startet, aktiv oder Fehler. Die Infoblase bleibt verborgen.
 
 Der Realtime-Agent kann Agenten auflisten und spawnen, Aufgaben senden, Agents
 mit Bestätigung schließen, den aktuellen Agent-Posteingang für Reports und
@@ -196,11 +197,13 @@ PaintADE hat zwei absichtlich getrennte Bedienmodelle:
 
 - **Fusion Voice:** `Control` halten = sprechen, loslassen = senden. Das ist
   der kurze STT-/Intent-/SafetyGate-Pfad für Diktat und Desktop-Befehle.
-- **Grok Realtime Voice:** `⌥⌘V` oder den Pixel-Buddy anklicken = Verbindung
-  starten/stoppen. Das ist der längere Voice-to-Voice-Pfad mit den aktuellen
-  Peer- und Memory-Tools.
+- **Grok Realtime Voice:** `⌥⌘V`, den Pixel-Buddy oder den Waveform-Schalter im
+  unteren Command-Dock anklicken = Verbindung starten/stoppen. Das ist der
+  längere Voice-to-Voice-Pfad mit den aktuellen Peer- und Memory-Tools; der
+  Dock-Schalter zeigt den aktuellen Zustand dauerhaft.
 - Der Buddy kann in den Einstellungen unabhängig vom Realtime-Status ein- oder
-  ausgeblendet werden; die Infoblase lässt sich separat schließen.
+  ausgeblendet werden; die Infoblase bleibt in der aktuellen Oberfläche
+  verborgen.
 - Während Grok Realtime aktiv ist, werden normale TTS-Bestätigungen unterdrückt.
   Außerhalb davon gilt die normale Kaskade: konfiguriertes Grok-TTS, Qwen,
   Piper oder Mac-Systemstimme.

@@ -53,8 +53,11 @@ Reasoning-Orchestrator.
 1. **Grok Realtime Voice:** native xAI-Realtime-WebSocket-Verbindung über die
    bestehende Grok-/SuperGrok-OAuth-Sitzung in `~/.grok/auth.json`. Standard:
    Modellalias `grok-voice-latest`, Stimme `eve`, Idle-Abschaltung nach 120 s.
-   Der Pixel-Buddy sitzt im PaintADE-Workspace; die Infoblase ist transparentes
-   Pixel-Glass. `⌥⌘V` startet oder stoppt Realtime Voice.
+   Der Pixel-Buddy sitzt im PaintADE-Workspace; die Infoblase bleibt in der
+   aktuellen Oberfläche verborgen. Im persistenten unteren Command-Dock zeigt
+   ein eigener Waveform-Schalter den Zustand: grau = aus, amber = startet,
+   mint = aktiv, rot = Fehler. Dock-Klick, Buddy-Klick und `⌥⌘V` verwenden
+   denselben Start-/Stop-Toggle.
 2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste
    (Groq Whisper, lokaler macOS-Fallback, Parser/LLM-Router, SafetyGate).
    Dieser Pfad ist für kurze Sprachbefehle und Diktat gedacht.
@@ -90,9 +93,11 @@ UI-Orientierung:
 
 - Fullscreen-PaintADE mit wählbarem Pixel-Wallpaper.
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
-- In-App-Command-Dock unten.
+- In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
+  sichtbarem Grok-Realtime-Statusschalter.
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
-- Pixel-Buddy unten rechts; die Infoblase kann separat geschlossen werden.
+- Pixel-Buddy unten rechts; die Infoblase bleibt im aktuellen Produktionsmodus
+  verborgen.
 
 ## Sicherheit und Identität
 

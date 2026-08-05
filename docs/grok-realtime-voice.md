@@ -9,10 +9,12 @@ does not copy them into `~/Library/Application Support/PaintADE/config.json`.
 1. Install and log in to the Grok Build CLI once (`grok login --oauth`).
 2. Open PaintADE → Command Center → Einstellungen → Stimme.
 3. Check the Grok-OAuth status and choose a voice.
-4. Click **Voice starten** or use `⌥⌘V`. PaintADE shows an original pixel-art
-   Voice Agent in the bottom-right corner with a live speech bubble and asks
-   for microphone access when needed. `⌥Space` remains the Command Center
-   shortcut; the Buddy can also start/stop the connection.
+4. Click **Voice starten**, use `⌥⌘V`, click the Buddy, or use the Waveform
+   control in the lower Command Dock. PaintADE shows the original pixel-art
+   Voice Agent in the bottom-right corner and asks for microphone access when
+   needed. The Dock control remains visible and shows off, starting, active,
+   or error; the speech bubble is hidden in the current surface. `⌥Space`
+   remains the Command Center shortcut.
 
 PaintADE receives only a short-lived xAI Realtime client secret and uses it as
 the native WebSocket's `Authorization: Bearer` credential. The native macOS
@@ -44,9 +46,10 @@ Grok subscription/account.
 ## Usage protection
 
 The Voice Agent has no separate wake/sleep mode. It is started and stopped
-from the Buddy, the Voice menu or `⌥⌘V`. Internally, two minutes without detected
-speech end the Realtime WebSocket, microphone tap, and native audio engine by
-default; the character disappears and Voice can be started again normally.
+from the Buddy, the lower Command Dock, the Voice menu or `⌥⌘V`. Internally, two
+minutes without detected speech end the Realtime WebSocket, microphone tap,
+and native audio engine by default; the Buddy remains available and Voice can
+be started again normally.
 The timeout can be changed in `config.json` with
 `grokRealtimeIdleTimeoutSec` (`0` disables automatic stopping, maximum `3600`).
 

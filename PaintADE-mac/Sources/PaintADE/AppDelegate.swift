@@ -219,6 +219,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.onMicClick = { [weak self] in
             self?.voice?.toggleDictation()
         }
+        commandBar.onGrokVoiceClick = { [weak self] in
+            self?.toggleGrokRealtimeVoice()
+        }
         commandBar.onOpenCommandCenter = { [weak self] in
             self?.popup.toggle()
         }
@@ -2646,6 +2649,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Grok Realtime Voice
 
+    private func updateGrokRealtimeDockState(_ stateText: String? = nil) {
+        let state: GrokVoiceDockState
+        if grokRealtimeVoice?.isRunning == true {
+            state = .active
+        } else if grokRealtimeVoice?.isActive == true {
+            state = .starting
+        } else if stateText?.localizedCaseInsensitiveContains("fehler") == true {
+            state = .error
+        } else {
+            state = .off
+        }
+        commandBar.setGrokVoiceState(state)
+    }
+
     private func selectGrokRealtimeVoice(_ voice: String) {
         let normalized = voice.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard AppConfig.grokRealtimeVoices.contains(normalized) else { return }
@@ -2735,6 +2752,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let panel = grokRealtimePanel else { return }
         controller.onStateChanged = { [weak self, weak panel] state in
             panel?.updateState(state)
+            self?.updateGrokRealtimeDockState(state)
+            self?.updateGrokRealtimeMenuItem()
             self?.settingsPanel.refreshIfVisible()
         }
         controller.onTranscript = { [weak panel] transcript in
@@ -2743,9 +2762,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.onError = { [weak self, weak panel] message in
             self?.windowManager.speech.setSuppressed(false)
             panel?.updateError(message)
+            self?.updateGrokRealtimeDockState("Fehler")
+            self?.updateGrokRealtimeMenuItem()
         }
         controller.onStopped = { [weak self] in
             self?.windowManager.speech.setSuppressed(false)
+            self?.updateGrokRealtimeDockState()
+            self?.updateGrokRealtimeMenuItem()
         }
         controller.onSpeakingChanged = { [weak panel] speaking in
             panel?.setSpeaking(speaking)
@@ -2754,6 +2777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.stopGrokRealtimeVoice()
         }
         grokRealtimeVoice = controller
+        updateGrokRealtimeDockState()
         windowManager.speech.setSuppressed(true)
         panel.showSpeechBubble()
         panel.show()
@@ -2766,6 +2790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func stopGrokRealtimeVoice(showPanel: Bool = true) {
         grokRealtimeVoice?.stop()
         grokRealtimeVoice = nil
+        updateGrokRealtimeDockState()
         windowManager.speech.setSuppressed(false)
         pendingGrokPeerSend = nil
         grokRealtimePanel?.setSpeaking(false)
@@ -2856,13 +2881,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func toggleGrokRealtimeVoice() {
-        if grokRealtimePanel?.isSpeechBubbleVisible == false {
-            grokRealtimePanel?.showSpeechBubble()
-            if grokRealtimeVoice?.isActive != true {
-                startGrokRealtimeVoice()
-            }
-            return
-        }
         if grokRealtimeVoice?.isActive == true {
             stopGrokRealtimeVoice()
         } else {

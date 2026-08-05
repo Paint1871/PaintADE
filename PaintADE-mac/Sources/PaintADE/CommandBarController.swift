@@ -217,6 +217,163 @@ final class MicStatusView: NSView {
 
 }
 
+// MARK: - Grok Realtime status (persistent dock toggle)
+
+/// The Realtime path is separate from Fusion push-to-talk, so it gets its
+/// own compact control in the command dock. The color is intentionally
+/// persistent: the user can see an active microphone session without opening
+/// the Buddy or the Settings panel.
+enum GrokVoiceDockState: Equatable {
+    case off
+    case starting
+    case active
+    case error
+
+    var color: NSColor {
+        switch self {
+        case .off: return Theme.textDim
+        case .starting: return Accent.amber.color
+        case .active: return Accent.mint.color
+        case .error: return Accent.red.color
+        }
+    }
+
+    var toolTip: String {
+        switch self {
+        case .off: return "Grok Voice aus · Klick zum Starten"
+        case .starting: return "Grok Voice startet … · Klick zum Stoppen"
+        case .active: return "Grok Voice aktiv · Klick zum Stoppen"
+        case .error: return "Grok Voice mit Fehler beendet · Klick zum Neustart"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .off: return "Grok Voice aus"
+        case .starting: return "Grok Voice startet"
+        case .active: return "Grok Voice aktiv"
+        case .error: return "Grok Voice mit Fehler beendet"
+        }
+    }
+}
+
+final class GrokVoiceStatusView: NSView {
+    var onClick: (() -> Void)?
+
+    private let icon = NSImageView()
+    private let dot = NSView()
+    private var pulse: CAShapeLayer?
+    private var state: GrokVoiceDockState = .off
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        icon.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Grok Voice")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+        icon.imageScaling = .scaleNone
+        icon.imageAlignment = .alignCenter
+        icon.frame = bounds
+        addSubview(icon)
+
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3
+        dot.frame = NSRect(x: 20, y: 20, width: 6, height: 6)
+        addSubview(dot)
+
+        updateTrackingAreas()
+        applyState()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    func setState(_ state: GrokVoiceDockState) {
+        guard self.state != state else { return }
+        self.state = state
+        applyState()
+    }
+
+    func retheme() {
+        applyState()
+    }
+
+    private func applyState() {
+        let color = state.color
+        icon.contentTintColor = color.withAlphaComponent(state == .off ? 0.72 : 1)
+        dot.layer?.backgroundColor = color.cgColor
+        toolTip = state.toolTip
+        setAccessibilityLabel(state.accessibilityLabel)
+        if state == .active || state == .starting {
+            startPulse()
+        } else {
+            stopPulse()
+        }
+    }
+
+    private func startPulse() {
+        stopPulse()
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let ring = CAShapeLayer()
+        ring.path = CGPath(ellipseIn: CGRect(x: 16, y: 16, width: 14, height: 14), transform: nil)
+        ring.fillColor = nil
+        ring.strokeColor = state.color.withAlphaComponent(0.28).cgColor
+        ring.lineWidth = 1
+        layer?.addSublayer(ring)
+
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 1.0
+        scale.toValue = 1.65
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.95
+        fade.toValue = 0.0
+        let group = CAAnimationGroup()
+        group.animations = [scale, fade]
+        group.duration = state == .starting ? 1.0 : 1.4
+        group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        group.repeatCount = .infinity
+        ring.add(group, forKey: "pulse")
+        pulse = ring
+    }
+
+    private func stopPulse() {
+        pulse?.removeFromSuperlayer()
+        pulse = nil
+    }
+
+    override func updateTrackingAreas() {
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { state.accessibilityLabel }
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
+    }
+}
+
 // MARK: - Input field
 
 /// AppKit's stock field cell leaves single-line text optically high inside a
@@ -501,13 +658,15 @@ private final class ProjectTriggerView: NSView {
 
 // MARK: - Command bar controller
 
-/// The persistent glass bar at the bottom: mic state + transcript/input
-/// field + project/search/+ menus. Replaces the icon dock and listening pill.
+/// The persistent glass bar at the bottom: Fusion mic state, Grok Realtime
+/// state, transcript/input field + project/search/+ menus. Replaces the old
+/// icon dock and listening pill.
 final class CommandBarController {
     let panel: CommandBarPanel
     private let container: CommandBarContainer
     private let capsule: PixelCommandRail
     private let mic: MicStatusView
+    private let grokVoice: GrokVoiceStatusView
     let field: CommandField
     private let projectTrigger: BarButton
     private let projectTriggerContent = ProjectTriggerView()
@@ -520,6 +679,7 @@ final class CommandBarController {
     private var plusIcon: NSImageView?
     private var settingsIcon: NSImageView?
     private var barHairline: NSView?
+    private var voiceHairline: NSView?
     private var appearanceObserver: NSObjectProtocol?
 
     // Closures wired by AppDelegate
@@ -531,6 +691,7 @@ final class CommandBarController {
     var onRequestKeyReturn: (() -> Void)?
     var onEmptyCommit: (() -> Void)?
     var onMicClick: (() -> Void)?
+    var onGrokVoiceClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var onOpenActivityOverview: (() -> Void)?
     var onOpenRunOverview: (() -> Void)?
@@ -596,8 +757,19 @@ final class CommandBarController {
         capsule.addSubview(hairline)
         barHairline = hairline
 
+        grokVoice = GrokVoiceStatusView()
+        grokVoice.frame = NSRect(x: 50, y: 5, width: 30, height: 30)
+        capsule.addSubview(grokVoice)
+
+        let voiceHairline = NSView()
+        voiceHairline.wantsLayer = true
+        voiceHairline.layer?.backgroundColor = Theme.border.cgColor
+        voiceHairline.frame = NSRect(x: 84, y: 8, width: 1, height: 24)
+        capsule.addSubview(voiceHairline)
+        self.voiceHairline = voiceHairline
+
         field = CommandField()
-        field.frame = NSRect(x: 52, y: 4, width: 292, height: 32)
+        field.frame = NSRect(x: 90, y: 4, width: 254, height: 32)
         // Keep the editor above the glass surface. This makes its hit target
         // unambiguous on both NSGlassEffectView and fallback materials.
         container.addSubview(field)
@@ -663,6 +835,7 @@ final class CommandBarController {
         // Wire actions only after every stored property exists (Swift requires
         // full initialization before closures may capture self).
         mic.onClick = { [weak self] in self?.onMicClick?() }
+        grokVoice.onClick = { [weak self] in self?.onGrokVoiceClick?() }
         field.onCommit = { [weak self] text in
             guard let self else { return }
             self.onTypedCommand?(text)
@@ -688,12 +861,14 @@ final class CommandBarController {
     private func retheme() {
         let tint = Theme.text.withAlphaComponent(0.72)
         capsule.retheme()
+        grokVoice.retheme()
         searchIcon?.contentTintColor = tint
         arrangeIcon?.contentTintColor = tint
         plusIcon?.contentTintColor = tint
         settingsIcon?.contentTintColor = tint
         projectTriggerContent.retheme()
         barHairline?.layer?.backgroundColor = Theme.border.cgColor
+        voiceHairline?.layer?.backgroundColor = Theme.border.cgColor
     }
 
     // MARK: Public API
@@ -728,6 +903,10 @@ final class CommandBarController {
         if listening {
             field.setPlaceholder("Hört zu …")
         }
+    }
+
+    func setGrokVoiceState(_ state: GrokVoiceDockState) {
+        grokVoice.setState(state)
     }
 
     func setLastTranscript(_ text: String) {
