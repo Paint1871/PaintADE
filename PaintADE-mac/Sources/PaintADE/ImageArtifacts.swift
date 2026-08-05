@@ -405,13 +405,66 @@ private final class PaintADEImagePreviewResizeHandle: NSView {
     }
 }
 
+private final class PaintADEImagePreviewImageView: NSImageView {
+    var onDoubleClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 {
+            onDoubleClick?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+}
+
+private final class PaintADEImagePreviewScrollView: NSScrollView {
+    var onMagnificationChanged: (() -> Void)?
+
+    override func magnify(with event: NSEvent) {
+        super.magnify(with: event)
+        onMagnificationChanged?()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) || flags.contains(.control) else {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        let delta = event.scrollingDeltaY
+        guard delta != 0 else { return }
+        let factor = CGFloat(pow(1.01, Double(delta)))
+        let target = min(max(magnification * factor, minMagnification), maxMagnification)
+        let center = convert(event.locationInWindow, from: nil)
+        setMagnification(target, centeredAt: center)
+        onMagnificationChanged?()
+    }
+
+    override func layout() {
+        super.layout()
+        guard magnification <= minMagnification + 0.001,
+              let documentView,
+              contentView.bounds.width > 0,
+              contentView.bounds.height > 0 else { return }
+        let viewportSize = contentView.bounds.size
+        guard abs(documentView.frame.width - viewportSize.width) > 0.5
+                || abs(documentView.frame.height - viewportSize.height) > 0.5 else { return }
+        documentView.setFrameSize(viewportSize)
+    }
+}
+
 /// A small in-app image inspector. It is a child of the PaintADE workspace,
 /// so it follows the app between Spaces just like the Buddy and its tray.
 final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
     private static let defaultSize = NSSize(width: 360, height: 286)
-    private let imageView = NSImageView(frame: .zero)
+    private let imageScrollView = PaintADEImagePreviewScrollView()
+    private let imageView = PaintADEImagePreviewImageView(frame: .zero)
     private let titleLabel = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
+    private let zoomOutButton = NSButton()
+    private let zoomResetButton = NSButton()
+    private let zoomInButton = NSButton()
     private weak var attachedParent: NSWindow?
     private var applyingAnchor = false
     private var hasCustomPosition = false
@@ -469,6 +522,28 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(closeButton)
 
+        configureZoomButton(zoomOutButton, title: "−", accessibilityLabel: "Zoom verkleinern", action: #selector(zoomOutClicked))
+        configureZoomButton(zoomResetButton, title: "100%", accessibilityLabel: "Zoom zurücksetzen", action: #selector(zoomResetClicked))
+        configureZoomButton(zoomInButton, title: "+", accessibilityLabel: "Zoom vergrößern", action: #selector(zoomInClicked))
+        root.addSubview(zoomOutButton)
+        root.addSubview(zoomResetButton)
+        root.addSubview(zoomInButton)
+
+        imageScrollView.drawsBackground = false
+        imageScrollView.borderType = .noBorder
+        imageScrollView.hasHorizontalScroller = true
+        imageScrollView.hasVerticalScroller = true
+        imageScrollView.autohidesScrollers = true
+        imageScrollView.allowsMagnification = true
+        imageScrollView.minMagnification = 1
+        imageScrollView.maxMagnification = 8
+        imageScrollView.magnification = 1
+        imageScrollView.toolTip = "Trackpad-Pinch oder ⌘/Ctrl-Mausrad zum Zoomen"
+        imageScrollView.setAccessibilityLabel("Bildzoom")
+        imageScrollView.onMagnificationChanged = { [weak self] in
+            self?.updateZoomDisplay()
+        }
+
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignCenter
         imageView.wantsLayer = true
@@ -480,8 +555,13 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         imageView.setContentHuggingPriority(.defaultLow, for: .vertical)
         imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(imageView)
+        imageView.autoresizingMask = [.width, .height]
+        imageView.onDoubleClick = { [weak self] in
+            self?.resetZoom()
+        }
+        imageScrollView.documentView = imageView
+        imageScrollView.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(imageScrollView)
 
         let resizeHandle = PaintADEImagePreviewResizeHandle()
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
@@ -490,22 +570,34 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         NSLayoutConstraint.activate([
             eyebrow.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             eyebrow.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            eyebrow.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+            eyebrow.trailingAnchor.constraint(lessThanOrEqualTo: zoomOutButton.leadingAnchor, constant: -8),
             titleLabel.leadingAnchor.constraint(equalTo: eyebrow.leadingAnchor),
             titleLabel.topAnchor.constraint(equalTo: eyebrow.bottomAnchor, constant: 2),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: zoomOutButton.leadingAnchor, constant: -8),
             closeButton.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
             closeButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
             closeButton.widthAnchor.constraint(equalToConstant: 22),
             closeButton.heightAnchor.constraint(equalToConstant: 22),
             dragHandle.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            dragHandle.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
+            dragHandle.trailingAnchor.constraint(equalTo: zoomOutButton.leadingAnchor, constant: -4),
             dragHandle.topAnchor.constraint(equalTo: root.topAnchor),
-            dragHandle.bottomAnchor.constraint(equalTo: imageView.topAnchor, constant: -4),
-            imageView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            imageView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            imageView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
-            imageView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            dragHandle.bottomAnchor.constraint(equalTo: imageScrollView.topAnchor, constant: -4),
+            zoomInButton.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+            zoomInButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
+            zoomInButton.widthAnchor.constraint(equalToConstant: 22),
+            zoomInButton.heightAnchor.constraint(equalToConstant: 22),
+            zoomResetButton.centerYAnchor.constraint(equalTo: zoomInButton.centerYAnchor),
+            zoomResetButton.trailingAnchor.constraint(equalTo: zoomInButton.leadingAnchor, constant: -2),
+            zoomResetButton.widthAnchor.constraint(equalToConstant: 46),
+            zoomResetButton.heightAnchor.constraint(equalToConstant: 22),
+            zoomOutButton.centerYAnchor.constraint(equalTo: zoomInButton.centerYAnchor),
+            zoomOutButton.trailingAnchor.constraint(equalTo: zoomResetButton.leadingAnchor, constant: -2),
+            zoomOutButton.widthAnchor.constraint(equalToConstant: 22),
+            zoomOutButton.heightAnchor.constraint(equalToConstant: 22),
+            imageScrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            imageScrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            imageScrollView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
+            imageScrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
             resizeHandle.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             resizeHandle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             resizeHandle.widthAnchor.constraint(equalToConstant: 26),
@@ -533,6 +625,7 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
     func show(artifact: PaintADEImageArtifact) {
         imageView.image = artifact.previewImage
         titleLabel.stringValue = artifact.displayName
+        resetZoom()
         orderFrontRegardless()
     }
 
@@ -563,6 +656,59 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         if !applyingAnchor {
             hasCustomPosition = true
         }
+    }
+
+    private func configureZoomButton(_ button: NSButton, title: String, accessibilityLabel: String, action: Selector) {
+        button.title = title
+        button.isBordered = false
+        button.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        button.contentTintColor = Theme.text.withAlphaComponent(0.72)
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.target = self
+        button.action = action
+        button.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    private func updateZoomDisplay() {
+        let percentage = Int((imageScrollView.magnification * 100).rounded())
+        zoomResetButton.title = "\(percentage)%"
+    }
+
+    private func setZoom(_ value: CGFloat) {
+        let target = min(max(value, imageScrollView.minMagnification), imageScrollView.maxMagnification)
+        let center = NSPoint(x: imageScrollView.bounds.midX, y: imageScrollView.bounds.midY)
+        imageScrollView.setMagnification(target, centeredAt: center)
+        updateZoomDisplay()
+    }
+
+    private func resetZoom() {
+        setZoom(imageScrollView.minMagnification)
+    }
+
+    private func stepZoom(by direction: Int) {
+        let steps: [CGFloat] = [1, 1.25, 1.5, 2, 3, 4, 6, 8]
+        let current = imageScrollView.magnification
+        let next: CGFloat?
+        if direction > 0 {
+            next = steps.first { $0 > current + 0.01 }
+        } else {
+            next = steps.last { $0 < current - 0.01 }
+        }
+        if let next {
+            setZoom(next)
+        }
+    }
+
+    @objc private func zoomOutClicked() {
+        stepZoom(by: -1)
+    }
+
+    @objc private func zoomResetClicked() {
+        resetZoom()
+    }
+
+    @objc private func zoomInClicked() {
+        stepZoom(by: 1)
     }
 
     @objc private func closeClicked() {
