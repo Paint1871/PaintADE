@@ -103,10 +103,10 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 ## Workspace und Fenster
 
 Das PaintADE-Hintergrundfenster ist die physische Fullscreen-/Space-Ankerung.
-Agent-Karten und der Buddy werden als Child Windows daran befestigt. Ein
-delegierter Spawn soll dadurch im PaintADE-Space erscheinen, auch wenn der
-Aufruf aus einem Agenten kommt, während der Benutzer gerade auf einem anderen
-Monitor oder Desktop arbeitet.
+Agent-Karten, Browserkarten und der Buddy werden als Child Windows daran
+befestigt. Ein delegierter Spawn oder eine Research-Preview soll dadurch im
+PaintADE-Space erscheinen, auch wenn der Aufruf aus einem Agenten kommt,
+während der Benutzer gerade auf einem anderen Monitor oder Desktop arbeitet.
 
 Der aktuelle Arbeitsstand enthält zusätzlich die Spawn-Weitergabe von
 Quell-Agent, Spawn-Tiefe und Actor-Identität. Das verhindert, dass ein

@@ -11,8 +11,10 @@ private final class BrowserAddressField: NSTextField {
         isBordered = false
         drawsBackground = false
         focusRingType = .none
-        font = Theme.mono(12)
-        textColor = Theme.text
+        font = Theme.mono(11)
+        textColor = Theme.textDim
+        usesSingleLineMode = true
+        lineBreakMode = .byTruncatingMiddle
         placeholderString = "Adresse oder Suche eingeben"
         target = self
         action = #selector(commit)
@@ -51,7 +53,8 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     let id: String
     private(set) var window: FloatingWindow!
     private let webView: WKWebView
-    private let titleLabel = NSTextField(labelWithString: "browser  /  RESEARCH")
+    private let pageViewport = NSView()
+    private let titleLabel = NSTextField(labelWithString: "browser  ·  research")
     private let addressField = BrowserAddressField()
     private let localReadAccessURL: URL?
     let isLocalPreview: Bool
@@ -71,6 +74,20 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     private(set) var releasedCount = 0
     private(set) var lastReleasedAt: Date?
     private var releaseButton: BrowserToolbarButton!
+    private var pageZoomUpdateWorkItem: DispatchWorkItem?
+    private var statusLabel: String?
+    /// The full-screen PaintADE background is the physical Space anchor for
+    /// every canvas card. Keeping the browser as a child window prevents a
+    /// newly opened research card from landing on NSScreen.main when the
+    /// workspace itself lives on another display or Space.
+    private weak var workspaceAnchorWindow: NSWindow?
+
+    /// Keep desktop pages legible while still showing a complete first screen
+    /// when the browser card is used as a compact canvas card. WebKit's
+    /// `pageZoom` scales the rendered page without turning the card into a
+    /// screenshot, so links and forms remain interactive.
+    private let referencePageWidth: CGFloat = 980
+    private let minimumPageZoom: CGFloat = 0.56
 
     var onClose: ((BrowserWindowController) -> Void)?
     var onFrameChanged: ((BrowserWindowController) -> Void)?
@@ -117,10 +134,13 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         let contentView = window.contentView!
         let exteriorInset = Theme.cardExteriorInset
-        let shadow = Theme.makeCardShadow(cornerRadius: 18)
+        let shadow = Theme.makeCardShadow(cornerRadius: 16)
         shadow.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(shadow)
-        let card = Theme.makeGlass(cornerRadius: 18, tintAlpha: Theme.glassAlphaCard)
+        // Browser chrome must use the same light terminal material. The page
+        // itself is allowed to be opaque when a site paints a white canvas,
+        // but the card around it should still breathe with the wallpaper.
+        let card = Theme.makeTerminalGlass(cornerRadius: 12, tintAlpha: 0.07)
         card.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(card)
 
@@ -135,22 +155,43 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         dot.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(dot)
 
-        titleLabel.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        titleLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
         titleLabel.textColor = Theme.text.withAlphaComponent(0.92)
-        titleLabel.stringValue = titleText()
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.cell?.truncatesLastVisibleLine = true
+        applyTitle()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
 
         let close = WindowCloseButton()
+        close.alphaValue = 0.28
         close.onClose = { [weak self] in self?.close() }
         close.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(close)
+        titleBar.onHoverChange = { [weak close] hovering in
+            close?.animator().alphaValue = hovering ? 1 : 0.28
+        }
+
+        let titleDivider = NSView()
+        titleDivider.wantsLayer = true
+        titleDivider.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
+        titleDivider.translatesAutoresizingMaskIntoConstraints = false
+        titleBar.addSubview(titleDivider)
 
         let toolbar = NSView()
         toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = Theme.well.withAlphaComponent(0.22).cgColor
+        // The browser controls are part of the same glass surface as the
+        // title bar. A dark opaque strip made the old browser card read like a
+        // separate app window.
+        toolbar.layer?.backgroundColor = Theme.card.withAlphaComponent(0.018).cgColor
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(toolbar)
+
+        let toolbarDivider = NSView()
+        toolbarDivider.wantsLayer = true
+        toolbarDivider.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
+        toolbarDivider.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.addSubview(toolbarDivider)
 
         let back = BrowserToolbarButton(symbol: "chevron.backward", label: "Zurück")
         back.target = self
@@ -178,10 +219,10 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         let addressWell = NSView()
         addressWell.wantsLayer = true
-        addressWell.layer?.cornerRadius = 7
-        addressWell.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.20).cgColor
+        addressWell.layer?.cornerRadius = 8
+        addressWell.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.14).cgColor
         addressWell.layer?.borderWidth = 1
-        addressWell.layer?.borderColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        addressWell.layer?.borderColor = Theme.border.withAlphaComponent(0.70).cgColor
         addressWell.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(addressWell)
 
@@ -191,8 +232,21 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        webView.underPageBackgroundColor = .clear
+        webView.wantsLayer = true
+        webView.layer?.cornerRadius = 11
+        webView.layer?.masksToBounds = true
         webView.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(webView)
+
+        pageViewport.wantsLayer = true
+        pageViewport.layer?.cornerRadius = 12
+        pageViewport.layer?.masksToBounds = true
+        pageViewport.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.035).cgColor
+        pageViewport.layer?.borderWidth = 1
+        pageViewport.layer?.borderColor = Theme.border.withAlphaComponent(0.72).cgColor
+        pageViewport.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(pageViewport)
+        pageViewport.addSubview(webView)
 
         let resizeHandle = ResizeHandle()
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
@@ -212,24 +266,32 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             titleBar.topAnchor.constraint(equalTo: card.topAnchor),
             titleBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             titleBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            titleBar.heightAnchor.constraint(equalToConstant: 30),
+            titleBar.heightAnchor.constraint(equalToConstant: 26),
 
-            dot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 14),
+            dot.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 11),
             dot.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 5),
             dot.heightAnchor.constraint(equalToConstant: 5),
             titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
             titleLabel.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -8),
-            close.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -7),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: close.leadingAnchor, constant: -6),
+            close.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -6),
             close.centerYAnchor.constraint(equalTo: titleBar.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 20),
-            close.heightAnchor.constraint(equalToConstant: 20),
+            close.widthAnchor.constraint(equalToConstant: 18),
+            close.heightAnchor.constraint(equalToConstant: 18),
+            titleDivider.leadingAnchor.constraint(equalTo: titleBar.leadingAnchor, constant: 8),
+            titleDivider.trailingAnchor.constraint(equalTo: titleBar.trailingAnchor, constant: -8),
+            titleDivider.bottomAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            titleDivider.heightAnchor.constraint(equalToConstant: 1),
 
             toolbar.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
             toolbar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 38),
+            toolbar.heightAnchor.constraint(equalToConstant: 34),
+            toolbarDivider.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 8),
+            toolbarDivider.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -8),
+            toolbarDivider.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            toolbarDivider.heightAnchor.constraint(equalToConstant: 1),
 
             back.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 8),
             back.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -251,15 +313,19 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             addressWell.leadingAnchor.constraint(equalTo: releaseButton.trailingAnchor, constant: 7),
             addressWell.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
             addressWell.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            addressWell.heightAnchor.constraint(equalToConstant: 27),
+            addressWell.heightAnchor.constraint(equalToConstant: 25),
             addressField.leadingAnchor.constraint(equalTo: addressWell.leadingAnchor, constant: 9),
             addressField.trailingAnchor.constraint(equalTo: addressWell.trailingAnchor, constant: -9),
             addressField.centerYAnchor.constraint(equalTo: addressWell.centerYAnchor),
 
-            webView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
-            webView.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: card.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            pageViewport.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 12),
+            pageViewport.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            pageViewport.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            pageViewport.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+            webView.topAnchor.constraint(equalTo: pageViewport.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: pageViewport.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: pageViewport.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: pageViewport.bottomAnchor),
             resizeHandle.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             resizeHandle.bottomAnchor.constraint(equalTo: card.bottomAnchor),
             resizeHandle.widthAnchor.constraint(equalToConstant: 18),
@@ -269,6 +335,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
     func show(frame: NSRect, activate: Bool = true) {
         window.setFrame(frame, display: true)
+        schedulePageZoomUpdate()
         if activate {
             window.makeKeyAndOrderFront(nil)
             activateApp()
@@ -277,6 +344,18 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             // canvas, not a reason to interrupt the user in another app.
             window.orderFront(nil)
         }
+    }
+
+    /// Attach this card to PaintADE's background window. This mirrors the
+    /// terminal-card ownership rule: moving a worker-created card to the
+    /// active Space would be wrong when PaintADE is being used on another
+    /// monitor.
+    func attachToWorkspaceAnchor(_ anchor: NSWindow?) {
+        guard let anchor, anchor !== window else { return }
+        guard workspaceAnchorWindow !== anchor else { return }
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = anchor
+        anchor.addChildWindow(window, ordered: .above)
     }
 
     /// Reattach a browser card to the active PaintADE Space after a native
@@ -296,13 +375,16 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         guard !isClosed else { return }
         isClosed = true
         webView.stopLoading()
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = nil
         window.close()
         onClose?(self)
     }
 
     private func navigate(text: String) {
         guard let url = BrowserNavigation.resolve(text) else {
-            titleLabel.stringValue = "browser  /  UNGÜLTIGE ADRESSE"
+            statusLabel = "ungültige adresse"
+            applyTitle()
             return
         }
         navigate(to: url)
@@ -312,6 +394,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         if url.isFileURL {
             guard let root = localReadAccessURL,
                   BrowserNavigation.isAllowedLocalPreviewURL(url, within: root) else { return }
+            statusLabel = nil
             currentURL = url
             addressField.stringValue = url.path
             webView.loadFileURL(url, allowingReadAccessTo: root)
@@ -319,6 +402,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             return
         }
         guard BrowserNavigation.isWebURL(url) else { return }
+        statusLabel = nil
         currentURL = url
         addressField.stringValue = url.absoluteString
         webView.load(URLRequest(url: url))
@@ -352,7 +436,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         lastReleasedAt = Date()
         releaseButton.contentTintColor = Accent.mint.color
         releaseButton.toolTip = "Zusammenfassung freigeben (\(releasedCount)× freigegeben)"
-        titleLabel.stringValue = titleText()
+        applyTitle()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -363,22 +447,29 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         }
         let loadedTitle = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         pageTitle = loadedTitle.isEmpty ? (isLocalPreview ? "Preview" : "Research") : loadedTitle
-        titleLabel.stringValue = titleText()
+        statusLabel = nil
+        applyTitle()
+        schedulePageZoomUpdate()
         onNavigationChanged?(self)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        titleLabel.stringValue = "browser  /  LADEN FEHLGESCHLAGEN"
+        statusLabel = "laden fehlgeschlagen"
+        applyTitle()
         onNavigationChanged?(self)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        titleLabel.stringValue = "browser  /  LADEN FEHLGESCHLAGEN"
+        statusLabel = "laden fehlgeschlagen"
+        applyTitle()
         onNavigationChanged?(self)
     }
 
     func windowDidMove(_ notification: Notification) { onFrameChanged?(self) }
-    func windowDidResize(_ notification: Notification) { onFrameChanged?(self) }
+    func windowDidResize(_ notification: Notification) {
+        schedulePageZoomUpdate()
+        onFrameChanged?(self)
+    }
     func windowDidBecomeKey(_ notification: Notification) { onDidBecomeKey?(self) }
 
     /// Run label when this card has a release in a run (derived from
@@ -388,7 +479,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     func setRunAffinity(_ label: String?) {
         guard label != runAffinity else { return }
         runAffinity = label
-        titleLabel.stringValue = titleText()
+        applyTitle()
     }
 
     private func titleText() -> String {
@@ -396,6 +487,87 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         let released = releasedCount > 0 ? "  ·  FREIGEGEBEN" : ""
         let run = runAffinity.map { "  ·  \($0)" } ?? ""
         let task = taskID.map { "  ·  TASK \($0.prefix(8))" } ?? ""
-        return "browser  /  \(pageTitle.uppercased())\(source)\(task)\(released)\(run)"
+        return "browser  ·  \(siteLabel())\(source)\(task)\(released)\(run)"
+    }
+
+    private func siteLabel() -> String {
+        if let host = currentURL.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            return host.replacingOccurrences(of: "www.", with: "")
+        }
+        let fallback = pageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fallback.isEmpty ? (isLocalPreview ? "preview" : "research") : fallback
+    }
+
+    private func applyTitle() {
+        let primary = statusLabel ?? siteLabel()
+        let attributed = NSMutableAttributedString(
+            string: "browser",
+            attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: Theme.text.withAlphaComponent(0.92),
+            ]
+        )
+        attributed.append(NSAttributedString(
+            string: "  ·  \(primary)",
+            attributes: [
+                .font: Theme.mono(11),
+                .foregroundColor: Theme.textDim,
+            ]
+        ))
+        if let sourceName, !sourceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            attributed.append(NSAttributedString(
+                string: "  ·  \(sourceName)",
+                attributes: [
+                    .font: Theme.mono(11),
+                    .foregroundColor: Accent.cyan.color,
+                ]
+            ))
+        }
+        if let taskID {
+            attributed.append(NSAttributedString(
+                string: "  ·  task \(taskID.prefix(8))",
+                attributes: [
+                    .font: Theme.mono(10),
+                    .foregroundColor: Theme.textDim,
+                ]
+            ))
+        }
+        if releasedCount > 0 {
+            attributed.append(NSAttributedString(
+                string: "  ·  freigegeben",
+                attributes: [
+                    .font: Theme.mono(10),
+                    .foregroundColor: Accent.mint.color,
+                ]
+            ))
+        }
+        if let runAffinity {
+            attributed.append(NSAttributedString(
+                string: "  ·  \(runAffinity)",
+                attributes: [
+                    .font: Theme.mono(10),
+                    .foregroundColor: Theme.textDim,
+                ]
+            ))
+        }
+        titleLabel.attributedStringValue = attributed
+        titleLabel.setAccessibilityLabel(titleText())
+    }
+
+    private func schedulePageZoomUpdate() {
+        pageZoomUpdateWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.updatePageZoom()
+        }
+        pageZoomUpdateWorkItem = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func updatePageZoom() {
+        let availableWidth = webView.bounds.width
+        guard availableWidth > 0 else { return }
+        let target = min(1, max(minimumPageZoom, availableWidth / referencePageWidth))
+        guard abs(webView.pageZoom - target) > 0.01 else { return }
+        webView.pageZoom = target
     }
 }

@@ -1134,6 +1134,10 @@ final class WindowManager {
             runID: runID,
             localReadAccessURL: localReadAccessURL
         )
+        // Browser cards are canvas peers of terminal cards. Attach them to
+        // the full-screen PaintADE background before showing them so AppKit
+        // cannot place a newly opened card on the primary monitor.
+        controller.attachToWorkspaceAnchor(workspaceWindowProvider?())
         controller.onClose = { [weak self] browser in
             guard let self else { return }
             let wasFocused = self.focusedTarget == .browser(browser.id)
