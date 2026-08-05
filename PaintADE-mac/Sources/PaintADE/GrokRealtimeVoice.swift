@@ -1311,7 +1311,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     }
 
     private func setArtifactTrayExpanded(_ expanded: Bool) {
-        guard !imageArtifacts.isEmpty else { return }
+        // An empty inventory must still be allowed to collapse a tray that
+        // was already visible when its last artifact was delivered/deleted.
+        // Only block opening when there is nothing to show.
+        if expanded && imageArtifacts.isEmpty { return }
         artifactTrayExpanded = expanded
         artifactTray.isHidden = false
         artifactTrayHeightConstraint.constant = expanded ? 70 : 0
