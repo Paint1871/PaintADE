@@ -78,6 +78,10 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
   Verlassen wird das normale Canvas-Layout wiederhergestellt.
 - `paintade_send` für direkte Textaufgaben mit Confirmation-Gate.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
+  Der Name ist optional: Bei „schließ den/ihn/diesen Agenten“ verwendet Grok
+  den zuletzt fokussierten Agenten oder — wenn genau einer offen ist — diesen;
+  bei Mehrdeutigkeit nennt PaintADE die offenen Agenten. Im Standardmodus
+  bleibt das Schließen bestätigungspflichtig.
 - `paintade_inbox` für eine benutzerfreundliche Zusammenfassung von aktuellen
   Agent-Reports, Peer-Nachrichten und offenen Aufgaben.
 - Shared Memory lesen/schreiben.
@@ -176,7 +180,7 @@ erhalten; nur die Selftest-Fläche wurde an den peer-first-Vertrag angepasst.
 Wer Heavy Runs reaktiviert, muss die zugehörigen Pure-Tests gezielt wieder
 aufbauen — die alte Suite war Historie, kein aktueller Produktvertrag.
 
-Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 470 passed, 0 failed**;
+Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 579 passed, 0 failed**;
 `PaintADEMCP --selftest` bleibt grün.
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner

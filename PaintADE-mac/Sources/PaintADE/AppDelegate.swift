@@ -2794,6 +2794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateGrokRealtimeDockState()
         windowManager.speech.setSuppressed(false)
         pendingGrokPeerSend = nil
+        pendingGrokCloseAgent = nil
         grokRealtimePanel?.setSpeaking(false)
         grokRealtimePanel?.updateState("Bereit")
         grokRealtimePanel?.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
@@ -2915,6 +2916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch name {
         case "paintade_list_agents":
             let records = Dictionary(uniqueKeysWithValues: windowManager.agentRecords().map { ($0.id, $0) })
+            let focusedName = windowManager.lastFocused
             let rows = windowManager.agents().map { agent -> [String: Any] in
                 var row: [String: Any] = [
                     "id": agent.id,
@@ -2922,11 +2924,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "provider": agent.provider.id,
                     "isOrchestrator": agent.isOrchestrator,
                     "state": records[agent.id]?.state.rawValue ?? "unknown",
+                    "focused": agent.name.caseInsensitiveCompare(focusedName ?? "") == .orderedSame,
                 ]
                 if let workspace = agent.workspace { row["workspace"] = workspace }
                 return row
             }
-            return ["ok": true, "agents": rows]
+            var result: [String: Any] = ["ok": true, "agents": rows]
+            if let focusedName { result["focusedAgent"] = focusedName }
+            return result
 
         case "paintade_spawn_agent":
             guard let rawProvider = cleanGrokArgument(arguments["provider"], max: 40),
@@ -3033,13 +3038,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ]
 
         case "paintade_close_agent":
-            guard let rawName = cleanGrokArgument(arguments["name"], max: 120),
-                  let target = windowManager.resolveAgentName(rawName) else {
+            let nameArgumentProvided = arguments.keys.contains("name")
+            let rawName = cleanGrokArgument(arguments["name"], max: 120)
+            guard !nameArgumentProvided || rawName != nil else {
                 return [
                     "ok": false,
-                    "error": "Kein geöffneter PaintADE-Agent namens \(cleanGrokArgument(arguments["name"], max: 120) ?? "diesem Namen").",
-                    "availableAgents": windowManager.agents().map(\.name),
+                    "error": "Der optionale Agentenname ist ungültig.",
                 ]
+            }
+            let openNames = windowManager.agents().map(\.name)
+            guard let target = GrokVoiceCloseTarget.resolve(
+                requestedName: rawName,
+                focusedName: windowManager.lastFocused,
+                openNames: openNames
+            ) else {
+                let contextual = GrokVoiceCloseTarget.isContextualReference(rawName)
+                let error: String
+                if contextual {
+                    error = openNames.count > 1
+                        ? "Welchen Agenten soll ich beenden? Offen sind: \(openNames.joined(separator: ", "))."
+                        : "Kein eindeutiger Agent zum Beenden ist geöffnet."
+                } else {
+                    error = "Kein geöffneter PaintADE-Agent namens \(rawName ?? "diesem Namen")."
+                }
+                var result: [String: Any] = [
+                    "ok": false,
+                    "error": error,
+                    "availableAgents": openNames,
+                ]
+                if let focusedName = windowManager.lastFocused { result["focusedAgent"] = focusedName }
+                return result
             }
             guard pendingGrokCloseAgent == nil else {
                 return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Beenden eines Agents."]

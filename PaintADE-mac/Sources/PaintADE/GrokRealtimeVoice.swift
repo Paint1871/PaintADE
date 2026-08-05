@@ -2,6 +2,57 @@ import AppKit
 import AVFoundation
 import Foundation
 
+/// Resolves the target of a Grok close request when the user refers to the
+/// currently selected card instead of saying its name ("schließ den").
+/// Explicit names always win, including custom names that happen to look like
+/// pronouns. The fallback is deliberately conservative: focused card first,
+/// sole open card second, otherwise no target.
+enum GrokVoiceCloseTarget {
+    private static let contextualReferences: Set<String> = [
+        "den", "den agent", "den agenten", "den hier", "den da",
+        "diesen", "diesen agent", "diesen agenten", "diesen hier", "diesen da",
+        "ihn", "sie", "die", "agent", "agenten",
+        "the one", "that one", "this one", "it",
+    ]
+
+    static func resolve(
+        requestedName: String?,
+        focusedName: String?,
+        openNames: [String]
+    ) -> String? {
+        let requested = normalized(requestedName)
+        if let requested {
+            if let exact = openNames.first(where: { $0.lowercased() == requested }) {
+                return exact
+            }
+            if !contextualReferences.contains(requested) {
+                return IntentParser.fuzzyMatch(requested, in: openNames)
+            }
+        }
+
+        if let focusedName,
+           let focused = openNames.first(where: { $0.caseInsensitiveCompare(focusedName) == .orderedSame }) {
+            return focused
+        }
+        return openNames.count == 1 ? openNames[0] : nil
+    }
+
+    static func isContextualReference(_ value: String?) -> Bool {
+        guard let normalized = normalized(value) else { return true }
+        return contextualReferences.contains(normalized)
+    }
+
+    private static func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let words = value
+            .lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+        guard !words.isEmpty else { return nil }
+        return words.joined(separator: " ")
+    }
+}
+
 /// Native macOS xAI Realtime Voice client.
 ///
 /// The browser prototype used the same ephemeral-client-secret flow as
@@ -251,7 +302,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate() {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten, Task-Reports und Shared Memory. Wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten fragt, rufe paintade_inbox auf und fasse die gelieferten Reports und Nachrichten zusammen. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent; dadurch wird dieser Agent groß angezeigt und die anderen Agenten erscheinen rechts als beschriftete Übersicht. Wenn der Nutzer wieder alle Agenten sehen möchte, nutze paintade_exit_focus. Zum Beenden eines Agents nutze paintade_close_agent; bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einem Auftrag startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, Inbox, Peer-Nachrichten, Task-Reports und Shared Memory. Wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten fragt, rufe paintade_inbox auf und fasse die gelieferten Reports und Nachrichten zusammen. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent; dadurch wird dieser Agent groß angezeigt und die anderen Agenten erscheinen rechts als beschriftete Übersicht. Wenn der Nutzer wieder alle Agenten sehen möchte, nutze paintade_exit_focus. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Melde Aufgaben nur als erledigt, wenn ein Tool oder Agent das Ergebnis tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Nachrichten, Ergebnisse oder Memory-Einträge.",
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
@@ -525,7 +576,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen PaintADE-Agenten. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; task ist optional und startet den Agenten direkt mit diesem Auftrag.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"]], "required": ["provider"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_focus_agent", "description": "Fokussiere einen geöffneten PaintADE-Agenten. Der Zielagent wird als großes interaktives Terminal links angezeigt; die übrigen Agenten erscheinen rechts als beschriftete Miniaturen. Keine Bestätigung nötig.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_exit_focus", "description": "Beende den temporären PaintADE-Fokusmodus und stelle das normale Agenten-Layout wieder her.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_close_agent", "description": "Beende einen geöffneten PaintADE-Agenten. Wenn PaintADE confirmationRequired zurückgibt, frage den Nutzer nach Ja oder Nein und bestätige danach mit paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_agent", "description": "Beende einen geöffneten PaintADE-Agenten. name ist optional: Ohne name oder bei „den/ihn/diesen Agenten“ verwendet PaintADE den zuletzt fokussierten Agenten oder den einzigen offenen Agenten. Wenn PaintADE confirmationRequired zurückgibt, frage den Nutzer nach Ja oder Nein und bestätige danach mit paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Konkreter Agentenname; bei einem Pronomen oder dem aktuellen Fokus weglassen."]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_confirm_close", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden eines Agents.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_inbox", "description": "Lies aktuelle Agent-Reports, Peer-Nachrichten und offene Aufgaben aus PaintADE. Dieses Tool immer verwenden, wenn der Nutzer nach Fortschritt, Ergebnissen oder Nachrichten der Agents fragt.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],

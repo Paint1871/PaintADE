@@ -673,6 +673,30 @@ enum SelfTest {
               IntentParser.parse("schließe Chase") == .close(name: "Chase"))
         check("close Chase (DE, 'beende')",
               IntentParser.parse("beende Chase") == .close(name: "Chase"))
+        check("Grok close pronoun uses the focused agent",
+              GrokVoiceCloseTarget.resolve(
+                requestedName: "den",
+                focusedName: "Marshall",
+                openNames: ["Chase", "Marshall"]
+              ) == "Marshall")
+        check("Grok close without name uses the focused agent",
+              GrokVoiceCloseTarget.resolve(
+                requestedName: nil,
+                focusedName: "Chase",
+                openNames: ["Chase", "Marshall"]
+              ) == "Chase")
+        check("Grok close without name falls back to the sole agent",
+              GrokVoiceCloseTarget.resolve(
+                requestedName: nil,
+                focusedName: nil,
+                openNames: ["Chase"]
+              ) == "Chase")
+        check("Grok close does not silently replace an unknown explicit name",
+              GrokVoiceCloseTarget.resolve(
+                requestedName: "Research",
+                focusedName: "Chase",
+                openNames: ["Chase", "Marshall"]
+              ) == nil)
         check("showAll (DE)",
               IntentParser.parse("zeig alle agenten") == .showAll)
         check("showAll (EN)",
@@ -1599,15 +1623,24 @@ enum SelfTest {
         check("Gemini launch command keeps the task out of the shell command",
               ProviderCommandBuilder.launchCommand(base: "agy --dangerously-skip-permissions", providerID: "gemini") == "agy --dangerously-skip-permissions")
         check("non-Gemini providers keep their normal launch command",
-              ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude") == "claude")
+              {
+                  let claude = ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude") ?? ""
+                  // A bundled app adds its session-local MCP config; the
+                  // source-tree selftest has no bundle helper and returns the
+                  // bare command. Both preserve the provider's normal launch.
+                  return claude == "claude"
+                      || (claude.hasPrefix("claude --mcp-config ") && !claude.contains("--prompt"))
+              }())
         check("OpenCode and Gemini bootstrap the first MCP inbox pull at launch",
               {
                   let openCode = ProviderCommandBuilder.launchCommand(base: "opencode --auto", providerID: "opencode", initialMCPWakeup: true) ?? ""
                   let gemini = ProviderCommandBuilder.launchCommand(base: "agy", providerID: "gemini", initialMCPWakeup: true) ?? ""
+                  let claude = ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialMCPWakeup: true) ?? ""
                   return openCode.contains("--prompt") && openCode.contains(MCPTaskWakeup.prompt) &&
                       gemini.contains("--prompt-interactive") && gemini.contains(MCPTaskWakeup.prompt) &&
                       !openCode.contains("Task-ID-123") && !gemini.contains("Aufgabe geheim") &&
-                      ProviderCommandBuilder.launchCommand(base: "claude", providerID: "claude", initialMCPWakeup: true) == "claude"
+                      (claude == "claude"
+                       || (claude.hasPrefix("claude --mcp-config ") && !claude.contains("--prompt")))
               }())
         var receipt = InitialTaskReceipt()
         check("initial task receipt arms exactly one task",
