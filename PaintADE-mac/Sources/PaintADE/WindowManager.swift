@@ -36,6 +36,26 @@ enum SpawnWorkspace {
     }
 }
 
+/// Keeps the live-card collection shared so provider processes and peer
+/// identities survive a project switch, while deciding which cards belong on
+/// the currently selected project page. A nil workspace belongs only to the
+/// no-project page; it must not leak into a selected project's page.
+enum ProjectWindowScope {
+    static func isVisible(workspace: String?, currentProjectPath: String?) -> Bool {
+        guard let currentProjectPath else { return true }
+        guard let workspace else { return false }
+        return normalize(workspace).caseInsensitiveCompare(normalize(currentProjectPath)) == .orderedSame
+    }
+
+    private static func normalize(_ path: String) -> String {
+        URL(fileURLWithPath: path)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+            .precomposedStringWithCanonicalMapping
+    }
+}
+
 /// Pure termination fan-out. Keeping the snapshot behavior outside AppKit
 /// makes it regression-testable: card close callbacks are allowed to mutate
 /// the live window collection while an app shutdown is in progress.
@@ -428,6 +448,25 @@ final class WindowManager {
     /// New windows open inside the current project's folder.
     private var effectiveWorkspace: String? { currentProject?.path }
 
+    /// All controllers stay alive across project switches. Only cards whose
+    /// launch workspace belongs to the selected project participate in the
+    /// current page's canvas, layout and normal presentation.
+    private var currentProjectWindows: [AgentWindowController] {
+        windows.filter { controller in
+            ProjectWindowScope.isVisible(
+                workspace: controller.workspace,
+                currentProjectPath: currentProject?.path
+            )
+        }
+    }
+
+    private func isInCurrentProject(_ controller: AgentWindowController) -> Bool {
+        ProjectWindowScope.isVisible(
+            workspace: controller.workspace,
+            currentProjectPath: currentProject?.path
+        )
+    }
+
     /// The most recently opened or focused window — the target for pronoun
     /// commands like "sag ihm, er soll …".
     private(set) var lastFocused: String?
@@ -482,7 +521,14 @@ final class WindowManager {
             )
             let world = worldFrame(from: sw, legacyFrame: legacyFrame)
             agentWorldFrames[ObjectIdentifier(controller)] = world
-            controller.show(frame: displayFrame(for: world))
+            let belongsToCurrentProject = isInCurrentProject(controller)
+            controller.show(
+                frame: displayFrame(for: world),
+                activate: belongsToCurrentProject
+            )
+            if !belongsToCurrentProject {
+                controller.window.orderOut(nil)
+            }
         }
         nameIndex = windows.count
         if let orchestratorName,
@@ -493,9 +539,12 @@ final class WindowManager {
         // F3: restored crown badge must rebind board lead + wake (session was archived).
         rebindBoardLeadAfterRestore()
         restoreBrowsers()
+        // A session can contain cards from several projects. Restore their
+        // PTYs all at once, but only present the selected project's cards.
+        applyWorldFrames()
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
-        lastFocused = windows.last?.name
+        lastFocused = currentProjectWindows.last?.name
     }
 
     /// After layout restore: if a card is orchestrator, start a board session,
@@ -594,13 +643,14 @@ final class WindowManager {
         // After a board session exists, voice/UI opens auto-register idle workers.
         autoRegisterBoardWorkerIfNeeded(controller)
 
+        let currentCardCount = currentCanvasCards.count
         let initialFrame: NSRect
         switch autoArrangeMode {
         case .manual, .automatic:
-            initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
+            initialFrame = spawnCanvasFrame(size: controller.window.frame.size, index: max(0, currentCardCount - 1))
         case .newCards:
-            initialFrame = arrangedWorldFrames(count: canvasCards.count).last.map { displayFrame(for: $0) }
-                ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
+            initialFrame = arrangedWorldFrames(count: currentCardCount).last.map { displayFrame(for: $0) }
+                ?? spawnCanvasFrame(size: controller.window.frame.size, index: max(0, currentCardCount - 1))
         }
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
@@ -612,8 +662,16 @@ final class WindowManager {
             controller.queueInitialTaskWakeup(taskID: initialTask.id)
             recordAssignedTask(initialTask, to: controller, actor: actor)
         }
-        let shouldActivate = CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
+        let belongsToCurrentProject = isInCurrentProject(controller)
+        let shouldActivate = belongsToCurrentProject
+            && CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
         controller.show(frame: displayFrame(for: world), activate: shouldActivate)
+        if !belongsToCurrentProject {
+            // A delegated agent may be created in a background project's page.
+            // Its PTY starts and keeps running, but the card stays off the
+            // current page until that project is selected.
+            controller.window.orderOut(nil)
+        }
         if isFocusModeActive {
             applyFocusPresentation(animated: true)
         } else {
@@ -916,11 +974,13 @@ final class WindowManager {
             return
         }
         if usesCanvasOverview {
-            for proxy in agentOverviewProxies.values { proxy.orderFront() }
+            for controller in currentProjectWindows {
+                agentOverviewProxies[ObjectIdentifier(controller)]?.orderFront()
+            }
             for proxy in browserOverviewProxies.values { proxy.orderFront() }
             return
         }
-        for controller in windows { controller.bringToCurrentWorkspace() }
+        for controller in currentProjectWindows { controller.bringToCurrentWorkspace() }
         for browser in browserWindows { browser.bringToCurrentWorkspace() }
     }
 
@@ -1070,6 +1130,11 @@ final class WindowManager {
         isApplyingCanvasProjection = true
         defer { isApplyingCanvasProjection = false }
         for controller in windows {
+            guard isInCurrentProject(controller) else {
+                agentOverviewProxies[ObjectIdentifier(controller)]?.hide()
+                controller.window.orderOut(nil)
+                continue
+            }
             controller.setCanvasZoom(canvasViewport.zoom)
             if let world = agentWorldFrames[ObjectIdentifier(controller)] {
                 if usesCanvasOverview {
@@ -1197,11 +1262,11 @@ final class WindowManager {
             case .manual, .automatic:
                 initialFrame = spawnCanvasFrame(
                     size: controller.window.frame.size,
-                    index: canvasCards.count - 1
+                    index: max(0, currentCanvasCards.count - 1)
                 )
             case .newCards:
-                initialFrame = arrangedWorldFrames(count: canvasCards.count).last.map { displayFrame(for: $0) }
-                    ?? spawnCanvasFrame(size: controller.window.frame.size, index: canvasCards.count - 1)
+                initialFrame = arrangedWorldFrames(count: currentCanvasCards.count).last.map { displayFrame(for: $0) }
+                    ?? spawnCanvasFrame(size: controller.window.frame.size, index: max(0, currentCanvasCards.count - 1))
             }
         }
         browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
@@ -1394,8 +1459,8 @@ final class WindowManager {
         case browser(BrowserWindowController)
     }
 
-    private var canvasCards: [CanvasCard] {
-        windows.map { .agent($0) } + browserWindows.map { .browser($0) }
+    private var currentCanvasCards: [CanvasCard] {
+        currentProjectWindows.map { .agent($0) } + browserWindows.map { .browser($0) }
     }
 
     /// Scroll on empty desktop space translates all canvas cards together.
@@ -1454,7 +1519,7 @@ final class WindowManager {
 
     private func focusAgentEntries(excluding focusedAgentID: String?) -> [FocusAgentRail.Entry] {
         let moment = Date()
-        return windows
+        return currentProjectWindows
             .filter { $0.agentID != focusedAgentID }
             .map { controller in
                 FocusAgentRail.Entry(
@@ -1533,7 +1598,7 @@ final class WindowManager {
         guard let target = focusedTarget,
               let visible = workspaceVisibleFrame(),
               let metrics = FocusLayout.metrics(
-                  count: windows.count + browserWindows.count,
+                  count: currentProjectWindows.count + browserWindows.count,
                   canvas: focusCanvas(for: visible),
                   gap: layoutGap
               ) else {
@@ -1543,7 +1608,7 @@ final class WindowManager {
         let focusedBrowserID: String?
         switch target {
         case .agent(let id):
-            guard windows.contains(where: { $0.agentID == id }) else { return }
+            guard currentProjectWindows.contains(where: { $0.agentID == id }) else { return }
             focusedAgentID = id
             focusedBrowserID = nil
         case .browser(let id):
@@ -1567,14 +1632,14 @@ final class WindowManager {
               let visible = workspaceVisibleFrame() else { return }
 
         let canvas = focusCanvas(for: visible)
-        let totalCount = windows.count + browserWindows.count
+        let totalCount = currentProjectWindows.count + browserWindows.count
         guard let metrics = FocusLayout.metrics(count: totalCount, canvas: canvas, gap: layoutGap) else { return }
 
         let focusedAgent: AgentWindowController?
         let focusedBrowser: BrowserWindowController?
         switch target {
         case .agent(let id):
-            guard let controller = windows.first(where: { $0.agentID == id }) else { return }
+            guard let controller = currentProjectWindows.first(where: { $0.agentID == id }) else { return }
             focusedAgent = controller
             focusedBrowser = nil
         case .browser(let id):
@@ -1644,8 +1709,8 @@ final class WindowManager {
     /// reflow look like a no-op.
     private func arrangeWindows() {
         guard !isFocusModeActive else { return }
-        let cards = canvasCards
-        let frames = arrangedWorldFrames(agentCount: windows.count, browserCount: browserWindows.count)
+        let cards = currentCanvasCards
+        let frames = arrangedWorldFrames(agentCount: currentProjectWindows.count, browserCount: browserWindows.count)
         for (card, frame) in zip(cards, frames) {
             switch card {
             case .agent(let controller):
@@ -2014,7 +2079,7 @@ final class WindowManager {
     }
 
     private func firstFocusTarget() -> FocusRailTarget? {
-        if let controller = windows.first {
+        if let controller = currentProjectWindows.first {
             return .agent(controller.agentID)
         }
         if let browser = browserWindows.first {
@@ -2026,6 +2091,16 @@ final class WindowManager {
     @discardableResult
     func focus(name: String) -> Bool {
         guard let controller = controller(named: name) else { return false }
+        if !isInCurrentProject(controller),
+           let workspace = controller.workspace,
+           let project = projects.first(where: {
+               ProjectWindowScope.isVisible(workspace: workspace, currentProjectPath: $0.path)
+           }) {
+            // Focusing an agent is also a valid way to enter its project page;
+            // the live card itself is never pulled over from a different page.
+            switchProject(to: project.id)
+        }
+        guard isInCurrentProject(controller) else { return false }
         if let _ = workspaceVisibleFrame() {
             focusedTarget = .agent(controller.agentID)
             applyFocusPresentation(animated: true)
@@ -3376,7 +3451,8 @@ final class WindowManager {
     }
 
     /// Creates ~/Documents/PaintADE-Projekte/<name> (conflicts → "Name 2"),
-    /// registers it, and makes it current. Affects only NEW windows.
+    /// registers it, and makes it current. Cards from the previous project
+    /// stay alive but are hidden until that project is selected again.
     func createProject(name: String) {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             .appendingPathComponent("PaintADE-Projekte", isDirectory: true)
@@ -3410,10 +3486,8 @@ final class WindowManager {
         }
         let project = Project(id: UUID().uuidString, name: folderName, path: path)
         store.addProject(project)
-        store.setCurrentProject(id: project.id)
         loadProjectsState()
-        onProjectsChanged?()
-        speech.speak("Projekt \(folderName) bereit. Neue Agenten öffnen dort.")
+        switchProject(to: project.id)
     }
 
     func presentOpenProjectPanel() {
@@ -3439,25 +3513,42 @@ final class WindowManager {
         }
         let project = Project(id: UUID().uuidString, name: resolved.lastPathComponent, path: path)
         store.addProject(project)
-        store.setCurrentProject(id: project.id)
         loadProjectsState()
-        onProjectsChanged?()
-        speech.speak("Projekt \(project.name) aktiv. Neue Agenten öffnen dort.")
+        switchProject(to: project.id)
     }
 
     func switchProject(to id: String) {
+        guard let nextProject = projects.first(where: { $0.id == id }) else { return }
+        guard nextProject.id != currentProject?.id else { return }
+
+        // Focus mode is a temporary projection of the old page. Exit it first
+        // so its selected card cannot remain visible after the page changes.
+        if isFocusModeActive { _ = exitFocusMode() }
+        // Preserve the old page's native/world frames before changing the
+        // active-project filter. The PTYs and controllers remain untouched.
+        saveNow()
         store.setCurrentProject(id: id)
         loadProjectsState()
+        applyWorldFrames(animated: true)
+        lastFocused = currentProjectWindows.last?.name
         onProjectsChanged?()
+        onActivityChanged?()
         if let currentProject {
-            speech.speak("Projekt \(currentProject.name) aktiv. Laufende Fenster bleiben, wo sie sind.")
+            speech.speak("Projekt \(currentProject.name) aktiv. Die Terminals dieses Projekts sind geöffnet.")
         }
     }
 
     /// Removes the registry entry only — never touches the folder on disk.
     func forgetProject(id: String) {
+        let wasCurrent = currentProject?.id == id
+        if wasCurrent, isFocusModeActive { _ = exitFocusMode() }
         store.forgetProject(id: id)
         loadProjectsState()
+        if wasCurrent {
+            applyWorldFrames(animated: true)
+            lastFocused = currentProjectWindows.last?.name
+            onActivityChanged?()
+        }
         onProjectsChanged?()
     }
 }
