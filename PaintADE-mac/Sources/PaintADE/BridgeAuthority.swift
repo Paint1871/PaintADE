@@ -17,8 +17,8 @@ enum CallerAuthority: Equatable {
     /// presented the per-launch user capability from session.json.
     case user
     /// An app-spawned provider card: presented its per-card agent token.
-    /// Role (worker vs orchestrator) comes from the registry entry minted at
-    /// spawn and toggled only through the app's UI/voice paths.
+    /// Board-lead status comes from the registry entry minted at spawn and
+    /// toggled only through the app's UI/voice paths.
     case agent(AgentIdentity)
     /// No valid secret — refused everywhere.
     case none
@@ -53,8 +53,8 @@ final class BridgeAgentRegistry {
         identityByHash.removeValue(forKey: hash)
     }
 
-    /// Mirrors the user-driven orchestrator toggle into the registry — the
-    /// role an agent token confers is never wire-controlled.
+    /// Mirrors the user-driven Board-lead toggle into the registry — the role
+    /// an agent token confers is never wire-controlled.
     func setOrchestrator(agentID: String, _ isOrchestrator: Bool) {
         guard let hash = hashByAgentID[agentID], var identity = identityByHash[hash] else { return }
         identity.isOrchestrator = isOrchestrator
@@ -116,167 +116,4 @@ extension CallerAuthority {
         }
     }
 
-    /// The 3-value run-event actor code.
-    var runActor: RunActor {
-        switch self {
-        case .user: return .user
-        case .agent: return .agent
-        case .none: return .app
-        }
-    }
-}
-
-/// Task ACL built on resolved authority. THE INVERSION that closes the
-/// escalation: `.none` (missing/unknown/stripped identity) denies all task
-/// operations — omitting an identity costs rights, it never confers user
-/// rights. `.user` is a positively proven role (per-launch user capability
-/// from session.json), not the fallback for absence. `.agent` reaches only
-/// its own target tasks unless the registry entry says orchestrator — the
-/// role is minted/toggled by the app, never by request fields.
-enum BridgeACL {
-    static func mayReport(on task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        switch authority {
-        case .user:
-            return true
-        case .agent(let identity):
-            return task.targetAgentID == identity.agentID || identity.isOrchestrator
-        case .none:
-            return false
-        }
-    }
-
-    /// Reads mirror the write ACL: a worker card can only see its OWN tasks
-    /// (ids, state, text, results — a user may put secrets into one worker's
-    /// briefing that another worker should not read); the orchestrator keeps
-    /// its documented team-wide view; users see everything.
-    static func mayRead(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        mayReport(on: task, as: authority)
-    }
-}
-
-/// Second gate after `BridgeACL.mayReport` for ack / report / block.
-///
-/// Pull (`next_task`) is the worker receipt. That must not lock out the
-/// documented user/orchestrator intervention paths:
-/// - **user** — always may advance report/block (manual recovery; no MCP pull)
-/// - **orchestrator** (registry role) — always may advance report/block
-/// - **target worker** — only with a verified inbox claim for this row
-/// - **`.none` / non-claiming sibling** — never (sibling already fails mayReport)
-///
-/// Optional `ack` is narrower: it is only a compatibility alias **after** a
-/// real pull. Allowing user/orch to `ack` an unclaimed row would create
-/// `acknowledged` without claim fields — the worker can neither re-pull nor
-/// report that zombie. Prefer report/block/cancel for intervention.
-///
-/// Pure and free of AppKit so SelfTest can pin the full matrix.
-enum TaskClaimPolicy {
-    static func mayAdvance(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        switch authority {
-        case .user:
-            return true
-        case .agent(let identity):
-            if identity.isOrchestrator { return true }
-            return task.isVerifiedInboxClaim(by: identity.agentID)
-        case .none:
-            return false
-        }
-    }
-
-    /// Optional `ack` only when the target worker already holds a verified
-    /// claim (pull = receipt). Never invents claim fields.
-    static func mayOptionalAck(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        guard let targetID = task.targetAgentID,
-              task.isVerifiedInboxClaim(by: targetID) else { return false }
-        return mayAdvance(task, as: authority)
-    }
-
-    /// German conflict copy when `mayReport` passed but `mayAdvance` failed.
-    /// That case is almost always a worker who has not pulled yet — never
-    /// tell the user they must call `next_task`.
-    static func advanceConflictMessage(as authority: CallerAuthority) -> String {
-        switch authority {
-        case .agent(let identity) where !identity.isOrchestrator:
-            return "Zuerst paintade_next_task — erst der Pull übernimmt die Aufgabe (ack ist optional)."
-        case .agent:
-            // Orchestrator should not hit this path after mayAdvance; defensive.
-            return "Diese Aufgabe kann im aktuellen Claim-Zustand nicht fortgeschrieben werden."
-        case .user:
-            return "Diese Aufgabe kann im aktuellen Claim-Zustand nicht fortgeschrieben werden."
-        case .none:
-            return "Keine Berechtigung für diese Aufgabe."
-        }
-    }
-
-    /// Conflict when optional ack is refused (no verified pull yet).
-    static func optionalAckConflictMessage(as authority: CallerAuthority) -> String {
-        switch authority {
-        case .agent(let identity) where !identity.isOrchestrator:
-            return "Zuerst paintade_next_task — erst der Pull übernimmt die Aufgabe (ack ist optional)."
-        case .user, .agent:
-            return "Ack ist nur nach Worker-Pull sinnvoll — melde mit report/block oder storniere mit cancel."
-        case .none:
-            return "Keine Berechtigung für diese Aufgabe."
-        }
-    }
-
-    /// Idempotent-ack success copy: worker-facing vs intervention.
-    static func optionalAckAlreadyMessage(as authority: CallerAuthority) -> String {
-        switch authority {
-        case .agent(let identity) where !identity.isOrchestrator:
-            return "Aufgabe war bereits übernommen (next_task genügt; ack ist optional)."
-        case .user, .agent:
-            return "Aufgabe war bereits vom Worker übernommen."
-        case .none:
-            return "Aufgabe war bereits übernommen."
-        }
-    }
-}
-
-/// Run-level authority, pinned per verb. `.none` denies everything (same
-/// inversion as BridgeACL). Decisions can NEVER be answered by an agent —
-/// a worker (or compromised orchestrator PTY) must not approve its own
-/// escalation; only the user answers.
-enum RunACL {
-    /// start/pause/resume: user only (an LLM never starts a run and never
-    /// stalls its own runtime budget).
-    static func mayStartPauseResume(_ authority: CallerAuthority) -> Bool {
-        if case .user = authority { return true }
-        return false
-    }
-
-    /// Decisions: user answers, orchestrator asks. Answering is USER ONLY.
-    static func mayAnswerDecision(_ authority: CallerAuthority) -> Bool {
-        if case .user = authority { return true }
-        return false
-    }
-
-    static func mayAskDecision(_ authority: CallerAuthority, run: Run) -> Bool {
-        switch authority {
-        case .user: return true
-        case .agent(let identity): return identity.agentID == run.orchestratorAgentID
-        case .none: return false
-        }
-    }
-
-    /// plan/complete/failed/blocked/cancel: user or THAT run's orchestrator
-    /// identity (registry-minted, never wire-claimed).
-    static func mayControlRun(_ authority: CallerAuthority, run: Run) -> Bool {
-        switch authority {
-        case .user: return true
-        case .agent(let identity): return identity.agentID == run.orchestratorAgentID
-        case .none: return false
-        }
-    }
-
-    /// Event/read access to a run: user all, orchestrator own run whole,
-    /// worker only if it holds a task in the run (event rows are filtered
-    /// to its tasks on top).
-    static func mayReadRun(_ authority: CallerAuthority, run: Run, workerTaskAgentIDs: Set<String>) -> Bool {
-        switch authority {
-        case .user: return true
-        case .agent(let identity):
-            return identity.agentID == run.orchestratorAgentID || workerTaskAgentIDs.contains(identity.agentID)
-        case .none: return false
-        }
-    }
 }

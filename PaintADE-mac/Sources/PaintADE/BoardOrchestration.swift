@@ -53,10 +53,8 @@ extension WindowManager {
         guard let launched = spawnAgent(
             provider: provider,
             requestedName: name,
-            task: nil,
             sourceAgentID: authority.agentID,
-            spawnDepth: authority.agentDepth(windowManager: self),
-            actor: authority.runActor
+            spawnDepth: authority.agentID == nil ? 0 : authority.agentDepth(windowManager: self) + 1
         ) else {
             throw BoardError.undelivered
         }
@@ -237,10 +235,9 @@ extension WindowManager {
         }
     }
 
-    /// Design B3: first spawn/assign by an elected lead re-arms wake when not
-    /// yet written (after failed/none). Does not soft-elect a lead.
+    /// First explicit Board spawn/assign by an elected lead re-arms wake when
+    /// not yet written (after failed/none). Does not soft-elect a lead.
     func maybeDeliverBoardLeadWake(for authority: CallerAuthority) {
-        guard !heavyRunsEnabled else { return }
         ensureBoardSession()
         let state = boardCenter.meta?.leadWakeState ?? .none
         guard state == .none || state == .failed else { return }

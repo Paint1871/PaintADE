@@ -383,6 +383,10 @@ private final class CenteredCommandFieldCell: NSTextFieldCell {
     /// Placeholder drawn by us (not via NSTextField.placeholderAttributedString)
     /// so we control vertical centering from the very first frame.
     var centeredPlaceholder: NSAttributedString?
+    /// The field editor is a separate NSTextView. Keep the remembered
+    /// placeholder out of the cell while that editor is active, otherwise a
+    /// previous command can be painted underneath freshly typed text.
+    var isEditing = false
 
     override func titleRect(forBounds rect: NSRect) -> NSRect {
         centeredTextRect(forBounds: rect)
@@ -395,7 +399,7 @@ private final class CenteredCommandFieldCell: NSTextFieldCell {
     override func drawInterior(withFrame frameRect: NSRect, in controlView: NSView) {
         super.drawInterior(withFrame: frameRect, in: controlView)
         // When the field is empty and not being edited, draw our centered placeholder.
-        if stringValue.isEmpty, let ph = centeredPlaceholder {
+        if !isEditing, stringValue.isEmpty, let ph = centeredPlaceholder {
             ph.draw(in: centeredTextRect(forBounds: frameRect))
         }
     }
@@ -464,6 +468,8 @@ final class CommandField: NSTextField {
     /// the click to AppKit so a click always creates a live field editor,
     /// rather than merely bringing the decorative glass surface forward.
     override func mouseDown(with event: NSEvent) {
+        (cell as? CenteredCommandFieldCell)?.isEditing = true
+        needsDisplay = true
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
         super.mouseDown(with: event)
@@ -536,6 +542,8 @@ final class CommandField: NSTextField {
 
 extension CommandField: NSTextFieldDelegate {
     func controlTextDidBeginEditing(_ notification: Notification) {
+        (cell as? CenteredCommandFieldCell)?.isEditing = true
+        needsDisplay = true
         layer?.borderColor = Theme.cursor.withAlphaComponent(0.5).cgColor
         // The caret color lives on the shared field editor, not the field.
         if let editor = currentEditor() as? NSTextView {
@@ -548,6 +556,8 @@ extension CommandField: NSTextFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
+        (cell as? CenteredCommandFieldCell)?.isEditing = false
+        needsDisplay = true
         layer?.borderColor = NSColor.clear.cgColor
     }
 }
@@ -694,7 +704,6 @@ final class CommandBarController {
     var onGrokVoiceClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
     var onOpenActivityOverview: (() -> Void)?
-    var onOpenRunOverview: (() -> Void)?
     var onArrangeWindows: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onSelectConfirmationMode: ((String) -> Void)?
@@ -1033,6 +1042,225 @@ final class CommandBarController {
             let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
             circle.fill()
             return true
+        }
+    }
+}
+
+private final class CommandFeedbackPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// The collapsed feedback state is deliberately just a quiet line of text.
+/// When the history is opened, the same surface gains a restrained pixel-glass
+/// frame so the extra rows remain legible without changing the dock itself.
+private final class CommandFeedbackSurface: NSView {
+    var showsHistorySurface = false {
+        didSet { needsDisplay = true }
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard showsHistorySurface else { return }
+
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+        Theme.card.withAlphaComponent(Theme.appearance == .dark ? 0.78 : 0.92).setFill()
+        path.fill()
+        Theme.cursor.withAlphaComponent(Theme.appearance == .dark ? 0.28 : 0.42).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+
+/// Compact status strip above the command dock. It is intentionally session
+/// only and uses the same pixel-glass language as the dock and launcher.
+final class CommandFeedbackPanelController {
+    private let panel: CommandFeedbackPanel
+    private let surface: CommandFeedbackSurface
+    private let summaryButton: NSButton
+    private let historyStack: NSStackView
+    private let center: CommandFeedbackCenter
+    private var expanded = false
+    private var wantsPresentation = false
+    private var frameResolver = WorkspaceFrameResolver()
+    private var observer: NSObjectProtocol?
+
+    var screenProvider: (() -> NSScreen?)?
+
+    private static let compactWidth: CGFloat = 420
+    private static let compactHeight: CGFloat = 26
+    private static let expandedWidth: CGFloat = 620
+    private static let expandedHeight: CGFloat = 262
+
+    init(center: CommandFeedbackCenter) {
+        self.center = center
+        panel = CommandFeedbackPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.compactWidth, height: Self.compactHeight),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.fullScreenAuxiliary, .stationary]
+        panel.isFloatingPanel = true
+
+        surface = CommandFeedbackSurface(frame: NSRect(
+            x: 0, y: 0,
+            width: Self.compactWidth,
+            height: Self.compactHeight
+        ))
+        surface.autoresizingMask = [.width, .height]
+        panel.contentView = surface
+
+        summaryButton = NSButton(frame: NSRect(
+            x: 0, y: 0,
+            width: Self.compactWidth,
+            height: Self.compactHeight
+        ))
+        summaryButton.isBordered = false
+        summaryButton.alignment = .center
+        summaryButton.font = Theme.mono(9)
+        summaryButton.contentTintColor = Theme.textDim
+        summaryButton.lineBreakMode = .byTruncatingTail
+        summaryButton.setAccessibilityLabel("Command-Feedback anzeigen")
+        surface.addSubview(summaryButton)
+
+        historyStack = NSStackView()
+        historyStack.orientation = .vertical
+        historyStack.alignment = .width
+        historyStack.spacing = 6
+        historyStack.translatesAutoresizingMaskIntoConstraints = false
+        historyStack.isHidden = true
+        surface.addSubview(historyStack)
+        NSLayoutConstraint.activate([
+            historyStack.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 12),
+            historyStack.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -12),
+            historyStack.topAnchor.constraint(equalTo: summaryButton.bottomAnchor, constant: 3),
+        ])
+        summaryButton.target = self
+        summaryButton.action = #selector(toggleExpanded)
+
+        center.onChanged = { [weak self] entries in self?.render(entries) }
+        observer = NotificationCenter.default.addObserver(
+            forName: Theme.Appearance.changed, object: nil, queue: .main
+        ) { [weak self] _ in self?.render(self?.center.entries ?? []) }
+        render([])
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func show() {
+        wantsPresentation = true
+        guard position() else { return }
+        panel.orderFrontRegardless()
+    }
+
+    func reanchorWorkspace() {
+        guard wantsPresentation else { return }
+        if position() { panel.orderFront(nil) }
+    }
+
+    private func position() -> Bool {
+        guard let frame = frameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
+        let height = expanded ? Self.expandedHeight : Self.compactHeight
+        let width = expanded ? Self.expandedWidth : Self.compactWidth
+        let x = frame.minX + (frame.width - width) / 2
+        panel.setFrame(NSRect(x: x, y: frame.minY + 54, width: width, height: height), display: true)
+
+        summaryButton.frame = expanded
+            ? NSRect(x: 10, y: 5, width: width - 20, height: 32)
+            : NSRect(x: 0, y: 0, width: width, height: Self.compactHeight)
+        surface.showsHistorySurface = expanded
+        return true
+    }
+
+    @objc private func toggleExpanded() {
+        expanded.toggle()
+        historyStack.isHidden = !expanded
+        _ = position()
+    }
+
+    private func render(_ entries: [CommandFeedbackEntry]) {
+        if let latest = entries.first {
+            let source = latest.source == .voice ? "VOICE" : "TEXT"
+            let target = latest.targetName.map { " → \($0)" } ?? ""
+            summaryButton.title = "\(latest.state.label)  ·  \(source)\(target)  ·  \(short(latest.detail, 58))"
+            summaryButton.contentTintColor = color(for: latest.state)
+            summaryButton.toolTip = latest.input
+            wantsPresentation = true
+        } else {
+            summaryButton.title = "COMMAND FEEDBACK  ·  bereit"
+            summaryButton.contentTintColor = Theme.textDim
+            summaryButton.toolTip = nil
+        }
+        historyStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for entry in entries.prefix(8) { historyStack.addArrangedSubview(makeRow(entry)) }
+        if entries.count > 8 {
+            let more = NSTextField(labelWithString: "+ \(entries.count - 8) weitere Einträge")
+            more.font = Theme.mono(9)
+            more.textColor = Theme.textDim
+            more.alignment = .right
+            historyStack.addArrangedSubview(more)
+        }
+        if expanded { _ = position() }
+    }
+
+    private func makeRow(_ entry: CommandFeedbackEntry) -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = color(for: entry.state).cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(dot)
+        let label = NSTextField(labelWithString: rowText(entry))
+        label.font = Theme.mono(9)
+        label.textColor = Theme.text.withAlphaComponent(0.84)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(label)
+        NSLayoutConstraint.activate([
+            dot.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            dot.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+            label.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+            label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+        ])
+        return row
+    }
+
+    private func rowText(_ entry: CommandFeedbackEntry) -> String {
+        let seconds = max(0, Int(Date().timeIntervalSince(entry.createdAt)))
+        let age = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m"
+        let target = entry.targetName.map { " → \($0)" } ?? ""
+        return "\(entry.state.label.padding(toLength: 14, withPad: " ", startingAt: 0)) \(short(entry.detail, 62))\(target)  \(age)"
+    }
+
+    private func short(_ value: String, _ limit: Int) -> String {
+        let oneLine = value.replacingOccurrences(of: "\n", with: " ")
+        return oneLine.count > limit ? String(oneLine.prefix(max(0, limit - 1))) + "…" : oneLine
+    }
+
+    private func color(for state: CommandFeedbackState) -> NSColor {
+        switch state {
+        case .routing, .delivering: return Accent.cyan.color
+        case .awaitingConfirmation: return Accent.amber.color
+        case .queued, .delivered: return Accent.blue.color
+        case .working: return Accent.purple.color
+        case .completed: return Accent.mint.color
+        case .failed: return Accent.red.color
         }
     }
 }

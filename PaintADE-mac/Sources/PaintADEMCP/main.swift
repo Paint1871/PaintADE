@@ -6,14 +6,13 @@ import Foundation
 ///
 /// Product default is **role-neutral peer collaboration**. The MCP surface
 /// exposes direct messages and pull-based shared memory; it does not elect a
-/// lead and does not ship a board manual into any agent context. Legacy board
-/// CLI commands remain available for the current UI while this contract is
-/// migrated.
+/// lead and does not ship a board manual into any agent context. Explicit
+/// Board compatibility remains outside this MCP tool list.
 enum PaintADEMCP {
     /// The facade implements the current handshake-based MCP revision and
-    /// keeps older clients interoperable. It deliberately does not advertise
-    /// the task capability because calls are delegated synchronously to the
-    /// local bridge and have their own durable peer-message lifecycle.
+    /// keeps older clients interoperable. It deliberately exposes no Claim,
+    /// Heavy-Run, or role-bound task capability; calls are delegated
+    /// synchronously to the local bridge and use the durable peer lifecycle.
     static let preferredProtocolVersion = "2026-07-28"
     static let supportedProtocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
     static let peerProviderIDs: Set<String> = ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
@@ -358,7 +357,7 @@ enum PaintADEMCP {
     ]
 
     /// Pins the peer MCP contract so a future tools-list edit cannot silently
-    /// reintroduce the role-bound board protocol.
+    /// reintroduce the removed Claim/Heavy-Run protocol.
     static func runSelfTest() -> Bool {
         var ok = true
         if negotiatedProtocolVersion(for: "2026-07-28") == "2026-07-28",

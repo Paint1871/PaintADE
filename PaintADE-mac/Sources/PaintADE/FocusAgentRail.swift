@@ -5,7 +5,7 @@ import AppKit
 /// The live terminal or browser stays in the large primary card. This rail is
 /// only navigation chrome: it never mirrors PTY/WebView pixels and therefore
 /// stays legible when a workspace contains more cards than fit on screen.
-enum FocusRailTarget: Equatable {
+enum FocusRailTarget: Hashable {
     case agent(String)
     case browser(String)
 }
@@ -201,7 +201,7 @@ final class FocusAgentRail: NSObject {
     private let countLabel = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let stack = NSStackView()
-    private var entries: [Entry] = []
+    private var rowsByTarget: [FocusRailTarget: AgentRow] = [:]
 
     var onSelect: ((FocusRailTarget) -> Void)?
     var isVisible: Bool { window.isVisible }
@@ -309,7 +309,7 @@ final class FocusAgentRail: NSObject {
 
     func update(frame: NSRect, agentEntries: [Entry], browserEntries: [Entry]) {
         countLabel.stringValue = agentEntries.isEmpty ? "" : "\(agentEntries.count)"
-        entries.removeAll(keepingCapacity: true)
+        rowsByTarget.removeAll(keepingCapacity: true)
         stack.arrangedSubviews.forEach {
             stack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -339,8 +339,20 @@ final class FocusAgentRail: NSObject {
         row.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(row)
         row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        entries.append(entry)
+        rowsByTarget[entry.target] = row
         return row
+    }
+
+    /// Screen-space frame of a visible row, used by workspace overlays such
+    /// as the Buddy's dispatch trail when focus mode hides the real card.
+    func frame(for target: FocusRailTarget) -> NSRect? {
+        guard window.isVisible,
+              let row = rowsByTarget[target],
+              let contentView = window.contentView else { return nil }
+        contentView.layoutSubtreeIfNeeded()
+        row.superview?.layoutSubtreeIfNeeded()
+        let contentFrame = row.convert(row.bounds, to: contentView)
+        return window.convertToScreen(contentFrame)
     }
 
     func orderFront() {

@@ -93,6 +93,32 @@ enum PeerMessaging {
     /// agent at its inbox and carries neither mission text nor role guidance.
     static let inboxWakeup = "PaintADE: Neue Peer-Nachricht im Posteingang. Nutze paintade_inbox oder paintade peer_inbox und antworte direkt."
 
+    /// Select the non-consuming, user-facing Realtime snapshot. The voice
+    /// surface is not an agent inbox and must not replay history or surface a
+    /// message addressed to an agent card that no longer exists. Agent-side
+    /// `paintade_inbox` keeps its own read cursor and uses the exact target
+    /// identity; this helper applies the same current-peer boundary without
+    /// marking anything read on the user's behalf.
+    static func currentVoiceInbox(
+        from messages: [PeerMessage],
+        activeAgentIDs: Set<String>,
+        limit: Int = defaultInboxLimit
+    ) -> [PeerMessage] {
+        guard limit > 0, !activeAgentIDs.isEmpty else { return [] }
+        return messages
+            .filter {
+                activeAgentIDs.contains($0.targetAgentID)
+                    && $0.inboxReadAt == nil
+                    && !$0.status.isTerminal
+            }
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            .prefix(min(limit, maxInboxLimit))
+            .map { $0 }
+    }
+
     static func clean(_ value: String?, max: Int) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)

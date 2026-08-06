@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-05
+**Stand:** 2026-08-06
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -12,10 +12,27 @@ PaintADE ist eine native macOS-App für mehrere CLI-Agenten. Die App verwaltet
 Fenster, PTYs, Agent-Identitäten, Projekte, Voice, Persistenz und den lokalen
 Bridge-/MCP-Zugang. Die Agenten bleiben eigenständige Peers.
 
-Wichtig: Für den normalen Peer-Pfad braucht niemand die Rolle eines
-Orchestrators. Ein Agent kann bei Bedarf selbst `paintade_spawn` beziehungsweise
-`paintade peer_spawn` benutzen. Der alte Orchestrator-/Board-/Run-Pfad bleibt als
-Kompatibilitätspfad im Code, ist aber nicht der MCP-Produktvertrag.
+Wichtig: Für den Peer-Pfad braucht niemand eine Lead- oder Orchestrator-Rolle.
+Ein Agent kann bei Bedarf selbst `paintade_spawn` beziehungsweise
+`paintade peer_spawn` benutzen. Der frühere Claim-/Heavy-Run-/Orchestrator-
+Stack ist entfernt. Der explizite Board-Pfad bleibt als kleine, getrennte
+Kompatibilität für bestehende UI-/Workspace-Daten erhalten; er ist weder
+Voraussetzung für Peer-Kommunikation noch Teil des MCP-Peer-Vertrags.
+
+## Entfernt: Claim-/Heavy-Run-/Orchestrator-Stack
+
+Die frühere TaskActivity-/Claim-Lifecycle, RunCenter-/RunModel-/RunBriefing-
+Logik, Run-Events und -Entscheidungen, Research-Release-Kopplung, Run-
+Wakeups/Receipts, OpenCode-Run-Steuerung, Canvas-Edges und die zugehörigen
+Run-/Task-/Research-CLI-Verben sind nicht mehr im Swift-Target verdrahtet.
+`paintade` akzeptiert nur noch den Peer-Vertrag, Workspace-Befehle und die
+expliziten Board-Kompatibilitätsverben `spawn`, `assign`, `result`, `collect`
+und `board`; das MCP-Toolset bleibt ausschließlich Peer/MCP.
+
+Die frische SQLite-Struktur erzeugt keine alten Claim-/Run-Tabellen mehr.
+Vorhandene Datenbanken werden bei der Migration nicht gelöscht: alte Tabellen
+bleiben als nicht verwendete historische Daten liegen und werden von der
+aktuellen App weder gelesen noch geschrieben.
 
 ## Peer-Kommunikation und Memory
 
@@ -58,6 +75,20 @@ Datei- oder Custom-Scheme-URLs.
 - Shared-, Thread- und Agent-Memory wird nur bei Bedarf über Tools gelesen und
   nicht pauschal in jeden Prompt kopiert.
 
+Die nativen Grok-Realtime-Tools folgen demselben Peer-Vertrag: `paintade_send`
+legt eine normale `PeerMessage` in die Ziel-Inbox, und ein optionaler Erstauftrag
+bei `paintade_spawn_agent` wird nach dem Öffnen der Karte ebenfalls als
+Peer-Nachricht angelegt. Der Realtime-Handler verwendet dafür ausschließlich
+den Peer-Bus.
+
+`paintade_inbox` in der Voice-Oberfläche ist eine nicht-konsumierende
+Benutzeransicht: Sie zeigt nur ungelesene, nicht-terminale Peer-Nachrichten,
+deren stabile `targetAgentID` zu einer aktuell geöffneten Agentenkarte gehört.
+Nachrichten für geschlossene oder ersetzte Karten sowie alte Board-Daten
+werden nicht als aktuelle Inbox-Aufträge ausgegeben. Die Ansicht
+markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
+über den normalen MCP-`paintade_inbox`-Pull.
+
 ## Voice: zwei bewusst getrennte Pfade
 
 1. **Grok Realtime Voice:** native xAI-Realtime-WebSocket-Verbindung über die
@@ -77,6 +108,13 @@ Bestätigungen, damit nicht zwei Stimmen gleichzeitig sprechen. Außerhalb der
 Realtime-Session kann Grok TTS mit derselben Stimme als normale
 Bestätigungsstimme verwendet werden; danach greifen Qwen, Piper oder die
 macOS-Systemstimme als Fallbacks.
+
+Eine über `paintade_send` angenommene Grok-Voice-Aufgabe wird visuell als
+blau-lilaner Neonpunkt mit kurzer Nachziehspur vom Buddy zum Ziel dargestellt.
+Der Zielpunkt ist im normalen Canvas die Agentenkarte und im Fokusmodus die
+sichtbare Agentenzeile im Rail. Die Sternschnuppe ist eine Präsentations-
+Bestätigung des App-seitigen Hand-offs; der tatsächliche Zustellstatus bleibt
+separat und wird nur durch den Delivery-Receipt bestätigt.
 
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
@@ -98,14 +136,16 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
   stehen vorhandene Browserkarten in denselben klickbaren Zeilen; ein Klick
   wechselt die große Primärkarte zwischen Terminal und Browser. Beim Verlassen
   wird das normale Canvas-Layout wiederhergestellt.
-- `paintade_send` für direkte Textaufgaben mit Confirmation-Gate.
+- `paintade_send` für Peer-Nachrichten mit Confirmation-Gate; der Rückgabestatus
+  stammt aus dem dauerhaften Peer-Bus.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
   Der Name ist optional: Bei „schließ den/ihn/diesen Agenten“ verwendet Grok
   den zuletzt fokussierten Agenten oder — wenn genau einer offen ist — diesen;
   bei Mehrdeutigkeit nennt PaintADE die offenen Agenten. Im Standardmodus
   bleibt das Schließen bestätigungspflichtig.
-- `paintade_inbox` für eine benutzerfreundliche Zusammenfassung von aktuellen
-  Agent-Reports, Peer-Nachrichten und offenen Aufgaben.
+- `paintade_inbox` für eine nicht-konsumierende Zusammenfassung neuer
+  Peer-Nachrichten an aktuell geöffnete Agenten. Board-Kompatibilitätsdaten
+  gehören nicht zu dieser Ansicht.
 - Shared Memory lesen/schreiben.
 
 ## Workspace und Fenster
@@ -126,7 +166,23 @@ UI-Orientierung:
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
   sichtbarem Grok-Realtime-Statusschalter.
+- Texteingaben aus Dock und Command-Suche verwenden denselben
+  `FeedbackChannel` wie Fusion Voice. Eine kleine, ungerahmte Statuszeile über
+  dem Dock zeigt Routing, Bestätigung, Peer-Inbox, Zustell-/Arbeitsübergänge
+  und Abschluss bzw. Fehler; ein Klick öffnet den kurzen Verlauf in einer
+  zurückhaltenden Pixel-Glass-Fläche.
+  Eingabetext und Verlauf bleiben flüchtig und werden weder in SessionStore
+  noch im Audit-Log gespeichert.
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
+- Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden
+  Terminal-Controller und PTYs erhalten, aber nur Terminalkarten aus dem
+  aktiven Projekt werden angezeigt und angeordnet; Browserkarten bleiben als
+  Workspace-Researchkarten global. Benutzerseitig neue Terminals
+  werden der aktuell ausgewählten Projektmappe zugeordnet; delegierte Spawns
+  behalten weiterhin den Workspace ihres Quell-Agenten. Beim Zurückwechseln
+  erscheinen die vorherigen Karten mit ihrem eigenen Layout wieder. Karten
+  ohne Workspace-Zuordnung gehören nur zur projektlosen Standardseite und
+  werden auf einer ausgewählten Projektseite ausgeblendet.
 - Browserkarten für Research und Ergebnis-Previews; lokale HTML-Previews sind
   temporär, Webkarten bleiben wie bisher als Workspace-Fenster erhalten.
 - Die Canvas-Anordnung gilt für Agenten- und Browserkarten gemeinsam: „Nur neue
@@ -189,35 +245,15 @@ cd /Users/lennox/Documents/PaintADE/PaintADE-mac
 swift run PaintADEMCP --selftest
 ```
 
-### Selftest-Zuschnitt (2026-08-05)
+### Selftest (2026-08-06)
 
-Aus `PaintADE-mac/Sources/PaintADE/SelfTest.swift` wurden die Selftests des
-**geparkten Heavy-Run-/Orchestrator-Stacks** entfernt. Sie sicherten keinen
-aktuellen Produktpfad mehr ab (`heavyRunsEnabled` default `false`, MCP
-peer-first und rollenneutral) und blähten die Suite mit Claim-Trail,
-`next_task`/optional-ack, RunCenter, NudgeGate, Completion-Gates G1–G8,
-Run-ACL, Orchestrator-Briefing, deliveryProof/orchestrable-Matrix und
-Run-Cluster-Layout auf.
+Der Selftest prüft jetzt ausschließlich den aktuellen Peer-/Workspace-Vertrag,
+Bridge-Autorität, Provider-Readiness, die explizite Board-Kompatibilität sowie
+Layout- und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
+Pure-Tests sind nicht mehr Teil des Targets.
 
-**Entfernt (Beispiele):** `Orchestrator contract`, Heavy-Anteile der Worker-
-MCP-Inbox (deliveryProof, channel-honesty-Leiter, orchestrable preflight),
-Run-Join-Pins für Research-Release, Claim-Gate/Inbox-Pull/Claim-Trail,
-sämtliche Sektionen `Orchestrator runs:*` (model, MCP wake-ups, persistence,
-RunCenter, RunACL, review fixes inkl. NudgeGate), Canvas-edges/Run-Cluster.
-
-**Behalten:** Peer-Messaging/Memory, Bridge-Protokoll und Token/ACL-Kern,
-Board-PR1 (leichter CLI-Kompatibilitätspfad), Provider-Launch/YOLO/Readiness,
-IntentParser/SafetyGate/Fusion, SessionStore-Migrationen, Canvas/WindowLayout,
-CLI-Bridge-Integration, OpenCode-MCP-Readiness und peer wake-up, MCP-Helper-
-Selftest (`PaintADEMCP --selftest`).
-
-Die Heavy-Run- und Board-Produktionspfade im Code bleiben als Kompatibilität
-erhalten; nur die Selftest-Fläche wurde an den peer-first-Vertrag angepasst.
-Wer Heavy Runs reaktiviert, muss die zugehörigen Pure-Tests gezielt wieder
-aufbauen — die alte Suite war Historie, kein aktueller Produktvertrag.
-
-Nach dem Zuschnitt (2026-08-05): **`PaintADE --selftest` → 584 passed, 0 failed**;
-`PaintADEMCP --selftest` bleibt grün.
+Nach der Bereinigung: **`PaintADE --selftest` → 40 passed, 0 failed**;
+`PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag.
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
@@ -234,7 +270,10 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
   Inbox-Limits und Memory-Datenmodell.
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — Agenten, Fenster,
   Spawn, Close, Workspace-Vererbung.
-- `PaintADE-mac/Sources/PaintADE/BoardOrchestration.swift` — Legacy-
-  Board-/Lead-Kompatibilität; nicht mit dem peer-first MCP-Vertrag verwechseln.
+- `PaintADE-mac/Sources/PaintADE/BoardCenter.swift`, `BoardModel.swift` und
+  `BoardOrchestration.swift` — explizite Board-Kompatibilität; nicht mit dem
+  peer-first MCP-Vertrag verwechseln.
+- `PaintADE-mac/Sources/PaintADE/WorkspaceActivityOverview.swift` und
+  `ActivityOverviewPanel.swift` — flüchtige Peer-/Workspace-Übersicht.
 - `PaintADE-mac/Sources/PaintADEMCP/main.swift` — MCP-Facade und Tool-Liste.
 - `PaintADE-mac/Tools/paintade` — CLI-Vertrag.

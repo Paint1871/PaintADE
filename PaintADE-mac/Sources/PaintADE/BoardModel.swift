@@ -248,7 +248,8 @@ struct BoardSnapshot: Equatable {
 // MARK: - Providers
 
 enum BoardProviders {
-    /// Separate from `ProviderDelivery.orchestrableProviderIDs` (heavy MCP path).
+    /// Separate from the peer MCP provider matrix; Board remains an explicit
+    /// compatibility surface for assignment/result workflows.
     static let boardSpawnProviderIDs: [String] =
         ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
 
@@ -323,8 +324,8 @@ enum BoardFormatting {
         """
     }
 
-    /// Short lead contract for interactive TUIs (one submit). Long manuals
-    /// clutter the composer and feel like a dump when crowning Orchestrator.
+    /// Short Board-lead contract for interactive TUIs (one submit). Long
+    /// manuals clutter the composer and are not part of Peer messaging.
     static let leadWakePrompt =
         "[PaintADE Lead] Du bist Board-Lead. Nur echte Worker-Ergebnisse — nie erfinden. " +
         "Loop: paintade spawn <provider> <name> → paintade assign <name> \"<task>\" → " +

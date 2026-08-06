@@ -1,6 +1,6 @@
 # PaintADE Handoff
 
-## READ FIRST — aktueller Stand (2026-08-05)
+## READ FIRST — aktueller Stand (2026-08-06)
 
 Der aktuelle, kompakte Übergabestand steht in
 [`docs/current-state.md`](./docs/current-state.md). Dieses Dokument ist die
@@ -17,13 +17,14 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
   Wake-ups sind keine Zustellung.
 - Der Grok-Realtime-Voice-Agent ist nativ über die vorhandene
   `~/.grok/auth.json`-OAuth-Sitzung angebunden. Er kann Agenten öffnen,
-  schließen (mit Confirmation), Nachrichten senden, die Realtime-Inbox samt
-  Reports zusammenfassen und Shared Memory lesen/schreiben.
+  schließen (mit Confirmation), Nachrichten senden, eine nicht-konsumierende
+  Peer-Inbox zusammenfassen und Shared Memory lesen/schreiben.
 - PaintADEs Fullscreen-Hintergrundfenster ist der Space-Anker für Agent-Karten
   und Buddy. Delegierte Spawns erben den Workspace, damit sie nicht auf dem
   Main-Monitor landen.
-- Der alte Orchestrator-/Board-/Heavy-Run-Pfad bleibt als Kompatibilität im
-  Code, ist aber nicht die aktuelle MCP-Produktannahme.
+- Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt. Der explizite
+  Board-Pfad bleibt als getrennte UI-/Workspace-Kompatibilität bestehen und
+  ist nicht die aktuelle MCP-Produktannahme.
 
 Der Arbeitsstand dieser Übergabe liegt auf `main`; der bestätigte Snapshot wird
 auf `release` veröffentlicht. Vor einem Commit immer `git status` prüfen.
@@ -95,11 +96,11 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/BrowserWindowController.swift` — first native `WKWebView` browser canvas card
 - `PaintADE-mac/Sources/PaintADE/BrowserNavigation.swift` — safe HTTP/HTTPS address and search resolver
 - `PaintADE-mac/Sources/PaintADE/AutoArrangeMode.swift` — persistent/manual/new-card/automatic placement policy
-- `PaintADE-mac/Sources/PaintADE/ProviderLaunchReadiness.swift` — pure provider-output gate for queued prompts/tasks
-- `PaintADE-mac/Sources/PaintADE/TaskActivity.swift` — durable task hand-off and workspace-overview model
-- `PaintADE-mac/Sources/PaintADE/ActivityOverviewPanel.swift` — compact read-only team/task/research overview
-- `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — visible coordinator briefing + PTY environment that exposes the bundled `paintade` client
-- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the token-protected bridge: 12 verbs, `--json` envelope, exit-code contract 0/1/2
+- `PaintADE-mac/Sources/PaintADE/ProviderLaunchReadiness.swift` — pure provider-output gate for queued peer messages
+- `PaintADE-mac/Sources/PaintADE/WorkspaceActivityOverview.swift` — peer/browser workspace snapshot
+- `PaintADE-mac/Sources/PaintADE/ActivityOverviewPanel.swift` — compact read-only workspace overview
+- `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — PTY environment that exposes the bundled `paintade` client
+- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the token-protected bridge: peer, workspace, and explicit Board compatibility verbs
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — open/close, automatic window arrangement, persistence, agent-control primitives, project state + flows (create/open/switch/forget, workspace threading)
 - `PaintADE-mac/Sources/PaintADE/CommandBarController.swift` — compact bottom command bar (mic state, input field, project/search/+ menus) — replaces DockController
 - `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` — compact Spotlight-style launcher (fuzzy search, keyboard nav, stable presentation state, ⌥Space, click-outside/app-switch dismissal)
@@ -109,7 +110,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/ProviderShortcut.swift` — typed-only exact provider shortcuts ("agy" → Gemini, terminal aliases)
 - `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal + sendInput)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
-- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout
+- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout, PeerMessages, and scoped memory (schema v12)
 - `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — natural-language parser: verb tables, two-pass recipient scan, leftmost-connector task slicing, `ParseResult` (intent/smallTalk/incomplete/none); `fuzzyMatch(_:in:)` also used by the window manager
 - `PaintADE-mac/Sources/PaintADE/Phonetics.swift` — Kölner Phonetik name resolution ("Ski" → Skye), tiered exact → Levenshtein → phonetic
 - `PaintADE-mac/Sources/PaintADE/CannedReplies.swift` — butler-toned replies for small talk + cut-off sentences
@@ -129,12 +130,11 @@ Key files:
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
 - `PaintADE-mac/Sources/PaintADE/BridgeServer.swift` — token-protected request/response bridge (pure `BridgeProtocol` codec + atomic-file transport), session.json capability token
 - `PaintADE-mac/Sources/PaintADE/AgentProtocol.swift` — stable agent ids, launch states (created/ready/failed), launch results
-- `PaintADE-mac/Sources/PaintADE/TaskActivity.swift` — task records with protocol fields + `TaskTransitions` state table
-- `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — dynamic orchestrator contract + `WorkerBriefing` payload + PTY env (token/agent id injection)
+- `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — durable direct-message lifecycle and scoped memory model
+- `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — PTY env with token/agent-id injection; no orchestration contract
 - `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + append-only jsonl recorder
-- `PaintADE-mac/Sources/PaintADE/ResearchRelease.swift` / `ResearchReleasePanel.swift` — explicit user-controlled browser research release
-- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI: 12 verbs over the bridge, `--json` envelope, exit-code contract
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless tests (307 checks)
+- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the bridge, `--json` envelope, exit-code contract
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless current-contract tests (40 checks)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
 

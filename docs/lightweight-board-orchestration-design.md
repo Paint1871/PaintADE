@@ -8,12 +8,13 @@
 | **Audience** | Senior engineers implementing multi-agent orchestration |
 | **Related** | `docs/architecture.md`, `docs/runs.md`, `docs/orchestrator-runs-ui-persistence-design.md`, `docs/run-system-compatibility-audit.md` |
 
-> **Einordnung (2026-08-04):** Dieses Dokument ist ein historisches Board-
-> Design und beschreibt weiterhin implementierte Kompatibilität. Der aktuelle
-> Standard ist der rollenneutrale Peer-Bus mit direkter Zustellung und scoped
-> Memory; siehe [`docs/current-state.md`](./current-state.md). Agents dürfen
-> aus diesem Dokument keine Pflicht ableiten, einen Lead/Orchestrator zu wählen
-> oder MCP als alleinigen Zustellweg zu verwenden.
+> **Einordnung (2026-08-06):** Dieses Dokument ist ein historisches Board-
+> Design. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack, auf den es sich
+> bezieht, ist entfernt; nur die kleine Board-Kompatibilität ist noch separat
+> vorhanden. Der aktuelle Standard ist der rollenneutrale Peer-Bus; siehe
+> [`docs/current-state.md`](./current-state.md). Agents dürfen aus diesem
+> Dokument keine Pflicht ableiten, einen Lead/Orchestrator zu wählen oder MCP
+> als alleinigen Zustellweg zu verwenden.
 
 ---
 
@@ -31,7 +32,8 @@ This design introduces **Board Orchestration**: a lightweight, file-backed share
 4. **Collect never synthesizes** results.
 5. Follow-up assign works after a real collect.
 
-The heavy run/MCP system is **parked, not deleted**: code stays; default product orchestration is the board; `heavyRunsEnabled` re-enables heavy runs later.
+The heavy run/MCP system described here was later removed. This document is
+kept only to explain why the explicit Board compatibility surface exists.
 
 ---
 

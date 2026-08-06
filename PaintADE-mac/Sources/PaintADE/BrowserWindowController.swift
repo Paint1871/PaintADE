@@ -65,15 +65,6 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// visible context only; the browser never exposes page contents back to
     /// that agent automatically.
     let sourceName: String?
-    /// Immutable task/run attribution selected by the app bridge. These are
-    /// identifiers only; the card never exposes page content to the agent.
-    let taskID: String?
-    let runID: String?
-    /// How often the user explicitly released a summary from this card, and
-    /// when last. Releases are the only content path to agents.
-    private(set) var releasedCount = 0
-    private(set) var lastReleasedAt: Date?
-    private var releaseButton: BrowserToolbarButton!
     private var pageZoomUpdateWorkItem: DispatchWorkItem?
     private var statusLabel: String?
     /// The full-screen PaintADE background is the physical Space anchor for
@@ -93,17 +84,11 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     var onFrameChanged: ((BrowserWindowController) -> Void)?
     var onDidBecomeKey: ((BrowserWindowController) -> Void)?
     var onNavigationChanged: ((BrowserWindowController) -> Void)?
-    /// User clicked the release control — the app shell presents the
-    /// explicit release dialog.
-    var onReleaseRequested: ((BrowserWindowController) -> Void)?
-
-    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil, taskID: String? = nil, runID: String? = nil, localReadAccessURL: URL? = nil) {
+    init(id: String = UUID().uuidString, url: URL, title: String = "Research", sourceName: String? = nil, localReadAccessURL: URL? = nil) {
         self.id = id
         self.currentURL = url
         self.pageTitle = title
         self.sourceName = sourceName
-        self.taskID = taskID
-        self.runID = runID
         self.localReadAccessURL = localReadAccessURL
         self.isLocalPreview = url.isFileURL && localReadAccessURL != nil
         let configuration = WKWebViewConfiguration()
@@ -211,12 +196,6 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         reload.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(reload)
 
-        releaseButton = BrowserToolbarButton(symbol: "paperplane", label: "Zusammenfassung freigeben")
-        releaseButton.target = self
-        releaseButton.action = #selector(requestRelease)
-        releaseButton.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.addSubview(releaseButton)
-
         let addressWell = NSView()
         addressWell.wantsLayer = true
         addressWell.layer?.cornerRadius = 8
@@ -305,12 +284,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             reload.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             reload.widthAnchor.constraint(equalToConstant: 28),
             reload.heightAnchor.constraint(equalToConstant: 28),
-            releaseButton.leadingAnchor.constraint(equalTo: reload.trailingAnchor),
-            releaseButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            releaseButton.widthAnchor.constraint(equalToConstant: 28),
-            releaseButton.heightAnchor.constraint(equalToConstant: 28),
-
-            addressWell.leadingAnchor.constraint(equalTo: releaseButton.trailingAnchor, constant: 7),
+            addressWell.leadingAnchor.constraint(equalTo: reload.trailingAnchor, constant: 7),
             addressWell.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
             addressWell.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
             addressWell.heightAnchor.constraint(equalToConstant: 25),
@@ -412,8 +386,6 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     @objc private func goBack() { if webView.canGoBack { webView.goBack() } }
     @objc private func goForward() { if webView.canGoForward { webView.goForward() } }
     @objc private func reloadPage() { webView.reload() }
-    @objc private func requestRelease() { onReleaseRequested?(self) }
-
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else {
             decisionHandler(.cancel)
@@ -428,15 +400,6 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             // Keep mailto:, custom schemes and file escapes out of the card.
             decisionHandler(.cancel)
         }
-    }
-
-    /// Called by the app shell after a successful explicit release.
-    func markReleased() {
-        releasedCount += 1
-        lastReleasedAt = Date()
-        releaseButton.contentTintColor = Accent.mint.color
-        releaseButton.toolTip = "Zusammenfassung freigeben (\(releasedCount)× freigegeben)"
-        applyTitle()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -472,22 +435,9 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     }
     func windowDidBecomeKey(_ notification: Notification) { onDidBecomeKey?(self) }
 
-    /// Run label when this card has a release in a run (derived from
-    /// research_releases — no browser_cards column, no content stored).
-    private var runAffinity: String?
-
-    func setRunAffinity(_ label: String?) {
-        guard label != runAffinity else { return }
-        runAffinity = label
-        applyTitle()
-    }
-
     private func titleText() -> String {
         let source = sourceName.map { "  ·  \($0.uppercased())" } ?? ""
-        let released = releasedCount > 0 ? "  ·  FREIGEGEBEN" : ""
-        let run = runAffinity.map { "  ·  \($0)" } ?? ""
-        let task = taskID.map { "  ·  TASK \($0.prefix(8))" } ?? ""
-        return "browser  ·  \(siteLabel())\(source)\(task)\(released)\(run)"
+        return "browser  ·  \(siteLabel())\(source)"
     }
 
     private func siteLabel() -> String {
@@ -520,33 +470,6 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
                 attributes: [
                     .font: Theme.mono(11),
                     .foregroundColor: Accent.cyan.color,
-                ]
-            ))
-        }
-        if let taskID {
-            attributed.append(NSAttributedString(
-                string: "  ·  task \(taskID.prefix(8))",
-                attributes: [
-                    .font: Theme.mono(10),
-                    .foregroundColor: Theme.textDim,
-                ]
-            ))
-        }
-        if releasedCount > 0 {
-            attributed.append(NSAttributedString(
-                string: "  ·  freigegeben",
-                attributes: [
-                    .font: Theme.mono(10),
-                    .foregroundColor: Accent.mint.color,
-                ]
-            ))
-        }
-        if let runAffinity {
-            attributed.append(NSAttributedString(
-                string: "  ·  \(runAffinity)",
-                attributes: [
-                    .font: Theme.mono(10),
-                    .foregroundColor: Theme.textDim,
                 ]
             ))
         }

@@ -225,7 +225,7 @@ enum IntentParser {
             }
         }
 
-        // Lead: only explicit elect language — not "Fokus auf Orchestrator".
+        // Board lead: only explicit elect language — not a focus command.
         let electVerb = words.contains(where: {
             ["mach", "mache", "machen", "wird", "setze", "setz"].contains($0)
         })

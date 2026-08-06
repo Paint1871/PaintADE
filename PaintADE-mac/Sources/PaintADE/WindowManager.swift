@@ -1,15 +1,5 @@
 import AppKit
 
-/// Small, human-readable hand-off envelope for user-originated delegation.
-/// It deliberately carries only the source, a short correlation id and the
-/// user's task — never an MCP manual or a second orchestration prompt.
-enum DirectTaskEnvelope {
-    static func make(source: String, taskID: String, text: String) -> String {
-        let shortID = String(taskID.prefix(8))
-        return "PaintADE-Aufgabe von \(source) [\(shortID)]:\n\(text)\nWenn nötig, delegiere selbst an weitere Agenten und melde danach das Ergebnis."
-    }
-}
-
 /// Presentation policy for cards created by an already-running agent. A
 /// background delegation must be visible in its own workspace without
 /// stealing the user's active application/Space.
@@ -64,11 +54,6 @@ enum AppTerminationCleanup {
         for item in items { close(item) }
     }
 
-    /// A stopped app cannot receive another worker report.  Preserve already
-    /// terminal facts, but mark every still-open delivery as recoverable.
-    static func recoveredTaskState(for state: TaskActivityState) -> TaskActivityState {
-        state.isTerminal ? state : .interrupted
-    }
 }
 
 /// Keeps the last real PaintADE workspace frame through the short interval in
@@ -257,11 +242,6 @@ final class WindowManager {
     private var windows: [AgentWindowController] = []
     private var browserWindows: [BrowserWindowController] = []
     private var nameIndex = 0
-    /// Every assigned task needs an explicit worker acknowledgement. Timers
-    /// live at the manager level because subsequent tasks (not just the
-    /// launch task) use the same MCP inbox contract.
-    private var taskReceiptTimeouts: [String: DispatchWorkItem] = [:]
-    private let taskReceiptTimeoutInterval: TimeInterval = 90
     private let store = SessionStore()
     let speech: SpeechFeedback
 
@@ -280,20 +260,12 @@ final class WindowManager {
     private var orchestratorName: String?
     private var autoArrangeMode: AutoArrangeMode
     private var agentPermissionMode: AgentPermissionMode
-    private var taskActivities: [TaskActivity] = []
     /// Session registry: stable id → live agent facts. Closed agents leave
     /// the registry; their persisted window id survives for restore.
     private var agentRegistry: [String: AgentRecord] = [:]
     /// Capability registry: per-card agent tokens (SHA256-keyed, in-memory,
     /// per-launch). Provider cards only — plain terminals stay user-equal.
     let agentCapabilities = BridgeAgentRegistry()
-    /// The run model owner (runs, event trail, decisions, derived status).
-    /// IUO: constructed at the end of init; always present by the time any
-    /// handler touches it (bind with `!` at the use site, never `let x =`).
-    private(set) var runCenter: RunCenter!
-    /// Run limits snapshot source (clamped at config load; a started run
-    /// snapshots these into its own row — mid-run edits never move it).
-    private let runLimits: RunLimits
     /// Canonical geometry. Native window frames are projections through the
     /// active camera, never the long-term source of Canvas truth.
     private var agentWorldFrames: [ObjectIdentifier: NSRect] = [:]
@@ -327,10 +299,8 @@ final class WindowManager {
     /// Leaves visual breathing room above the compact command bar.
     private let layoutBottomInset: CGFloat = 72
 
-    /// Lightweight board orchestration (product path when heavy runs parked).
+    /// Lightweight board compatibility surface.
     private(set) var boardCenter = BoardCenter()
-    /// When false, RunCenter.tick/nudge stay dormant (design: heavyRunsEnabled).
-    private(set) var heavyRunsEnabled: Bool = false
     /// Result-command re-ping timers keyed by assignmentId (one per open assign).
     var boardReminderWorkItems: [String: DispatchWorkItem] = [:]
     static let boardReminderDelay: TimeInterval = 8 * 60
@@ -338,7 +308,6 @@ final class WindowManager {
     init(config: AppConfig) {
         speech = SpeechFeedback(config: config)
         canvasNavigationEnabled = config.canvasNavigationEnabled
-        heavyRunsEnabled = config.heavyRunsEnabled
         // v1: archive any prior board so agent tokens never mismatch restored rows.
         boardCenter.archiveActiveIfAny()
         // When canvas navigation is frozen, force an identity camera (offset
@@ -354,61 +323,8 @@ final class WindowManager {
         orchestratorName = config.orchestratorName
         autoArrangeMode = config.autoArrangeMode
         agentPermissionMode = config.agentPermissionMode
-        runLimits = config.runLimits
         loadProjectsState()
-        taskActivities = store.loadTaskActivities()
-        // A restart kills every PTY: tasks still awaiting a report will never
-        // receive one. Mark them interrupted (retry stays possible) instead
-        // of carrying zombie "assigned" rows into the new session. This runs
-        // BEFORE the run center loads, so suspended runs see honest facts.
-        let now = Date()
-        var revived = false
-        for index in taskActivities.indices where taskActivities[index].state == .assigned
-            || taskActivities[index].state == .acknowledged {
-            taskActivities[index].state = .interrupted
-            taskActivities[index].updatedAt = now
-            revived = true
-        }
-        if revived { store.saveTaskActivities(taskActivities) }
-
-        runCenter = RunCenter(
-            store: store,
-            audit: { [weak self] event in self?.auditEvent?(event) },
-            tasksProvider: { [weak self] in self?.taskActivities ?? [] },
-            failStaleTask: { [weak self] taskID, reason in
-                self?.transitionTask(id: taskID, to: .failed, actor: .app) { task in
-                    task.result = reason
-                    task.resultOrigin = .appDeliveryFailure
-                }
-            }
-        )
-        runCenter.onChanged = { [weak self] in self?.onActivityChanged?() }
-        runCenter.orchestratorProbe = { [weak self] in
-            guard let self, let orchestrator = self.windows.first(where: { $0.isOrchestrator }) else { return nil }
-            let moment = Date()
-            return RunCenter.OrchestratorProbe(
-                activity: orchestrator.recorder.activity(now: moment),
-                silence: orchestrator.recorder.lastOutputAt.map { moment.timeIntervalSince($0) },
-                lastLine: orchestrator.recorder.lastLine,
-                agentID: orchestrator.agentID
-            )
-        }
-        runCenter.typeToOrchestrator = { [weak self] text in
-            guard let orchestrator = self?.windows.first(where: { $0.isOrchestrator }) else { return false }
-            return orchestrator.sendInput(TerminalInput.submitting(text))
-        }
-        runCenter.speakLine = { [weak self] line in self?.speech.respond(line) }
-        runCenter.pendingConfirmationActive = { [weak self] in self?.voicePendingConfirmation?() ?? false }
-        runCenter.applyRelaunch()
-        _ = runCenter.pruneFinishedRunEvents()
     }
-
-    /// Wired by the app shell: whether a confirmation is pending (the nudge
-    /// pump must not talk over an open question).
-    var voicePendingConfirmation: (() -> Bool)?
-    /// Live (confirmMode, agentPermissionMode) for the run security-drift
-    /// flag — the run snapshots at start; live values come from the shell.
-    var liveSecurityLevels: (() -> (String, String))?
 
     /// Project list / current project changed — refresh menus + bar label.
     var onProjectsChanged: (() -> Void)?
@@ -430,12 +346,15 @@ final class WindowManager {
     private var workspaceFrameResolver = WorkspaceFrameResolver()
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
-    /// User-facing delegations are surfaced separately from agent-to-agent
-    /// inbox traffic so the Buddy can animate the actual dispatch.
-    var onUserTaskDispatched: ((TaskActivity) -> Void)?
-    /// Fired once a direct task envelope has physically reached the provider
-    /// composer and the task can move from assigned to acknowledged.
-    var onUserTaskDeliveryChanged: ((TaskActivity, Bool) -> Void)?
+    /// User-originated peer messages are surfaced separately so the Buddy can
+    /// animate the actual durable hand-off.
+    var onUserPeerMessageDispatched: ((PeerMessage) -> Void)?
+    var onUserPeerMessageDeliveryChanged: ((PeerMessage, Bool) -> Void)?
+    private(set) var lastPeerMessageFailureMessage: String?
+    /// Exact peer lifecycle callback for command feedback and other read-only
+    /// UI surfaces. The message itself remains the durable source of truth.
+    var onPeerMessageChanged: ((PeerMessage) -> Void)?
+    private(set) var lastSendTaskFailureMessage: String?
     /// Called when an image is dropped into an agent terminal. The app shell
     /// owns artifact storage and task delivery; WindowManager only routes the
     /// event from the correct card.
@@ -547,10 +466,9 @@ final class WindowManager {
         lastFocused = currentProjectWindows.last?.name
     }
 
-    /// After layout restore: if a card is orchestrator, start a board session,
+    /// After layout restore: if a card is the explicit Board lead, start a board session,
     /// set lead on meta, and deliver BoardLeadWake (badge alone is not enough).
     private func rebindBoardLeadAfterRestore() {
-        guard !heavyRunsEnabled else { return }
         guard let lead = windows.first(where: { $0.isOrchestrator }),
               BoardProviders.isBoardCapable(lead.provider.id) else { return }
         ensureBoardSession()
@@ -569,21 +487,15 @@ final class WindowManager {
     }
 
     /// The protocol-level spawn used by the bridge: returns the REAL id, the
-    /// REAL (possibly de-duplicated) name, the launch state, and — when a
-    /// first task was included — its task id. Voice/UI callers keep using
-    /// `openWindow`, which delegates here.
+    /// REAL (possibly de-duplicated) name and the launch state. Work is sent
+    /// separately as a durable peer message, so a card can never be created
+    /// with an implicit Board assignment.
     @discardableResult
     func spawnAgent(
         provider: Provider,
         requestedName: String?,
-        task: String? = nil,
         sourceAgentID: String? = nil,
-        expectedOutput: String? = nil,
-        spawnDepth: Int = 0,
-        runID: String? = nil,
-        required: Bool = true,
-        planEntryID: String? = nil,
-        actor: RunActor = .user
+        spawnDepth: Int = 0
     ) -> AgentLaunchResult? {
         let base: String
         if let requestedName, !requestedName.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -604,40 +516,6 @@ final class WindowManager {
             currentProjectWorkspace: effectiveWorkspace
         )
         let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: workspace)
-        let hasInitialTask = task?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        // First delivery must meet the same verified-capability requirement
-        // as later assignments.  In particular, Gemini's workspace lease is
-        // acquired here, before a card, task row, or task ID exists.
-        guard !hasInitialTask || controller.canReceiveMCPTaskDelivery() else {
-            discardUnshownController(controller)
-            return nil
-        }
-        // A spawn that explicitly carries work is one operation from the
-        // caller's perspective. Construct the durable task fact before the
-        // card enters any registries or can become visible; if the run became
-        // ineligible in the meantime, fail the whole spawn rather than
-        // creating a task-less worker that the lead could mistake for a
-        // successful delegation.
-        let initialTask: TaskActivity?
-        if let task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            guard let assigned = makeAssignedTask(
-                for: controller,
-                text: task,
-                sourceName: sourceAgentID.flatMap { agentRegistry[$0]?.name },
-                sourceAgentID: sourceAgentID,
-                expectedOutput: expectedOutput,
-                runID: runID,
-                depth: spawnDepth,
-                required: required,
-                planEntryID: planEntryID
-            ) else {
-                discardUnshownController(controller)
-                return nil
-            }
-            initialTask = assigned
-        } else {
-            initialTask = nil
-        }
         registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
         // After a board session exists, voice/UI opens auto-register idle workers.
@@ -655,13 +533,6 @@ final class WindowManager {
         let world = worldFrame(for: initialFrame)
         agentWorldFrames[ObjectIdentifier(controller)] = world
 
-        // Queue the task-free wake-up only after the card's place on the
-        // canvas is determined, but always persist its task/audit/run fact
-        // before `show()` can start a provider process.
-        if let initialTask {
-            controller.queueInitialTaskWakeup(taskID: initialTask.id)
-            recordAssignedTask(initialTask, to: controller, actor: actor)
-        }
         let belongsToCurrentProject = isInCurrentProject(controller)
         let shouldActivate = belongsToCurrentProject
             && CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
@@ -685,13 +556,11 @@ final class WindowManager {
         onActivityChanged?()
         speech.speak("\(name) gestartet")
 
-        let taskID = initialTask?.id
         let result = AgentLaunchResult(
             agentID: controller.agentID,
             name: name,
             providerID: provider.id,
-            state: agentRegistry[controller.agentID]?.state ?? .created,
-            taskID: taskID
+            state: agentRegistry[controller.agentID]?.state ?? .created
         )
         auditEvent?(AuditEvent(
             action: "agent.spawned",
@@ -762,14 +631,7 @@ final class WindowManager {
             self?.agentBecame(controller, state: state)
         }
         controller.onProviderUnavailable = { [weak self] c in
-            self?.failOpenTasks(of: c, reason: "CLI fehlt")
-            self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt. Wartende Aufgaben wurden nicht gesendet.")
-        }
-        controller.onPendingInputTimedOut = { [weak self] controller, taskIDs in
-            for taskID in taskIDs {
-                controller.settleInitialTaskReceipt(taskID: taskID)
-            }
-            self?.failQueuedTasks(taskIDs, reason: "CLI wurde nicht rechtzeitig eingabebereit; Aufgabe nicht zugestellt.")
+            self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt.")
         }
         controller.onBoardAssignmentTimedOut = { [weak self] controller, assignmentIDs in
             self?.handleBoardAssignmentTimeouts(controller: controller, assignmentIDs: assignmentIDs)
@@ -785,45 +647,8 @@ final class WindowManager {
                 self?.handlePeerDeliveryReceipt(messageID: messageID, delivered: delivered)
             }
         }
-        controller.onDirectTaskInputFlushed = { [weak self] controller, taskID in
-            DispatchQueue.main.async {
-                self?.handleDirectTaskInputFlushed(controller: controller, taskID: taskID)
-            }
-        }
         controller.onBoardUserResultRequest = { [weak self] controller, status in
             self?.promptUserBoardResult(controller: controller, status: status)
-        }
-        controller.onRunWakeupTimedOut = { [weak self] controller, runID in
-            guard let self else { return }
-            let reason = "Orchestrator \(controller.name) wurde nicht eingabebereit; MCP-Run-Wakeup nicht zugestellt."
-            guard self.runCenter.run(id: runID)?.orchestratorAgentID == controller.agentID else { return }
-            controller.settleRunWakeupReceipt(runID: runID)
-            guard self.runCenter.failRun(runID, reason: reason, actor: .app) != nil else { return }
-            self.speech.respond("\(controller.name): Der Run wurde nicht zugestellt und beendet.")
-        }
-        controller.onRunWakeupControlFailed = { [weak self] controller, runID in
-            guard let self,
-                  self.runCenter.run(id: runID)?.orchestratorAgentID == controller.agentID else { return }
-            let reason = "OpenCode-Steuerkanal für Orchestrator \(controller.name) nicht erreichbar; MCP-Run-Wakeup nicht zugestellt."
-            guard self.runCenter.failRun(runID, reason: reason, actor: .app) != nil else { return }
-            self.speech.respond("\(controller.name): Der lokale OpenCode-Steuerkanal war nicht erreichbar; Run beendet.")
-        }
-        controller.onRunWakeupReceiptTimedOut = { [weak self] controller, runID in
-            guard let self,
-                  self.runCenter.run(id: runID)?.orchestratorAgentID == controller.agentID else { return }
-            let reason = "Orchestrator \(controller.name) hat den MCP-Run-Wakeup nicht bestätigt; Run nicht gestartet."
-            guard self.runCenter.failRun(runID, reason: reason, actor: .app) != nil else { return }
-            self.speech.respond("\(controller.name): Der Run wurde nicht per MCP bestätigt und beendet.")
-        }
-        controller.onInitialTaskReceiptTimedOut = { [weak self] _, taskID in
-            self?.failInitialTaskWithoutReceipt(taskID)
-        }
-        controller.onWorkspaceMCPUnavailable = { [weak self] controller, taskID in
-            self?.failInitialTaskWithoutReceipt(
-                taskID,
-                reason: "PaintADE MCP ist im Workspace nicht verfügbar; Aufgabe wurde nicht an \(controller.name) übergeben."
-            )
-            self?.speech.respond("\(controller.name): PaintADE MCP ist im Workspace nicht verfügbar. Die Aufgabe wurde nicht gesendet.")
         }
         // Provider cards authenticate with their own per-card capability —
         // never with the user token, never self-asserted. Plain shells get
@@ -866,9 +691,9 @@ final class WindowManager {
     /// A capability-authenticated MCP call from a card is stronger evidence
     /// of readiness than terminal chrome: the bundled helper could only have
     /// been discovered and executed by that live provider process. This
-    /// closes the window where a worker has already claimed/reported work but
-    /// still appears as `created` merely because its TUI has not repainted a
-    /// prompt yet. A terminal-reported failure remains terminal.
+    /// closes the window where a card has already reached the bridge but still
+    /// appears as `created` merely because its TUI has not repainted a prompt.
+    /// A terminal-reported failure remains terminal.
     func markAgentReadyFromMCP(agentID: String) {
         guard var record = agentRegistry[agentID], record.state != .failed else { return }
         guard record.state != .ready else { return }
@@ -904,20 +729,6 @@ final class WindowManager {
             orchestratorName = nil
             persistOrchestratorName()
         }
-        // B3: losing the orchestrator mid-run blocks the run — nothing may
-        // silently continue on a revoked identity; nudges/timers stop.
-        if let active = runCenter.activeRun(), active.orchestratorAgentID == controller.agentID {
-            let reason = "Orchestrator-Karte geschlossen"
-            let ended: Run?
-            if active.status == .planning {
-                ended = runCenter.failRun(active.id, reason: reason, actor: .app)
-            } else {
-                ended = runCenter.blockRun(active.id, reason: reason, actor: .app)
-            }
-            if ended != nil {
-                auditEvent?(AuditEvent(action: "run.coordinator-lost", source: "app", target: active.id, outcome: active.status == .planning ? "failed" : "blocked"))
-            }
-        }
         if wasFocused {
             focusedTarget = firstFocusTarget()
             lastFocused = windows.first?.name
@@ -934,7 +745,6 @@ final class WindowManager {
         } else if autoArrangeMode == .automatic {
             arrangeWindows()
         }
-        interruptOpenTasks(of: controller)
         saveNow()
         onActivityChanged?()
         auditEvent?(AuditEvent(action: "agent.closed", source: "user", target: name, outcome: "ok"))
@@ -943,7 +753,7 @@ final class WindowManager {
 
     /// NSApplication termination must tear down child processes without
     /// applying the *user closed a card* semantics. In particular, do not
-    /// remove persisted cards, clear the orchestrator, block a run or speak a
+    /// remove persisted cards, clear the Board lead, block an assignment or speak a
     /// misleading "ended" notification. A normal app quit is recoverable on
     /// next launch; force quit remains inherently best-effort.
     func shutdownForAppTermination() {
@@ -959,7 +769,6 @@ final class WindowManager {
         let snapshot = windows
         AppTerminationCleanup.closeAll(snapshot) { controller in
             agentCapabilities.revoke(agentID: controller.agentID)
-            interruptOpenTasks(of: controller, recomputeRunStatus: false)
             controller.terminateForAppShutdown()
         }
         // A quit is not a user-close event, but it is still a useful,
@@ -1184,8 +993,6 @@ final class WindowManager {
         id: String = UUID().uuidString,
         title: String = "Research",
         sourceName: String? = nil,
-        taskID: String? = nil,
-        runID: String? = nil,
         frame: NSRect? = nil,
         localReadAccessURL: URL? = nil,
         automaticallyArrange: Bool = true
@@ -1199,8 +1006,6 @@ final class WindowManager {
             url: url,
             title: title,
             sourceName: sourceName,
-            taskID: taskID,
-            runID: runID,
             localReadAccessURL: localReadAccessURL
         )
         // Browser cards are canvas peers of terminal cards. Attach them to
@@ -1250,9 +1055,6 @@ final class WindowManager {
         controller.onDidBecomeKey = { [weak self] browser in
             self?.lastFocusedBrowserID = browser.id
         }
-        controller.onReleaseRequested = { [weak self] browser in
-            self?.presentResearchRelease(for: browser)
-        }
         browserWindows.append(controller)
         let initialFrame: NSRect
         if let frame {
@@ -1286,17 +1088,11 @@ final class WindowManager {
         return id
     }
 
-    /// Research cards by stable id (bridge `status`, release flow).
-    func researchCard(id: String) -> BrowserWindowController? {
-        browserWindows.first { $0.id == id }
-    }
-
     struct BrowserInfo {
         let id: String
         let title: String
         let url: URL
         let sourceName: String?
-        let releasedCount: Int
         let isLocalPreview: Bool
         let isFocused: Bool
     }
@@ -1310,7 +1106,6 @@ final class WindowManager {
                 title: browser.pageTitle,
                 url: browser.currentURL,
                 sourceName: browser.sourceName,
-                releasedCount: browser.releasedCount,
                 isLocalPreview: browser.isLocalPreview,
                 isFocused: lastFocusedBrowserID == browser.id || focusedTarget == .browser(browser.id)
             )
@@ -1324,114 +1119,6 @@ final class WindowManager {
         return true
     }
 
-    // MARK: Controlled research release
-
-    private var releasePanel: ResearchReleasePanel?
-
-    private func presentResearchRelease(for browser: BrowserWindowController) {
-        let panel = ResearchReleasePanel(
-            researchID: browser.id,
-            pageTitle: browser.pageTitle,
-            url: browser.currentURL,
-            agents: windows.map { (id: $0.agentID, name: $0.name, isOrchestrator: $0.isOrchestrator) },
-            boundTaskID: browser.taskID
-        )
-        panel.onRelease = { [weak self, weak panel, weak browser] release in
-            panel?.orderOut(nil)
-            self?.releasePanel = nil
-            guard let browser else { return }
-            self?.releaseResearch(from: browser, summary: release.summary, targetAgentID: release.targetAgentID, taskID: release.taskID)
-        }
-        panel.onCancel = { [weak panel, weak self] in
-            panel?.orderOut(nil)
-            self?.releasePanel = nil
-        }
-        releasePanel = panel
-        // Center on the research card itself — the release belongs to it.
-        let cardFrame = browser.window.frame
-        let origin = NSPoint(
-            x: cardFrame.midX - panel.frame.width / 2,
-            y: cardFrame.midY - panel.frame.height / 2
-        )
-        panel.setFrameOrigin(origin)
-        panel.makeKeyAndOrderFront(nil)
-    }
-
-    /// Delivers a user-written summary to one agent as a clearly labeled
-    /// research release. `summary` is what the user typed — page content is
-    /// never read out by the app itself. An explicit target wins; otherwise
-    /// the release goes to the agent owning the referenced task.
-    private func releaseResearch(from browser: BrowserWindowController, summary: String, targetAgentID: String?, taskID: String?) {
-        // A card opened by an agent belongs to its originating task. The
-        // release dialog displays that id read-only; enforce it here too so a
-        // future UI change cannot silently detach the artifact from its run.
-        if let boundTaskID = browser.taskID, taskID != boundTaskID {
-            speech.respond("Diese Research-Karte ist fest an Aufgabe \(boundTaskID.prefix(8)) gebunden.")
-            return
-        }
-        // A dangling task reference would mislead the orchestrator, so it is
-        // validated before anything is delivered.
-        var referencedTask: TaskActivity?
-        if let taskID {
-            guard let task = task(id: taskID) else {
-                speech.respond("Diese Task-ID kenne ich nicht — Freigabe abgebrochen.")
-                return
-            }
-            referencedTask = task
-        }
-        if let boundRunID = browser.runID,
-           let taskRunID = referencedTask?.runID,
-           taskRunID != boundRunID {
-            speech.respond("Diese Research-Karte gehört zu einem anderen Run — Freigabe abgebrochen.")
-            return
-        }
-        let target = targetAgentID.flatMap { id in windows.first { $0.agentID == id } }
-            ?? referencedTask.flatMap { controllerForTask($0) }
-        guard let target else {
-            speech.respond("Kein Zielagent für die Freigabe gefunden.")
-            return
-        }
-        let payload = ResearchRelease.payload(
-            researchID: browser.id,
-            pageTitle: browser.pageTitle,
-            url: browser.currentURL,
-            summary: summary,
-            taskID: referencedTask?.id
-        )
-        let releaseRunID = ResearchRelease.deliveryRunID(
-            browserRunID: browser.runID,
-            referencedTaskRunID: referencedTask?.runID,
-            activeRunID: runCenter.activeRun()?.id
-        )
-        guard let delivered = deliverTask(
-            to: target,
-            text: payload,
-            sourceName: "Research",
-            runID: releaseRunID
-        ) else {
-            speech.respond("Freigabe fehlgeschlagen.")
-            return
-        }
-        // Run association DERIVES from the referenced task (no new bridge
-        // verb, nothing fabricated); without a task reference the release
-        // joins the active run so its synthesis can cite it. It lands as a
-        // run event carrying the user-consented title/URL metadata — the
-        // completion gate verifies cited source ids against exactly these
-        // rows. Content itself travels only in the user's summary text.
-        runCenter.recordRelease(
-            researchID: browser.id,
-            runID: releaseRunID,
-            taskID: referencedTask?.id ?? delivered.id,
-            targetAgentID: target.agentID,
-            pageTitle: browser.pageTitle,
-            pageURL: browser.currentURL.absoluteString
-        )
-        browser.markReleased()
-        onActivityChanged?()
-        auditEvent?(AuditEvent(action: "research.released", source: "user", target: browser.id, outcome: "ok", detail: target.name))
-        speech.respond("Research an \(target.name) freigegeben.")
-    }
-
     private func restoreBrowsers() {
         for browser in store.loadBrowsers() {
             guard let url = URL(string: browser.url), BrowserNavigation.isWebURL(url) else { continue }
@@ -1442,7 +1129,7 @@ final class WindowManager {
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
             let world = worldFrame(from: browser, legacyFrame: legacyFrame)
-            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, taskID: browser.taskID, runID: browser.runID, frame: displayFrame(for: world), automaticallyArrange: false)
+            openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: displayFrame(for: world), automaticallyArrange: false)
             if let restored = browserWindows.last {
                 browserWorldFrames[ObjectIdentifier(restored)] = world
                 restored.window.setFrame(displayFrame(for: world), display: true)
@@ -1470,7 +1157,6 @@ final class WindowManager {
         applyWorldFrames()
         saveCanvasViewport()
         saveNow()
-        refreshRunVisuals()
         onCanvasViewportChanged?(canvasViewport)
     }
 
@@ -1484,7 +1170,6 @@ final class WindowManager {
         applyWorldFrames()
         saveCanvasViewport()
         saveNow()
-        refreshRunVisuals()
         onCanvasViewportChanged?(canvasViewport)
     }
 
@@ -1814,15 +1499,15 @@ final class WindowManager {
         windows.first { $0.agentID == agentID }
     }
 
-    /// Assign exactly one non-terminal agent as coordinator. The selected card
-    /// receives the visible briefing; all providers inherit `paintade` in PATH.
+    /// Assign exactly one non-terminal agent as the explicit Board lead. The
+    /// selected card receives the Board wake; all providers inherit `paintade` in PATH.
     @discardableResult
     func toggleOrchestrator(named name: String) -> Bool? {
         guard let target = controller(named: name), !target.provider.isPlainShell else { return nil }
         let enabling = !target.isOrchestrator
         // Pass 1: both registries first — session records (bridge agents/
-        // status, team lists) AND capability roles must be fresh before any
-        // briefing is built from them.
+        // status, team lists) AND capability roles must be fresh before the
+        // Board wake is delivered.
         for controller in windows {
             let isTheOne = enabling && controller === target
             agentRegistry[controller.agentID]?.isOrchestrator = isTheOne
@@ -1837,26 +1522,17 @@ final class WindowManager {
         }
         orchestratorName = enabling ? target.name : nil
         persistOrchestratorName()
-        // Board path: elect lead + paste five-verb contract (badge alone is not enough).
-        if !heavyRunsEnabled {
-            ensureBoardSession()
-            if enabling {
-                boardCenter.setLead(agentID: target.agentID, name: target.name)
-                deliverBoardLeadWake(to: target)
-            } else {
-                boardCenter.setLead(agentID: nil, name: nil)
-            }
-        }
-        // Re-election while an active run's orchestrator binding no longer
-        // matches the live role (card closed mid-run → B3 blocked, or the
-        // user simply moved the role): rebind so the run can resume under
-        // the new coordinator. Role rebinding, never creation.
-        if enabling, let active = runCenter.activeRun(),
-           active.orchestratorAgentID != target.agentID {
-            runCenter.rebindOrchestrator(runID: active.id, agentID: target.agentID, name: target.name)
+        // Explicit Board compatibility: a lead is only used by Board verbs;
+        // peer messages remain role-neutral and never inspect this flag.
+        ensureBoardSession()
+        if enabling {
+            boardCenter.setLead(agentID: target.agentID, name: target.name)
+            deliverBoardLeadWake(to: target)
+        } else {
+            boardCenter.setLead(agentID: nil, name: nil)
         }
         onActivityChanged?()
-        speech.respond(enabling ? "\(target.name) ist jetzt Orchestrator." : "Orchestrator deaktiviert.")
+        speech.respond(enabling ? "\(target.name) ist jetzt Board-Lead." : "Board-Lead deaktiviert.")
         return enabling
     }
 
@@ -1864,184 +1540,6 @@ final class WindowManager {
     /// is resolved server-side from the presented secret.
     func bridgeAuthority(forToken token: String) -> CallerAuthority {
         BridgeAuthorityResolver.resolve(token: token, userToken: BridgeSession.userToken, registry: agentCapabilities)
-    }
-
-    // MARK: Run overview, edges, badges, clustering
-
-    /// Pure snapshot the run panel consumes — assembled here (single source
-    /// of truth), capped for compactness.
-    func runOverview() -> RunOverview? {
-        guard var run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else { return nil }
-        runCenter.recomputeDerivedStatus(runID: run.id)
-        if let fresh = runCenter.run(id: run.id) { run = fresh }
-        let tasks = runCenter.runTasks(run.id)
-        let planRows = run.plan.map { entry -> RunOverview.PlanRow in
-            let state: String
-            if let taskID = entry.taskID, let task = tasks.first(where: { $0.id == taskID }) {
-                switch task.state {
-                case .done: state = "erledigt"
-                case .blocked: state = "blockiert"
-                case .failed: state = "fehlgeschlagen"
-                case .cancelled, .interrupted: state = "gestoppt"
-                case .assigned, .acknowledged: state = "aktiv"
-                }
-            } else {
-                state = "offen"
-            }
-            return RunOverview.PlanRow(id: entry.id, title: entry.title, dependsOn: entry.dependsOn, state: state)
-        }
-        let reports = TaskActivity.recentAgentResponses(from: tasks)
-            .map { task in
-                RunOverview.ReportRow(
-                    taskID: task.id,
-                    target: task.targetName,
-                    state: task.state.rawValue,
-                    expectedOutput: task.expectedOutput,
-                    result: task.result ?? "",
-                    excerpt: String((task.result ?? "").prefix(80))
-                )
-            }
-        var controls = Set<RunOverview.ControlAction>()
-        switch run.status {
-        case .running, .waiting, .blocked: controls = [.pause, .cancel]
-        case .paused, .suspended: controls = [.resume, .cancel]
-        case .planning, .completed, .failed, .cancelled: controls = [.cancel]
-        }
-        if run.status.isTerminal { controls = [] }
-        let workers = Set(tasks.compactMap { task -> String? in
-            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
-            return agentID
-        })
-        let parallel = tasks.filter { $0.state == .assigned || $0.state == .acknowledged || $0.state == .blocked }.count
-        let totalRetries = runCenter.events(runID: run.id, since: 0, limit: 200, kinds: [.taskRetry]).count
-        let liveLevels = liveSecurityLevels?() ?? (run.security.confirmMode, run.security.agentPermissionMode)
-        return RunOverview(
-            run: run,
-            planRows: planRows,
-            taskRows: TaskActivity.runOverviewRows(from: tasks),
-            reports: Array(reports),
-            openDecisions: runCenter.openDecisions(run.id),
-            releases: Array(runCenter.releases(runID: run.id).suffix(3)),
-            controls: controls,
-            securityDrifted: run.security.confirmMode != liveLevels.0 ||
-                run.security.agentPermissionMode != liveLevels.1,
-            readiness: agentReadinessLabels(),
-            progress: RunOverview.LimitsProgress(
-                workers: workers.count, maxWorkers: run.limits.maxWorkers,
-                parallel: parallel, maxParallel: run.limits.maxParallel,
-                retries: totalRetries, maxRetries: run.limits.maxTotalRetries,
-                minutes: Int(run.accumulatedRuntime / 60), maxMinutes: run.limits.maxRuntimeMinutes
-            )
-        )
-    }
-
-    /// Last finished run for the panel when nothing is active.
-    private var runs: [Run] { runCenter.runs }
-
-    /// Screen-space edges from the REAL window frames — the background view
-    /// converts them into its own coordinates. Cap 24, newest tasks first.
-    func canvasEdges() -> [CanvasEdge] {
-        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else { return [] }
-        guard let orchestratorWindow = windows.first(where: { $0.agentID == run.orchestratorAgentID })?.window else { return [] }
-        var edges: [CanvasEdge] = []
-        for task in runCenter.runTasks(run.id).prefix(24) {
-            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID,
-                  let workerWindow = windows.first(where: { $0.agentID == agentID })?.window else { continue }
-            let style: CanvasEdgeStyle
-            switch task.state {
-            case .assigned, .acknowledged: style = .active
-            case .blocked, .failed: style = .blocked
-            case .done: style = .done
-            case .cancelled, .interrupted: continue
-            }
-            edges.append(CanvasEdge(from: orchestratorWindow.frame, to: workerWindow.frame, style: style))
-        }
-        for release in runCenter.releases(runID: run.id) {
-            guard let browserWindow = browserWindows.first(where: { $0.id == release.researchID })?.window,
-                  let targetAgentID = release.targetAgentID,
-                  let targetWindow = windows.first(where: { $0.agentID == targetAgentID })?.window else { continue }
-            edges.append(CanvasEdge(from: browserWindow.frame, to: targetWindow.frame, style: .research))
-        }
-        return edges
-    }
-
-    /// Pushes edges to the background and refreshes title badges — called on
-    /// activity changes, window moves and pan/zoom.
-    var runEdgesSink: (([CanvasEdge]) -> Void)?
-
-    func refreshRunVisuals() {
-        runEdgesSink?(canvasEdges())
-        updateRunBadges()
-    }
-
-    private func updateRunBadges() {
-        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }) else {
-            for controller in windows { controller.setRunBadge(nil) }
-            for browser in browserWindows { browser.setRunAffinity(nil) }
-            return
-        }
-        let tasks = runCenter.runTasks(run.id)
-        for controller in windows {
-            let count = tasks.filter { $0.targetAgentID == controller.agentID && !$0.state.isTerminal }.count
-            controller.setRunBadge(count > 0 ? "\(run.displayLabel)·\(count)" : nil)
-        }
-        let releases = runCenter.releases(runID: run.id)
-        for browser in browserWindows {
-            let affiliated = browser.runID == run.id || releases.contains { $0.researchID == browser.id }
-            browser.setRunAffinity(affiliated ? run.displayLabel : nil)
-        }
-    }
-
-    /// EXPLICIT clustering (menu + panel button); auto on run start only in
-    /// .automatic mode. Research cards keep their world frames unless they
-    /// are run-affiliated. Camera is never moved.
-    func clusterActiveRun() {
-        guard let run = runCenter.activeRun() ?? runs.last(where: { !$0.status.isTerminal }),
-              let visible = workspaceVisibleFrame() else { return }
-        let tasks = runCenter.runTasks(run.id)
-        let workerIDs = tasks.compactMap { task -> String? in
-            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
-            return tasks.contains { $0.targetAgentID == agentID && !$0.state.isTerminal } ? agentID : nil
-        }
-        let uniqueWorkerIDs = Array(NSOrderedSet(array: workerIDs)) as? [String] ?? []
-        let releases = runCenter.releases(runID: run.id)
-        let orchestratorSize = windows.first { $0.agentID == run.orchestratorAgentID }?.window.frame.size ?? minWindowSize
-        let frames = RunClusterLayout.frames(
-            origin: NSPoint(x: visible.minX + layoutMargin, y: visible.minY + layoutBottomInset),
-            area: NSSize(width: visible.width - layoutMargin * 2, height: visible.height - layoutBottomInset - layoutMargin),
-            orchestratorSize: orchestratorSize,
-            workerCount: uniqueWorkerIDs.count,
-            researchCount: releases.count
-        )
-        // The layout is computed in SCREEN space (like arrangedWorldFrames);
-        // moveCard expects WORLD frames — unproject through the same camera.
-        func toWorld(_ rect: NSRect) -> NSRect {
-            canvasTransform?.unproject(rect) ?? rect
-        }
-        if let orchestrator = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
-            moveCard(orchestrator.window, toWorld: toWorld(frames.orchestrator))
-        }
-        for (agentID, frame) in zip(uniqueWorkerIDs, frames.workers) {
-            if let worker = windows.first(where: { $0.agentID == agentID }) {
-                moveCard(worker.window, toWorld: toWorld(frame))
-            }
-        }
-        for (release, frame) in zip(releases, frames.research) {
-            if let browser = browserWindows.first(where: { $0.id == release.researchID }) {
-                moveCard(browser.window, toWorld: toWorld(frame))
-            }
-        }
-        refreshRunVisuals()
-        saveNow()
-    }
-
-    private func moveCard(_ window: NSWindow, toWorld world: NSRect) {
-        if let owner = windows.first(where: { $0.window === window }) {
-            agentWorldFrames[ObjectIdentifier(owner)] = world
-        } else if let browser = browserWindows.first(where: { $0.window === window }) {
-            browserWorldFrames[ObjectIdentifier(browser)] = world
-        }
-        window.setFrame(displayFrame(for: world), display: true, animate: true)
     }
 
     private func controller(named name: String) -> AgentWindowController? {
@@ -2053,7 +1551,7 @@ final class WindowManager {
             return byID
         }
         // An id prefix (≥ 8 chars) counts only when it is UNIQUE — prefix
-        // comfort for orchestrators, never a guessing back door. Ambiguous
+        // comfort for Board leads, never a guessing back door. Ambiguous
         // prefixes deliberately match nothing.
         if needle.count >= 8 {
             let prefixMatches = windows.filter { $0.agentID.lowercased().hasPrefix(needle.lowercased()) }
@@ -2086,6 +1584,13 @@ final class WindowManager {
             return .browser(browser.id)
         }
         return nil
+    }
+
+    func agentFrame(idOrName: String) -> NSRect? {
+        guard let controller = controller(named: idOrName) ?? windows.first(where: { $0.agentID == idOrName }) else {
+            return nil
+        }
+        return controller.window.frame
     }
 
     @discardableResult
@@ -2127,507 +1632,6 @@ final class WindowManager {
     @discardableResult
     func focusBrowser(id: String) -> Bool {
         focus(browserID: id)
-    }
-
-    /// Legacy task send for typed/bridge compatibility paths. User voice uses
-    /// `dispatchTaskFromUser` so it cannot fall back to lead-bound board or
-    /// MCP inbox delivery.
-    ///
-    /// - **Orchestrable** providers (Claude, Codex, Gemini, OpenCode): structured
-    ///   MCP inbox delivery only — same protocol as the bridge.
-    /// - **Non-orchestrable** (Qwen, Grok, plain shell): type the task into the
-    ///   PTY. These cards cannot receive MCP work; saying "agent not found"
-    ///   when Rocky (Qwen) is sitting on the canvas was a false negative.
-    ///
-    /// Bridge/orchestrator code must keep calling `deliverTask` /
-    /// `deliverTaskResult` directly so unsupported providers stay MCP-strict.
-    ///
-    /// Last failure copy for voice/bar (single speaker — avoid double TTS).
-    /// Cleared on each `sendTask` entry; set only when returning false with a
-    /// user-facing reason. Callers should prefer this over a generic message.
-    private(set) var lastSendTaskFailureMessage: String?
-    /// Legacy peer-bus failure copy, kept separate from the direct user-task
-    /// failure copy so bridged/board requests remain honest.
-    private(set) var lastPeerMessageFailureMessage: String?
-    /// Failure copy for the direct user-to-agent dispatch path.
-    private(set) var lastTaskDispatchFailureMessage: String?
-
-    /// User/Voice dispatch path: persist a normal task activity, then place a
-    /// short labeled envelope into the target provider's composer. This is not
-    /// an MCP inbox pull; MCP remains available to the receiving agent for
-    /// tools, spawning and reporting after the task is visible in its TUI.
-    @discardableResult
-    func dispatchTaskFromUser(
-        toName: String,
-        text: String,
-        sourceName: String = "Grok Voice"
-    ) -> TaskActivity? {
-        lastTaskDispatchFailureMessage = nil
-        guard let controller = controller(named: toName) else {
-            lastTaskDispatchFailureMessage = "\(toName) ist nicht geöffnet oder kein gültiges Agentenziel."
-            return nil
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            lastTaskDispatchFailureMessage = "Die Aufgabe ist leer."
-            return nil
-        }
-        guard !controller.isProviderMissing else {
-            lastTaskDispatchFailureMessage = "\(controller.name): Die \(controller.provider.label)-CLI fehlt. Aufgabe nicht gesendet."
-            return nil
-        }
-        let source = PeerMessaging.clean(sourceName, max: 80) ?? "PaintADE"
-        guard let activity = makeAssignedTask(
-            for: controller,
-            text: trimmed,
-            sourceName: source,
-            sourceAgentID: nil,
-            expectedOutput: nil,
-            runID: nil,
-            depth: 0,
-            required: true,
-            planEntryID: nil
-        ) else {
-            lastTaskDispatchFailureMessage = "\(controller.name) konnte die Aufgabe gerade nicht übernehmen."
-            return nil
-        }
-
-        // The actual write is readiness-gated and can remain queued while the
-        // provider is booting; a later timeout marks the same durable row as
-        // failed. Persistence happens first so the UI and receipt handler have
-        // a stable correlation id even when the provider is already ready.
-        let envelope = DirectTaskEnvelope.make(
-            source: source,
-            taskID: activity.id,
-            text: trimmed
-        )
-        recordAssignedTask(activity, to: controller, actor: .user)
-        onUserTaskDispatched?(activity)
-        _ = controller.sendDirectTaskInput(
-            TerminalInput.submitting(envelope),
-            taskID: activity.id
-        )
-        return activity
-    }
-
-    /// The agent-card frame is exposed read-only for workspace overlays such
-    /// as the Buddy's dispatch packet animation.
-    func agentFrame(idOrName: String) -> NSRect? {
-        controller(named: idOrName)?.window.frame
-    }
-
-    private func handleDirectTaskInputFlushed(
-        controller: AgentWindowController,
-        taskID: String
-    ) {
-        guard let acknowledged = acknowledgeTask(id: taskID, actorName: controller.name) else { return }
-        onUserTaskDeliveryChanged?(acknowledged, true)
-    }
-
-    /// Legacy user-originated peer messages enter the same durable peer bus
-    /// that agents use. The body is persisted first; the provider only
-    /// receives a short inbox wake-up and pulls the message itself.
-    @discardableResult
-    func sendPeerMessageFromUser(toName: String, text: String) -> PeerMessage? {
-        lastPeerMessageFailureMessage = nil
-        do {
-            return try sendPeerMessage(
-                toIDOrName: toName,
-                body: text,
-                conversationID: nil,
-                replyToID: nil,
-                authority: .user
-            )
-        } catch let error as PeerMessagingError {
-            switch error {
-            case .unauthorized:
-                lastPeerMessageFailureMessage = "Keine Berechtigung für Peer-Nachrichten."
-            case .invalidArgs(let message):
-                lastPeerMessageFailureMessage = message
-            case .notFound:
-                lastPeerMessageFailureMessage = "\(toName) ist nicht geöffnet oder kein gültiges Peer-Ziel."
-            case .conflict(let message):
-                lastPeerMessageFailureMessage = message
-            case .persistence:
-                lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht dauerhaft gespeichert werden."
-            }
-            return nil
-        } catch {
-            lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gesendet werden."
-            return nil
-        }
-    }
-
-    /// When heavy runs are parked and a board session/lead exists, this legacy
-    /// typed path uses **board assign** so `paintade collect` can see results.
-    @discardableResult
-    func sendTask(toName name: String, text: String, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true) -> Bool {
-        lastSendTaskFailureMessage = nil
-        guard let controller = controller(named: name) else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-
-        // Board product path (PR4): voice/typed → board assign only when a
-        // lead is elected — no soft-elect. F4: never fall through to untagged
-        // PTY/MCP (collect would stay empty while the TUI saw free text).
-        if !heavyRunsEnabled, BoardProviders.isBoardCapable(controller.provider.id) {
-            let leadElected = boardCenter.meta?.leadAgentID != nil
-                || agentRecords().contains(where: { $0.isOrchestrator })
-            if leadElected {
-                do {
-                    ensureBoardSession()
-                    _ = try assignBoardTask(
-                        toNameOrID: controller.agentID,
-                        text: trimmed,
-                        assignedBy: sourceName.flatMap { resolveAgentName($0) } ?? "user",
-                        authority: .user
-                    )
-                    controller.lastTask = trimmed
-                    // assignBoardTask already notifies activity
-                    return true
-                } catch let error as BoardError {
-                    // Single speaker: VoiceCoordinator reads lastSendTaskFailureMessage.
-                    lastSendTaskFailureMessage = "Board-Aufgabe an \(controller.name): \(error.germanMessage)"
-                    return false
-                } catch {
-                    lastSendTaskFailureMessage = "Board-Aufgabe an \(controller.name) konnte nicht zugestellt werden."
-                    return false
-                }
-            }
-        }
-
-        if controller.canReceiveMCPTaskDelivery() {
-            // A source that does not resolve to a real open card is dropped —
-            // activity attribution is trust-bound, never free text.
-            let ok = deliverTask(
-                to: controller,
-                text: trimmed,
-                sourceName: sourceName.flatMap { resolveAgentName($0) },
-                sourceAgentID: sourceAgentID,
-                expectedOutput: expectedOutput,
-                runID: runID,
-                required: required
-            ) != nil
-            if !ok {
-                lastSendTaskFailureMessage = "\(controller.name) ist da, aber die Aufgabe konnte ich gerade nicht zustellen. Prüfe, ob die CLI läuft."
-            }
-            return ok
-        }
-
-        // PTY fallback for Qwen / Grok / terminal (no board session/lead).
-        if controller.isProviderMissing {
-            lastSendTaskFailureMessage = "\(controller.name): Die \(controller.provider.label)-CLI fehlt. Aufgabe nicht gesendet."
-            return false
-        }
-        controller.lastTask = trimmed
-        // Queue-or-send: false only means "not this instant" (busy TUI) — the
-        // line sits in pendingInputs until the next provider prompt. Voice
-        // still treats that as accepted so the user is not told Rocky vanished.
-        _ = controller.sendInput(TerminalInput.submitting(trimmed))
-        return true
-    }
-
-    /// Why a structured delivery could not be created. Surfaces MCP capability
-    /// failures separately from missing CLI / closed cards so the bridge and
-    /// orchestrator see an honest reason instead of a generic "CLI fehlt".
-    enum TaskDeliveryFailure: Equatable {
-        case targetGone
-        case providerMissing
-        case mcpUnavailable
-        case runIneligible
-    }
-
-    /// Bridge delivery by exact id or (fallback) name.
-    @discardableResult
-    func deliverTask(toIDOrName target: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, depth: Int = 0, required: Bool = true, planEntryID: String? = nil, actor: RunActor = .user) -> TaskActivity? {
-        deliverTaskResult(
-            toIDOrName: target,
-            text: text,
-            sourceName: sourceName,
-            sourceAgentID: sourceAgentID,
-            expectedOutput: expectedOutput,
-            runID: runID,
-            depth: depth,
-            required: required,
-            planEntryID: planEntryID,
-            actor: actor
-        ).task
-    }
-
-    /// The shared delivery path for voice, URL and bridge hand-offs. Creates
-    /// the task record (stable id, exact source/target agent ids when known)
-    /// and persists it. The record stores the RAW assignment server-side. The
-    /// target receives only a content-free MCP wake-up and pulls its own task
-    /// with `next_task`.
-    @discardableResult
-    func deliverTask(
-        to controller: AgentWindowController,
-        text: String,
-        sourceName: String?,
-        sourceAgentID: String? = nil,
-        expectedOutput: String? = nil,
-        runID: String? = nil,
-        depth: Int = 0,
-        required: Bool = true,
-        planEntryID: String? = nil,
-        actor: RunActor = .user
-    ) -> TaskActivity? {
-        deliverTaskResult(
-            to: controller,
-            text: text,
-            sourceName: sourceName,
-            sourceAgentID: sourceAgentID,
-            expectedOutput: expectedOutput,
-            runID: runID,
-            depth: depth,
-            required: required,
-            planEntryID: planEntryID,
-            actor: actor
-        ).task
-    }
-
-    func deliverTaskResult(
-        toIDOrName target: String,
-        text: String,
-        sourceName: String?,
-        sourceAgentID: String? = nil,
-        expectedOutput: String? = nil,
-        runID: String? = nil,
-        depth: Int = 0,
-        required: Bool = true,
-        planEntryID: String? = nil,
-        actor: RunActor = .user
-    ) -> (task: TaskActivity?, failure: TaskDeliveryFailure?) {
-        guard let controller = controller(named: target) else {
-            return (nil, .targetGone)
-        }
-        return deliverTaskResult(
-            to: controller,
-            text: text,
-            sourceName: sourceName,
-            sourceAgentID: sourceAgentID,
-            expectedOutput: expectedOutput,
-            runID: runID,
-            depth: depth,
-            required: required,
-            planEntryID: planEntryID,
-            actor: actor
-        )
-    }
-
-    func deliverTaskResult(
-        to controller: AgentWindowController,
-        text: String,
-        sourceName: String?,
-        sourceAgentID: String? = nil,
-        expectedOutput: String? = nil,
-        runID: String? = nil,
-        depth: Int = 0,
-        required: Bool = true,
-        planEntryID: String? = nil,
-        actor: RunActor = .user
-    ) -> (task: TaskActivity?, failure: TaskDeliveryFailure?) {
-        // Every task delivery is a structured MCP capability, never a
-        // best-effort terminal paste. A user may still open an unsupported
-        // provider card, but it cannot be handed work through this protocol.
-        if !controller.canReceiveMCPTaskDelivery() {
-            return (nil, .mcpUnavailable)
-        }
-        if controller.isProviderMissing {
-            return (nil, .providerMissing)
-        }
-        guard let activity = makeAssignedTask(
-            for: controller,
-            text: text,
-            sourceName: sourceName,
-            sourceAgentID: sourceAgentID,
-            expectedOutput: expectedOutput,
-            runID: runID,
-            depth: depth,
-            required: required,
-            planEntryID: planEntryID
-        ) else {
-            // makeAssignedTask refuses missing CLI and ineligible runs; CLI
-            // was already checked above, so the remaining case is run membership.
-            return (nil, .runIneligible)
-        }
-        controller.wakeForMCPTask(taskID: activity.id)
-        recordAssignedTask(activity, to: controller, actor: actor)
-        return (activity, nil)
-    }
-
-    /// Build an assignment before delivery. A first task needs a real stable
-    /// ID before provider startup so its queued briefing can be acknowledged
-    /// through the MCP receipt protocol after the provider becomes ready.
-    private func makeAssignedTask(
-        for controller: AgentWindowController,
-        text: String,
-        sourceName: String?,
-        sourceAgentID: String? = nil,
-        expectedOutput: String? = nil,
-        runID: String? = nil,
-        depth: Int = 0,
-        required: Bool = true,
-        planEntryID: String? = nil
-    ) -> TaskActivity? {
-        // A card whose provider CLI is missing will never execute work —
-        // refuse the delivery instead of pretending it landed.
-        guard !controller.isProviderMissing else { return nil }
-        let now = Date()
-        var activity = TaskActivity(
-            id: UUID().uuidString,
-            targetName: controller.name,
-            sourceName: sourceName,
-            text: text,
-            state: .assigned,
-            createdAt: now,
-            updatedAt: now
-        )
-        activity.targetAgentID = controller.agentID
-        activity.sourceAgentID = sourceAgentID
-        activity.expectedOutput = expectedOutput
-        activity.runID = runID
-        activity.depth = depth
-        activity.required = required
-        activity.planEntryID = planEntryID
-        // Revalidate run membership at the delivery choke point: a gated
-        // delegation confirmed up to 20 s later must not land in a run that
-        // was paused/cancelled/finished in the meantime.
-        if let runID {
-            guard let run = runCenter.run(id: runID), run.status.isActive,
-                  run.status != .paused, run.status != .suspended else {
-                return nil
-            }
-        }
-        return activity
-    }
-
-    /// Persist only after a concrete delivery mechanism has been chosen:
-    /// a readiness-gated terminal input or Gemini's launch-time message.
-    private func recordAssignedTask(_ activity: TaskActivity, to controller: AgentWindowController, actor: RunActor) {
-        controller.lastTask = activity.text
-        taskActivities.insert(activity, at: 0)
-        // Keep the overview compact and bounded while retaining a useful
-        // restart-safe history. RUN-AWARE: rows of non-terminal runs are
-        // NEVER pruned — the completion gate's evidence (G2–G6) must not be
-        // destroyed by the UI compactor. Outside runs: terminal entries
-        // prune before active hand-offs, then by age.
-        if taskActivities.count > 80 {
-            taskActivities = TaskActivity.pruned(
-                taskActivities,
-                cap: 80,
-                activeRunIDs: Set(runCenter.runs.filter { $0.status.isActive }.map { $0.id })
-            )
-        }
-        store.saveTaskActivities(taskActivities)
-        armTaskReceipt(for: activity)
-        onActivityChanged?()
-        // Run trail: creation is recorded here (creation never passes through
-        // transitionTask); status recompute may promote planning → running.
-        if let runID = activity.runID {
-            runCenter.recordEvent(
-                .taskCreated, runID: runID, actor: actor,
-                taskID: activity.id, agentID: controller.agentID,
-                outcome: "assigned",
-                detail: activity.depth > 0 ? "depth:\(activity.depth)" : (activity.required ? "" : "optional")
-            )
-            runCenter.recomputeDerivedStatus(runID: runID)
-        }
-    }
-
-    // MARK: Task protocol operations (exact ids, real state transitions)
-
-    func task(id: String) -> TaskActivity? {
-        if let exact = taskActivities.first(where: { $0.id == id }) { return exact }
-        // Same unique-prefix rule as agent addressing.
-        guard id.count >= 8 else { return nil }
-        let prefixMatches = taskActivities.filter { $0.id.lowercased().hasPrefix(id.lowercased()) }
-        return prefixMatches.count == 1 ? prefixMatches[0] : nil
-    }
-
-    func tasks() -> [TaskActivity] { taskActivities }
-
-    /// Worker inbox pull — the one required receipt step.
-    ///
-    /// Returns, in order:
-    /// 1. the worker's already-open task (acknowledged + claimed by them), so
-    ///    a second `next_task` does not skip ahead while work is in flight;
-    /// 2. otherwise the oldest unclaimed `assigned` row for that agent.
-    ///
-    /// A first pull claims the row, moves it to `acknowledged`, and settles
-    /// the delivery receipt. A separate `ack` is not required.
-    ///
-    /// Trail action (`TaskClaimTrail`) is part of the return value so audit
-    /// and run-events are not freelanced in the bridge.
-    func claimNextAssignedTask(forAgentID agentID: String) -> TaskClaimTrail.PullResult? {
-        // Selection is pure (`TaskInboxPull`); mutation stays here.
-        let selection = TaskInboxPull.select(forAgentID: agentID, tasks: taskActivities)
-        switch selection {
-        case .reentry(let taskID):
-            guard let task = taskActivities.first(where: { $0.id == taskID }) else { return nil }
-            markAgentReadyFromMCP(agentID: agentID)
-            let action = TaskClaimTrail.action(for: selection, taskAfter: task, agentID: agentID)
-            return TaskClaimTrail.PullResult(task: task, action: action)
-
-        case .finishReceipt(let taskID):
-            let workerName = agentRegistry[agentID]?.name
-            markAgentReadyFromMCP(agentID: agentID)
-            // Rare: claimed but still assigned (crash mid-transition). Finish
-            // the receipt; trail action may catch up observability.
-            let after: TaskActivity?
-            if let opened = acknowledgeTask(id: taskID, actorName: workerName) {
-                after = opened
-            } else {
-                after = taskActivities.first(where: { $0.id == taskID })
-            }
-            guard let task = after else { return nil }
-            let action = TaskClaimTrail.action(for: selection, taskAfter: task, agentID: agentID)
-            return TaskClaimTrail.PullResult(task: task, action: action)
-
-        case .claim(let taskID):
-            guard let index = taskActivities.firstIndex(where: { $0.id == taskID }) else { return nil }
-            guard taskActivities[index].claimedByAgentID == nil else { return nil }
-            let workerName = agentRegistry[agentID]?.name
-            taskActivities[index].claimedByAgentID = agentID
-            taskActivities[index].claimedAt = Date()
-            taskActivities[index].updatedAt = Date()
-            store.saveTaskActivities(taskActivities)
-            guard taskActivities[index].isVerifiedInboxClaim(by: agentID) else { return nil }
-            markAgentReadyFromMCP(agentID: agentID)
-            // Claim is the receipt: auto-ack so workers go pull → work → report.
-            let after: TaskActivity
-            if let opened = acknowledgeTask(id: taskID, actorName: workerName) {
-                after = opened
-            } else {
-                after = taskActivities.first(where: { $0.id == taskID }) ?? taskActivities[index]
-            }
-            let action = TaskClaimTrail.action(for: selection, taskAfter: after, agentID: agentID)
-            return TaskClaimTrail.PullResult(task: after, action: action)
-
-        case .empty:
-            return nil
-        }
-    }
-
-    func isClaimed(_ task: TaskActivity, by agentID: String) -> Bool {
-        task.isVerifiedInboxClaim(by: agentID)
-    }
-
-    /// Durable trail mark after audit/run emit. Must run only after the
-    /// bridge successfully recorded trail side effects.
-    func markClaimTrailRecorded(taskID: String, at date: Date = Date()) {
-        guard let index = taskActivities.firstIndex(where: { $0.id == taskID }) else { return }
-        if taskActivities[index].claimTrailRecordedAt != nil { return }
-        taskActivities[index].claimTrailRecordedAt = date
-        taskActivities[index].updatedAt = date
-        store.saveTaskActivities(taskActivities)
-    }
-
-    /// Bridge/UI helper: whether the named card currently has a verified MCP
-    /// delivery channel (session-local, workspace lease, or compatible user
-    /// config). Missing cards report false.
-    func agentCanReceiveMCPTask(idOrName: String) -> Bool {
-        controller(named: idOrName)?.canReceiveMCPTaskDelivery() ?? false
     }
 
     // MARK: Peer collaboration
@@ -2696,8 +1700,47 @@ final class WindowManager {
             throw PeerMessagingError.notFound
         }
         _ = targetController.wakeForPeerMessage(messageID: message.id)
+        let stored = store.loadPeerMessage(id: message.id) ?? message
+        onPeerMessageChanged?(stored)
+        if authority == .user {
+            onUserPeerMessageDispatched?(stored)
+        }
         onActivityChanged?()
-        return store.loadPeerMessage(id: message.id) ?? message
+        return stored
+    }
+
+    /// User-facing peer facade used by the typed dock, Fusion and Grok Voice.
+    /// It deliberately shares the exact same persistence and wake-up path as
+    /// agent-originated peer messages; only the resolved authority differs.
+    @discardableResult
+    func sendPeerMessageFromUser(
+        toName: String,
+        text: String,
+        conversationID: String? = nil,
+        replyToID: String? = nil
+    ) -> PeerMessage? {
+        lastPeerMessageFailureMessage = nil
+        do {
+            return try sendPeerMessage(
+                toIDOrName: toName,
+                body: text,
+                conversationID: conversationID,
+                replyToID: replyToID,
+                authority: .user
+            )
+        } catch let error as PeerMessagingError {
+            switch error {
+            case .invalidArgs(let message): lastPeerMessageFailureMessage = message
+            case .notFound: lastPeerMessageFailureMessage = "Agent ist nicht geöffnet."
+            case .unauthorized: lastPeerMessageFailureMessage = "Peer-Nachricht ist nicht autorisiert."
+            case .conflict(let message): lastPeerMessageFailureMessage = message
+            case .persistence: lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gespeichert werden."
+            }
+            return nil
+        } catch {
+            lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gespeichert werden."
+            return nil
+        }
     }
 
     private func handlePeerDeliveryReceipt(messageID: String, delivered: Bool) {
@@ -2715,6 +1758,12 @@ final class WindowManager {
                 status: .queued,
                 error: "Peer-Wakeup konnte nicht zugestellt werden."
             )
+        }
+        if let current = store.loadPeerMessage(id: messageID) {
+            onPeerMessageChanged?(current)
+            if current.senderAgentID == nil {
+                onUserPeerMessageDeliveryChanged?(current, delivered)
+            }
         }
         onActivityChanged?()
     }
@@ -2743,11 +1792,32 @@ final class WindowManager {
                 messages[index].deliveredAt = message.deliveredAt ?? readAt
                 messages[index].inboxReadAt = readAt
                 messages[index].error = nil
+                onPeerMessageChanged?(messages[index])
             }
             return messages
         case .none:
             throw PeerMessagingError.unauthorized
         }
+    }
+
+    /// Non-consuming user-facing Realtime snapshot. Unlike an agent's MCP
+    /// inbox this does not advance any agent's read cursor. It follows the
+    /// current peer contract by limiting the view to unread, non-terminal
+    /// messages addressed to currently open stable agent ids; old task rows
+    /// and messages for closed/replaced cards never enter this surface.
+    func currentPeerInboxForVoice(limit: Int) -> [PeerMessage] {
+        let activeAgentIDs = Set(windows.map(\.agentID))
+        guard !activeAgentIDs.isEmpty else { return [] }
+        let candidates = store.loadPeerMessages(
+            targetAgentIDs: activeAgentIDs,
+            limit: PeerMessaging.maxInboxLimit,
+            unreadOnly: true
+        )
+        return PeerMessaging.currentVoiceInbox(
+            from: candidates,
+            activeAgentIDs: activeAgentIDs,
+            limit: limit
+        )
     }
 
     func peerMessage(id: String, for authority: CallerAuthority) throws -> PeerMessage {
@@ -2795,8 +1865,10 @@ final class WindowManager {
             completedAt: completedAt,
             error: cleanError
         ) else { throw PeerMessagingError.persistence }
+        let updated = store.loadPeerMessage(id: id) ?? message
+        onPeerMessageChanged?(updated)
         onActivityChanged?()
-        return store.loadPeerMessage(id: id) ?? message
+        return updated
     }
 
     func writePeerMemory(
@@ -2889,402 +1961,6 @@ final class WindowManager {
         }
     }
 
-    func nextAssignedTask(forAgentID agentID: String) -> TaskActivity? {
-        taskActivities
-            .filter { $0.targetAgentID == agentID && $0.state == .assigned }
-            .sorted { lhs, rhs in
-                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
-                return lhs.id < rhs.id
-            }
-            .first
-    }
-
-    /// Agent confirms receipt (`paintade ack`). assigned → acknowledged.
-    @discardableResult
-    func acknowledgeTask(id: String, actorName: String? = nil) -> TaskActivity? {
-        let task = transitionTask(id: id, to: .acknowledged, actorName: actorName)
-        if let task {
-            settleTaskReceipt(task.id)
-            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
-        }
-        return task
-    }
-
-    /// The binding report: done | failed with a result and optional next
-    /// step. A done without a real report text is refused — the protocol
-    /// does not allow inventing results.
-    @discardableResult
-    func reportTask(id: String, outcome: TaskActivityState, result: String?, nextStep: String? = nil, actorName: String? = nil, actor: RunActor = .user, resultOrigin: TaskResultOrigin? = nil) -> TaskActivity? {
-        guard outcome == .done || outcome == .failed else { return nil }
-        if outcome == .done, (result ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return nil // no success without an actual result
-        }
-        let task = transitionTask(id: id, to: outcome, actorName: actorName, actor: actor) { task in
-            task.result = result
-            task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: outcome)
-            task.nextStep = nextStep
-        }
-        if let task {
-            settleTaskReceipt(task.id)
-            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
-        }
-        return task
-    }
-
-    /// blocked carries the reason in `result` so the overview and the
-    /// orchestrator see WHAT is missing.
-    @discardableResult
-    func blockTask(id: String, reason: String, nextStep: String? = nil, actorName: String? = nil, actor: RunActor = .user, resultOrigin: TaskResultOrigin? = nil) -> TaskActivity? {
-        let task = transitionTask(id: id, to: .blocked, actorName: actorName, actor: actor) { task in
-            task.result = reason
-            task.resultOrigin = resultOrigin ?? TaskResultOrigin.reported(by: actor, outcome: .blocked)
-            task.nextStep = nextStep
-        }
-        if let task {
-            settleTaskReceipt(task.id)
-            controllerForTask(task)?.settleInitialTaskReceipt(taskID: task.id)
-        }
-        return task
-    }
-
-    /// Re-delivers the assignment to the same agent and re-opens the task
-    /// (blocked/failed → assigned), incrementing retryCount.
-    @discardableResult
-    func retryTask(id: String, actorName: String? = nil, actor: RunActor = .user) -> TaskActivity? {
-        guard let existing = task(id: id) else { return nil }
-        guard let controller = controllerForTask(existing) else { return nil }
-        // Provider configuration is session state, not a permanent promise.
-        // A retry after an MCP config was removed must fail here, before the
-        // task is re-opened and before a new receipt deadline is armed.
-        guard controller.canReceiveMCPTaskDelivery() else { return nil }
-        guard let updated = transitionTask(id: id, to: .assigned, actorName: actorName, actor: actor) else { return nil }
-        var retry = TaskClaimTrail.clearedForRetry(updated)
-        retry.retryCount += 1
-        retry.result = nil
-        retry.resultOrigin = nil
-        retry.nextStep = nil
-        replaceTask(retry)
-        controller.lastTask = retry.text
-        // Retries re-send the full payload — a worker seeing "Retry N" knows
-        // the earlier attempt did not land.
-        // Retries re-send the FULL briefing (task id, run line, protocol,
-        // retry hint) — not just the bare text.
-        controller.wakeForMCPTask(taskID: retry.id)
-        armTaskReceipt(for: retry)
-        return retry
-    }
-
-    /// Cancelled tasks are NOT re-sent. If the payload is still queued
-    /// (provider booting), it is withdrawn from the terminal backlog too.
-    @discardableResult
-    func cancelTask(id: String, actorName: String? = nil, actor: RunActor = .user, reason: String? = nil) -> TaskActivity? {
-        guard let cancelled = transitionTask(id: id, to: .cancelled, actorName: actorName, actor: actor, mutate: reason.map { reasonText in { task in
-            task.result = reasonText
-            task.resultOrigin = actor == .user ? .userCancellation : .appCancellation
-        } }) else { return nil }
-        controllerForTask(cancelled)?.dropPendingInput(taskID: cancelled.id)
-        settleTaskReceipt(cancelled.id)
-        controllerForTask(cancelled)?.settleInitialTaskReceipt(taskID: cancelled.id)
-        return cancelled
-    }
-
-    // MARK: Runs (façades over RunCenter — UI, bar, voice and bridge share one path)
-
-    /// User-driven run start. The app elects a lead automatically when none
-    /// exists: the focused provider card wins, otherwise the first ready
-    /// provider. The visible role badge is therefore status, never setup the
-    /// user has to perform before issuing a mission.
-    @discardableResult
-    func startRun(goal: String, security: RunSecuritySnapshot) -> Run? {
-        guard runCenter.activeRun() == nil else { return nil }
-        let orchestrator: AgentRecord?
-        if let elected = agentRegistry.values.first(where: { $0.isOrchestrator && $0.state != .failed }) {
-            orchestrator = elected
-        } else if let candidate = automaticLeadCandidate() {
-            _ = toggleOrchestrator(named: candidate.name)
-            orchestrator = agentRegistry[candidate.agentID]
-        } else {
-            orchestrator = nil
-        }
-        guard let orchestrator else { return nil }
-        let run = runCenter.startRun(
-            goal: goal,
-            orchestratorAgentID: orchestrator.id,
-            orchestratorName: orchestrator.name,
-            limits: runLimits,
-            security: security
-        )
-        if let controller = windows.first(where: { $0.agentID == orchestrator.id }) {
-            controller.wakeForRun(run.id)
-        }
-        return run
-    }
-
-    /// An authenticated MCP `run status` from the elected lead is the
-    /// delivery receipt for the compact terminal wake-up. Calls from users,
-    /// workers and other runs deliberately have no effect.
-    func settleRunWakeup(runID: String, agentID: String) {
-        guard let run = runCenter.run(id: runID),
-              run.orchestratorAgentID == agentID,
-              let controller = windows.first(where: { $0.agentID == agentID }) else { return }
-        controller.settleRunWakeupReceipt(runID: runID)
-    }
-
-    private func automaticLeadCandidate() -> AgentWindowController? {
-        let candidates = windows.map { controller in
-            let state = agentRegistry[controller.agentID]?.state ?? .created
-            return AutomaticLeadSelection.Candidate(
-                agentID: controller.agentID,
-                isFocused: controller.name == lastFocused,
-                isUsable: !controller.provider.isPlainShell && !controller.isProviderMissing && state != .failed,
-                state: state
-            )
-        }
-        guard let agentID = AutomaticLeadSelection.preferredAgentID(in: candidates) else { return nil }
-        return windows.first(where: { $0.agentID == agentID })
-    }
-
-    /// Pause is also a delivery boundary. A control request that is still
-    /// polling an OpenCode card must be revoked before the run becomes
-    /// paused, otherwise it could append a mission after the user stopped it.
-    @discardableResult
-    func pauseRun(_ runID: String) -> Run? {
-        guard let existing = runCenter.run(id: runID) else { return nil }
-        windows.first(where: { $0.agentID == existing.orchestratorAgentID })?
-            .cancelRunWakeupReceipt(runID: runID)
-        return runCenter.pauseRun(runID)
-    }
-
-    /// User-driven resume. Suspended runs require a live orchestrator card
-    /// (checked here so UI/bar/voice/bridge enforce ONE path). Types the
-    /// recovery notice — with the interrupted-task list only after a relaunch
-    /// (a pause-resume never claims interruptions).
-    @discardableResult
-    func resumeRun(_ runID: String) -> Run? {
-        guard let before = runCenter.run(id: runID) else { return nil }
-        if before.status == .suspended,
-           !agentRegistry.values.contains(where: { $0.isOrchestrator && $0.state != .failed }) {
-            return nil
-        }
-        guard let run = runCenter.resumeRun(runID) else { return nil }
-        if let controller = windows.first(where: { $0.agentID == run.orchestratorAgentID }) {
-            let relaunched = before.status == .suspended
-            let interruptedIDs = relaunched
-                ? runCenter.runTasks(run.id).filter { $0.state == .interrupted }.map { $0.id }
-                : []
-            controller.wakeForRun(run.id, text: RunBriefing.recoveryNotice(run: run, relaunched: relaunched, interruptedTaskIDs: interruptedIDs))
-        }
-        return run
-    }
-
-    /// Cancel a run and sweep every non-terminal run task through the
-    /// cancelTask choke point (reason carried so G4 sees honest drops).
-    @discardableResult
-    func cancelRun(_ runID: String, reason: String?, actor: RunActor, actorName: String?) -> Run? {
-        if let existing = runCenter.run(id: runID) {
-            windows.first(where: { $0.agentID == existing.orchestratorAgentID })?
-                .cancelRunWakeupReceipt(runID: runID)
-        }
-        let taskIDs = runCenter.runTasks(runID)
-            .filter { !$0.state.isTerminal }
-            .map { $0.id }
-        let cancelled = runCenter.cancelRun(runID, reason: reason, actor: actor)
-        guard cancelled != nil else { return nil }
-        for taskID in taskIDs {
-            _ = cancelTask(id: taskID, actorName: actorName, actor: actor, reason: reason ?? "run-cancelled")
-        }
-        return cancelled
-    }
-
-    /// Single choke point for state transitions: the transition table decides,
-    /// everything else (persistence, overview refresh) happens exactly once.
-    /// The id is canonicalized through the SAME resolver the read paths use,
-    /// so mutations accept exactly what `status` accepts: full ids (any
-    /// case) and unique ≥8-char prefixes.
-    @discardableResult
-    private func transitionTask(
-        id: String,
-        to newState: TaskActivityState,
-        actorName: String? = nil,
-        actor: RunActor = .user,
-        mutate: ((inout TaskActivity) -> Void)? = nil
-    ) -> TaskActivity? {
-        guard let canonicalID = task(id: id)?.id else { return nil }
-        guard let index = taskActivities.firstIndex(where: { $0.id == canonicalID }) else { return nil }
-        guard TaskTransitions.allows(from: taskActivities[index].state, to: newState) else { return nil }
-        taskActivities[index].state = newState
-        taskActivities[index].updatedAt = Date()
-        mutate?(&taskActivities[index])
-        store.saveTaskActivities(taskActivities)
-        onActivityChanged?()
-        // Audit the ACTOR who performed the transition (the resolved bridge
-        // principal), not the task's creator — app-internal sweeps pass no
-        // actor and fall back to the creator/system attribution.
-        auditEvent?(AuditEvent(
-            action: "task." + newState.rawValue,
-            source: actorName ?? taskActivities[index].sourceName ?? "user",
-            target: canonicalID,
-            outcome: newState.rawValue
-        ))
-        // Run event trail: lifecycle events for run tasks are a byproduct of
-        // the choke point, so voice/URL/bridge/sweep paths record identically.
-        if let runID = taskActivities[index].runID {
-            let kind: RunEventKind
-            switch newState {
-            case .acknowledged: kind = .taskAck
-            case .done: kind = .taskDone
-            case .blocked: kind = .taskBlocked
-            case .failed: kind = .taskFailed
-            case .assigned: kind = .taskRetry // creation never passes through here
-            case .cancelled: kind = .taskCancelled
-            case .interrupted: kind = .taskInterrupted
-            }
-            runCenter.recordEvent(
-                kind, runID: runID, actor: actor,
-                taskID: canonicalID, agentID: taskActivities[index].targetAgentID,
-                outcome: newState.rawValue,
-                detail: taskActivities[index].retryCount > 0 ? "retry:\(taskActivities[index].retryCount)" : ""
-            )
-            runCenter.recomputeDerivedStatus(runID: runID)
-        }
-        return taskActivities[index]
-    }
-
-    private func replaceTask(_ activity: TaskActivity) {
-        guard let index = taskActivities.firstIndex(where: { $0.id == activity.id }) else { return }
-        taskActivities[index] = activity
-        taskActivities[index].updatedAt = Date()
-        store.saveTaskActivities(taskActivities)
-        onActivityChanged?()
-    }
-
-    private func controllerForTask(_ task: TaskActivity) -> AgentWindowController? {
-        // Protocol rows address by exact id and must NOT fall back to names —
-        // a reused name is a different agent. The name path exists only for
-        // pre-protocol (v4) rows without a target id.
-        if let targetAgentID = task.targetAgentID {
-            return windows.first { $0.agentID == targetAgentID }
-        }
-        return controller(named: task.targetName)
-    }
-
-    /// Window closed with open work: every non-terminal task of this agent
-    /// becomes interrupted (assigned, acknowledged, blocked and failed are
-    /// all still "open" in the sense that nobody will ever report on them).
-    /// The name fallback covers legacy v4 rows (targetAgentID nil).
-    private func interruptOpenTasks(
-        of agent: AgentWindowController,
-        recomputeRunStatus: Bool = true
-    ) {
-        var changed = false
-        var runTaskIDs: [(String, String)] = [] // (runID, taskID)
-        for index in taskActivities.indices where targetsAgent(taskActivities[index], agent)
-            && !taskActivities[index].state.isTerminal {
-            taskActivities[index].state = AppTerminationCleanup.recoveredTaskState(for: taskActivities[index].state)
-            taskActivities[index].updatedAt = Date()
-            if let runID = taskActivities[index].runID {
-                runTaskIDs.append((runID, taskActivities[index].id))
-            }
-            changed = true
-        }
-        if changed {
-            store.saveTaskActivities(taskActivities)
-            onActivityChanged?()
-            for (runID, taskID) in runTaskIDs {
-                runCenter.recordEvent(.taskInterrupted, runID: runID, actor: .app, taskID: taskID, agentID: agent.agentID, outcome: "interrupted")
-                if recomputeRunStatus {
-                    runCenter.recomputeDerivedStatus(runID: runID)
-                }
-            }
-        }
-    }
-
-    /// The provider CLI is missing: open tasks of this agent cannot ever be
-    /// delivered — fail them with a reason instead of leaving them pending.
-    private func failOpenTasks(of agent: AgentWindowController, reason: String) {
-        // Do not mutate task rows directly here. The transition choke point
-        // writes persistence, audit and run truth together; bypassing it for
-        // a missing binary made this particular delivery failure less
-        // observable than every other failure path.
-        let openTaskIDs = taskActivities
-            .filter { targetsAgent($0, agent) && ($0.state == .assigned || $0.state == .acknowledged) }
-            .map(\.id)
-        for taskID in openTaskIDs {
-            guard let failed = transitionTask(id: taskID, to: .failed, actor: .app, mutate: { task in
-                task.result = reason
-                task.resultOrigin = .appDeliveryFailure
-            }) else { continue }
-            settleTaskReceipt(failed.id)
-            agent.settleInitialTaskReceipt(taskID: failed.id)
-        }
-    }
-
-    /// Queued input never reached an interactive provider prompt. Mark the
-    /// hand-off failed through the same state-transition choke point rather
-    /// than leaving a misleading assigned task behind.
-    private func failQueuedTasks(_ taskIDs: [String], reason: String) {
-        for taskID in Set(taskIDs) {
-            settleTaskReceipt(taskID)
-            if let failed = transitionTask(
-                id: taskID,
-                to: .failed,
-                actor: .app,
-                mutate: { task in
-                    task.result = reason
-                    task.resultOrigin = .appDeliveryFailure
-                }
-            ) {
-                onUserTaskDeliveryChanged?(failed, false)
-            }
-        }
-    }
-
-    private func failInitialTaskWithoutReceipt(
-        _ taskID: String,
-        reason: String = "Keine Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe nicht als zugestellt bestätigt."
-    ) {
-        settleTaskReceipt(taskID)
-        if let failed = transitionTask(
-            id: taskID,
-            to: .failed,
-            actor: .app,
-            mutate: { task in
-                task.result = reason
-                task.resultOrigin = .appDeliveryFailure
-            }
-        ) {
-            onUserTaskDeliveryChanged?(failed, false)
-        }
-    }
-
-    private func armTaskReceipt(for task: TaskActivity) {
-        settleTaskReceipt(task.id)
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.taskReceiptTimeouts.removeValue(forKey: task.id)
-            guard let current = self.task(id: task.id), current.state == .assigned else { return }
-            self.failInitialTaskWithoutReceipt(
-                task.id,
-                reason: "Keine MCP-Bestätigung vom Worker innerhalb von 90 Sekunden; Aufgabe wurde nicht als zugestellt bestätigt."
-            )
-        }
-        taskReceiptTimeouts[task.id] = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + taskReceiptTimeoutInterval, execute: timeout)
-    }
-
-    private func settleTaskReceipt(_ taskID: String) {
-        taskReceiptTimeouts.removeValue(forKey: taskID)?.cancel()
-    }
-
-    private func targetsAgent(_ task: TaskActivity, _ agent: AgentWindowController) -> Bool {
-        if let targetAgentID = task.targetAgentID {
-            return targetAgentID == agent.agentID
-        }
-        return task.targetName.caseInsensitiveCompare(agent.name) == .orderedSame
-    }
-
-    /// Status snapshot for voice answers (spec §7 Agent Awareness Light):
-    /// busy / waiting / idle, the last output line, and the project name.
     func statusInfo(name: String) -> (activity: AgentActivity, lastLine: String?, project: String?)? {
         guard let controller = controller(named: name) else { return nil }
         let projectName = controller.workspace.flatMap { ws in
@@ -3303,18 +1979,6 @@ final class WindowManager {
         }
     }
 
-    /// Whether the agent still has an unacknowledged voice-given task (used
-    /// by the proactive completion watcher).
-    func hasPendingTask(name: String) -> Bool {
-        controller(named: name)?.lastTask != nil
-    }
-
-    func clearPendingTask(name: String) {
-        guard let controller = controller(named: name) else { return }
-        controller.lastTask = nil
-        setLatestTaskState(for: controller.name, to: .done)
-    }
-
     func activityOverview() -> WorkspaceActivityOverview {
         WorkspaceActivityOverview(
             agents: windows.map { controller in
@@ -3327,27 +1991,16 @@ final class WindowManager {
                     launchState: agentRegistry[controller.agentID]?.state ?? .created
                 )
             },
-            tasks: taskActivities,
+            messages: store.loadPeerMessages(limit: 6),
             browsers: browserWindows.map { browser in
                 WorkspaceActivityOverview.Browser(
                     id: browser.id,
                     title: browser.pageTitle,
                     url: browser.currentURL,
-                    sourceName: browser.sourceName,
-                    releasedCount: browser.releasedCount
+                    sourceName: browser.sourceName
                 )
             }
         )
-    }
-
-    private func setLatestTaskState(for targetName: String, to state: TaskActivityState) {
-        guard let index = taskActivities.firstIndex(where: {
-            $0.targetName.caseInsensitiveCompare(targetName) == .orderedSame && $0.state == .assigned
-        }) else { return }
-        taskActivities[index].state = state
-        taskActivities[index].updatedAt = Date()
-        store.saveTaskActivities(taskActivities)
-        onActivityChanged?()
     }
 
     @discardableResult
@@ -3372,9 +2025,6 @@ final class WindowManager {
         saveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.saveNow()
-            // Window moves/resizes re-anchor the run edges (debounced with
-            // the save, same 0.4 s cadence as before).
-            self?.refreshRunVisuals()
         }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
@@ -3415,9 +2065,7 @@ final class WindowManager {
                 worldX: world.minX,
                 worldY: world.minY,
                 worldWidth: world.width,
-                worldHeight: world.height,
-                taskID: browser.taskID,
-                runID: browser.runID
+                worldHeight: world.height
             )
         }
         store.saveBrowsers(storedBrowsers)

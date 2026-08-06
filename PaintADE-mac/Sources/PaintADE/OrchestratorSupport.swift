@@ -1,33 +1,6 @@
 import Foundation
 import SwiftTerm
 
-/// The visible contract given to a card elected as the team's coordinator.
-/// It is a normal first prompt, never a hidden provider system instruction.
-///
-/// The prompt is built at send time: a fixed contract plus the LIVE team
-/// (names + stable ids), so the orchestrator can address workers exactly
-/// instead of guessing names.
-enum OrchestratorBriefing {
-    /// Builds the contract for the current team state. `agents` excludes the
-    /// orchestrator itself.
-    static func prompt(agents: [AgentRecord], orchestratorName: String) -> String {
-        var lines: [String] = [
-            "Du koordinierst diese PaintADE-Mission (\(orchestratorName)). Die PaintADE-Tools sind deine Schnittstelle: delegiere ausschließlich darüber, warte auf echte Tool-Ergebnisse und fasse nur gemeldete Ergebnisse zusammen.",
-        ]
-        if agents.isEmpty {
-            lines.append("Es gibt noch keine Worker. Starte sie bei Bedarf mit dem Tool für neue Worker.")
-        } else {
-            lines.append("Offenes Team:")
-            for agent in agents where !agent.isOrchestrator {
-                let state = agent.state == .ready ? "bereit" : agent.state.title.lowercased()
-                lines.append("- \(agent.name) · \(agent.providerID) · \(state) · ID \(agent.id)")
-            }
-            lines.append("Nutze die zurückgegebenen IDs aus Tool-Ergebnissen, nicht geratenen Text.")
-        }
-        return lines.joined(separator: "\n")
-    }
-}
-
 /// Makes the bundled `paintade` client available to every PTY shell and every
 /// provider process launched from it. The source-tree fallback also keeps
 /// `swift run` useful for development without touching the user's PATH.

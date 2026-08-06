@@ -140,87 +140,6 @@ enum TerminalInput {
     }
 }
 
-/// A wake-up is deliberately task-content-free. Product MCP tools are
-/// **board-only** (`paintade_result` / collect / board). Heavy claim tools
-/// (`paintade_next_task`, `paintade_report_task`) are parked and must never
-/// appear here — a worker that follows a stale heavy prompt gets hard errors.
-/// Assignment text lives in the PTY envelope or on the board SoT; this nudge
-/// only tells a ready provider how to report.
-enum MCPTaskWakeup {
-    /// Content-free board report loop. Never embeds task text or assignment ids.
-    static let prompt = "PaintADE: Board-Arbeit. Erledige dein Assignment (Terminal-Envelope oder paintade_board) und melde das echte Ergebnis mit paintade_result (status done|blocked|failed, assignment_id, text). Lead liest nur per paintade_collect — erfinde nichts."
-}
-
-/// Heavy-run start nudge (only when `heavyRunsEnabled`). Terminal text stays
-/// content-free; the lead pulls live state through MCP. Board product path
-/// uses `BoardFormatting.leadWakePrompt` instead.
-enum MCPRunWakeup {
-    static let prompt = "PaintADE: Eine neue Mission ist bereit. Rufe jetzt das Tool paintade_get_run auf und koordiniere ausschließlich über die zurückgegebenen PaintADE-Tools."
-}
-
-/// Thin alias — launch command composition lives in `ProviderDelivery` so
-/// AppDelegate, cards and tests share one matrix.
-enum ProviderCommandBuilder {
-    static func launchCommand(base: String?, providerID: String, initialMCPWakeup: Bool = false, openCodeControl: OpenCodeTUIControl? = nil) -> String? {
-        ProviderDelivery.launchCommand(
-            base: base,
-            providerID: providerID,
-            initialMCPWakeup: initialMCPWakeup,
-            openCodeControl: openCodeControl
-        )
-    }
-}
-
-/// Small, deterministic receipt gate for a worker's first queued assignment.
-/// The UI owns only scheduling; this type owns the state transition so a
-/// stale timer or a late `ack` can never settle a different task.
-struct InitialTaskReceipt: Equatable {
-    private(set) var taskID: String?
-
-    mutating func arm(taskID: String) -> Bool {
-        guard !taskID.isEmpty, self.taskID == nil else { return false }
-        self.taskID = taskID
-        return true
-    }
-
-    mutating func settle(taskID: String) -> Bool {
-        guard self.taskID == taskID else { return false }
-        self.taskID = nil
-        return true
-    }
-
-    mutating func expire(taskID: String) -> Bool {
-        settle(taskID: taskID)
-    }
-
-    mutating func cancel() {
-        taskID = nil
-    }
-}
-
-/// A run is not considered delivered when its terminal nudge was merely
-/// written. The elected lead must authenticate and read its own run through
-/// MCP; this tiny receipt gate records exactly that outstanding proof.
-struct RunWakeupReceipt: Equatable {
-    private(set) var runID: String?
-
-    mutating func arm(runID: String) -> Bool {
-        guard !runID.isEmpty, self.runID == nil else { return false }
-        self.runID = runID
-        return true
-    }
-
-    mutating func settle(runID: String) -> Bool {
-        guard self.runID == runID else { return false }
-        self.runID = nil
-        return true
-    }
-
-    mutating func expire(runID: String) -> Bool { settle(runID: runID) }
-
-    mutating func cancel() { runID = nil }
-}
-
 final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, NSWindowDelegate {
     let provider: Provider
     /// Stable identity for agent-to-agent addressing, independent of the
@@ -236,14 +155,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// opened cards, never a running provider process.
     let permissionMode: AgentPermissionMode
     private let launchConfiguration: ProviderLaunchConfiguration
-    /// OpenCode's documented local TUI API replaces PTY key emulation for
-    /// run wake-ups. Other providers retain their existing receipt-gated
-    /// terminal route until they expose an equivalently verified control API.
-    private let openCodeControl: OpenCodeTUIControl?
-    private var initialTaskReceipt = InitialTaskReceipt()
-    private var initialTaskReceiptTimeout: DispatchWorkItem?
-    private var runWakeupReceipt = RunWakeupReceipt()
-    private var runWakeupReceiptTimeout: DispatchWorkItem?
     private var workspaceMCPLease: WorkspaceMCPConfiguration.Lease?
     private var qwenMCPLease: QwenProjectMCPConfiguration.Lease?
     private var didPrepareWorkspaceMCP = false
@@ -284,9 +195,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onVisualContentChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
-    /// A task that never reaches an interactive provider prompt must fail
-    /// honestly; keeping it in an eternal queued state looks like delivery.
-    var onPendingInputTimedOut: ((AgentWindowController, [String]) -> Void)?
     /// Board assignment ids that timed out while still queued (90s board receipt).
     var onBoardAssignmentTimedOut: ((AgentWindowController, [String]) -> Void)?
     /// Board lead-wake envelopes that never flushed.
@@ -296,44 +204,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// Peer wake-up delivery receipt. `true` means the compact inbox nudge
     /// reached the provider channel; `false` means it expired before a write.
     var onPeerDeliveryFlushed: ((AgentWindowController, String, Bool) -> Void)?
-    /// A user-facing delegation was physically written into the provider
-    /// composer. This is deliberately separate from the peer wake-up receipt:
-    /// an inbox nudge is not the same thing as a direct task envelope.
-    var onDirectTaskInputFlushed: ((AgentWindowController, String) -> Void)?
     /// A file dropped from the Buddy's image inventory into this terminal.
     var onImageDrop: ((AgentWindowController, URL) -> Bool)?
     /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
     var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
-    var onRunWakeupTimedOut: ((AgentWindowController, String) -> Void)?
-    var onRunWakeupControlFailed: ((AgentWindowController, String) -> Void)?
-    /// Native launch prompts bypass the queued-input path. They still need a
-    /// real bridge receipt before the app can claim delivery.
-    var onInitialTaskReceiptTimedOut: ((AgentWindowController, String) -> Void)?
-    /// Only a matching authenticated `paintade_get_run` may settle this.
-    var onRunWakeupReceiptTimedOut: ((AgentWindowController, String) -> Void)?
-    /// A native Gemini launch task needs MCP for its mandatory receipt. This
-    /// reports a configuration failure immediately instead of waiting 90s.
-    var onWorkspaceMCPUnavailable: ((AgentWindowController, String) -> Void)?
     /// Lifecycle observations for the session registry (created happens
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
+    var onWorkspaceMCPUnavailable: ((AgentWindowController, String) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
-    /// The last task handed to this agent by voice — reported with status.
-    var lastTask: String?
     /// The provider CLI reported missing — this card will never accept
     /// provider work in this session; new deliveries are refused.
     var isProviderMissing: Bool { didReportMissingProviderCLI }
-    /// Run badge in the title bar ("R3·2" = run label + open task count);
-    /// nil removes the segment (byte-identical title, pinned).
-    private var runBadge: String?
-
-    func setRunBadge(_ badge: String?) {
-        guard badge != runBadge else { return }
-        runBadge = badge
-        setWindowTitle(missingCLI: didReportMissingProviderCLI)
-    }
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
     /// stay user-equivalent (no identity vars in their PTY).
@@ -352,7 +236,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         self.workspace = workspace
         self.permissionMode = permissionMode
         self.launchConfiguration = provider.launchConfiguration(for: permissionMode)
-        self.openCodeControl = provider.id == "opencode" ? OpenCodeTUIControl() : nil
         super.init()
         build()
     }
@@ -665,14 +548,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 NSLog("[Window] workspace missing, falling back to home: \(workspace)")
             }
         }
-        let hasWorkspaceMCP = prepareWorkspaceMCP()
-        // MCP inject + control port + optional launch wakeup: one façade.
-        let command = ProviderDelivery.launchCommand(
-            base: launchConfiguration.command,
-            providerID: provider.id,
-            initialMCPWakeup: initialTaskReceipt.taskID != nil,
-            openCodeControl: openCodeControl
-        )
+        _ = prepareWorkspaceMCP()
+        // MCP injection is session-scoped; peer work itself stays in the
+        // durable inbox and is never pasted into the provider terminal.
+        let command = ProviderDelivery.launchCommand(base: launchConfiguration.command, providerID: provider.id)
         expectsProviderLaunch = command?.isEmpty == false
         terminal.setLaunchCommand(command)
         terminal.startProcess(
@@ -681,23 +560,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 agentName: name,
                 agentID: agentID,
                 agentToken: provider.isPlainShell ? nil : agentToken,
-                extra: openCodeControl?.environment ?? [:]
+                extra: [:]
             ),
             currentDirectory: directory
         )
         terminal.captureRootProcessIdentity()
-        scheduleInitialTaskReceiptTimeout()
-        if initialTaskReceipt.taskID != nil, !hasWorkspaceMCP {
-            didReportMissingWorkspaceMCP = true
-            setWindowTitle(missingCLI: didReportMissingProviderCLI)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let taskID = self.initialTaskReceipt.taskID else { return }
-                self.initialTaskReceipt.cancel()
-                self.initialTaskReceiptTimeout?.cancel()
-                self.initialTaskReceiptTimeout = nil
-                self.onWorkspaceMCPUnavailable?(self, taskID)
-            }
-        }
         if expectsProviderLaunch {
             // Only interpret the shell response directly after our own launch
             // command. A later user command must not relabel the whole window.
@@ -725,10 +592,20 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         onClose?(self)
     }
 
-    /// App termination is deliberately not a user closing a card.  The card
+    /// Tear down a controller that failed before it entered WindowManager's
+    /// live-card collection. This deliberately does not fire `onClose`.
+    func discardBeforeShowing() {
+        guard !isClosed else { return }
+        isClosed = true
+        stopRuntimeResources()
+        workspaceAnchorWindow?.removeChildWindow(window)
+        workspaceAnchorWindow = nil
+        window.close()
+    }
+
+    /// App termination is deliberately not a user closing a card. The card
     /// still owns a live PTY and a workspace MCP lease, both of which must be
-    /// torn down, but WindowManager must keep the persisted card/run identity
-    /// so the next launch can offer an honest recovery flow.
+    /// torn down before the app exits.
     func terminateForAppShutdown() {
         guard !isClosed else { return }
         isClosed = true
@@ -739,52 +616,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     }
 
     private func stopRuntimeResources() {
-        initialTaskReceiptTimeout?.cancel()
-        initialTaskReceiptTimeout = nil
-        initialTaskReceipt.cancel()
-        runWakeupReceiptTimeout?.cancel()
-        runWakeupReceiptTimeout = nil
-        runWakeupReceipt.cancel()
-        // F1: board/task pending must not silent-drop on close — fire callbacks
-        // so board fail-to-idle / failQueuedTasks settle before the PTY dies.
+        // Board pending input must not silently disappear on close; the
+        // timeout callbacks settle the explicit compatibility state.
         abandonPendingInputs()
         releaseWorkspaceMCPConfiguration()
         terminal.terminateProcessTree()
-    }
-
-    /// Must be set before `show`. Only a task-free MCP wake-up stays queued;
-    /// the assignment itself is never pasted into the provider terminal.
-    func queueInitialTaskWakeup(taskID: String) {
-        guard initialTaskReceipt.arm(taskID: taskID) else { return }
-        // Launch-flag providers already get the content-free nudge in argv;
-        // a second PTY write races first paint. Matrix-driven, not provider ifs.
-        if ProviderDelivery.suppressesInitialPTYNudge(providerID: provider.id) { return }
-        wakeForMCPTask(taskID: taskID)
-    }
-
-    /// Notify an already-ready provider that work is waiting. Board product
-    /// path: report via `paintade_result` (assignment lives in envelope / board).
-    /// Heavy path (when unparked): worker pulls via claim tools. Wake strategy
-    /// comes from `ProviderDelivery` (OpenCode control vs shared PTY).
-    func wakeForMCPTask(taskID: String) {
-        switch ProviderDelivery.profile(for: provider.id).subsequentWakeup {
-        case .openCodeControl:
-            guard let openCodeControl else {
-                // Control missing: fail closed to PTY rather than drop the nudge.
-                sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
-                return
-            }
-            openCodeControl.submitWakeup(MCPTaskWakeup.prompt) { [weak self] submitted in
-                guard let self else { return }
-                if !submitted {
-                    NSLog("[Delivery] control wake-up failed for task \(taskID) on \(self.name) (\(self.provider.id))")
-                }
-            }
-        case .pty:
-            sendInput(TerminalInput.submitting(MCPTaskWakeup.prompt), taskID: taskID)
-        case .unsupported:
-            NSLog("[Delivery] wake refused for non-orchestrable provider \(provider.id)")
-        }
     }
 
     /// Notify an agent that a durable peer message is waiting. The message
@@ -794,121 +630,38 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     @discardableResult
     func wakeForPeerMessage(messageID: String) -> Bool {
         guard !messageID.isEmpty else { return false }
-        let wake = TerminalInput.submitting(PeerMessaging.inboxWakeup)
-        switch ProviderDelivery.profile(for: provider.id).subsequentWakeup {
-        case .openCodeControl:
-            guard let openCodeControl else {
-                return enqueueOrSend(
-                    text: wake, taskID: nil, runID: nil,
-                    boardAssignmentId: nil, boardLeadWake: false,
-                    peerMessageID: messageID
-                )
-            }
-            openCodeControl.submitWakeup(PeerMessaging.inboxWakeup) { [weak self] submitted in
-                guard let self else { return }
-                self.onPeerDeliveryFlushed?(self, messageID, submitted)
-            }
-            return true
-        case .pty:
-            return enqueueOrSend(
-                text: wake, taskID: nil, runID: nil,
-                boardAssignmentId: nil, boardLeadWake: false,
-                peerMessageID: messageID
-            )
-        case .unsupported:
-            // Non-MCP providers such as Qwen/Grok still participate in the
-            // peer bus through their normal PTY. Only plain shells are kept
-            // out of the agent-to-agent protocol.
-            guard !provider.isPlainShell else {
-                onPeerDeliveryFlushed?(self, messageID, false)
-                return false
-            }
-            return enqueueOrSend(
-                text: wake, taskID: nil, runID: nil,
-                boardAssignmentId: nil, boardLeadWake: false,
-                peerMessageID: messageID
-            )
+        guard !provider.isPlainShell else {
+            onPeerDeliveryFlushed?(self, messageID, false)
+            return false
         }
+        return enqueueOrSend(
+            text: TerminalInput.submitting(PeerMessaging.inboxWakeup),
+            boardAssignmentId: nil,
+            boardLeadWake: false,
+            peerMessageID: messageID
+        )
     }
 
-    /// Live delivery gate: matrix + provider-specific channel prepare
-    /// (Gemini workspace lease, OpenCode config probe, Claude/Codex helper).
-    func canReceiveMCPTaskDelivery() -> Bool { prepareWorkspaceMCP() }
-
-    /// A failed delivery preflight happens before this controller owns a
-    /// window or PTY. Release a temporary Gemini workspace lease so it cannot
-    /// leave a configuration mutation behind.
-    func discardBeforeShowing() {
-        releaseWorkspaceMCPConfiguration()
-    }
-
-    /// `ack`, `done`, `failed`, `blocked` or cancellation is evidence that
-    /// the worker actually saw the initial task.
-    func settleInitialTaskReceipt(taskID: String) {
-        guard initialTaskReceipt.settle(taskID: taskID) else { return }
-        initialTaskReceiptTimeout?.cancel()
-        initialTaskReceiptTimeout = nil
-    }
-
-    /// Called only after BridgeServer authenticated the matching lead and it
-    /// read the run state via MCP. A terminal write alone never settles this.
-    func settleRunWakeupReceipt(runID: String) {
-        guard runWakeupReceipt.settle(runID: runID) else { return }
-        runWakeupReceiptTimeout?.cancel()
-        runWakeupReceiptTimeout = nil
-    }
-
-    /// A paused/cancelled run must not receive a delayed OpenCode prompt from
-    /// a readiness poll that began before the user changed its state. This
-    /// invalidates only the exact outstanding receipt; a later explicit
-    /// resume can arm a fresh wake-up.
-    func cancelRunWakeupReceipt(runID: String) {
-        guard runWakeupReceipt.runID == runID else { return }
-        runWakeupReceipt.cancel()
-        runWakeupReceiptTimeout?.cancel()
-        runWakeupReceiptTimeout = nil
-        openCodeControl?.cancelPendingRunWakeup()
-    }
-
-    /// Write text into this agent's terminal exactly as given (no newline added).
-    /// If the provider CLI has not been launched yet, the input is queued and
-    /// flushed once the launch command has been sent — this keeps an early
-    /// voice task from being interpreted by the raw login shell. Queued
-    /// entries carry their task id so a cancel arriving during boot can
-    /// withdraw the payload before it is ever typed.
+    /// Write a compact control line into this agent's terminal. If the
+    /// provider is not ready yet, the line waits behind the input permit.
     private struct PendingInput {
-        let taskID: String?
-        /// A run wake-up is not a task delivery.  It still needs a durable,
-        /// visible outcome if no provider prompt ever accepts it.
-        let runID: String?
-        /// Board assignment receipt (design: fail-to-idle on timeout).
         let boardAssignmentId: String?
         let boardLeadWake: Bool
         let peerMessageID: String?
-        /// Non-nil only for a direct user task envelope. MCP task wake-ups use
-        /// `taskID` for their own timeout/receipt path and must not be marked
-        /// acknowledged merely because the compact wake-up was typed.
-        let directTaskID: String?
         let text: String
         /// When this entry was enqueued — board tags use a longer receipt window.
         let enqueuedAt: Date
 
         init(
-            taskID: String?,
-            runID: String?,
             boardAssignmentId: String?,
             boardLeadWake: Bool,
             text: String,
             enqueuedAt: Date,
-            peerMessageID: String? = nil,
-            directTaskID: String? = nil
+            peerMessageID: String? = nil
         ) {
-            self.taskID = taskID
-            self.runID = runID
             self.boardAssignmentId = boardAssignmentId
             self.boardLeadWake = boardLeadWake
             self.peerMessageID = peerMessageID
-            self.directTaskID = directTaskID
             self.text = text
             self.enqueuedAt = enqueuedAt
         }
@@ -928,25 +681,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var boardPendingTimeout: DispatchWorkItem?
 
     @discardableResult
-    func sendInput(_ text: String, taskID: String? = nil) -> Bool {
-        enqueueOrSend(text: text, taskID: taskID, runID: nil, boardAssignmentId: nil, boardLeadWake: false)
-    }
-
-    /// Deliver a compact, user-originated task envelope as normal provider
-    /// input. It still uses the same readiness gate and pending queue as every
-    /// other automatic input, but its receipt is distinct from an MCP inbox
-    /// wake-up so the app can acknowledge the task when the text is written.
-    @discardableResult
-    func sendDirectTaskInput(_ text: String, taskID: String) -> Bool {
-        guard !taskID.isEmpty else { return false }
-        return enqueueOrSend(
-            text: text,
-            taskID: taskID,
-            runID: nil,
-            boardAssignmentId: nil,
-            boardLeadWake: false,
-            directTaskID: taskID
-        )
+    func sendInput(_ text: String) -> Bool {
+        enqueueOrSend(text: text, boardAssignmentId: nil, boardLeadWake: false)
     }
 
     /// Board assign / lead-wake path: tagged so timeouts call board fail paths.
@@ -956,8 +692,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> Bool {
         enqueueOrSend(
             text: text,
-            taskID: nil,
-            runID: nil,
             boardAssignmentId: boardAssignmentId,
             boardLeadWake: boardLeadWake
         )
@@ -981,26 +715,19 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
     private func enqueueOrSend(
         text: String,
-        taskID: String?,
-        runID: String?,
         boardAssignmentId: String?,
         boardLeadWake: Bool,
-        peerMessageID: String? = nil,
-        directTaskID: String? = nil
+        peerMessageID: String? = nil
     ) -> Bool {
         let entry = PendingInput(
-            taskID: taskID,
-            runID: runID,
             boardAssignmentId: boardAssignmentId,
             boardLeadWake: boardLeadWake,
             text: text,
             enqueuedAt: Date(),
-            peerMessageID: peerMessageID,
-            directTaskID: directTaskID
+            peerMessageID: peerMessageID
         )
         let isBoard = boardAssignmentId != nil || boardLeadWake
         let isPeer = peerMessageID != nil
-        let isDirectTask = directTaskID != nil
 
         // Prefer the strict one-permit path (safe for busy TUIs).
         if isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty {
@@ -1011,9 +738,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 }
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
-                }
-                if let directTaskID {
-                    onDirectTaskInputFlushed?(self, directTaskID)
                 }
                 return true
             }
@@ -1031,9 +755,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
-                if let directTaskID {
-                    onDirectTaskInputFlushed?(self, directTaskID)
-                }
                 NSLog("[Delivery] board force-send to \(name) (\(provider.id))")
                 return true
             }
@@ -1043,7 +764,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // to pull the durable inbox. If Codex/Claude is already launched but
         // its prompt detector missed an idle prompt, do not let the message
         // sit behind a stale permit until it is reported as failed.
-        if (isPeer || isDirectTask),
+        if isPeer,
            pendingInputs.isEmpty,
            terminal.hasProviderLaunched,
            recorder.activity(now: Date()) != .busy {
@@ -1053,9 +774,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
-                if let directTaskID {
-                    onDirectTaskInputFlushed?(self, directTaskID)
-                }
                 NSLog("[Delivery] peer/direct force-wake to \(name) (\(provider.id))")
                 return true
             }
@@ -1063,75 +781,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         pendingInputs.append(entry)
         schedulePendingInputTimeout()
-        if isPeer || isDirectTask { schedulePendingInputRetry() }
+        if isPeer { schedulePendingInputRetry() }
         if isBoard {
             scheduleBoardPendingTimeout()
         }
         return false
     }
 
-    /// A run must never sit in "planning" merely because its compact MCP
-    /// wake-up could not be typed into a provider TUI.  This tagged path lets
-    /// WindowManager block precisely that run if the input permit never
-    /// becomes available.
-    func wakeForRun(_ runID: String, text: String = MCPRunWakeup.prompt) {
-        guard !runID.isEmpty else { return }
-        // A run may be paused and resumed while OpenCode is still waiting for
-        // its MCP server. The outstanding receipt is the single-flight token:
-        // never append/submit a second copy of the same mission merely
-        // because the UI issued a second wake-up request. Once the original
-        // receipt settles, a later deliberate resume can arm a new notice.
-        guard runWakeupReceipt.runID == nil else { return }
-        guard runWakeupReceipt.arm(runID: runID) else { return }
-        scheduleRunWakeupReceiptTimeout()
-        if let openCodeControl {
-            openCodeControl.submitRunWakeup(text) { [weak self] submitted in
-                guard let self, self.runWakeupReceipt.runID == runID else { return }
-                guard submitted else {
-                    self.runWakeupReceipt.cancel()
-                    self.runWakeupReceiptTimeout?.cancel()
-                    self.runWakeupReceiptTimeout = nil
-                    self.openCodeControl?.cancelPendingRunWakeup()
-                    self.onRunWakeupControlFailed?(self, runID)
-                    return
-                }
-            }
-            return
-        }
-        guard isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty else {
-            pendingInputs.append(PendingInput(
-                taskID: nil, runID: runID, boardAssignmentId: nil, boardLeadWake: false,
-                text: TerminalInput.submitting(text), enqueuedAt: Date()
-            ))
-            schedulePendingInputTimeout()
-            return
-        }
-        isProviderInputSafe = false
-        guard terminal.sendAutomaticInput(TerminalInput.submitting(text)) else {
-            pendingInputs.append(PendingInput(
-                taskID: nil, runID: runID, boardAssignmentId: nil, boardLeadWake: false,
-                text: TerminalInput.submitting(text), enqueuedAt: Date()
-            ))
-            schedulePendingInputTimeout()
-            return
-        }
-    }
-
-    /// Withdraws a still-queued payload (task cancelled during provider boot).
-    /// Already-flushed input cannot be untyped — the cancel record is the
-    /// source of truth there.
-    func dropPendingInput(taskID: String) {
-        pendingInputs.removeAll { $0.taskID == taskID }
-        if pendingInputs.isEmpty {
-            pendingInputTimeout?.cancel()
-            pendingInputTimeout = nil
-            pendingInputRetry?.cancel()
-            pendingInputRetry = nil
-        }
-    }
-
-    /// Legacy run/board state can still restore an old role internally, but it
-    /// is no longer exposed as a card control in the peer-first UI.
+    /// Board compatibility keeps an explicit lead marker; peer messaging
+    /// itself never consults this role.
     func setOrchestrator(_ enabled: Bool) {
         isOrchestrator = enabled
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
@@ -1207,7 +865,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard isReadyForInput, !pendingInputs.isEmpty else { return }
         let pending = pendingInputs[0]
         let isBoard = pending.boardAssignmentId != nil || pending.boardLeadWake
-        let isDirectTask = pending.directTaskID != nil
 
         var wrote = false
         if isProviderInputSafe {
@@ -1223,7 +880,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
         if !wrote,
-           (pending.peerMessageID != nil || isDirectTask),
+           pending.peerMessageID != nil,
            terminal.hasProviderLaunched,
            recorder.activity(now: Date()) != .busy {
             isProviderInputSafe = false
@@ -1246,9 +903,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if let peerMessageID = pending.peerMessageID {
             onPeerDeliveryFlushed?(self, peerMessageID, true)
         }
-        if let directTaskID = pending.directTaskID {
-            onDirectTaskInputFlushed?(self, directTaskID)
-        }
         // `sendAutomaticInput` synchronously consumes the terminal permit;
         // mirror it locally so another queued task cannot slip through until
         // the provider paints a fresh prompt.
@@ -1256,7 +910,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
         }
-        if pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) {
+        if pendingInputs.contains(where: { $0.peerMessageID != nil }) {
             schedulePendingInputRetry()
         } else {
             pendingInputRetry?.cancel()
@@ -1274,7 +928,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// its durable receipt remains queued.
     private func schedulePendingInputRetry() {
         guard pendingInputRetry == nil,
-              pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) else { return }
+              pendingInputs.contains(where: { $0.peerMessageID != nil }) else { return }
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingInputRetry = nil
@@ -1289,30 +943,21 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let timeout = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingInputTimeout = nil
-            // Only drop *untagged* / task / run entries on the 30s permit timer.
             // Board-tagged lines keep waiting for the 90s board receipt timer.
-            let timedOutIDs = self.pendingInputs.compactMap(\.taskID)
             let timedOutPeerIDs = self.pendingInputs
                 .filter { $0.boardAssignmentId == nil && !$0.boardLeadWake }
                 .compactMap(\.peerMessageID)
-            let timedOutRunIDs = Array(Set(self.pendingInputs.compactMap(\.runID)))
             self.pendingInputs.removeAll {
                 $0.boardAssignmentId == nil && !$0.boardLeadWake
             }
-            if !timedOutIDs.isEmpty {
-                self.onPendingInputTimedOut?(self, timedOutIDs)
-            }
             for messageID in timedOutPeerIDs {
                 self.onPeerDeliveryFlushed?(self, messageID, false)
-            }
-            for runID in timedOutRunIDs {
-                self.onRunWakeupTimedOut?(self, runID)
             }
             if self.pendingInputs.isEmpty {
                 self.boardPendingTimeout?.cancel()
                 self.boardPendingTimeout = nil
             }
-            if !self.pendingInputs.contains(where: { $0.peerMessageID != nil || $0.directTaskID != nil }) {
+            if !self.pendingInputs.contains(where: { $0.peerMessageID != nil }) {
                 self.pendingInputRetry?.cancel()
                 self.pendingInputRetry = nil
             }
@@ -1362,25 +1007,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }
 
-    private func scheduleRunWakeupReceiptTimeout() {
-        guard let runID = runWakeupReceipt.runID, runWakeupReceiptTimeout == nil else { return }
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.runWakeupReceipt.expire(runID: runID) else { return }
-            self.runWakeupReceiptTimeout = nil
-            self.onRunWakeupReceiptTimedOut?(self, runID)
-        }
-        runWakeupReceiptTimeout = timeout
-        // This is deliberately longer than the input-permit timeout: a lead
-        // may need to finish model startup after accepting the compact nudge.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
-    }
-
-    /// A missing provider command must settle every typed delivery visibly.
-    /// Do not clear a mixed task/run queue and leave a run in planning.
+    /// A missing provider command must settle every queued delivery visibly.
     private func abandonPendingInputs() {
-        let taskIDs = pendingInputs.compactMap(\.taskID)
         let peerMessageIDs = pendingInputs.compactMap(\.peerMessageID)
-        let runIDs = Array(Set(pendingInputs.compactMap(\.runID)))
         let boardIDs = pendingInputs.compactMap(\.boardAssignmentId)
         let hadLeadWake = pendingInputs.contains(where: \.boardLeadWake)
         pendingInputs.removeAll()
@@ -1390,14 +1019,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         pendingInputTimeout = nil
         pendingInputRetry?.cancel()
         pendingInputRetry = nil
-        if !taskIDs.isEmpty {
-            onPendingInputTimedOut?(self, taskIDs)
-        }
         for messageID in peerMessageIDs {
             onPeerDeliveryFlushed?(self, messageID, false)
-        }
-        for runID in runIDs {
-            onRunWakeupTimedOut?(self, runID)
         }
         if !boardIDs.isEmpty {
             onBoardAssignmentTimedOut?(self, boardIDs)
@@ -1405,19 +1028,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if hadLeadWake {
             onBoardLeadWakeTimedOut?(self)
         }
-    }
-
-    private func scheduleInitialTaskReceiptTimeout() {
-        guard let taskID = initialTaskReceipt.taskID, initialTaskReceiptTimeout == nil else { return }
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.initialTaskReceipt.expire(taskID: taskID) else { return }
-            self.initialTaskReceiptTimeout = nil
-            self.onInitialTaskReceiptTimedOut?(self, taskID)
-        }
-        initialTaskReceiptTimeout = timeout
-        // Model boot and first tool call can take longer than a normal prompt
-        // render. This is a receipt deadline, not a UI responsiveness timer.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timeout)
     }
 
     private func releaseWorkspaceMCPConfiguration() {
@@ -1451,12 +1061,12 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             return workspaceMCPAvailable
         }
 
-        // Non-orchestrable providers fail closed immediately.
-        guard ProviderDelivery.isOrchestrable(provider.id) else { return false }
+        // Providers without a supported peer-MCP setup fail closed immediately.
+        guard ProviderDelivery.supportsPeerMCP(provider.id) else { return false }
 
         if provider.id != "gemini" {
             // OpenCode re-reads config each call; Claude/Codex need the helper.
-            return ProviderDelivery.canCreateTaskPreflight(providerID: provider.id)
+            return ProviderDelivery.isMCPConfigured(providerID: provider.id, workspace: workspace)
         }
         // Gemini adapter: workspace lease (or compatible user-managed entry).
         if workspaceMCPLease != nil { return true }
@@ -1502,12 +1112,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 .foregroundColor: badgeColor,
             ]))
         }
-        if let runBadge {
-            result.append(NSAttributedString(string: "  ·  \(runBadge)", attributes: [
-                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
-                .foregroundColor: Accent.cyan.color.withAlphaComponent(0.65),
-            ]))
-        }
         if missingCLI || didReportMissingWorkspaceMCP {
             result.append(NSAttributedString(string: didReportMissingWorkspaceMCP ? "  mcp?" : "  cli?", attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .semibold),
@@ -1540,13 +1144,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
               recentLaunchOutput.contains("command not found") else { return }
         didReportMissingProviderCLI = true
         expectsProviderLaunch = false
-        // Never let a queued task / orchestration prompt fall through to the
-        // raw shell after a missing provider command.
+        // Never let a queued peer or board wake-up fall through to the raw
+        // shell after a missing provider command.
         pendingInputTimeout?.cancel()
         pendingInputTimeout = nil
-        initialTaskReceiptTimeout?.cancel()
-        initialTaskReceiptTimeout = nil
-        initialTaskReceipt.cancel()
         releaseWorkspaceMCPConfiguration()
         abandonPendingInputs()
         setWindowTitle(missingCLI: true)

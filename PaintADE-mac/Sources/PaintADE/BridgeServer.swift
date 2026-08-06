@@ -33,16 +33,12 @@ enum BridgeProtocol {
     }
 
     enum Command: String, CaseIterable {
-        case agent, task, agents, tasks, status, nextTask = "next_task"
-        case report, block, ack, retry, cancel
+        case agents
         case preview, browser, focus
-        /// Orchestrator-run control; the subverb travels in args["verb"].
-        case run
-        /// Lightweight board orchestration (product path when heavy runs parked).
+        /// Lightweight board compatibility surface. It has no claim protocol
+        /// and remains separate from role-neutral peer messaging.
         case spawn, assign, result, collect, board
-        /// Role-neutral peer collaboration. These are the MCP product
-        /// commands; the board commands remain available only for legacy UI
-        /// and compatibility paths.
+        /// Role-neutral peer collaboration — the current MCP product surface.
         case peerSpawn = "peer_spawn"
         case peerSend = "peer_send"
         case peerInbox = "peer_inbox"

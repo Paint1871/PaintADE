@@ -5,8 +5,8 @@ private final class ActivityRowButton: NSButton {
 }
 
 /// A quiet, read-only map of the currently coordinated workspace. It avoids
-/// turning PaintADE into a ticketing tool: agent state, recent hand-offs and
-/// research cards are enough to understand the team in one glance.
+/// turning PaintADE into a ticketing tool: agent state, peer hand-offs and
+/// browser cards are enough to understand the team in one glance.
 final class ActivityOverviewPanel {
     private let panel: NSPanel
     private let glass: GlassSurface
@@ -20,7 +20,7 @@ final class ActivityOverviewPanel {
     var screenProvider: (() -> NSScreen?)?
     /// Newest-first audit trail — rendered compactly as "Ereignisse".
     var auditProvider: (() -> [AuditEvent])?
-    /// Lightweight board snapshot (product path when heavy runs parked).
+    /// Explicit Board compatibility snapshot, kept separate from peer rows.
     var boardSnapshotProvider: (() -> BoardSnapshot?)?
 
     private static let width: CGFloat = 470
@@ -100,7 +100,7 @@ final class ActivityOverviewPanel {
     @discardableResult
     private func rebuild() -> Bool {
         glass.clearContent()
-        let overview = overviewProvider?() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+        let overview = overviewProvider?() ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
         let root = NSStackView()
         root.orientation = .vertical
         root.alignment = .leading
@@ -109,7 +109,7 @@ final class ActivityOverviewPanel {
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
 
-        let header = makeHeader(agentCount: overview.agents.count, taskCount: overview.tasks.filter { !$0.state.isTerminal }.count)
+        let header = makeHeader(agentCount: overview.agents.count, messageCount: overview.messages.filter { !$0.status.isTerminal }.count)
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
@@ -147,11 +147,11 @@ final class ActivityOverviewPanel {
             }
         }
 
-        let recentTasks = Array(overview.tasks.prefix(6))
-        if !recentTasks.isEmpty {
-            root.addArrangedSubview(sectionLabel("LETZTE AUFGABEN"))
-            for task in recentTasks {
-                root.addArrangedSubview(makeTaskRow(task))
+        let recentMessages = Array(overview.messages.prefix(6))
+        if !recentMessages.isEmpty {
+            root.addArrangedSubview(sectionLabel("LETZTE PEER-NACHRICHTEN"))
+            for message in recentMessages {
+                root.addArrangedSubview(makePeerMessageRow(message))
             }
         }
 
@@ -189,14 +189,14 @@ final class ActivityOverviewPanel {
         return true
     }
 
-    private func makeHeader(agentCount: Int, taskCount: Int) -> NSView {
+    private func makeHeader(agentCount: Int, messageCount: Int) -> NSView {
         let row = NSView(frame: .zero)
         let title = NSTextField(labelWithString: "Arbeitsübersicht")
         title.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         title.textColor = Theme.text
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
-        let summary = NSTextField(labelWithString: "\(agentCount) Agenten · \(taskCount) offen")
+        let summary = NSTextField(labelWithString: "\(agentCount) Agenten · \(messageCount) offen")
         summary.font = Theme.mono(10)
         summary.textColor = Theme.textDim
         summary.alignment = .right
@@ -239,7 +239,7 @@ final class ActivityOverviewPanel {
             case .idle: ("bereit", Theme.textDim)
             }
         }
-        let title = agent.isOrchestrator ? "\(agent.name)  ·  ORCHESTRATOR" : agent.name
+        let title = agent.isOrchestrator ? "\(agent.name)  ·  BOARD LEAD" : agent.name
         let row = compactRow(
             title: title,
             subtitle: agent.provider.label.uppercased(),
@@ -317,25 +317,20 @@ final class ActivityOverviewPanel {
         return row
     }
 
-    private func makeTaskRow(_ task: TaskActivity) -> NSView {
-        let source = task.sourceName.map { "\($0) → \(task.targetName)" } ?? "→ \(task.targetName)"
-        let stateColor: NSColor = switch task.state {
-        case .assigned: Accent.cyan.color
-        case .acknowledged: Accent.purple.color
-        case .done: Accent.mint.color
-        case .blocked: Accent.amber.color
-        case .interrupted: Theme.textDim
-        case .cancelled: Theme.textDim
+    private func makePeerMessageRow(_ message: PeerMessage) -> NSView {
+        let source = "\(message.senderName) → \(message.targetName)"
+        let stateColor: NSColor = switch message.status {
+        case .queued: Accent.cyan.color
+        case .delivered: Accent.purple.color
+        case .processing: Accent.amber.color
+        case .complete: Accent.mint.color
         case .failed: Accent.red.color
         }
-        // Reported results/blocking reasons are the point of the protocol —
-        // show them in place of the bare assignment once present.
-        let detail = task.result ?? task.text
-        let retryNote = task.retryCount > 0 ? " · Retry \(task.retryCount)" : ""
+        let detail = message.error ?? message.body
         return compactRow(
             title: truncated(detail, at: 56),
-            subtitle: source + retryNote,
-            trailing: task.state.title,
+            subtitle: source,
+            trailing: message.status.rawValue,
             color: stateColor,
             symbol: "arrow.turn.down.right"
         )
@@ -344,12 +339,11 @@ final class ActivityOverviewPanel {
     private func makeBrowserRow(_ browser: WorkspaceActivityOverview.Browser) -> NSView {
         let host = browser.url.host ?? browser.url.absoluteString
         let source = browser.sourceName.map { "von \($0)" } ?? "Research-Karte"
-        let released = browser.releasedCount > 0
         return compactRow(
             title: truncated(browser.title, at: 48),
             subtitle: "\(source) · \(host)",
-            trailing: released ? "Freigegeben" : "Browser",
-            color: released ? Accent.mint.color : Accent.cyan.color,
+            trailing: "Browser",
+            color: Accent.cyan.color,
             symbol: "safari"
         )
     }

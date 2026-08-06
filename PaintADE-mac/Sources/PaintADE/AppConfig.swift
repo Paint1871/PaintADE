@@ -70,7 +70,7 @@ struct AppConfig {
     var canvasOffsetX: Double
     var canvasOffsetY: Double
     var canvasZoom: Double
-    /// Exactly one card can own the coordinator briefing at a time.
+    /// Exactly one card can be the explicit Board lead at a time.
     var orchestratorName: String?
     /// Placement policy for agent cards; browser cards retain their own
     /// research position and are never reflowed implicitly.
@@ -78,10 +78,6 @@ struct AppConfig {
     /// Applied only to newly launched CLI processes; never written into a
     /// provider's own configuration file.
     var agentPermissionMode: AgentPermissionMode
-    /// Run limits — hand-editable, clamped DOWN to RunLimits.hardMax at
-    /// load (config lowers limits, never raises them). No bridge verb
-    /// writes AppConfig. A running run snapshots its limits at start.
-    var runLimits: RunLimits
     /// Feature flag for the shared canvas navigation (pan/pinch zoom).
     /// Default `false` = FROZEN: the desktop behaves as a plain arrangement
     /// surface — the camera stays at identity (offset zero, zoom 1×), world
@@ -90,10 +86,6 @@ struct AppConfig {
     /// the codebase so the flag can be flipped back on later without rebuild-
     /// ing any of it. Set to `true` in config.json to re-enable navigation.
     var canvasNavigationEnabled: Bool = false
-    /// Heavy RunCenter / claim / G1–G8 stack. Default `false` = parked (code
-    /// remains, tick/nudge/run mutators dormant). Set `true` to re-enable.
-    /// Board orchestration is the product path when this is false.
-    var heavyRunsEnabled: Bool = false
     /// Seconds before a board assignment is marked stale (F12). Clamped 60…86400.
     var boardStaleAfterSec: TimeInterval = BoardCenter.defaultStaleAfter
     /// Visual appearance: "dark" or "light".
@@ -172,9 +164,7 @@ struct AppConfig {
             orchestratorName: nil,
             autoArrangeMode: .defaultMode,
             agentPermissionMode: .defaultMode,
-            runLimits: .defaults,
             canvasNavigationEnabled: false,
-            heavyRunsEnabled: false,
             boardStaleAfterSec: BoardCenter.defaultStaleAfter,
             appearance: "dark",
             grokRealtimeModel: "grok-voice-latest",
@@ -265,23 +255,7 @@ struct AppConfig {
             config.orchestratorName = json["orchestratorName"] as? String
             config.autoArrangeMode = AutoArrangeMode.resolve(json["autoArrangeMode"] as? String)
             config.agentPermissionMode = AgentPermissionMode.resolve(json["agentPermissionMode"] as? String)
-            var limits = RunLimits.defaults
-            if let v = json["runMaxWorkers"] as? Int { limits.maxWorkers = v }
-            if let v = json["runMaxParallel"] as? Int { limits.maxParallel = v }
-            if let v = json["runMaxTasks"] as? Int { limits.maxTasks = v }
-            if let v = json["runMaxRetriesPerTask"] as? Int { limits.maxRetriesPerTask = v }
-            if let v = json["runMaxTotalRetries"] as? Int { limits.maxTotalRetries = v }
-            if let v = json["runMaxRuntimeMinutes"] as? Int { limits.maxRuntimeMinutes = v }
-            if let v = json["runMaxDepth"] as? Int { limits.maxDepth = v }
-            if let v = json["runStallMinutes"] as? Int { limits.stallMinutes = v }
-            config.runLimits = RunLimits.clamped(limits)
             config.canvasNavigationEnabled = (json["canvasNavigationEnabled"] as? Bool) ?? false
-            // Default false when key absent — board is product orchestration.
-            if let heavy = json["heavyRunsEnabled"] as? Bool {
-                config.heavyRunsEnabled = heavy
-            } else {
-                config.heavyRunsEnabled = false
-            }
             if let stale = json["boardStaleAfterSec"] as? Double {
                 config.boardStaleAfterSec = min(86_400, max(60, stale))
             } else if let staleInt = json["boardStaleAfterSec"] as? Int {

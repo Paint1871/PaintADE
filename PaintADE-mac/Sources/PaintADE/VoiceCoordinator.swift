@@ -24,8 +24,6 @@ final class VoiceCoordinator {
 
     /// Drives the menu checkmark / bar mic state.
     var onListeningChanged: ((Bool) -> Void)?
-    /// Confirmed run start (dangerous goal through the SINGLE pending slot).
-    var onConfirmedRunStart: ((String) -> Void)?
     /// Bar placeholder feed — fired AFTER the echo guard, so a dropped TTS
     /// echo never becomes the visible transcript.
     var onVoiceTranscript: ((String) -> Void)?
@@ -34,11 +32,9 @@ final class VoiceCoordinator {
 
     private struct PendingAction {
         enum Kind {
-            case sendTask(name: String, text: String, sourceName: String?, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true)
-            /// Board assign after SafetyGate (heavy runs parked product path).
+            case sendPeer(name: String, text: String)
             case boardAssign(name: String, text: String)
             case close(name: String)
-            case startRun(goal: String)
         }
         let kind: Kind
         /// The rewrite decision belongs to the TEXT's origin, not the
@@ -65,11 +61,9 @@ final class VoiceCoordinator {
     private var sendChains: [String: Task<Void, Never>] = [:]
 
     private var bargeInMonitor: Any?
-    private var proactiveTimer: DispatchSourceTimer?
 
     deinit {
         if let bargeInMonitor { NSEvent.removeMonitor(bargeInMonitor) }
-        proactiveTimer?.cancel()
     }
 
     init(windowManager: WindowManager, config: AppConfig) {
@@ -102,9 +96,6 @@ final class VoiceCoordinator {
             return event
         }
 
-        if config.proactiveNotify {
-            startProactiveWatcher()
-        }
     }
 
     func toggleDictation() {
@@ -129,33 +120,7 @@ final class VoiceCoordinator {
         speechController.applyConfig(config)
     }
 
-    /// Raises the run-start confirmation through the SAME single pending
-    /// slot as task/close confirmations — a parallel queue would let two
-    /// dangerous actions race the one "ja" answer.
-    func confirmRunStart(goal: String, feedback: FeedbackChannel) {
-        ask(PendingAction(kind: .startRun(goal: goal), source: .typed),
-            question: "Das würde einen Orchestrator-Run mit dem Ziel «\(goal)» starten. Soll ich das wirklich senden?",
-            feedback: feedback)
-    }
-
-    /// The token-authenticated file bridge delivers by exact agent id and
-    /// carries the protocol fields (source id, expected output). Same gate,
-    /// same send ordering — only the addressing is exact.
-    func dispatchBridgedTask(targetName: String, text: String, sourceName: String?, sourceAgentID: String?, expectedOutput: String?, runID: String? = nil, required: Bool = true) {
-        sendWithGate(
-            target: targetName,
-            text: text,
-            source: .typed,
-            sourceName: sourceName,
-            sourceAgentID: sourceAgentID,
-            expectedOutput: expectedOutput,
-            runID: runID,
-            required: required,
-            feedback: windowManager.speech
-        )
-    }
-
-    /// Board-path SafetyGate for CLI `assign` / `spawn --task` when heavy is parked.
+    /// Board-path SafetyGate for the explicit compatibility commands.
     /// Does not deliver until the user confirms (same singular confirmation slot).
     func dispatchBridgedBoardAssign(targetName: String, text: String) {
         let feedback = windowManager.speech
@@ -279,7 +244,8 @@ final class VoiceCoordinator {
         // "sag chase codex" (parses as sendTask) can never open a window;
         // the shortcut only sees bare tokens the parser rejected.
         if source == .typed, let provider = ProviderShortcut.resolve(trimmed) {
-            windowManager.openWindow(for: provider)
+            let name = windowManager.openWindow(for: provider)
+            feedback.respond("\(name) gestartet")
             return
         }
 
@@ -343,7 +309,8 @@ final class VoiceCoordinator {
         case .open(let providerID, let name):
             let provider = (providerID.flatMap { Provider.resolve(id: $0) }) ?? providers[0]
             // openWindow speaks "{name} gestartet" (duplicates get a suffix).
-            windowManager.openWindow(for: provider, requestedName: name)
+            let openedName = windowManager.openWindow(for: provider, requestedName: name)
+            if source == .typed { feedback.respond("\(openedName) gestartet") }
 
         case .openBrowser:
             windowManager.openBrowser()
@@ -389,7 +356,10 @@ final class VoiceCoordinator {
                 feedback.respond("Okay, mache ich nicht.")
             } else if let target = resolve(name) {
                 if config.bypassesConfirmations {
-                    _ = windowManager.closeAgent(named: target)
+                    let closed = windowManager.closeAgent(named: target)
+                    if source == .typed {
+                        feedback.respond(closed ? "\(target) beendet" : "\(target) konnte nicht beendet werden")
+                    }
                 } else {
                     ask(PendingAction(kind: .close(name: target), source: source),
                         question: "\(target) beenden? Damit stoppe ich den Prozess.",
@@ -431,33 +401,23 @@ final class VoiceCoordinator {
 
     // MARK: Safety gate
 
-    private func sendWithGate(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true, feedback: FeedbackChannel) {
+    private func sendWithGate(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         let mode = config.confirmMode
         guard !config.bypassesConfirmations else {
-            send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
+            send(target: target, text: text, source: source, feedback: feedback)
             return
         }
-        // The SAME classifier the bridge routing uses: task AND expected
-        // output are classified together. User voice delivery now creates a
-        // durable direct task envelope; bridged task paths keep their legacy
-        // wording and MCP receipt semantics.
-        if SafetyGate.classify(taskText: text, expectedOutput: expectedOutput) != nil || mode == "always" {
-            var quoted = "«\(text)»"
-            if let expectedOutput, !expectedOutput.isEmpty {
-                quoted += " (erwartet: «\(expectedOutput)»)"
-            }
-            let question = source == .voice && sourceAgentID == nil && runID == nil
-                ? "Das würde \(quoted) als Aufgabe an \(target) senden. Soll ich das wirklich senden?"
-                : "Das würde \(quoted) in \(target)s Terminal tippen. Soll ich das wirklich senden?"
-            ask(PendingAction(kind: .sendTask(name: target, text: text, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required), source: source),
-                question: question,
+        if SafetyGate.classify(taskText: text) != nil || mode == "always" {
+            let quoted = "«\(text)»"
+            ask(PendingAction(kind: .sendPeer(name: target, text: text), source: source),
+                question: "Das würde \(quoted) als Peer-Nachricht an \(target) senden. Soll ich das wirklich senden?",
                 feedback: feedback)
             return
         }
-        send(target: target, text: text, source: source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
+        send(target: target, text: text, source: source, feedback: feedback)
     }
 
-    private func send(target: String, text: String, source: InputSource, sourceName: String? = nil, sourceAgentID: String? = nil, expectedOutput: String? = nil, runID: String? = nil, required: Bool = true, feedback: FeedbackChannel) {
+    private func send(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         let previous = sendChains[target]
         sendChains[target] = Task { @MainActor in
             _ = await previous?.value
@@ -469,21 +429,13 @@ final class VoiceCoordinator {
             } else {
                 finalText = text
             }
-            if source == .voice {
-                if self.windowManager.dispatchTaskFromUser(toName: target, text: finalText) != nil {
-                    feedback.respond("Aufgabe an \(target) gesendet")
-                } else if let specific = self.windowManager.lastTaskDispatchFailureMessage {
-                    feedback.respond(specific)
-                } else {
-                    feedback.respond("Aufgabe an \(target) konnte nicht gesendet werden.")
-                }
-            } else if self.windowManager.sendTask(toName: target, text: finalText, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required) {
-                feedback.respond("Aufgabe an \(target) gesendet")
-            } else if let specific = self.windowManager.lastSendTaskFailureMessage {
-                // Single speaker: sendTask sets the message, does not speak.
+            if let message = self.windowManager.sendPeerMessageFromUser(toName: target, text: finalText) {
+                feedback.peerMessageCreated(message)
+                feedback.respond("Peer-Nachricht an \(target) eingereiht")
+            } else if let specific = self.windowManager.lastPeerMessageFailureMessage {
                 feedback.respond(specific)
             } else if self.windowManager.resolveAgentName(target) != nil {
-                feedback.respond("\(target) ist da, aber die Aufgabe konnte ich gerade nicht zustellen. Prüfe, ob die CLI läuft.")
+                feedback.respond("Peer-Nachricht an \(target) konnte nicht gespeichert werden.")
             } else {
                 feedback.respond(self.missingAgentMessage(target))
             }
@@ -511,8 +463,8 @@ final class VoiceCoordinator {
 
     private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
-        case .sendTask(let name, let text, let sourceName, let sourceAgentID, let expectedOutput, let runID, let required):
-            send(target: name, text: text, source: action.source, sourceName: sourceName, sourceAgentID: sourceAgentID, expectedOutput: expectedOutput, runID: runID, required: required, feedback: feedback)
+        case .sendPeer(let name, let text):
+            send(target: name, text: text, source: action.source, feedback: feedback)
         case .boardAssign(let name, let text):
             do {
                 _ = try windowManager.assignBoardTask(
@@ -528,8 +480,6 @@ final class VoiceCoordinator {
         case .close(let name):
             // closeAgent speaks "{name} beendet" on success.
             _ = windowManager.closeAgent(named: name)
-        case .startRun(let goal):
-            onConfirmedRunStart?(goal)
         }
     }
 
@@ -549,28 +499,6 @@ final class VoiceCoordinator {
             }
         }
         return true
-    }
-
-    // MARK: Proactive completion watcher (opt-in)
-
-    private func startProactiveWatcher() {
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
-        timer.setEventHandler { [weak self] in
-            self?.checkCompletions()
-        }
-        timer.resume()
-        proactiveTimer = timer
-    }
-
-    private func checkCompletions() {
-        for agent in windowManager.agents() {
-            guard windowManager.hasPendingTask(name: agent.name),
-                  let info = windowManager.statusInfo(name: agent.name),
-                  info.activity != .busy else { continue }
-            windowManager.clearPendingTask(name: agent.name)
-            windowManager.speech.speak("\(agent.name) ist fertig mit der Aufgabe.")
-        }
     }
 
     // MARK: Status + router

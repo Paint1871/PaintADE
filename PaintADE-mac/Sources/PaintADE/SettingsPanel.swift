@@ -247,8 +247,6 @@ final class SettingsPanel {
     var autoArrangeModeProvider: (() -> AutoArrangeMode)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onOpenActivityOverview: (() -> Void)?
-    var onOpenRunOverview: (() -> Void)?
-    var heavyRunsEnabledProvider: (() -> Bool)?
     var screenProvider: (() -> NSScreen?)?
 
     private var groqField: NSSecureTextField?
@@ -1381,13 +1379,6 @@ final class SettingsPanel {
             self?.hide()
             self?.onOpenActivityOverview?()
         })
-        if heavyRunsEnabledProvider?() ?? false {
-            stack.addArrangedSubview(linkRow(title: "Run-Übersicht", symbol: "point.3.connected.trianglepath.dotted") { [weak self] in
-                self?.hide()
-                self?.onOpenRunOverview?()
-            })
-        }
-
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: card.topAnchor),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),

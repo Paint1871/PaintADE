@@ -28,18 +28,19 @@ native client exposes only the capabilities needed by the voice session:
 - list open browser cards with metadata only (id, title, URL, source and
   release state), focus a card by id/title, and close it with an explicit
   confirmation step — browser page contents are never exposed;
-- read the current user-facing inbox summary (reports, peer messages and open
-  tasks);
+- read the current non-consuming peer snapshot for open agent cards (unread,
+  non-terminal messages only; Board compatibility data is excluded);
 - read/write shared PaintADE memory;
 - send a peer message, with the existing confirmation mode enforced;
 - close an agent, with an explicit confirmation step.
 
-The Realtime inbox summary is intentionally different from the raw MCP peer
-inbox: an agent's `paintade_inbox` returns its unread peer messages once
-(default 20, hard cap 50), while the voice tool gives the user a compact
-summary of reports, messages and open work. Historical message bodies are
-read explicitly with `paintade_get_message`; a PTY wake-up never consumes a
-message.
+The Realtime inbox view follows the current peer contract without consuming an
+agent's cursor: it only shows unread, non-terminal `PeerMessage` records whose
+stable target ID belongs to an agent card that is currently open. Messages for
+closed or replaced cards and Board compatibility data are excluded. An agent's
+MCP `paintade_inbox` remains the consuming pull (default
+20, hard cap 50), while historical bodies are read explicitly with
+`paintade_get_message`; a PTY wake-up never consumes a message.
 
 The configured model defaults to `grok-voice-latest`; the model alias is kept
 in PaintADE config so xAI can move the underlying voice snapshot without a

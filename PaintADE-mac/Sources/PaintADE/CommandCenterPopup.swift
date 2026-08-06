@@ -411,7 +411,7 @@ final class CommandCenterPopup {
         for agent in agentsProvider?() ?? [] {
             candidates.append(PopupResult(
                 kind: .agent,
-                title: "\(agent.name) · \(agent.provider.label)\(agent.isOrchestrator ? " · Orchestrator" : "")",
+                title: "\(agent.name) · \(agent.provider.label)\(agent.isOrchestrator ? " · Board-Lead" : "")",
                 subtitle: agent.provider.label,
                 hint: "↵ fokus",
                 symbol: agent.provider.symbol,

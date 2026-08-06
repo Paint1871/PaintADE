@@ -5,21 +5,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var config = AppConfig.load()
     private lazy var windowManager = WindowManager(config: config)
     private let commandBar = CommandBarController()
+    private let commandFeedback = CommandFeedbackCenter()
+    private lazy var commandFeedbackPanel = CommandFeedbackPanelController(center: commandFeedback)
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
-    private lazy var runOverviewPanel = RunOverviewPanel()
     private lazy var settingsPanel = SettingsPanel()
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var grokRealtimeVoice: GrokRealtimeVoiceController?
     private var grokRealtimePanel: GrokRealtimeVoicePanel?
     private let imageArtifacts = PaintADEImageArtifactStore()
-    private var pendingGrokPeerSend: (to: String, text: String)?
+    private var pendingGrokPeerSend: (to: String, text: String, conversationID: String?, replyToID: String?)?
     private var pendingGrokCloseAgent: String?
     private var pendingGrokCloseBrowser: String?
     private var grokOAuthLogin: Process?
     private var bridgeServer: BridgeServer?
-    private var runTickTimer: Timer?
+    private var boardTickTimer: Timer?
     private let audit = AuditRecorder()
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
@@ -64,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.screenProvider = workspaceScreen
         windowManager.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
         commandBar.screenProvider = workspaceScreen
+        commandFeedbackPanel.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
         popup.attach(to: backgroundWindow)
         activityOverview.screenProvider = workspaceScreen
@@ -161,48 +163,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.auditEvent = { [weak self] event in
             self?.audit.record(event)
         }
-        windowManager.onUserTaskDispatched = { [weak self] task in
+        windowManager.onUserPeerMessageDispatched = { [weak self] message in
             guard let self else { return }
             guard self.config.grokRealtimeBuddyEnabled else { return }
             self.ensureGrokRealtimePanel()
-            let targetFrame = self.windowManager.agentFrame(idOrName: task.targetAgentID ?? task.targetName)
+            let targetFrame = self.windowManager.agentFrame(idOrName: message.targetAgentID)
             self.grokRealtimePanel?.showDispatch(
-                to: task.targetName,
-                taskText: task.text,
+                to: message.targetName,
+                taskText: message.body,
                 targetFrame: targetFrame
             )
         }
-        windowManager.onUserTaskDeliveryChanged = { [weak self] task, delivered in
+        windowManager.onUserPeerMessageDeliveryChanged = { [weak self] message, delivered in
             guard let self else { return }
             if delivered {
-                self.grokRealtimePanel?.showDispatchDelivered(to: task.targetName)
-            } else if task.sourceName == "Grok Voice" {
-                self.grokRealtimePanel?.showDispatchFailed(to: task.targetName)
+                self.grokRealtimePanel?.showDispatchDelivered(to: message.targetName)
+            } else {
+                self.grokRealtimePanel?.showDispatchFailed(to: message.targetName)
             }
+        }
+        windowManager.onPeerMessageChanged = { [weak self] message in
+            self?.commandFeedback.update(message)
         }
         windowManager.onImageDropped = { [weak self] controller, url in
             self?.deliverImageArtifact(url, to: controller) ?? false
         }
-        // Confirmed run start through the singular pending slot.
-        voice.onConfirmedRunStart = { [weak self] goal in
-            _ = self?.executeRunStart(goal: goal)
-        }
-        windowManager.voicePendingConfirmation = { [weak self] in
-            self?.voice?.hasPendingConfirmation ?? false
-        }
-        // Run bookkeeping tick: runtime checkpointing, stall detection and
-        // the runtime/overflow caps. Timers coalesce, so every run verb
-        // also checks lazily (defense in depth per design).
-        runTickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        // Board compatibility housekeeping remains explicit and independent
+        // from the removed Heavy Run stack.
+        boardTickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self else { return }
-            // Heavy stack parked when heavyRunsEnabled is false (board is product path).
-            if self.config.heavyRunsEnabled {
-                self.windowManager.runCenter.tick()
-            } else {
-                let staleAfter = self.config.boardStaleAfterSec
-                if self.windowManager.boardCenter.refreshStale(staleAfter: staleAfter) {
-                    self.windowManager.notifyBoardActivityChanged()
-                }
+            let staleAfter = self.config.boardStaleAfterSec
+            if self.windowManager.boardCenter.refreshStale(staleAfter: staleAfter) {
+                self.windowManager.notifyBoardActivityChanged()
             }
         }
 
@@ -215,7 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         commandBar.onTypedCommand = { [weak self] text in
             guard let self else { return }
-            self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
+            let feedback = self.commandFeedback.begin(input: text, source: .typed)
+            self.commandFeedbackPanel.show()
+            self.voice?.dispatch(text, source: .typed, feedback: feedback)
         }
         commandBar.onMicClick = { [weak self] in
             self?.voice?.toggleDictation()
@@ -228,10 +222,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         commandBar.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
-        }
-        commandBar.onOpenRunOverview = { [weak self] in
-            guard let self, self.config.heavyRunsEnabled else { return }
-            self.runOverviewPanel.toggle()
         }
         commandBar.onOpenSettings = { [weak self] in
             self?.settingsPanel.toggle()
@@ -352,13 +342,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
         }
-        settingsPanel.onOpenRunOverview = { [weak self] in
-            guard let self, self.config.heavyRunsEnabled else { return }
-            self.runOverviewPanel.toggle()
-        }
-        settingsPanel.heavyRunsEnabledProvider = { [weak self] in
-            self?.config.heavyRunsEnabled ?? false
-        }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
         windowManager.onCloseRequest = { [weak self] name in
@@ -366,10 +349,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
-            if self?.config.heavyRunsEnabled == true {
-                self?.runOverviewPanel.refreshIfVisible()
-            }
-            self?.windowManager.refreshRunVisuals()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
@@ -391,7 +370,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         popup.onDispatchTyped = { [weak self] text in
             guard let self else { return }
-            self.voice?.dispatch(text, source: .typed, feedback: self.windowManager.speech)
+            let feedback = self.commandFeedback.begin(input: text, source: .typed)
+            self.commandFeedbackPanel.show()
+            self.voice?.dispatch(text, source: .typed, feedback: feedback)
         }
         popup.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         popup.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
@@ -404,7 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         activityOverview.overviewProvider = { [weak self] in
-            self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], tasks: [], browsers: [])
+            self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
         }
         activityOverview.boardSnapshotProvider = { [weak self] in
             guard let self else { return nil }
@@ -418,43 +399,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             _ = self?.windowManager.focus(name: name)
         }
 
-        // Run/team panel (top-left) + canvas edges + badges.
-        runOverviewPanel.screenProvider = workspaceScreen
-        runOverviewPanel.overviewProvider = { [weak self] in
-            self?.windowManager.runOverview()
-        }
-        runOverviewPanel.onFocusAgent = { [weak self] name in
-            _ = self?.windowManager.focus(name: name)
-        }
-        runOverviewPanel.onPause = { [weak self] in
-            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
-            _ = self.windowManager.pauseRun(run.id)
-        }
-        runOverviewPanel.onResume = { [weak self] in
-            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
-            _ = self.windowManager.resumeRun(run.id)
-        }
-        runOverviewPanel.onCancel = { [weak self] in
-            guard let self, let run = self.windowManager.runCenter.activeRun() else { return }
-            let alert = NSAlert()
-            alert.messageText = "Run \(run.displayLabel) abbrechen?"
-            alert.informativeText = "Offene Aufgaben werden mit Grund storniert. Das kann nicht rückgängig gemacht werden."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Run abbrechen")
-            alert.addButton(withTitle: "Weiterlaufen lassen")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            _ = self.windowManager.cancelRun(run.id, reason: "Über die Run-Übersicht abgebrochen", actor: .user, actorName: "user")
-        }
-        runOverviewPanel.onCluster = { [weak self] in
-            self?.windowManager.clusterActiveRun()
-        }
-        windowManager.runEdgesSink = { [weak self] edges in
-            self?.backgroundView?.setRunEdges(edges)
-        }
-        windowManager.liveSecurityLevels = { [weak self] in
-            guard let self else { return ("dangerous", "normal") }
-            return (self.config.confirmMode, self.config.agentPermissionMode.rawValue)
-        }
         commandBar.onEmptyCommit = { [weak self] in
             self?.popup.toggle()
         }
@@ -503,8 +447,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Explicitly end provider PTYs before AppKit tears down the process.
         // This avoids leaving independent CLI/MCP children alive after the
         // canvas application has exited.
-        runTickTimer?.invalidate()
-        runTickTimer = nil
+        boardTickTimer?.invalidate()
+        boardTickTimer = nil
         grokRealtimeVoice?.stop()
         grokRealtimeVoice = nil
         grokRealtimePanel?.hide()
@@ -662,31 +606,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Bridge handler (token-protected CLI protocol)
 
+    // MARK: Bridge commands
+
+    /// Bounds agent-driven peer-spawn chains. User-created cards remain
+    /// unrestricted; the server derives the depth from the live registry.
+    static let globalSpawnCeiling = 12
+    private static let peerSpawnDepthCeiling = 3
+
     private func handleBridgeRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
-        // IDENTITY IS SERVER-DERIVED: the caller is whatever the presented
-        // token proves (resolved by BridgeServer before this runs). The
-        // request's agentID field is an untrusted advisory label — used only
-        // for spoof DETECTION, never for authorization or attribution.
-        let sourceIdentity: AgentIdentity?
-        if case .agent(let identity) = authority {
-            sourceIdentity = identity
-            if let claimed = request.agentID, claimed != identity.agentID {
-                audit.record(AuditEvent(
-                    action: "bridge.identity-mismatch",
-                    source: identity.name,
-                    target: identity.agentID,
-                    outcome: "spoof-attempt",
-                    detail: "claimed:" + claimed
-                ))
-            }
-            // Any request from the active run's orchestrator counts as a
-            // reaction — the nudge epoch resets (escalation stands down).
-            if let active = windowManager.runCenter.activeRun(),
-               active.orchestratorAgentID == identity.agentID {
-                windowManager.runCenter.orchestratorReacted()
-            }
-        } else {
-            sourceIdentity = nil
+        // The token resolver is the source of truth. A claimed agent id is
+        // only useful for detecting a spoofing attempt and is never used for
+        // authorization or attribution.
+        if case .agent(let identity) = authority,
+           let claimed = request.agentID,
+           claimed != identity.agentID {
+            audit.record(AuditEvent(
+                action: "bridge.identity-mismatch",
+                source: identity.name,
+                target: identity.agentID,
+                outcome: "spoof-attempt",
+                detail: "claimed:" + claimed
+            ))
         }
 
         guard let command = BridgeProtocol.Command(rawValue: request.cmd) else {
@@ -694,544 +634,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         switch command {
-        case .agent:
-            // Board product path: agent → spawn (no MCP preflight).
-            if !config.heavyRunsEnabled {
-                return handleBoardRequest(request, authority: authority, command: .spawn)
-            }
-            guard didCreateWorkspace else { return workspaceStarting(request) }
-            guard let providerID = cleanArg(request.args["provider"], max: 40),
-                  let provider = Provider.resolve(id: providerID) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder ist unbekannt (verfügbar: codex, claude, gemini, grok, qwen, opencode, terminal).", data: nil)
-            }
-            let name = cleanArg(request.args["name"], max: 80)
-            let task = cleanArg(request.args["task"], max: 12_000)
-            let rawExpect = request.args["expect"]
-            let expect = cleanArg(rawExpect, max: 2_000)
-            // Over-long values are an error, never a silent drop (the CLI
-            // would exit 0 claiming success with a discarded expectation).
-            if rawExpect != nil, expect == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
-            }
-            // One matrix for every provider. Preflight = inject-ready only
-            // (may lay an inbox row). Worker MCP is proven later by next_task.
-            // Gemini still gets a second hard gate on the card (workspace lease).
-            if task != nil, !ProviderDelivery.canCreateTaskPreflight(providerID: provider.id) {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: ProviderDelivery.refuseInboxMessage(providerLabel: provider.label, providerID: provider.id),
-                    data: nil
-                )
-            }
-
-            // Run context: explicit --run or auto-attach (the active run's
-            // orchestrator identity). Enforces the run limits + the binary
-            // depth rule + --expect obligation BEFORE anything is spawned.
-            var runID: String?
-            var taskRequired = true
-            switch resolveRunSpawnContext(request, authority: authority, targetAgentID: nil) {
-            case .refused(let response):
-                return response
-            case .context(let run, let required):
-                runID = run.id
-                taskRequired = required
-            case .noRunContext:
-                break
-            }
-            // Global spawn ceiling for AGENT callers (independent of runs,
-            // so an uncontrolled loop is bounded even with no run; user
-            // spawns stay omnipotent).
-            if case .agent = authority {
-                let agentSpawned = windowManager.agentRecords().filter { $0.depth > 0 }.count
-                if agentSpawned >= AppDelegate.globalSpawnCeiling {
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Globales Spawn-Limit erreicht (\(AppDelegate.globalSpawnCeiling) aktive Agent-Karten).", data: nil)
-                }
-            }
-            let spawnDepth: Int
-            if case .agent(let identity) = authority {
-                spawnDepth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
-                // Numeric depth ceiling (server-computed; client claims are
-                // ignored): the run's snapshot when in a run, else the global
-                // hard max. Caps task-less spawn chains too.
-                let depthCeiling = runID.flatMap { windowManager.runCenter.run(id: $0)?.limits.maxDepth }
-                    ?? RunLimits.hardMax.maxDepth
-                if spawnDepth > depthCeiling {
-                    if let runID {
-                        windowManager.runCenter.recordEvent(.limitHit, runID: runID, actor: authority.runActor, outcome: "refused", detail: "depth=\(spawnDepth)")
-                    }
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Delegations-Tiefe überschritten (\(spawnDepth) > \(depthCeiling)).", data: nil)
-                }
-            } else {
-                spawnDepth = 0
-            }
-
-            // Dangerous first tasks still go through the app's confirmation
-            // gate — token or not, the user stays in charge of risky input.
-            // The expected-output field is gate-checked WITH the task: it is
-            // typed into the terminal too (worker briefing).
-            if let task, taskRequiresGate(task, expect: expect) {
-                guard voice?.hasPendingConfirmation != true else {
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
-                }
-                guard let result = windowManager.spawnAgent(provider: provider, requestedName: name, sourceAgentID: sourceIdentity?.agentID, spawnDepth: spawnDepth) else {
-                    return bridgeResponse(request, ok: false, error: .unavailable, message: "Worker konnte nicht gestartet werden.", data: nil)
-                }
-                voice?.dispatchBridgedTask(targetName: result.name, text: task, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, runID: runID, required: taskRequired)
-                return bridgeResponse(request, message: "\(result.name) gestartet — für die Aufgabe wurde eine Sicherheitsabfrage gestellt; sie entsteht erst bei Bestätigung.", data: agentLaunchData(result))
-            }
-            guard let result = windowManager.spawnAgent(provider: provider, requestedName: name, task: task, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, spawnDepth: spawnDepth, runID: runID, required: taskRequired, actor: authority.runActor) else {
-                // Prefer channel-honesty refuse when inject preflight is false;
-                // otherwise a generic spawn failure (run membership, etc.).
-                let message: String
-                if task != nil, !ProviderDelivery.canCreateTaskPreflight(providerID: provider.id) {
-                    message = ProviderDelivery.refuseInboxMessage(providerLabel: provider.label, providerID: provider.id)
-                } else if task != nil {
-                    message = "\(provider.label) konnte den Worker mit Aufgabe nicht starten (MCP-Kanal, Run-Zugehörigkeit oder Vorbereitung fehlgeschlagen)."
-                } else {
-                    message = "Worker konnte nicht gestartet werden."
-                }
-                return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
-            }
-            let message = result.taskID != nil
-                ? ProviderDelivery.spawnWithInboxMessage(agentName: result.name)
-                : "\(result.name) gestartet."
-            return bridgeResponse(request, message: message, data: agentLaunchData(result))
-
-        case .task:
-            // Board product path: task → assign (PTY envelope + board receipt).
-            if !config.heavyRunsEnabled {
-                return handleBoardRequest(request, authority: authority, command: .assign)
-            }
-            guard didCreateWorkspace else { return workspaceStarting(request) }
-            guard let to = cleanArg(request.args["to"], max: 80),
-                  let text = cleanArg(request.args["text"], max: 12_000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel (to) und Text fehlen.", data: nil)
-            }
-            guard let target = windowManager.agentRecord(idOrName: to) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(to) gefunden.", data: nil)
-            }
-            let rawExpect = request.args["expect"]
-            let expect = cleanArg(rawExpect, max: 2_000)
-            if rawExpect != nil, expect == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Erwartetes Ergebnis zu lang (max. 2000 Zeichen).", data: nil)
-            }
-            // Run context + limits (explicit --run or orchestrator auto-attach).
-            var runID: String?
-            var taskRequired = true
-            switch resolveRunSpawnContext(request, authority: authority, targetAgentID: target.id) {
-            case .refused(let response):
-                return response
-            case .context(let run, let required):
-                runID = run.id
-                taskRequired = required
-            case .noRunContext:
-                break
-            }
-            if taskRequiresGate(text, expect: expect) {
-                guard voice?.hasPendingConfirmation != true else {
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.", data: nil)
-                }
-                voice?.dispatchBridgedTask(targetName: target.name, text: text, sourceName: sourceIdentity?.name, sourceAgentID: sourceIdentity?.agentID, expectedOutput: expect, runID: runID, required: taskRequired)
-                return bridgeResponse(request, message: "Sicherheitsabfrage für Aufgabe an \(target.name) gestellt — die Aufgabe entsteht erst bei Bestätigung.", data: nil)
-            }
-            let delivery = windowManager.deliverTaskResult(
-                toIDOrName: target.id,
-                text: text,
-                sourceName: sourceIdentity?.name,
-                sourceAgentID: sourceIdentity?.agentID,
-                expectedOutput: expect,
-                runID: runID,
-                required: taskRequired,
-                actor: authority.runActor
-            )
-            guard let task = delivery.task else {
-                let message: String
-                switch delivery.failure {
-                case .mcpUnavailable:
-                    // Card-level channel failure — never inject_ready shortReason
-                    // (Gemini preflight is inject-ready even when lease fails).
-                    message = ProviderDelivery.assignChannelRefuseMessage(agentName: target.name, providerID: target.providerID)
-                case .providerMissing:
-                    message = "Aufgabe konnte nicht übergeben werden (\(target.name): CLI fehlt)."
-                case .runIneligible:
-                    message = "Aufgabe konnte dem Run nicht zugeordnet werden (Run pausiert, beendet oder Limits)."
-                case .targetGone, .none:
-                    message = "Aufgabe konnte nicht übergeben werden (Agent geschlossen)."
-                }
-                return bridgeResponse(request, ok: false, error: .unavailable, message: message, data: nil)
-            }
-            var data = taskData(task, fullText: false)
-            data["deliveryProof"] = ProviderDelivery.deliveryProof(for: task)
-            return bridgeResponse(request, message: ProviderDelivery.assignInboxMessage(agentName: target.name), data: data)
-
         case .agents:
             let records = windowManager.agentRecords()
-            let rows: [[String: Any]] = records.map { record in
-                var row: [String: Any] = [
-                    "id": record.id,
-                    "name": record.name,
-                    "provider": record.providerID,
-                    "state": record.state.rawValue,
-                ]
-                if let workspace = record.workspace { row["workspace"] = workspace }
-                if let reason = record.failureReason { row["failureReason"] = reason }
-                return row
-            }
-            return bridgeResponse(request, message: "\(records.count) Agenten offen.", data: rows)
-
-        case .tasks:
-            var tasks = windowManager.tasks()
-            if let agentFilter = cleanArg(request.args["agent"], max: 80) {
-                // An unknown filter must not silently turn into "all tasks" —
-                // the orchestrator would read someone else's workload as its own.
-                guard let record = windowManager.agentRecord(idOrName: agentFilter) else {
-                    return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(agentFilter) gefunden.", data: nil)
-                }
-                tasks = tasks.filter { $0.targetAgentID == record.id || $0.targetName == record.name }
-            }
-            if let stateFilter = cleanArg(request.args["state"], max: 20) {
-                guard let state = TaskActivityState(rawValue: stateFilter) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Status (assigned|acknowledged|done|blocked|failed|cancelled|interrupted).", data: nil)
-                }
-                tasks = tasks.filter { $0.state == state }
-            }
-            // Read ACL mirrors the write ACL: a worker sees only its own
-            // tasks, the orchestrator sees the team, users see everything.
-            tasks = tasks.filter { BridgeACL.mayRead($0, as: authority) }
-            let rows = tasks.map { taskData($0, fullText: false) }
-            return bridgeResponse(request, message: "\(tasks.count) Aufgaben.", data: rows)
-
-        case .nextTask:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere Inbox ist geparkt. Worker: paintade result done|blocked|failed <assignmentId> \"…\".",
-                    data: nil
-                )
-            }
-            // Inbox pull is the delivery receipt: claim + acknowledge in one
-            // step. Task payload stays private to this capability-scoped card.
-            // Trail (audit + run-event) follows TaskClaimTrail only — never
-            // freelanced from didClaim booleans.
-            guard case .agent(let identity) = authority else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Die MCP-Inbox ist nur für einen PaintADE-Worker verfügbar.", data: nil)
-            }
-            guard let claim = windowManager.claimNextAssignedTask(forAgentID: identity.agentID) else {
-                return bridgeResponse(request, message: "Keine offene Aufgabe in deiner MCP-Inbox.", data: ["task": NSNull()])
-            }
-            let task = claim.task
-            if let effects = TaskClaimTrail.sideEffects(
-                action: claim.action,
-                task: task,
-                agentID: identity.agentID,
-                agentName: identity.name
-            ) {
-                if effects.shouldRecordAudit {
-                    audit.record(AuditEvent(
-                        action: effects.auditAction,
-                        source: effects.agentName,
-                        target: effects.taskID,
-                        outcome: effects.auditOutcome,
-                        detail: effects.auditDetail
-                    ))
-                }
-                if effects.shouldRecordRunEvent, let runID = effects.runID {
-                    // Kind is fixed by TaskClaimTrail (task-claimed); pin via raw.
-                    precondition(effects.runEventKindRaw == RunEventKind.taskClaimed.rawValue)
-                    windowManager.runCenter.recordEvent(
-                        .taskClaimed,
-                        runID: runID,
-                        actor: authority.runActor,
-                        taskID: effects.taskID,
-                        agentID: effects.agentID,
-                        outcome: effects.runEventOutcome,
-                        detail: effects.auditDetail
-                    )
-                }
-                // Mark only after emit succeeds so a crash before this leaves
-                // mark nil and reentry can heal trail once.
-                windowManager.markClaimTrailRecorded(taskID: effects.taskID)
-            }
-            let message = claim.action == .recordFirstPull
-                ? "Aufgabe aus MCP-Inbox übernommen — bitte erledigen und mit report/block melden."
-                : "Offene Aufgabe (bereits übernommen) — bitte erledigen und mit report/block melden."
-            var data = taskData(task, fullText: true)
-            data["deliveryProof"] = ProviderDelivery.proofWorkerClaimed
-            data["claimTrail"] = claim.action == .recordFirstPull ? "recordFirstPull" : "none"
-            return bridgeResponse(request, message: message, data: data)
-
-        case .status:
-            guard let reference = cleanArg(request.args["id"], max: 80) ?? cleanArg(request.args["ref"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "ID fehlt.", data: nil)
-            }
-            if let task = windowManager.task(id: reference) {
-                // Foreign tasks answer "not found" — same shape as a truly
-                // unknown id, so existence is not leaked across the ACL.
-                guard BridgeACL.mayRead(task, as: authority) else {
-                    return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
-                }
-                var data = taskData(task, fullText: true)
-                data["kind"] = "task"
-                return bridgeResponse(request, message: "Aufgabe \(task.state.title).", data: data)
-            }
-            if let record = windowManager.agentRecord(idOrName: reference) {
-                var data = agentRecordData(record)
-                data["kind"] = "agent"
-                return bridgeResponse(request, message: "\(record.name): \(record.state.title).", data: data)
-            }
-            if let browser = windowManager.researchCard(id: reference) {
-                var data: [String: Any] = [
-                    "kind": "research",
-                    "id": browser.id,
-                    "title": browser.pageTitle,
-                    "url": browser.currentURL.absoluteString,
-                    "releasedCount": browser.releasedCount,
-                ]
-                if let source = browser.sourceName { data["source"] = source }
-                let state = browser.releasedCount > 0 ? "freigegeben (\(browser.releasedCount)×)" : "offen"
-                return bridgeResponse(request, message: "Research-Karte: \(state).", data: data)
-            }
-            return bridgeResponse(request, ok: false, error: .notFound, message: "Weder Aufgabe, Agent noch Research-Karte mit dieser ID gefunden.", data: nil)
-
-        case .ack:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere Ack ist geparkt. Nutze paintade result … <assignmentId> …",
-                    data: nil
-                )
-            }
-            // Optional alias after a real pull only. Never create
-            // acknowledged-without-claim zombies (user/orch intervention
-            // uses report/block/cancel, not bare ack on unclaimed rows).
-            guard let id = cleanArg(request.args["id"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
-            }
-            guard let existing = windowManager.task(id: id) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
-            }
-            guard mayReportOn(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe bestätigen.", data: nil)
-            }
-            guard TaskClaimPolicy.mayOptionalAck(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.optionalAckConflictMessage(as: authority), data: nil)
-            }
-            if existing.state == .acknowledged {
-                return bridgeResponse(request, message: TaskClaimPolicy.optionalAckAlreadyMessage(as: authority), data: taskData(existing, fullText: false))
-            }
-            guard let task = windowManager.acknowledgeTask(id: existing.id, actorName: authority.auditName) else {
-                return taskTransitionFailure(request, id: existing.id)
-            }
-            return bridgeResponse(request, message: "Aufgabe bestätigt.", data: taskData(task, fullText: false))
-
-        case .report:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere report ist geparkt. Nutze paintade result done|blocked|failed <assignmentId> \"…\".",
-                    data: nil
-                )
-            }
-            guard let id = cleanArg(request.args["id"], max: 80),
-                  let outcomeRaw = cleanArg(request.args["outcome"], max: 10) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID und Ergebnis (done|failed) fehlen.", data: nil)
-            }
-            guard let outcome = TaskActivityState(rawValue: outcomeRaw), outcome == .done || outcome == .failed else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis muss done oder failed sein.", data: nil)
-            }
-            guard let existing = windowManager.task(id: id) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
-            }
-            guard mayReportOn(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe melden.", data: nil)
-            }
-            guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.advanceConflictMessage(as: authority), data: nil)
-            }
-            // Over-long values are an error, never a silent drop: a failed
-            // report that loses its reason would read as success.
-            let rawResult = request.args["result"]
-            let result = cleanArg(rawResult, max: 12_000)
-            if rawResult != nil, result == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ergebnis zu lang (max. 12000 Zeichen).", data: nil)
-            }
-            let rawNext = request.args["next"]
-            let next = cleanArg(rawNext, max: 2_000)
-            if rawNext != nil, next == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Next-Step zu lang (max. 2000 Zeichen).", data: nil)
-            }
-            if outcome == .done, result == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ein Done-Bericht braucht ein Ergebnis (result) — Erfolg wird nicht erfunden.", data: nil)
-            }
-            guard let task = windowManager.reportTask(id: existing.id, outcome: outcome, result: result, nextStep: next, actorName: authority.auditName, actor: authority.runActor, resultOrigin: TaskResultOrigin.reported(by: authority, on: existing, outcome: outcome)) else {
-                return taskTransitionFailure(request, id: existing.id)
-            }
-            return bridgeResponse(request, message: outcome == .done ? "Aufgabe erledigt." : "Aufgabe als fehlgeschlagen gemeldet.", data: taskData(task, fullText: false))
-
-        case .block:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere block ist geparkt. Nutze paintade result blocked <assignmentId> \"…\".",
-                    data: nil
-                )
-            }
-            guard let id = cleanArg(request.args["id"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
-            }
-            guard let existing = windowManager.task(id: id) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
-            }
-            guard mayReportOn(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe blockieren.", data: nil)
-            }
-            guard mayAdvanceClaimedTask(existing, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: TaskClaimPolicy.advanceConflictMessage(as: authority), data: nil)
-            }
-            let rawReason = request.args["reason"]
-            let reason = cleanArg(rawReason, max: 12_000)
-            guard let reason else {
-                let message = rawReason != nil ? "Grund zu lang (max. 12000 Zeichen)." : "Grund fehlt."
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
-            }
-            guard let task = windowManager.blockTask(id: existing.id, reason: reason, nextStep: cleanArg(request.args["next"], max: 2_000), actorName: authority.auditName, actor: authority.runActor, resultOrigin: TaskResultOrigin.reported(by: authority, on: existing, outcome: .blocked)) else {
-                return taskTransitionFailure(request, id: existing.id)
-            }
-            return bridgeResponse(request, message: "Aufgabe als blockiert gemeldet.", data: taskData(task, fullText: false))
-
-        case .retry:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere retry ist geparkt. Nutze paintade assign erneut oder board.",
-                    data: nil
-                )
-            }
-            guard let id = cleanArg(request.args["id"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
-            }
-            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe erneut senden.", data: nil)
-            }
-            // Retry budgets bind AGENT callers (LLM-driven loops); the user
-            // keeps manual control but every retry stays audited.
-            if case .agent = authority,
-               let existing = windowManager.task(id: id),
-               let runID = existing.runID,
-               let run = windowManager.runCenter.run(id: runID) {
-                if existing.retryCount >= run.limits.maxRetriesPerTask {
-                    windowManager.runCenter.recordEvent(.retriesExhausted, runID: runID, actor: authority.runActor, taskID: existing.id, outcome: "refused", detail: "perTask=\(existing.retryCount)")
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Retry-Limit pro Aufgabe erreicht (\(existing.retryCount)/\(run.limits.maxRetriesPerTask)).", data: nil)
-                }
-                let totalRetries = windowManager.runCenter.events(runID: runID, since: 0, limit: 200, kinds: [.taskRetry]).count
-                if totalRetries >= run.limits.maxTotalRetries {
-                    windowManager.runCenter.recordEvent(.retriesExhausted, runID: runID, actor: authority.runActor, taskID: existing.id, outcome: "refused", detail: "total=\(totalRetries)")
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Gesamt-Retry-Limit des Runs erreicht (\(totalRetries)/\(run.limits.maxTotalRetries)).", data: nil)
-                }
-            }
-            guard let task = windowManager.retryTask(id: id, actorName: authority.auditName, actor: authority.runActor) else {
-                if windowManager.task(id: id) == nil {
-                    return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
-                }
-                // Distinguish MCP-channel loss from a pure transition refusal so
-                // the orchestrator can fix the workspace instead of retrying forever.
-                // Only report MCP when the target card is still open but its
-                // delivery channel is gone — a closed card is a different error.
-                if let existing = windowManager.task(id: id),
-                   windowManager.agentRecord(idOrName: existing.targetAgentID ?? existing.targetName) != nil,
-                   !windowManager.agentCanReceiveMCPTask(idOrName: existing.targetAgentID ?? existing.targetName) {
-                    let providerID = windowManager.agentRecord(idOrName: existing.targetAgentID ?? existing.targetName)?.providerID ?? "unknown"
-                    return bridgeResponse(request, ok: false, error: .unavailable, message: ProviderDelivery.retryChannelRefuseMessage(agentName: existing.targetName, providerID: providerID), data: nil)
-                }
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Aufgabe kann nicht erneut gesendet werden (falscher Status, Agent geschlossen oder CLI fehlt).", data: nil)
-            }
-            var retryData = taskData(task, fullText: false)
-            retryData["deliveryProof"] = ProviderDelivery.proofInboxPendingPull
-            return bridgeResponse(request, message: ProviderDelivery.assignInboxMessage(agentName: task.targetName) + " (Retry \(task.retryCount)).", data: retryData)
-
-        case .cancel:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere cancel ist geparkt. Nutze paintade assign <name> --cancel.",
-                    data: nil
-                )
-            }
-            guard let id = cleanArg(request.args["id"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task-ID fehlt.", data: nil)
-            }
-            if let existing = windowManager.task(id: id), !mayReportOn(existing, as: authority) {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Ziel-Agent oder der Orchestrator darf diese Aufgabe abbrechen.", data: nil)
-            }
-            // G4: run-task drops must carry an honest reason — enforced at
-            // the verb, re-verified by the completion gate.
-            let reason = cleanArg(request.args["reason"], max: 2000)
-            if let existing = windowManager.task(id: id), existing.runID != nil, reason == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Run-Aufgaben brauchen einen Abbruchgrund.", data: nil)
-            }
-            guard let task = windowManager.cancelTask(id: id, actorName: authority.auditName, actor: authority.runActor, reason: reason) else {
-                return taskTransitionFailure(request, id: id)
-            }
-            return bridgeResponse(request, message: "Aufgabe abgebrochen.", data: taskData(task, fullText: false))
+            return bridgeResponse(
+                request,
+                message: "\(records.count) Agenten offen.",
+                data: records.map(agentRecordData)
+            )
 
         case .preview:
             return handlePreviewRequest(request, authority: authority)
 
         case .browser:
             guard didCreateWorkspace else { return workspaceStarting(request) }
-            guard let taskReference = cleanArg(request.args["task_id"], max: 80),
-                  let task = windowManager.task(id: taskReference) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karten aus Agenten brauchen eine gültige Task-ID.", data: nil)
-            }
-            guard BridgeACL.mayRead(task, as: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine lesbare Aufgabe mit dieser ID.", data: nil)
-            }
             let target: URL
             if let rawURL = cleanArg(request.args["url"], max: 12_000) {
-                guard let parsed = URL(string: rawURL),
-                      let scheme = parsed.scheme?.lowercased(),
-                      scheme == "https" || scheme == "http" else {
+                guard let parsed = URL(string: rawURL), BrowserNavigation.isWebURL(parsed) else {
                     return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Nur http/https-Adressen sind erlaubt.", data: nil)
                 }
                 target = parsed
             } else {
                 target = URL(string: "https://www.google.com")!
             }
-            guard let researchID = windowManager.openBrowser(
-                url: target,
-                sourceName: sourceIdentity?.name,
-                taskID: task.id,
-                runID: task.runID
-            ) else {
+            let sourceName: String?
+            if case .agent(let identity) = authority { sourceName = identity.name } else { sourceName = nil }
+            guard let browserID = windowManager.openBrowser(url: target, sourceName: sourceName) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
             }
-            return bridgeResponse(request, message: "Research-Karte geöffnet.", data: ["researchID": researchID, "url": target.absoluteString])
+            return bridgeResponse(request, message: "Browser-Karte geöffnet.", data: ["browserID": browserID, "url": target.absoluteString])
 
         case .focus:
             guard didCreateWorkspace else { return workspaceStarting(request) }
-            guard let reference = cleanArg(request.args["name"], max: 80) ?? cleanArg(request.args["id"], max: 80) else {
+            guard let reference = cleanArg(request.args["name"], max: 80)
+                    ?? cleanArg(request.args["id"], max: 80) else {
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name oder ID fehlt.", data: nil)
             }
-            // ID-first resolution happens inside focus via the registry.
             let resolved = windowManager.agentRecord(idOrName: reference)?.name ?? reference
             guard windowManager.focus(name: resolved) else {
                 return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
             }
-            return bridgeResponse(request, message: "\(resolved) ist groß im Fokus; Agenten stehen rechts als Zeilen, Browserkarten darunter.", data: nil)
+            return bridgeResponse(request, message: "\(resolved) ist im Fokus.", data: nil)
 
         case .spawn, .assign, .result, .collect, .board:
             return handleBoardRequest(request, authority: authority, command: command)
@@ -1239,18 +681,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .peerSpawn, .peerSend, .peerInbox, .peerGet, .peerComplete,
              .memoryWrite, .memoryRead, .memorySearch:
             return handlePeerRequest(request, authority: authority, command: command)
-
-        case .run:
-            if !config.heavyRunsEnabled {
-                return bridgeResponse(
-                    request,
-                    ok: false,
-                    error: .unavailable,
-                    message: "Schwere Runs sind geparkt (heavyRunsEnabled=false). Nutze paintade spawn/assign/collect/board.",
-                    data: nil
-                )
-            }
-            return handleRunRequest(request, authority: authority)
         }
     }
 
@@ -1276,17 +706,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         return bridgeResponse(request, ok: false, error: .conflict, message: "Globales Spawn-Limit erreicht.", data: nil)
                     }
                     let depth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
-                    guard depth <= RunLimits.hardMax.maxDepth else {
+                    guard depth <= AppDelegate.peerSpawnDepthCeiling else {
                         return bridgeResponse(request, ok: false, error: .conflict, message: "Peer-Spawn-Tiefe überschritten.", data: nil)
                     }
                 }
+                let spawnDepth = authority.agentID == nil
+                    ? 0
+                    : authority.agentDepth(windowManager: windowManager) + 1
                 let result = windowManager.spawnAgent(
                     provider: provider,
                     requestedName: cleanArg(request.args["name"], max: 80),
-                    task: nil,
                     sourceAgentID: authority.agentID,
-                    spawnDepth: authority.agentDepth(windowManager: windowManager),
-                    actor: authority.runActor
+                    spawnDepth: spawnDepth
                 )
                 guard let result else {
                     return bridgeResponse(request, ok: false, error: .unavailable, message: "Agent konnte nicht gestartet werden.", data: nil)
@@ -1708,661 +1139,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // MARK: Run bridge
-
-    /// Global ceiling on concurrently open agent-spawned cards — bounds
-    /// uncontrolled loops even with no run. User (UI) spawns are exempt.
-    static let globalSpawnCeiling = 12
-
-    private enum RunSpawnContextResult {
-        case noRunContext
-        case context(run: Run, required: Bool)
-        case refused(BridgeProtocol.Response)
-    }
-
-    /// Determines run membership + enforces the run limits for a delegation
-    /// BEFORE any spawn/delivery: explicit --run or orchestrator auto-attach,
-    /// paused refusal, binary depth (only the orchestrator delegates inside
-    /// a run), task/parallel/worker caps, --expect obligation, --after
-    /// dependency check, --optional flag. Every refusal leaves exactly one
-    /// content-free limit-hit event.
-    private func resolveRunSpawnContext(_ request: BridgeProtocol.Request, authority: CallerAuthority, targetAgentID: String?) -> RunSpawnContextResult {
-        let runCenter = windowManager.runCenter!
-        var run: Run?
-        if let explicit = cleanArg(request.args["run"], max: 80) {
-            guard let resolved = runCenter.resolveRun(idOrPrefix: explicit) else {
-                return .refused(bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run mit dieser ID.", data: nil))
-            }
-            guard RunACL.mayControlRun(authority, run: resolved) else {
-                return .refused(bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs delegiert darin.", data: nil))
-            }
-            run = resolved
-        } else if case .agent(let identity) = authority,
-                  let active = runCenter.activeRun(),
-                  active.orchestratorAgentID == identity.agentID {
-            // Auto-attach closes the out-of-run bypass: the orchestrator's
-            // bare `paintade agent` joins the run whether or not --run given.
-            run = active
-        }
-        guard let run else { return .noRunContext }
-        guard run.status.isActive else {
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv (\(run.status.title)) — keine neuen Aufgaben.", data: nil))
-        }
-        // Paused AND suspended refuse new work (resume is user-driven; a
-        // suspended run's PTYs are dead). Worker reports reach existing
-        // tasks through the task verbs, not here.
-        if run.status == .paused || run.status == .suspended {
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run \(run.status.title) — keine neuen Aufgaben (Worker-Reports laufen weiter).", data: nil))
-        }
-        // Binary in-run depth: only the run's orchestrator creates run tasks.
-        if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
-            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "depth")
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Nur der Orchestrator delegiert innerhalb eines Runs.", data: nil))
-        }
-        let tasks = runCenter.runTasks(run.id)
-        if tasks.count >= run.limits.maxTasks {
-            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxTasks=\(tasks.count)")
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Run umfasst bereits \(tasks.count) Aufgaben (Limit \(run.limits.maxTasks)).", data: nil))
-        }
-        let inFlight = tasks.filter { $0.state == .assigned || $0.state == .acknowledged || $0.state == .blocked }.count
-        if inFlight >= run.limits.maxParallel {
-            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxParallel=\(inFlight)")
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Parallel-Limit erreicht (\(inFlight)/\(run.limits.maxParallel)).", data: nil))
-        }
-        let workers = Set(tasks.compactMap { task -> String? in
-            guard let agentID = task.targetAgentID, agentID != run.orchestratorAgentID else { return nil }
-            return agentID
-        })
-        let isNewWorker = targetAgentID.map { $0 != run.orchestratorAgentID && !workers.contains($0) } ?? true
-        if isNewWorker, workers.count >= run.limits.maxWorkers {
-            runCenter.recordEvent(.limitHit, runID: run.id, actor: authority.runActor, outcome: "refused", detail: "maxWorkers=\(workers.count)")
-            return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Worker-Limit erreicht (\(workers.count)/\(run.limits.maxWorkers)).", data: nil))
-        }
-        // --expect is mandatory for delegations inside a run.
-        if cleanArg(request.args["expect"], max: 2_000) == nil {
-            return .refused(bridgeResponse(request, ok: false, error: .invalidArgs, message: "Innerhalb eines Runs ist --expect Pflicht.", data: nil))
-        }
-        // --after: every referenced task must exist in this run and be done.
-        if let afterRaw = cleanArg(request.args["after"], max: 400) {
-            let ids = afterRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            var offending: [String] = []
-            for dependencyID in ids {
-                guard let dependency = windowManager.task(id: dependencyID), dependency.runID == run.id, dependency.state == .done else {
-                    offending.append(dependencyID)
-                    continue
-                }
-            }
-            if !offending.isEmpty {
-                return .refused(bridgeResponse(request, ok: false, error: .conflict, message: "Abhängigkeiten nicht erledigt: \(offending.map { BridgeProtocol.auditShape($0) }.joined(separator: ", "))", data: nil))
-            }
-        }
-        let required = request.args["optional"] != "1"
-        return .context(run: run, required: required)
-    }
-
-    /// Resolves the run a verb addresses: explicit id/prefix, else the
-    /// caller's own run (orchestrator: the active run; worker: the run it
-    /// holds tasks in; user: active run, newest otherwise).
-    private func resolveRunArg(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> Run? {
-        let runCenter = windowManager.runCenter!
-        if let reference = cleanArg(request.args["run"], max: 80) {
-            return runCenter.resolveRun(idOrPrefix: reference)
-        }
-        if case .agent(let identity) = authority {
-            if let active = runCenter.activeRun(), active.orchestratorAgentID == identity.agentID {
-                return active
-            }
-            return runCenter.runs.first { run in
-                run.status.isActive && runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
-            }
-        }
-        return runCenter.activeRun() ?? runCenter.runs.last
-    }
-
-    private func runReadable(_ run: Run, authority: CallerAuthority) -> Bool {
-        var memberAgentIDs = Set<String>()
-        if case .agent(let identity) = authority {
-            let own = windowManager.runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
-            if own { memberAgentIDs.insert(identity.agentID) }
-        }
-        return RunACL.mayReadRun(authority, run: run, workerTaskAgentIDs: memberAgentIDs)
-    }
-
-    private func executeRunStart(goal: String) -> Run? {
-        let security = RunSecuritySnapshot(
-            confirmMode: config.confirmMode,
-            agentPermissionMode: windowManager.currentAgentPermissionMode.rawValue,
-            capturedAt: Date()
-        )
-        guard let run = windowManager.startRun(goal: goal, security: security) else { return nil }
-        windowManager.speech.respond("Run \(run.displayLabel) gestartet.")
-        return run
-    }
-
-    private func handleRunRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
-        guard didCreateWorkspace else { return workspaceStarting(request) }
-        let runCenter = windowManager.runCenter!
-        let verb = cleanArg(request.args["verb"], max: 40) ?? ""
-
-        switch verb {
-        case "start":
-            guard RunACL.mayStartPauseResume(authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs starten.", data: nil)
-            }
-            guard let goal = cleanArg(request.args["goal"], max: RunCenter.maxGoalLength) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel fehlt oder ist zu lang (max. 4000 Zeichen).", data: nil)
-            }
-            guard runCenter.activeRun() == nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Es läuft bereits ein Run.", data: nil)
-            }
-            // `WindowManager.startRun` elects a usable live provider when
-            // no role has been selected yet.  Duplicating an "already an
-            // orchestrator" guard here made that product path unreachable
-            // for the bridge/voice/command-bar flow and forced a manual UI
-            // toggle before every first mission.
-            // A dangerous goal goes through the SAME single confirmation slot
-            // as tasks — the run only exists after the user confirms.
-            if taskRequiresGate(goal) {
-                guard voice?.hasPendingConfirmation != true else {
-                    return bridgeResponse(request, ok: false, error: .conflict, message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gestartet.", data: nil)
-                }
-                voice?.confirmRunStart(goal: goal, feedback: windowManager.speech)
-                return bridgeResponse(request, message: "Sicherheitsabfrage für den Run-Start gestellt — ohne Bestätigung entsteht kein Run.", data: ["status": "pending-confirmation"])
-            }
-            guard let run = executeRunStart(goal: goal) else {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "Run konnte nicht gestartet werden (kein Orchestrator).", data: nil)
-            }
-            return bridgeResponse(request, message: "Run \(run.displayLabel) gestartet (planning).", data: runData(run))
-
-        case "list":
-            let rows = runCenter.runs.filter { run in
-                switch authority {
-                case .user: return true
-                case .agent(let identity):
-                    return identity.agentID == run.orchestratorAgentID ||
-                        runCenter.runTasks(run.id).contains { $0.targetAgentID == identity.agentID }
-                case .none: return false
-                }
-            }.map { runListRow($0) }
-            return bridgeResponse(request, message: "\(rows.count) Runs.", data: rows)
-
-        case "status":
-            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden — Run-ID angeben.", data: nil)
-            }
-            runCenter.recomputeDerivedStatus(runID: run.id)
-            let fresh = runCenter.run(id: run.id) ?? run
-            // A compact terminal wake-up is delivered only when the elected
-            // lead authenticates and actually reads its run through MCP.
-            // User or worker status calls remain read-only and cannot forge
-            // this receipt.
-            if case .agent(let identity) = authority,
-               identity.agentID == fresh.orchestratorAgentID {
-                windowManager.settleRunWakeup(runID: fresh.id, agentID: identity.agentID)
-                // The lead has just authenticated and read its own live run
-                // state via the dedicated MCP tool. This is the analogous
-                // readiness proof to a worker's successful `next_task`;
-                // generic bridge calls never promote launch readiness.
-                windowManager.markAgentReadyFromMCP(agentID: identity.agentID)
-            }
-            return bridgeResponse(request, message: "Run \(fresh.displayLabel): \(fresh.status.title).", data: runData(fresh))
-
-        case "events":
-            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            let since: Int64
-            if request.args["new"] == "1" {
-                since = run.lastNotifiedSeq
-            } else if let sinceArg = request.args["since"] {
-                guard let parsed = Int64(sinceArg), parsed >= 0 else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "since muss eine Zahl ≥ 0 sein.", data: nil)
-                }
-                since = parsed
-            } else {
-                since = 0
-            }
-            var limit = 200
-            if let limitArg = request.args["limit"] {
-                guard let parsed = Int(limitArg), parsed >= 1, parsed <= 200 else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Limit muss zwischen 1 und 200 liegen.", data: nil)
-                }
-                limit = parsed
-            }
-            var kinds: [RunEventKind]?
-            if let kindsArg = cleanArg(request.args["kinds"], max: 400) {
-                kinds = kindsArg.split(separator: ",").compactMap { RunEventKind(rawValue: $0.trimmingCharacters(in: .whitespaces)) }
-            }
-            var events = runCenter.events(runID: run.id, since: since, limit: limit, kinds: kinds)
-            // Worker scope: only events on that agent's own tasks (events
-            // without a task are app/run-level and stay hidden from workers).
-            if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
-                let ownTaskIDs = Set(runCenter.runTasks(run.id).filter { $0.targetAgentID == identity.agentID }.map { $0.id })
-                events = events.filter { event in event.taskID.map { ownTaskIDs.contains($0) } ?? false }
-            }
-            let maxSeq = runCenter.maxSeq(runID: run.id)
-            let hasMore = events.count == limit && (events.last?.seq ?? since) < maxSeq
-            // --new is a CONSUMING cursor for the run's orchestrator — the
-            // pull contract promises incremental polls. User reads never
-            // consume the orchestrator's news.
-            if request.args["new"] == "1",
-               case .agent(let identity) = authority,
-               identity.agentID == run.orchestratorAgentID,
-               let lastSeq = events.last?.seq {
-                runCenter.advanceNotified(runID: run.id, toSeq: lastSeq)
-            }
-            let rows = events.map { eventRow($0) }
-            return bridgeResponse(request, message: "\(rows.count) Ereignisse.", data: ["runID": run.id, "maxSeq": maxSeq, "hasMore": hasMore, "events": rows])
-
-        case "plan":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf den Plan setzen.", data: nil)
-            }
-            guard let planJSON = request.args["plan"], planJSON.count <= 20_000 else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan fehlt oder ist zu lang (max. 20000 Zeichen).", data: nil)
-            }
-            guard let data = planJSON.data(using: .utf8),
-                  let entries = try? JSONDecoder().decode([RunPlanEntry].self, from: data) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan ist kein gültiges JSON-Array aus {id,title,dependsOn,taskID}.", data: nil)
-            }
-            switch RunPlanValidator.validate(entries) {
-            case .ok:
-                break
-            case .tooManyEntries:
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Zu viele Plan-Einträge (max. \(RunPlanValidator.maxEntries)).", data: nil)
-            case .duplicateID(let id):
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Doppelte oder leere Plan-ID: \(BridgeProtocol.auditShape(id))", data: nil)
-            case .titleTooLong(let id):
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Plan-Titel zu lang bei \(BridgeProtocol.auditShape(id)) (max. \(RunPlanValidator.maxTitleLength)).", data: nil)
-            case .unknownDependency(let dependency):
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannte Abhängigkeit: \(BridgeProtocol.auditShape(dependency))", data: nil)
-            case .cycle:
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Der Plan enthält einen Zyklus.", data: nil)
-            }
-            _ = runCenter.setPlan(run.id, entries: entries)
-            return bridgeResponse(request, message: "Plan mit \(entries.count) Einträgen veröffentlicht.", data: nil)
-
-        case "ask":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayAskDecision(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf Entscheidungen anfordern.", data: nil)
-            }
-            guard let question = cleanArg(request.args["question"], max: 2000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Frage fehlt oder ist zu lang (max. 2000 Zeichen).", data: nil)
-            }
-            guard runCenter.openDecisions(run.id).isEmpty else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Eine Entscheidung wartet bereits — erst beantworten oder zurückziehen.", data: nil)
-            }
-            let askedBy: String
-            if case .agent(let identity) = authority { askedBy = identity.agentID } else { askedBy = "user" }
-            let decision = RunDecision(
-                id: UUID().uuidString,
-                runID: run.id,
-                question: question,
-                options: cleanArg(request.args["options"], max: 400),
-                state: .open,
-                answer: nil,
-                askedByAgentID: askedBy,
-                askedAt: Date(),
-                answeredAt: nil
-            )
-            runCenter.saveDecision(decision, actor: authority.runActor)
-            return bridgeResponse(request, message: "Entscheidung angefordert — der Run wartet auf den Benutzer.", data: ["decisionID": decision.id, "runID": run.id])
-
-        case "ask-cancel":
-            guard let decisionID = cleanArg(request.args["decision"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Entscheidungs-ID fehlt.", data: nil)
-            }
-            guard let decision = runCenter.decision(id: decisionID), decision.state == .open else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Keine offene Entscheidung mit dieser ID.", data: nil)
-            }
-            guard let run = runCenter.run(id: decision.runID), RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs darf zurückziehen.", data: nil)
-            }
-            var withdrawn = decision
-            withdrawn.state = .withdrawn
-            runCenter.saveDecision(withdrawn, actor: authority.runActor)
-            return bridgeResponse(request, message: "Entscheidung zurückgezogen.", data: nil)
-
-        case "decide":
-            // Anti-self-approval: NO agent authority may answer — a worker
-            // (or compromised orchestrator PTY) cannot approve its own ask.
-            guard RunACL.mayAnswerDecision(authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Der Orchestrator darf sich nicht selbst antworten — Entscheidungen beantwortet der Benutzer.", data: nil)
-            }
-            guard let decisionID = cleanArg(request.args["decision"], max: 80),
-                  let answer = cleanArg(request.args["answer"], max: 4000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Entscheidungs-ID und Antwort fehlen.", data: nil)
-            }
-            guard let decision = runCenter.decision(id: decisionID) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Entscheidung mit dieser ID.", data: nil)
-            }
-            guard decision.state == .open else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Entscheidung ist bereits beantwortet oder zurückgezogen.", data: nil)
-            }
-            var answered = decision
-            answered.state = .answered
-            answered.answer = answer
-            answered.answeredAt = Date()
-            // The answerer is always the user (ACL enforced above).
-            runCenter.saveDecision(answered, actor: .user)
-            return bridgeResponse(request, message: "Entscheidung übermittelt — der Run läuft weiter.", data: ["decisionID": decision.id])
-
-        case "complete":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf abschließen.", data: nil)
-            }
-            guard let facts = cleanArg(request.args["facts"], max: 12_000),
-                  let assumptions = cleanArg(request.args["assumptions"], max: 12_000),
-                  let openPoints = cleanArg(request.args["open"], max: 12_000),
-                  let sourcesRaw = cleanArg(request.args["sources"], max: 2_000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Synthese braucht facts, assumptions, open und sources (kommagetrennte IDs) — alle vier, sichtbar behauptet.", data: nil)
-            }
-            let force = request.args["force"] == "1"
-            if force, !RunACL.mayStartPauseResume(authority) {
-                audit.record(AuditEvent(action: "run.override-force-refused", source: authority.auditName, target: run.id, outcome: "refused"))
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "--force ist dem Benutzer vorbehalten.", data: nil)
-            }
-            let sourceIDs = sourcesRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let submission = RunSynthesisSubmission(facts: facts, assumptions: assumptions, openPoints: openPoints, sourceIDs: sourceIDs)
-            let submitterAgentID: String? = {
-                if case .agent(let identity) = authority { return identity.agentID }
-                return nil
-            }()
-            switch runCenter.completeRun(run.id, submission: submission, forced: force, submittedByAgentID: submitterAgentID) {
-            case .completed(let completed):
-                return bridgeResponse(request, message: "Run \(completed.displayLabel) abgeschlossen (Synthese geprüft).", data: ["status": "completed", "synthesisAccepted": true, "forced": force, "maxSeq": runCenter.maxSeq(runID: run.id)])
-            case .refused(let failures):
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run nicht abgeschlossen — \(runFailureSummary(failures))", data: ["failures": failures.map { runFailureCode($0) }])
-            }
-
-        case "failed":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf ihn beenden.", data: nil)
-            }
-            guard let reason = cleanArg(request.args["reason"], max: 2000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Grund fehlt (max. 2000 Zeichen).", data: nil)
-            }
-            guard runCenter.failRun(run.id, reason: reason, actor: authority.runActor) != nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
-            }
-            return bridgeResponse(request, message: "Run als fehlgeschlagen markiert.", data: nil)
-
-        case "blocked":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf ihn blockieren.", data: nil)
-            }
-            guard let reason = cleanArg(request.args["reason"], max: 2000) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Grund fehlt (max. 2000 Zeichen).", data: nil)
-            }
-            guard runCenter.blockRun(run.id, reason: reason, actor: authority.runActor) != nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
-            }
-            return bridgeResponse(request, message: "Run als blockiert markiert.", data: nil)
-
-        case "pause":
-            guard RunACL.mayStartPauseResume(authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs pausieren.", data: nil)
-            }
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard windowManager.pauseRun(run.id) != nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht pausiert werden (nicht aktiv).", data: nil)
-            }
-            return bridgeResponse(request, message: "Run pausiert — laufende Worker arbeiten bis zu ihrem Report weiter.", data: nil)
-
-        case "resume":
-            guard RunACL.mayStartPauseResume(authority) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Benutzer darf Runs fortsetzen.", data: nil)
-            }
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            if run.status == .suspended,
-               !windowManager.agentRecords().contains(where: { $0.isOrchestrator && $0.state != .failed }) {
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "Kein Orchestrator offen — Run kann nicht fortgesetzt werden.", data: nil)
-            }
-            // Façade types the recovery notice (interrupted tasks listed).
-            guard windowManager.resumeRun(run.id) != nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run kann nicht fortgesetzt werden (nicht pausiert/unterbrochen).", data: nil)
-            }
-            return bridgeResponse(request, message: "Run fortgesetzt.", data: nil)
-
-        case "cancel":
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            guard RunACL.mayControlRun(authority, run: run) else {
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Nur der Orchestrator dieses Runs oder der Benutzer darf abbrechen.", data: nil)
-            }
-            let reason = cleanArg(request.args["reason"], max: 2000)
-            if case .agent = authority, reason == nil {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Der Orchestrator braucht einen Abbruchgrund.", data: nil)
-            }
-            guard windowManager.cancelRun(run.id, reason: reason, actor: authority.runActor, actorName: authority.auditName) != nil else {
-                return bridgeResponse(request, ok: false, error: .conflict, message: "Run ist nicht aktiv.", data: nil)
-            }
-            return bridgeResponse(request, message: "Run abgebrochen — offene Aufgaben wurden mit Grund storniert.", data: nil)
-
-        case "release-list":
-            guard let run = resolveRunArg(request, authority: authority), runReadable(run, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            var releases = runCenter.releases(runID: run.id)
-            // Worker scope mirrors the events verb: only releases that target
-            // this worker or one of its tasks (page titles/URLs are content-
-            // adjacent and stay scoped like events).
-            if case .agent(let identity) = authority, identity.agentID != run.orchestratorAgentID {
-                let ownTaskIDs = Set(runCenter.runTasks(run.id).filter { $0.targetAgentID == identity.agentID }.map { $0.id })
-                releases = releases.filter { release in
-                    release.targetAgentID == identity.agentID ||
-                        (release.taskID.map { ownTaskIDs.contains($0) } ?? false)
-                }
-            }
-            let rows: [[String: Any]] = releases.map { release in
-                var row: [String: Any] = [
-                    "releaseID": release.id,
-                    "researchID": release.researchID,
-                    "pageTitle": release.pageTitle,
-                    "url": release.pageURL,
-                    "releasedAt": release.releasedAt.timeIntervalSince1970,
-                ]
-                if let target = release.targetAgentID { row["targetAgent"] = target }
-                if let taskID = release.taskID { row["taskID"] = taskID }
-                return row
-            }
-            return bridgeResponse(request, message: "\(rows.count) Freigaben.", data: rows)
-
-        case "decisions":
-            // The ONLY read path that returns decision ANSWER text — the
-            // orchestrator needs the user's answer to react. Scoped to user
-            // + that run's orchestrator; workers get nothing (decisions are
-            // not per-task).
-            guard let run = resolveRunArg(request, authority: authority) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            let mayReadDecisions: Bool
-            switch authority {
-            case .user:
-                mayReadDecisions = true
-            case .agent(let identity):
-                mayReadDecisions = identity.agentID == run.orchestratorAgentID
-            case .none:
-                mayReadDecisions = false
-            }
-            guard mayReadDecisions else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Run gefunden.", data: nil)
-            }
-            var decisions = runCenter.store_decisions(runID: run.id)
-            if let stateFilter = request.args["state"], let filter = DecisionState(rawValue: stateFilter) {
-                decisions = decisions.filter { $0.state == filter }
-            }
-            let rows: [[String: Any]] = decisions.map { decision in
-                var row: [String: Any] = [
-                    "id": decision.id,
-                    "question": decision.question,
-                    "state": decision.state.rawValue,
-                    "askedAt": decision.askedAt.timeIntervalSince1970,
-                ]
-                if let options = decision.options { row["options"] = options }
-                if let answer = decision.answer { row["answer"] = answer }
-                if let answeredAt = decision.answeredAt { row["answeredAt"] = answeredAt.timeIntervalSince1970 }
-                return row
-            }
-            return bridgeResponse(request, message: "\(rows.count) Entscheidungen.", data: rows)
-
-        default:
-            return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Unbekannter Run-Befehl: \(BridgeProtocol.auditShape(verb))", data: nil)
-        }
-    }
-
-    // Run data assembly — content lives in task/synthesis tables; rows carry
-    // pointers and counts (goal preview bounded).
-    private func runListRow(_ run: Run) -> [String: Any] {
-        let tasks = windowManager.runCenter.runTasks(run.id)
-        return [
-            "id": run.id,
-            "displayIndex": run.displayIndex,
-            "goalPreview": String(run.goal.prefix(120)),
-            "status": run.status.rawValue,
-            "orchestrator": run.orchestratorName,
-            "startedAt": run.startedAt?.timeIntervalSince1970 ?? 0,
-            "taskCounts": [
-                "total": tasks.count,
-                "done": tasks.filter { $0.state == .done }.count,
-                "open": tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count,
-                "blocked": tasks.filter { $0.state == .blocked || $0.state == .failed }.count,
-            ],
-            "maxSeq": windowManager.runCenter.maxSeq(runID: run.id),
-        ]
-    }
-
-    private func runData(_ run: Run) -> [String: Any] {
-        let tasks = windowManager.runCenter.runTasks(run.id)
-        let openDecision = windowManager.runCenter.openDecisions(run.id).first
-        var data: [String: Any] = [
-            "id": run.id,
-            "displayIndex": run.displayIndex,
-            "goal": run.goal,
-            "status": run.status.rawValue,
-            "orchestrator": run.orchestratorName,
-            "createdAt": run.createdAt.timeIntervalSince1970,
-            "accumulatedRuntime": run.accumulatedRuntime,
-            "limits": [
-                "maxWorkers": run.limits.maxWorkers,
-                "maxParallel": run.limits.maxParallel,
-                "maxTasks": run.limits.maxTasks,
-                "maxRetriesPerTask": run.limits.maxRetriesPerTask,
-                "maxTotalRetries": run.limits.maxTotalRetries,
-                "maxRuntimeMinutes": run.limits.maxRuntimeMinutes,
-                "stallMinutes": run.limits.stallMinutes,
-            ],
-            "security": [
-                "confirmMode": run.security.confirmMode,
-                "agentPermissionMode": run.security.agentPermissionMode,
-                "drifted": run.security.confirmMode != config.confirmMode ||
-                    run.security.agentPermissionMode != windowManager.currentAgentPermissionMode.rawValue,
-            ],
-            "taskCounts": [
-                "total": tasks.count,
-                "done": tasks.filter { $0.state == .done }.count,
-                "open": tasks.filter { $0.state == .assigned || $0.state == .acknowledged }.count,
-                "blocked": tasks.filter { $0.state == .blocked || $0.state == .failed }.count,
-            ],
-            "readiness": windowManager.agentReadinessLabels(),
-            "plan": run.plan.map { entry -> [String: Any] in
-                var row: [String: Any] = ["id": entry.id, "title": entry.title, "dependsOn": entry.dependsOn]
-                if let taskID = entry.taskID { row["taskID"] = taskID }
-                return row
-            },
-            "maxSeq": windowManager.runCenter.maxSeq(runID: run.id),
-        ]
-        if let startedAt = run.startedAt { data["startedAt"] = startedAt.timeIntervalSince1970 }
-        if let endedAt = run.endedAt { data["endedAt"] = endedAt.timeIntervalSince1970 }
-        if let failureReason = run.failureReason { data["failureReason"] = failureReason }
-        if let openDecision {
-            var decision: [String: Any] = ["id": openDecision.id, "question": openDecision.question, "state": openDecision.state.rawValue]
-            if let options = openDecision.options { decision["options"] = options }
-            data["openDecision"] = decision
-        }
-        if let synthesis = run.synthesis {
-            data["synthesis"] = [
-                "facts": synthesis.facts,
-                "assumptions": synthesis.assumptions,
-                "openPoints": synthesis.openPoints,
-                "sourceIDs": synthesis.sourceIDs,
-                "forced": synthesis.forced,
-                "submittedAt": synthesis.submittedAt.timeIntervalSince1970,
-            ]
-        }
-        return data
-    }
-
-    private func eventRow(_ event: RunEvent) -> [String: Any] {
-        var row: [String: Any] = [
-            "seq": event.seq,
-            "kind": event.kind.rawValue,
-            "actor": event.actor.rawValue,
-            "outcome": event.outcome,
-            "at": event.createdAt.timeIntervalSince1970,
-        ]
-        if let taskID = event.taskID { row["taskID"] = taskID }
-        if let agentID = event.agentID { row["agentID"] = agentID }
-        if let researchID = event.researchID { row["researchID"] = researchID }
-        if let decisionID = event.decisionID { row["decisionID"] = decisionID }
-        if !event.detail.isEmpty { row["detail"] = event.detail }
-        if let sourceTitle = event.sourceTitle { row["sourceTitle"] = sourceTitle }
-        if let sourceURL = event.sourceURL { row["sourceURL"] = sourceURL }
-        return row
-    }
-
-    /// Content-free failure codes for the completion gate refusal — ids and
-    /// field names only, never the synthesis prose.
-    private func runFailureCode(_ failure: RunCompletionFailure) -> [String: Any] {
-        switch failure {
-        case .noTasks: return ["code": "G1-noTasks"]
-        case .unresolvedTasks(let ids): return ["code": "G2-unresolved", "ids": ids]
-        case .noDoneTask: return ["code": "G3-noDoneTask"]
-        case .reasonlessDrops(let ids): return ["code": "G4-reasonlessDrops", "ids": ids]
-        case .synthesisMissing: return ["code": "G5-sourcesMissing"]
-        case .synthesisWeak(let field): return ["code": "G5-weak", "field": field]
-        case .badSources(let ids): return ["code": "G6-badSources", "ids": ids]
-        case .openDecisions(let ids): return ["code": "G7-openDecisions", "ids": ids]
-        case .outsideLimits(let key): return ["code": "G8-outsideLimits", "limit": key]
-        }
-    }
-
-    private func runFailureSummary(_ failures: [RunCompletionFailure]) -> String {
-        failures.map { failure -> String in
-            switch failure {
-            case .noTasks: return "keine Aufgaben"
-            case .unresolvedTasks(let ids): return "offene Aufgaben (\(ids.count))"
-            case .noDoneTask: return "keine erledigte Aufgabe"
-            case .reasonlessDrops(let ids): return "Stornierungen ohne Grund (\(ids.count))"
-            case .synthesisMissing: return "Quellen fehlen"
-            case .synthesisWeak(let field): return "Synthese-Feld «\(field)» leer"
-            case .badSources(let ids): return "unbekannte Quellen (\(ids.count))"
-            case .openDecisions(let ids): return "offene Entscheidungen (\(ids.count))"
-            case .outsideLimits(let key): return "außerhalb der Limits (\(key))"
-            }
-        }.joined(separator: ", ")
-    }
-
     /// App confirmations (the PaintADE-side YOLO boundary) still apply to
     /// bridge-delivered work unless the user consciously enabled YOLO. The
     /// expected-output text joins the check because it lands in the worker's
@@ -2374,26 +1150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return SafetyGate.classify(taskText: text, expectedOutput: expect) != nil || config.confirmMode == "always"
     }
 
-    /// Task ACL on the resolved authority (pure core in BridgeACL).
-    private func mayReportOn(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        BridgeACL.mayReport(on: task, as: authority)
-    }
-
-    /// Claim receipt for workers; user/orchestrator keep documented intervention.
-    /// Pure policy lives in `TaskClaimPolicy` so SelfTest pins the matrix.
-    private func mayAdvanceClaimedTask(_ task: TaskActivity, as authority: CallerAuthority) -> Bool {
-        TaskClaimPolicy.mayAdvance(task, as: authority)
-    }
-
     private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
         bridgeResponse(request, ok: false, error: .unavailable, message: "Die Arbeitsfläche startet gerade — bitte kurz warten und erneut versuchen.", data: nil)
-    }
-
-    private func taskTransitionFailure(_ request: BridgeProtocol.Request, id: String) -> BridgeProtocol.Response {
-        if let task = windowManager.task(id: id) {
-            return bridgeResponse(request, ok: false, error: .conflict, message: "Im Status «\(task.state.title)» ist diese Aktion nicht erlaubt.", data: taskData(task, fullText: false))
-        }
-        return bridgeResponse(request, ok: false, error: .notFound, message: "Keine Aufgabe mit dieser ID.", data: nil)
     }
 
     private func cleanArg(_ value: String?, max: Int) -> String? {
@@ -2511,17 +1269,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func agentLaunchData(_ result: AgentLaunchResult) -> [String: Any] {
-        var data: [String: Any] = [
+        let data: [String: Any] = [
             "agentID": result.agentID,
             "name": result.name,
             "provider": result.providerID,
             "state": result.state.rawValue,
         ]
-        if let taskID = result.taskID {
-            data["taskID"] = taskID
-            // Inbox laid only — never advertise worker MCP as proven here.
-            data["deliveryProof"] = ProviderDelivery.proofInboxPendingPull
-        }
         return data
     }
 
@@ -2535,31 +1288,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ]
         if let workspace = record.workspace { data["workspace"] = workspace }
         if let reason = record.failureReason { data["failureReason"] = reason }
-        return data
-    }
-
-    private func taskData(_ task: TaskActivity, fullText: Bool) -> [String: Any] {
-        let text = fullText || task.text.count <= 300 ? task.text : String(task.text.prefix(300)) + " …"
-        var data: [String: Any] = [
-            "id": task.id,
-            "target": task.targetName,
-            "state": task.state.rawValue,
-            "text": text,
-            "retryCount": task.retryCount,
-            "updatedAt": task.updatedAt.timeIntervalSince1970,
-        ]
-        if let source = task.sourceName { data["source"] = source }
-        if let targetAgentID = task.targetAgentID { data["targetAgentID"] = targetAgentID }
-        if let sourceAgentID = task.sourceAgentID { data["sourceAgentID"] = sourceAgentID }
-        if let expected = task.expectedOutput { data["expectedOutput"] = expected }
-        if let result = task.result { data["result"] = fullText || result.count <= 300 ? result : String(result.prefix(300)) + " …" }
-        if let nextStep = task.nextStep { data["nextStep"] = nextStep }
-        if let runID = task.runID { data["runID"] = runID }
-        if let planEntryID = task.planEntryID { data["planEntryID"] = planEntryID }
-        if task.depth > 0 { data["depth"] = task.depth }
-        data["required"] = task.required
-        // Honesty ladder: pending pull vs worker claim — never inject-only.
-        data["deliveryProof"] = ProviderDelivery.deliveryProof(for: task)
         return data
     }
 
@@ -2610,10 +1338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func reanchorWorkspaceOverlays() {
         windowManager.reanchorFocusPresentation()
         _ = commandBar.reanchorWorkspace()
+        commandFeedbackPanel.reanchorWorkspace()
         popup.attach(to: backgroundWindow)
         popup.reanchorWorkspace()
         activityOverview.reanchorWorkspace()
-        runOverviewPanel.reanchorWorkspace()
         settingsPanel.reanchorWorkspace()
         grokRealtimePanel?.reanchorWorkspace()
     }
@@ -2965,14 +1693,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             Bitte öffne und analysiere diese Bilddatei im Rahmen der aktuellen Aufgabe. Die Datei liegt im Workspace und kann von dir direkt gelesen werden.
             """
-            let delivered = windowManager.sendTask(
+            let delivered = windowManager.sendPeerMessageFromUser(
                 toName: controller.name,
-                text: task,
-                sourceName: "PaintADE Bild",
-                sourceAgentID: nil,
-                expectedOutput: "Bild analysiert",
-                required: true
-            )
+                text: task
+            ) != nil
             if delivered {
                 imageArtifacts.remove(artifact)
                 if config.grokRealtimeBuddyEnabled {
@@ -3022,8 +1746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "id": browser.id,
                 "title": browser.title,
                 "url": browser.url.absoluteString,
-                "state": browser.releasedCount > 0 ? "released" : "open",
-                "releasedCount": browser.releasedCount,
+                "state": "open",
                 "localPreview": browser.isLocalPreview,
                 "focused": browser.isFocused,
             ]
@@ -3195,65 +1918,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let name = cleanGrokArgument(arguments["name"], max: 80)
             let task = cleanGrokArgument(arguments["task"], max: 12_000)
-
-            // The lightweight board is the product delivery lane when heavy
-            // runs are parked. It intentionally supports Grok/Qwen too; the
-            // older direct spawn(task:) path correctly refuses those providers
-            // because they do not expose the verified worker-MCP channel.
-            if let task, !config.heavyRunsEnabled {
-                do {
-                    let launched = try windowManager.spawnBoardAgent(
-                        provider: provider,
-                        name: name,
-                        task: task,
-                        assignedBy: "user",
-                        authority: .user
-                    )
-                    var agent: [String: Any] = [
-                        "id": launched.agentID,
-                        "name": launched.name,
-                        "provider": provider.id,
-                        "state": windowManager.agentRecord(idOrName: launched.agentID)?.state.rawValue ?? "created",
-                        "isOrchestrator": false,
-                    ]
-                    if let assignmentId = launched.assignmentId { agent["assignmentId"] = assignmentId }
-                    return [
-                        "ok": true,
-                        "message": "\(launched.name) wurde mit dem Auftrag gestartet.",
-                        "agent": agent,
-                    ]
-                } catch {
-                    return [
-                        "ok": false,
-                        "error": "\(provider.label) konnte mit dem Auftrag nicht gestartet werden.",
-                    ]
-                }
+            let conversationID = cleanGrokArgument(arguments["conversation_id"], max: PeerMessaging.maxConversationIDLength)
+            guard !arguments.keys.contains("conversation_id") || conversationID != nil else {
+                return ["ok": false, "error": "conversation_id ist ungültig."]
             }
+
+            // Match the current MCP peer_spawn contract: create the card
+            // first, then persist an optional initial request as a normal peer
+            // message. Explicit Board assignments stay on their separate
+            // compatibility commands.
             guard let result = windowManager.spawnAgent(
                 provider: provider,
                 requestedName: name,
-                task: task,
                 sourceAgentID: nil,
-                actor: .user
+                spawnDepth: 0
             ) else {
                 return [
                     "ok": false,
                     "error": "\(provider.label) konnte nicht gestartet werden. Prüfe, ob die Provider-CLI installiert und angemeldet ist.",
                 ]
             }
-            var agent: [String: Any] = [
+            let agent: [String: Any] = [
                 "id": result.agentID,
                 "name": result.name,
                 "provider": result.providerID,
                 "state": result.state.rawValue,
                 "isOrchestrator": false,
             ]
-            if let taskID = result.taskID { agent["taskID"] = taskID }
+            if let task {
+                guard let message = windowManager.sendPeerMessageFromUser(
+                    toName: result.agentID,
+                    text: task,
+                    conversationID: conversationID
+                ) else {
+                    return [
+                        "ok": false,
+                        "error": windowManager.lastPeerMessageFailureMessage ?? "Die initiale Peer-Nachricht konnte nicht gespeichert werden.",
+                        "agent": agent,
+                    ]
+                }
+                return [
+                    "ok": true,
+                    "message": "\(result.name) wurde geöffnet; der Erstauftrag liegt als Peer-Nachricht in seiner Inbox.",
+                    "agent": agent,
+                    "peerMessage": PeerMessaging.messageData(message, fullBody: false),
+                ]
+            }
             return [
                 "ok": true,
-                "message": task == nil
-                    ? "\(result.name) wurde geöffnet."
-                    : "\(result.name) wurde mit dem Auftrag gestartet.",
+                "message": "\(result.name) wurde geöffnet.",
                 "agent": agent,
             ]
 
@@ -3373,49 +2086,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ]
 
         case "paintade_inbox":
-            let requestedLimit = (arguments["limit"] as? Int) ?? 8
-            let limit = max(1, min(requestedLimit, 20))
-            do {
-                // The old tool exposed only the peer-message table. Normal
-                // agent reports live in TaskActivity, so the voice agent saw
-                // an empty inbox even though workers had finished tasks.
-                let allMessages = try windowManager.peerInbox(for: .user, limit: PeerMessaging.maxInboxLimit)
-                let messages = Array(allMessages.suffix(limit))
-                let reports = TaskActivity.recentAgentResponses(from: windowManager.tasks(), limit: limit)
-                let openTasks = windowManager.tasks()
-                    .filter { $0.state == .assigned || $0.state == .acknowledged }
-                    .sorted { lhs, rhs in
-                        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-                        return lhs.id > rhs.id
-                    }
-                    .prefix(limit)
+            let requestedLimit = (arguments["limit"] as? Int) ?? PeerMessaging.defaultInboxLimit
+            let limit = max(1, min(requestedLimit, PeerMessaging.maxInboxLimit))
+            let messages = windowManager.currentPeerInboxForVoice(limit: limit)
+            let summary = messages.isEmpty
+                ? "Keine neuen Peer-Nachrichten für aktuell geöffnete Agenten."
+                : String(messages.map {
+                    "Neue Peer-Nachricht an \($0.targetName) von \($0.senderName): \($0.body)"
+                }.joined(separator: "\n").prefix(8_000))
 
-                var summaryLines: [String] = []
-                summaryLines.append(contentsOf: reports.map {
-                    "\($0.targetName): \($0.state.title) — \($0.result ?? "ohne Bericht")"
-                })
-                summaryLines.append(contentsOf: messages.map {
-                    "Nachricht von \($0.senderName): \($0.body)"
-                })
-                if summaryLines.isEmpty {
-                    summaryLines.append(contentsOf: openTasks.map {
-                        "\($0.targetName): \($0.state.title) — Aufgabe läuft: \($0.text)"
-                    })
-                }
-                let summary = summaryLines.isEmpty
-                    ? "Keine aktuellen Agent-Rückmeldungen oder offenen Aufgaben."
-                    : String(summaryLines.joined(separator: "\n").prefix(8_000))
-
-                return [
-                    "ok": true,
-                    "summary": summary,
-                    "messages": messages.map { PeerMessaging.messageData($0, fullBody: false) },
-                    "reports": reports.map { taskData($0, fullText: false) },
-                    "openTasks": openTasks.map { taskData($0, fullText: false) },
-                ]
-            } catch {
-                return ["ok": false, "error": "PaintADE-Inbox konnte nicht gelesen werden."]
-            }
+            return [
+                "ok": true,
+                "summary": summary,
+                "messages": messages.map { PeerMessaging.messageData($0, fullBody: false) },
+            ]
 
         case "paintade_memory_read":
             let query = cleanGrokArgument(arguments["query"], max: 500)
@@ -3458,44 +2142,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   let text = cleanGrokArgument(arguments["text"], max: PeerMessaging.maxMessageLength) else {
                 return ["ok": false, "error": "Ziel oder Nachricht fehlt bzw. ist zu lang."]
             }
+            let conversationID = cleanGrokArgument(arguments["conversation_id"], max: PeerMessaging.maxConversationIDLength)
+            let replyToID = cleanGrokArgument(arguments["reply_to"], max: 160)
+            guard !arguments.keys.contains("conversation_id") || conversationID != nil,
+                  !arguments.keys.contains("reply_to") || replyToID != nil else {
+                return ["ok": false, "error": "conversation_id oder reply_to ist ungültig."]
+            }
             guard windowManager.agentRecord(idOrName: to) != nil else {
                 return ["ok": false, "error": "Kein geöffneter PaintADE-Agent namens \(to).", "availableAgents": windowManager.agents().map(\.name)]
             }
             let needsConfirmation = config.confirmMode == "always" || SafetyGate.classify(taskText: text) != nil
             if needsConfirmation && !config.bypassesConfirmations {
-                pendingGrokPeerSend = (to: to, text: text)
+                pendingGrokPeerSend = (to: to, text: text, conversationID: conversationID, replyToID: replyToID)
                 return [
                     "ok": false,
                     "confirmationRequired": true,
-                    "message": "Die Aufgabe an \(to) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
+                    "message": "Die Peer-Nachricht an \(to) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
                 ]
             }
-            return deliverGrokPeerMessage(to: to, text: text)
+            return deliverGrokPeerMessage(
+                to: to,
+                text: text,
+                conversationID: conversationID,
+                replyToID: replyToID
+            )
 
         case "paintade_confirm_send":
             guard let pending = pendingGrokPeerSend else {
-                return ["ok": false, "error": "Es wartet keine Agentenaufgabe auf Bestätigung."]
+                return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
             }
             let approved = arguments["approved"] as? Bool ?? false
             pendingGrokPeerSend = nil
             guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Agentenaufgabe verworfen."]
+                return ["ok": true, "cancelled": true, "message": "Peer-Nachricht verworfen."]
             }
-            return deliverGrokPeerMessage(to: pending.to, text: pending.text)
+            return deliverGrokPeerMessage(
+                to: pending.to,
+                text: pending.text,
+                conversationID: pending.conversationID,
+                replyToID: pending.replyToID
+            )
 
         default:
             return ["ok": false, "error": "Unbekanntes PaintADE-Tool."]
         }
     }
 
-    private func deliverGrokPeerMessage(to: String, text: String) -> [String: Any] {
-        guard let task = windowManager.dispatchTaskFromUser(toName: to, text: text, sourceName: "Grok Voice") else {
-            return ["ok": false, "error": windowManager.lastTaskDispatchFailureMessage ?? "Aufgabe konnte nicht gesendet werden."]
+    private func deliverGrokPeerMessage(
+        to: String,
+        text: String,
+        conversationID: String? = nil,
+        replyToID: String? = nil
+    ) -> [String: Any] {
+        guard let message = windowManager.sendPeerMessageFromUser(
+            toName: to,
+            text: text,
+            conversationID: conversationID,
+            replyToID: replyToID
+        ) else {
+            return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."]
         }
         return [
             "ok": true,
-            "message": "Aufgabe an \(task.targetName) gesendet.",
-            "task": taskData(task, fullText: false),
+            "message": "Peer-Nachricht an \(message.targetName) in die Inbox gelegt.",
+            "peerMessage": PeerMessaging.messageData(message, fullBody: false),
         ]
     }
 

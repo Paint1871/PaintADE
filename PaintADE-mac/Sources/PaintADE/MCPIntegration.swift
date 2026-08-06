@@ -35,15 +35,6 @@ enum PaintADEMCPSession {
         }
     }
 
-    /// Back-compat entry for call sites and tests. Prefer `ProviderDelivery`
-    /// for new code — this only answers "channel configured without a card".
-    /// Gemini needs a workspace lease and is therefore false here; card-level
-    /// `canReceiveMCPTaskDelivery` remains the hard gate for Gemini.
-    static func supportsTaskDelivery(providerID: String) -> Bool {
-        ProviderDelivery.canCreateTaskPreflight(providerID: providerID)
-            && providerID != "gemini"
-    }
-
     private static func configurationFile(for helper: URL) -> URL? {
         let directory = PaintADEPaths.mcpDirectory
         let file = directory.appendingPathComponent("claude-session.json")
@@ -69,7 +60,7 @@ enum PaintADEMCPSession {
 
 /// OpenCode loads its local MCP declarations from the user's config. PaintADE
 /// never edits that file during card launch; this small read-only check merely
-/// prevents us from claiming MCP worker delivery when the configured helper
+/// prevents us from reporting MCP peer availability when the configured helper
 /// is absent or points at a different bundle.
 enum OpenCodeMCPConfiguration {
     static func hasCompatiblePaintADEServer(helper: URL?) -> Bool {
@@ -171,7 +162,7 @@ enum WorkspaceMCPConfiguration {
             servers = [:]
         }
         // An existing entry is explicitly user-managed and must not be
-        // overwritten or claimed by this session.
+        // overwritten or owned by this session.
         guard servers["paintade"] == nil else { return nil }
         var updatedServers = servers
         updatedServers["paintade"] = [
@@ -257,9 +248,9 @@ enum WorkspaceMCPConfiguration {
     }
 
     /// A user may deliberately retain a PaintADE entry after a prior setup.
-    /// It is task-capable only when it invokes this exact bundled helper. A
-    /// random command string is not evidence of a receipt channel, so it may
-    /// never unlock an automatic worker briefing.
+    /// It is peer-MCP-capable only when it invokes this exact bundled helper.
+    /// A random command string is not evidence of a peer channel, so it may
+    /// never unlock an automatic peer wake-up.
     static func hasCompatiblePaintADEServer(helper: URL?, workspace: String?) -> Bool {
         guard let helper, let workspace, !workspace.isEmpty else { return false }
         let agentsDirectory = URL(fileURLWithPath: workspace, isDirectory: true)
@@ -297,7 +288,7 @@ enum WorkspaceMCPConfiguration {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
-    /// Reclaims only a record written by an earlier PaintADE process whose
+    /// Recovers only a record written by an earlier PaintADE process whose
     /// PID is no longer alive and whose config still equals its recorded
     /// managed bytes. Any user edit, foreign record or living process wins.
     static func recoverStaleLease(configurationURL: URL, recoveryURL: URL) -> Bool {
