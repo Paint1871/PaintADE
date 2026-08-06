@@ -17,8 +17,9 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
   Wake-ups sind keine Zustellung.
 - Der Grok-Realtime-Voice-Agent ist nativ über die vorhandene
   `~/.grok/auth.json`-OAuth-Sitzung angebunden. Er kann Agenten öffnen,
-  schließen (mit Confirmation), Nachrichten senden, eine nicht-konsumierende
-  Peer-Inbox zusammenfassen und Shared Memory lesen/schreiben.
+  schließen (mit Confirmation), HTML-Previews präsentieren, Browserkarten
+  per Metadaten fokussieren/schließen, Nachrichten senden, eine
+  nicht-konsumierende Peer-Inbox anzeigen und Shared Memory lesen/schreiben.
 - PaintADEs Fullscreen-Hintergrundfenster ist der Space-Anker für Agent-Karten
   und Buddy. Delegierte Spawns erben den Workspace, damit sie nicht auf dem
   Main-Monitor landen.
@@ -62,28 +63,34 @@ Reason for the pivot: the product's identity ("a native desktop with real floati
 
 ## What Exists Now
 
-The native desktop shell is working (`PaintADE-mac/`, SwiftPM):
+The native desktop shell is the only implementation (`PaintADE-mac/`, SwiftPM).
+For the binding feature and protocol details, use
+[`docs/current-state.md`](./docs/current-state.md); the short operational
+summary is:
 
-- Full-screen agent desktop: an ambient background window (base + soft glows + faint grid) enters native full-screen as its own Space; agent windows + command bar live in that Space as auxiliary windows. No flicker on 3-finger Space switch.
-- Glass treatment: windows and command bar are deliberately low-chrome, translucent dark glass (`NSGlassEffectView` on macOS 26, material fallback below) with a thin rim; `AgentTerminalView` is non-opaque so terminal/window transparency composes over the desktop.
-- Freely draggable (title bar) and resizable (bottom-right corner) agent windows with a subtle, VoiceOver-labelled top-right `X` close control; each runs a real PTY shell via SwiftTerm's `LocalProcessTerminalView`. The `X` uses the same confirmation gate as voice/menu close actions; when its provider CLI is absent, the title changes quietly to `cli fehlt` while leaving the shell usable.
-- A compact command bar opens the six providers (Codex, Claude, Gemini, Grok, Qwen, OpenCode), plain terminals, projects, and Spotlight; it replaces both the historical icon dock and the temporary agent-chip shelf. Its project, Spotlight, new-window and settings controls are VoiceOver-labelled. The settings gear exposes confirmation modes; explicit **YOLO** persists `confirmMode: "yolo"`, shows a red gear outline, and bypasses today's task/close confirmations after a one-time activation warning.
-- Provider CLI auto-launch: opening a provider starts a shell and types the provider's CLI command once the shell is ready (robust to slow `.zshrc`; falls back to a usable shell if the CLI is missing).
-- Intentional window arrangement: first launch uses a deterministic layout — one centered window, two side-by-side, one large left + two stacked right for three, 2×2 for four, then a balanced grid. Settings exposes persistent `manual`, `newCards`, and opt-in `automatic` policies; the explicit `Fenster ▸ Fenster automatisch anordnen` command remains available in every mode. **Canvas:** cards now retain canonical world frames, while native windows are a projection through the persisted pan/zoom camera. Scroll over empty desktop space pans cards; pinch magnifies around the workspace center (**28–200%**); the grid follows the same camera; and `Fenster ▸ Canvas zentrieren` (⌘0) resets only navigation while applying the deliberate standard arrangement. Legacy screen-space records migrate losslessly on their next save; world frames adapt to the active display. Saves are debounced during drag/resize.
-- **In-app browser:** `BrowserWindowController` is a native `WKWebView` Canvas card, opened from the command-bar `+` menu, `Fenster ▸ Neuer Browser` (⌘B), or Spotlight. It handles HTTP/HTTPS addresses and plain search text, has back/forward/reload gestures, shows load failures, participates in canvas pan/zoom, and persists its URL/title/card geometry without retaining cookies or page content. Browser cards launched by an agent through `paintade` retain only that agent's attribution, never browser contents.
-- **Arbeitsübersicht:** the compact `rectangle.3.group` Command-Bar control opens a read-only overview of live agent state, the six most recent local task hand-offs and up to three research cards. It is intentionally a small orientation layer rather than a project-management surface; task source/target/text/state and research attribution are stored in SQLite, while terminal output and web-page contents remain out of persistence.
-- Spoken feedback (TTS): opening/closing an agent speaks a short German confirmation via `AVSpeechSynthesizer` (no permissions needed). Restored windows stay silent.
-- Agent-control primitives: `focus(name:)`, `sendTask(toName:text:)`, `closeAgent(named:)`, `agents()` on `WindowManager`; a window can write input into its PTY. Names are resolved exact-first, then fuzzy against the *actually open* window names (covers custom names and STT drift); duplicate names get a suffix ("Chase 2") so every window stays addressable.
-- Voice input (STT): **push-to-talk by holding the Control key** (0.25 s arm delay, beep confirms, release to send; pressing another key cancels so Ctrl+C keeps working; 60 s safety cap). The Voice menu item (Ctrl+Shift+Cmd+V) toggles a dictation session as an alternative. Transcription runs through **Groq Whisper** (cloud) when a key is configured, with automatic fallback to the on-device `SFSpeechRecognizer` if the network call fails. Distinct spoken error messages for mic-denied / speech-auth-denied / network / nothing-heard. Setup: `PaintADE-mac/VOICE-SETUP.md`. Requires the bundled app + granted mic/speech permissions.
-- Spoken feedback (TTS): **Piper** (local, natural) when configured, otherwise `AVSpeechSynthesizer` (de-DE). A Piper runtime failure falls back to the system voice instead of staying silent. All confirmations are German. Persona: butler-light (warm, ≤ 2 sentences — "the butler, not the cook").
-- **Natural language + conversation:** the keyword parser (`IntentParser`) understands inflected German verb forms ("sagt", "geben", "reintippen"), polite wrappers ("Kannst du mal …"), recipients anywhere in the sentence ("bei Marshall mal reintippen, dass …"), pronouns ("Sag ihm, er soll …" → focused agent), bare names ("Chase" → focus), cut-off sentences (spoken re-ask), and small talk ("Hallo!" → greeting that teaches the command shape). Name matching is tiered: exact → Levenshtein → Kölner phonetics ("Ski" → Skye). Anything the parser cannot resolve is routed to a **Groq-hosted LLM intent router** (flat JSON contract, normalize-or-reject — hallucinated names can never reach a PTY) which handles novel phrasings and answers conversationally; a one-turn exchange memory + stored cut-off fragments enable two-turn completions.
-- **Safety (spec §Sicherheitsmodell, implemented):** `SafetyGate` scans task text before it hits a PTY (`rm`, `git push`, `sudo`, `löschen`, installs, `--force` …) and asks for spoken confirmation ("Das würde «…» in Chases Terminal tippen. Soll ich das wirklich senden?" → "Ja, mach." / "Nein", 20 s TTL); closing an agent always confirms. Negation cancels ("Beende nicht Chase"). `confirmMode` config: dangerous (default) / always / never.
-- **Agent awareness (spec §7):** `TerminalRecorder` tees the PTY output (4 KB ring, ANSI-stripped) per window; status answers are real: "Chase arbeitet noch — zuletzt: …", "Skye ist fertig und wartet auf deine Antwort", roll-calls with per-agent state. Optional `awarenessRouting` sends ~200-char output excerpts to the router (off by default); optional `proactiveNotify` volunteers "Chase ist fertig mit der Aufgabe." once per task (off by default).
-- **Polish:** barge-in (pressing Control stops the app's speech and drops in-flight router verdicts), self-hearing echo guard (TTS pickup cannot trigger commands), listening indicator pill at the top of the desktop.
-- **Task rewrite:** spoken task fragments are reformulated into clean imperatives before hitting the PTY ("über Italien recherchieren" → "Recherchiere über Italien.") via a small Groq model (`qwen/qwen3.6-27b`, owner's choice, preview tier → `openai/gpt-oss-20b` fallback); content-strict prompt, SafetyGate runs on the original, any failure sends the original text; per-target send chains keep task order. Toggle: `taskRewrite`.
-- Configuration: `~/Library/Application Support/PaintADE/config.json` (`groqApiKey`, `ttsEngine`, `piperBinary`, `piperModel`, `confirmMode`, `llmRouting`, `intentModel`, `intentModelFallback`, `awarenessRouting`, `proactiveNotify`, `taskRewrite`, `rewriteModel`, `rewriteModelFallback`), loaded by `AppConfig` with a `GROQ_API_KEY` env fallback.
-- `.app` bundle: `PaintADE-mac/build_app.sh` assembles a signed `PaintADE.app` with an `Info.plist` carrying the mic/speech usage descriptions (required for STT).
-- Headless self-test: `PaintADE --selftest` verifies the parser (incl. the 8 real voice-log utterances), phonetics, SafetyGate, router normalization, echo guard, recorder, fuzzy launcher matching, provider shortcuts, browser navigation/persistence, desktop-command URLs, the orchestration contract (briefing verbs, worker briefing, report format, **task state machine**, **bridge protocol codec + token validation**, **audit log**, **research release**), provider launch readiness + permission modes, SQLite round-trips incl. the **v5 orchestration migration** (stable window ids, task protocol columns, legacy `completed`→`done`), deterministic layouts for 1–9 windows, terminal Return submission, and reversible Canvas world-frame/camera persistence (**307 checks**).
+- Full-screen AppKit workspace with a PaintADE Space anchor, native SwiftTerm
+  PTYs, draggable/resizable agent cards, browser cards and the bottom command
+  dock.
+- Project-scoped terminal pages with live PTYs preserved across switches;
+  browser cards remain global workspace research cards. Delegated spawns keep
+  the source agent's workspace.
+- Shared Canvas world frames and camera navigation for agent and browser cards;
+  manual, new-card and automatic arrangement policies; temporary focus rail
+  with a live primary card and text/status rows instead of terminal snapshots.
+- Peer-first MCP/CLI collaboration: `paintade_spawn`/`peer_spawn`, send,
+  consuming inbox pull, explicit history lookup, message completion and scoped
+  memory. The explicit Board commands remain compatibility only; the removed
+  Claim-/Heavy-Run-/Orchestrator stack is not part of the product contract.
+- Grok Realtime Voice through `~/.grok/auth.json`, with peer send/spawn,
+  browser metadata controls, HTML previews, focus/close confirmations and the
+  non-consuming unread peer view. Fusion Voice remains the separate
+  push-to-talk/parser/SafetyGate path.
+- Image artifacts flow through the Buddy inventory/tray/preview and can be
+  dropped into an agent terminal. Command-bar text and Command Center input
+  share the session-only `FeedbackChannel`.
+- Headless verification on the current Main snapshot is `PaintADE --selftest`
+  (40 checks) plus the peer-only `PaintADEMCP --selftest`; live provider,
+  OAuth, microphone and visual checks remain separate.
 
 Key files:
 
@@ -142,27 +149,28 @@ Key files:
 
 ```bash
 cd PaintADE-mac
-swift build                    # compiles (debug)
-swift build -c release         # release build
-swift run                      # builds + launches the app (enters full-screen)
-swift run PaintADE --selftest  # headless protocol/parser/persistence/CLI-integration tests (307 checks)
-./build_app.sh                 # builds the signed PaintADE.app bundle (needed for voice input)
-./PaintADE.app/Contents/MacOS/PaintADE --selftest  # bundle self-test
-open PaintADE.app              # launch the bundle (prompts for mic/speech permission on first dictation)
+swift build
+swift run PaintADE --selftest
+swift run PaintADEMCP --selftest
+./build_app.sh debug
+./PaintADE.app/Contents/MacOS/PaintADE --selftest
+open PaintADE.app
 
-# CLI against the running app (from any terminal = USER context via
-# session.json; inside provider cards the per-card AGENT token is injected):
-Tools/paintade agents                      # open agents with ids + states
-Tools/paintade agent claude Lead "Aufgabe" --expect "kurzer Bericht"
-Tools/paintade task <agent-id> "Aufgabe" --expect "kurzer Bericht"
-Tools/paintade tasks                       # task list with states
-Tools/paintade status <id>                 # task / agent / research card
-Tools/paintade ack <task-id>
-Tools/paintade report <task-id> done "Ergebnis" --next "danach prüfen"
-Tools/paintade block <task-id> "Grund" --next "Freigabe nötig"
-Tools/paintade retry <task-id>             # re-send blocked/failed tasks
-Tools/paintade cancel <task-id>
-Tools/paintade --json agents               # full response envelope
+# Current peer CLI against a running app:
+Tools/paintade agents
+Tools/paintade peer_spawn codex Keno --task "Prüfe die aktuelle README-Struktur."
+Tools/paintade peer_send Keno "Bitte nenne die drei wichtigsten Verbesserungen."
+Tools/paintade peer_inbox
+Tools/paintade peer_get <message-id>
+Tools/paintade peer_complete <message-id> processing
+Tools/paintade peer_complete <message-id> complete
+Tools/paintade memory_search "README" --scope shared
+
+# Explicit Board compatibility only:
+Tools/paintade spawn qwen Rocky
+Tools/paintade assign Rocky "…"
+Tools/paintade result done <assignment-id> "…"
+Tools/paintade collect Rocky
 ```
 
 ## Known Environment
@@ -185,7 +193,11 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 | Qwen | `qwen` |
 | OpenCode | `opencode` |
 
-## Suggested Next Steps
+## Historical Backlog (not current implementation truth)
+
+Die folgenden Punkte stammen aus älteren Übergaben und bleiben nur als
+Entscheidungsgeschichte erhalten. Neue Arbeit wird gegen
+`docs/current-state.md` und `docs/v1-ship-bar.md` geprüft.
 
 - **Groq model migration (done 2026-08-01):** defaults are now `intentModel: openai/gpt-oss-120b` and `intentModelFallback: openai/gpt-oss-20b` (survives the 2026-08-16 llama sunset). Existing `config.json` values still win if set — clear or update a stale `llama-3.3-70b-versatile` entry before that date.
 - **Piper install (owner planned it):** `pip install piper-tts`, download the Thorsten voice (VOICE-SETUP §3), then set `piperBinary`/`piperModel` in config for the natural butler voice.
@@ -196,7 +208,11 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 - Wake word; a menu toggle to mute spoken feedback; design polish (background image, glass tuning); local-only telemetry of `.none` results to drive parser/prompt tuning.
 - Conversational memory beyond one turn (rolling ≤12 turns + compacted summary) — only if the one-turn `lastExchange` proves insufficient in real use.
 
-## Recent Changes (post-handoff bugfix round)
+## Historical Record — Previous Implementation Rounds
+
+Die folgenden chronologischen Einträge sind Belege früherer Stände. Alte
+Testzahlen, Run-Verben, Research-Releases und Empfehlungen darin überschreiben
+nicht den aktuellen Peer-first-Vertrag.
 
 - **Final review round (commit 66c7b05):** 31 findings from the final adversarial review (4 lenses + per-finding refutation) closed: suspended runs symmetric with paused in the runtime machinery (no wall-clock billing, no watchdog-fail while awaiting resume); run-aware retention (gate evidence never pruned); derived writes respect the transition table; explicit block survives recompute until trail evidence resolves it; G8 enforces the table; `--new` is a consuming cursor; event kinds filter in SQL; `paintade run decisions` returns answer text (user + own orchestrator only); numeric depth ceiling enforced; resume in one façade with relaunch-vs-pause recovery notices; retry re-sends the full briefing; delivery revalidates run membership; priority nudge pierces exhaustion once; Y/n veto breadth; count-aware clustering. Self-test: **395 checks**, all passing; live-verified end-to-end.
 - **Multi-agent orchestration round (commits b8f6d2f..f07862a):** PaintADE became an autonomous team workspace on top of the hardened bridge:
@@ -306,7 +322,8 @@ The command bar launches these CLI commands (edit in `Theme.swift`):
 - Mac-only, native Swift.
 - The LLMs remain cloud-based through their existing CLIs.
 - The app is the control layer: windows, sessions, layouts, voice, confirmations, local state.
-- Multi-agent orchestration stays lightweight at first.
+- The current collaboration path is peer-first and role-neutral; explicit Board
+  commands remain compatibility only.
 - The first magic moment is voice-controlled named CLI sessions with spoken feedback.
 - German-first for voice (STT locale, spoken feedback); English support is deferred.
 - `agy` is the intended Gemini CLI command (owner's alias).

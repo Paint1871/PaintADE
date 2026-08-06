@@ -8,10 +8,14 @@
 > Heavy-Run-Stack und `heavyRunsEnabled` sind keine gültigen Voraussetzungen
 > mehr.
 
+Die MCP-Facade listet ausschließlich den aktuellen Peer-Vertrag. `paintade_spawn`
+im MCP ist daher ein Peer-Spawn und kein Board-Spawn; der folgende Board-Workflow
+verwendet bewusst den expliziten CLI-/Bridge-Befehl `paintade spawn`.
+
 ## Demo (supervised, 2–3 Worker)
 
 1. App starten, einen Agenten per **Krone** zum Lead machen (Board-Briefing erscheint).
-2. Lead: `paintade spawn qwen Rocky` (oder MCP `paintade_spawn`).
+2. Lead: `paintade spawn qwen Rocky`.
 3. Lead: `paintade assign Rocky "…"` — Envelope im Worker-Terminal.
 4. Worker meldet: `paintade result done <assignmentId> "…"`.
 5. Lead: `paintade collect Rocky` **bevor** neu assign.

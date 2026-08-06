@@ -23,10 +23,12 @@ WebSocket events. No local HTTP listener or browser/WebView is involved. The
 native client exposes only the capabilities needed by the voice session:
 
 - list open agents;
+- present an HTML result preview from the current workspace or a local dev
+  server;
 - spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
   optional first task — no orchestrator role is required;
 - list open browser cards with metadata only (id, title, URL, source and
-  release state), focus a card by id/title, and close it with an explicit
+  local-preview/focus status), focus a card by id/title, and close it with an explicit
   confirmation step — browser page contents are never exposed;
 - read the current non-consuming peer snapshot for open agent cards (unread,
   non-terminal messages only; Board compatibility data is excluded);

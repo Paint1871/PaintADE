@@ -64,7 +64,7 @@ bleiben auf die laufende Sitzung beschränkt und werden nicht als Browserkarten
 persistiert. Die Karte extrahiert keinen DOM-Inhalt und öffnet keine beliebigen
 Datei- oder Custom-Scheme-URLs.
 
-`peer_inbox` ist ein Pull-Kanal:
+`peer_inbox` ist im Agent-/MCP-Kontext ein Pull-Kanal:
 
 - Standardlimit: 20; hartes Limit: 50.
 - Nur ungelesene Nachrichten werden geliefert.
@@ -72,6 +72,9 @@ Datei- oder Custom-Scheme-URLs.
   Wake-up-Nachricht verbraucht sie nicht.
 - Alte Nachrichten werden gezielt mit `peer_get` gelesen, nicht durch erneutes
   Abrufen einer großen Inbox.
+- Eine autorisierte Plain-User-Shell erhält eine User-Ansicht und bewegt nicht
+  den Inbox-Cursor eines Agenten; die konsumierende Semantik gilt für die
+  identitätsgebundene Agenten-Inbox.
 - Shared-, Thread- und Agent-Memory wird nur bei Bedarf über Tools gelesen und
   nicht pauschal in jeden Prompt kopiert.
 
@@ -122,7 +125,8 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 - `paintade_preview` zum Präsentieren einer HTML-Datei aus dem aktuellen
   Projekt-Workspace oder einer `http`/`https`-URL.
 - `paintade_list_browsers` liefert die offenen Browserkarten als Metadaten
-  (ID, Titel, URL, Quelle und Freigabestatus), aber niemals Seiteninhalt.
+  (ID, Titel, URL, Quelle sowie Local-Preview- und Fokusstatus), aber niemals
+  Seiteninhalt.
 - `paintade_focus_browser` und `paintade_exit_focus` erlauben den Browser-
   Fokus über stabile ID oder Seitentitel; ohne Referenz wird der zuletzt
   fokussierte bzw. einzige Browser verwendet.

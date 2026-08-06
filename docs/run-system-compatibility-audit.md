@@ -1,8 +1,9 @@
 # Run-System Compatibility & Regression Audit
 
 > **Historischer Kompatibilitäts-Audit.** Die Run-Analyse bleibt als technische
-> Referenz erhalten; schwere Runs sind weiterhin optional, aber nicht der
-> aktuelle Standard. Siehe [`docs/current-state.md`](./current-state.md).
+> Referenz erhalten; der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist im
+> aktuellen Main-Stand entfernt und nicht per Konfiguration reaktivierbar.
+> Siehe [`docs/current-state.md`](./current-state.md).
 
 Audit of the proposed ORCHESTRATOR RUNS feature (Goals A–G) against the current
 PaintADE codebase. Baseline verified on this tree: `swift build` clean,

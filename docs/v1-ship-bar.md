@@ -12,11 +12,12 @@
 
 This doc is the **cut line**. Features that don’t serve the Happy Path wait. Architecture that doesn’t serve the Happy Path doesn’t expand.
 
-> **Current-state override (2026-08-04):** Older sections in this release plan
+> **Current-state override (2026-08-06):** Older sections in this release plan
 > use “Lead”, “Board” and “Orchestrator” because they were written before the
 > peer-first collaboration path shipped. The supported default is now direct
 > peer messaging, pull inbox, scoped memory and Grok Realtime tools; no agent
-> role is required. The old Board/Run path remains optional compatibility.
+> role is required. The explicit Board path remains optional compatibility;
+> the former Claim-/Heavy-Run stack is removed and is not reactivatable.
 
 ---
 
@@ -35,7 +36,7 @@ Not: hosted models, multi-tenant cloud, “CNVS but cheaper with everything”, 
 | Bundled model usage | You become a COGS company | **BYOK** — Claude/Codex/Groq/… stay the user’s bills |
 
 **Support boundary (required for cheap lifetime):** Mac-only, German-first,
-peer product path with optional legacy Board/Run compatibility, best-effort
+peer product path with optional explicit Board compatibility, best-effort
 updates within the major line, no custom provider consulting at 29 $. Docs +
 selftest + clear “supported Happy Path” instead.
 
@@ -107,10 +108,10 @@ path is only for explicit compatibility tests.
 | --- | --- | --- |
 | **Peer A** | Any installed provider CLI | Opens as a named PaintADE card |
 | **Peer B** | Any second installed provider CLI | Receives a normal text task via the peer bus |
-| **Voice peer** | Grok Realtime (optional) | Lists, spawns, sends, closes and summarizes honestly |
+| **Voice peer** | Grok Realtime (optional) | Lists, spawns, sends, closes and shows the non-consuming peer inbox honestly |
 
-Out of Happy Path for v1 polish priority: 6+ worker swarms, browser research
-releases and heavy runs.
+Out of Happy Path for v1 polish priority: 6+ worker swarms, page-content
+handoffs and the removed heavy-run path.
 
 ### Script (must be boring)
 
@@ -120,8 +121,8 @@ releases and heavy runs.
 3. Send Peer B a short, SAFE task through the command bar or `paintade_send`
    (no rm/sudo/git push — avoid SafetyGate noise in demos).
 4. Peer B liest `paintade_inbox`, arbeitet und antwortet mit `paintade_send`.
-5. Der Nutzer oder Grok Realtime fragt eine Zusammenfassung an; Reports,
-   Peer-Nachrichten und offene Aufgaben werden ehrlich angezeigt.
+5. Der Nutzer oder Grok Realtime fragt nach neuen Peer-Nachrichten bzw. dem
+   Agentenstatus; nur nachweisbare Zustände werden ehrlich angezeigt.
 6. Historie wird mit `paintade_get_message` gelesen; kein großes Inbox-Polling.
 7. Follow-up senden oder einen Peer mit Bestätigung schließen.
 ```

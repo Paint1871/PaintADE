@@ -1,5 +1,9 @@
 # Gate A Run Log
 
+> **Historischer Run-Log.** Die Testzahlen und der damalige Board-/Lead-Kontext
+> sind eine Momentaufnahme vom 2026-08-01. Für den aktuellen Vertrag und die
+> aktuelle Selftest-Aussage gilt [`docs/current-state.md`](./current-state.md).
+
 | Field | Value |
 | --- | --- |
 | **Date** | 2026-08-01 |

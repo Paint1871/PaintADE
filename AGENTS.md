@@ -6,10 +6,12 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 
 1. `AGENTS.md` – diese Übersicht.
 2. `docs/current-state.md` – aktuelle Produkt- und Betriebswahrheit.
-3. `HANDOFF.md` – ausführlicher Übergabestand; der Anfang ist aktuell, spätere Abschnitte sind teilweise Historie.
-4. `README.md` – Produktüberblick und Einstieg in Build/Entwicklung.
-5. `docs/architecture.md` – Architektur und Verantwortungsbereiche.
-6. `docs/runs.md` – historische Run-/Isolation-Referenz; aktuelle Regeln stehen in `docs/current-state.md`.
+3. `docs/first-session.md` – aktueller Peer-first-Happy-Path für einen neuen Einstieg.
+4. `HANDOFF.md` – ausführlicher Übergabestand; der Anfang ist aktuell, spätere Abschnitte sind teilweise Historie.
+5. `README.md` – Produktüberblick und Einstieg in Build/Entwicklung.
+6. `docs/architecture.md` – Architektur und Verantwortungsbereiche.
+7. `PaintADE-mac/VOICE-SETUP.md` – nur wenn Voice, Mikrofon oder TTS betroffen sind.
+8. `docs/runs.md` – historische Run-/Isolation-Referenz; aktuelle Regeln stehen in `docs/current-state.md`.
 
 ## Grobe Projektstruktur
 
@@ -96,8 +98,9 @@ Nach Swift-Änderungen mindestens Build und Selftest ausführen; nach UI- oder A
 
 ## Branch- und Arbeitsregeln
 
-- Normaler Arbeitsbranch: `codex/paintade-work`.
-- `develop` ist die Integrations-/Testlinie; `main` ist die stabile Release-Linie.
+- `main` ist der zentrale Integrations- und Arbeitsstand mit der vollständigen aktuellen Codebasis; die letzten Pushes laufen dort auf.
+- `release` ist der bestätigte Snapshot für freigegebene Änderungen und wird bewusst von `main` fortgeschrieben.
+- Aufgabenbezogene Branches dürfen kurzzeitig entstehen und werden nach dem Merge entfernt. Einen Branch oder eine `develop`-Linie nicht voraussetzen, sondern die tatsächlichen Refs prüfen.
 - Vor Branchwechseln oder Merges den Status prüfen und lokale Änderungen nicht überschreiben.
 - `codex/desktop-command-center` ist eine abweichende historische Entwicklungsroute. Nicht ohne bewusste Konfliktauflösung mergen.
 - `docs/gauntlet-loop-racing-game-prompt.md` ist ein bewusst ausgeklammertes Nutzerartefakt. Nicht ändern, nicht zur Arbeit zählen und nicht versehentlich committen.

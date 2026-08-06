@@ -6,7 +6,8 @@
 > eine native Swift/AppKit-Anwendung mit einem rollenneutralen Peer-Bus; der
 > frühere Orchestrator-zentrierte Wortlaut unten ist keine Voraussetzung. Grok
 > Realtime Voice ist implementiert, der Fusion-Voice-Pfad bleibt separat, und
-> der alte Board-/Run-Stack ist nur Kompatibilität.
+> nur die explizite Board-Kompatibilität ist erhalten. Der frühere
+> Claim-/Heavy-Run-Stack ist entfernt und nicht reaktivierbar.
 
 ## Kurzbeschreibung
 

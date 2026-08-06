@@ -33,10 +33,13 @@ mutierenden App-Tools laufen ebenfalls durch PaintADEs Confirmation-Gates.
    im PaintADE-Fullscreen-Space; der Dock-Schalter zeigt grau, amber, mint oder
    rot für aus, startet, aktiv oder Fehler. Die Infoblase bleibt verborgen.
 
-Der Realtime-Agent kann Agenten auflisten und spawnen, Aufgaben senden, Agents
-mit Bestätigung schließen, den aktuellen Agent-Posteingang für Reports und
-Nachrichten zusammenfassen sowie Shared Memory lesen/schreiben. Für einfache
-Peer-Agenten ist kein Orchestrator erforderlich.
+Der Realtime-Agent kann Agenten auflisten und als gleichberechtigte Peers
+spawnen, Peer-Nachrichten senden, HTML-Ergebnisse präsentieren, Browserkarten
+mit Metadaten auflisten/fokussieren und mit Bestätigung schließen, den
+nicht-konsumierenden aktuellen Peer-Posteingang geöffneter Agenten anzeigen
+sowie Shared Memory lesen/schreiben. Board-Kompatibilitätsdaten und
+Seiteninhalte werden dabei nicht an Voice übergeben. Für einfache Peer-Agenten
+ist kein Orchestrator erforderlich.
 
 Der Realtime-Pfad beendet sich standardmäßig nach 120 Sekunden ohne erkannte
 Sprache. Das lässt sich mit `grokRealtimeIdleTimeoutSec` ändern; `0` schaltet
@@ -189,7 +192,8 @@ Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
 - Parser-Hits bleiben offline und schnell.  
 - Parser-Misses gehen an den Router mit **Agent-Aktivitäts-Snapshot** (busy/waiting/idle — ohne Terminaltext).  
 - `awarenessRouting: true` sendet zusätzlich kurze Terminal-Snippets (privater).  
-- Status-Fragen (`status` / `show_all`) werden als **Tools** im Koordinator ausgeführt, nicht vom LLM erfunden.
+- Status-Fragen (`status` / `show_all`) werden als **Tools** in der App bzw.
+  im VoiceCoordinator ausgeführt, nicht vom LLM erfunden.
 
 ## 4. Bedienung
 
@@ -226,8 +230,9 @@ PaintADE hat zwei absichtlich getrennte Bedienmodelle:
 Grok Realtime ist in PaintADE nativ implementiert: OAuth-/OIDC-Sitzung aus
 `~/.grok/auth.json`, kurzlebiges Realtime-Secret, native macOS-Audioengine und
 WebSocket. `grok-voice-latest` und `eve` sind die Defaults. Der Pfad unterstützt
-Agent-Liste, Peer-Spawn, Peer-Send, bestätigtes Schließen, Inbox-/Report-
-Zusammenfassung und Shared Memory.
+Agent-Liste, Peer-Spawn, Peer-Send, HTML-Previews, Browserkarten-Metadaten mit
+Fokus/Bestätigungs-Schließen, den nicht-konsumierenden Peer-Posteingang und
+Shared Memory.
 
 `qwen3.5-omni-flash-realtime` ist **nicht** der aktuelle Realtime-Pfad. Die
 Fusion-Pipeline (Whisper → Parser/LLM-Router → SafetyGate) bleibt als separater

@@ -38,6 +38,7 @@ It should support:
 - split layouts
 - grid layouts
 - project desktops
+- shared Canvas navigation for agent and browser cards
 - agent list
 - session status indicators
 
@@ -48,7 +49,7 @@ The terminal runtime owns PTY processes for each agent.
 Responsibilities:
 
 - start a CLI in a workspace
-- stream output into xterm.js
+- stream PTY output into the native SwiftTerm terminal surface
 - write user or voice-generated input into the PTY
 - detect process exit
 - store recent output for summaries and status
@@ -101,9 +102,10 @@ Grok Realtime is the native voice-to-voice path. It uses the existing OAuth
 session in `~/.grok/auth.json`, the `grok-voice-latest` model alias and `eve`
 voice by default. It is started/stopped with `⌥⌘V` or the Pixel-Buddy and uses
 native macOS audio plus a WebSocket; no browser/WebView is part of the current
-path. Its mutating tools remain app-owned and gated: list/spawn agents, send
-peer messages, confirmed close, unread peer summary, and scoped memory
-read/write. It is role-neutral: no orchestrator needs to be elected.
+voice transport. Its app tools remain app-owned and gated: list/spawn agents,
+present previews, inspect/focus/close browser cards by metadata, send peer
+messages, confirmed close, unread peer summary, and scoped memory read/write.
+It is role-neutral: no orchestrator needs to be elected.
 
 While Realtime is active, normal TTS confirmations are suppressed to prevent
 two voices speaking at once. `qwen3.5-omni-flash-realtime` is not the current
@@ -158,9 +160,9 @@ The `paintade` CLI talks to the running app over a token-protected request/respo
 ### Browser and Preview Boundary
 
 Browser cards are private workspace surfaces. Agents may open HTTP/HTTPS
-cards or a relative HTML preview in their workspace; page content is never
-sent to Voice or persisted by PaintADE. The Peer bus carries only explicit
-messages.
+cards or a relative HTML preview in their workspace; local file previews are
+temporary, while regular browser-card URL/title/geometry state may persist.
+Page content is never sent to Voice or the Peer bus.
 
 ### Audit Trail
 

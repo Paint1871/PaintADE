@@ -10,6 +10,11 @@
 | **Ship cut line** | [`docs/v1-ship-bar.md`](./v1-ship-bar.md) |
 | **Intent** | Collect what the market signals as important in an **Agent Desktop Environment (ADE)**, map it to PaintADE, and **draw a line** so we do not drift into an allround productivity suite |
 
+> **Snapshot-Hinweis (2026-08-05):** Die Matrix „Was PaintADE heute schon
+> abdeckt“ und die folgenden Produktideen sind Research-/Diskussionsmaterial,
+> keine aktuelle Implementierungsbeschreibung. Bei Abweichungen gelten
+> [`docs/current-state.md`](./current-state.md) und der aktuelle Quellcode.
+
 ---
 
 ## 0. Auftrag an den evaluierenden Agenten
@@ -55,11 +60,11 @@ Referenz: `docs/current-state.md`, `README.md` (Stand 2026-08-05).
 | Shared / scoped Memory | Ja | memory_write / read / search (Tool-first) |
 | Voice (Fusion + Grok Realtime) | Ja | inkl. App-Tools (spawn, send, focus, close, preview, memory, inbox-summary) |
 | Fokus / Layout / Spotlight | Ja | Spotlight-Fokus, Command Dock, ⌥Space |
-| Browser + HTML-Preview | Ja | Research-Karten, controlled release, `paintade_preview` |
+| Browser + HTML-Preview | Ja | Research-Karten, scoped HTTP-/HTML-Preview über `paintade_preview`; kein Seiteninhalt- oder Research-Release-Pfad |
 | Bild-Handoff | Ja | Buddy-Inventar → Agent-Terminal |
 | Safety / Audit | Ja | Confirmations, YOLO getrennt, audit.jsonl |
-| Arbeitsübersicht | Ja | read-only Team-Map (Agents, Tasks, Research, Audit) |
-| Leichtes Board / Heavy Runs | Code-Kompatibilität | **nicht** aktueller MCP-Produktvertrag; peer-first |
+| Arbeitsübersicht | Ja | read-only Workspace-Map (Agents, Browserkarten, Peer-Nachrichten, Audit) |
+| Explizites Board / frühere Heavy Runs | Board-Kompatibilität | **nicht** aktueller MCP-Produktvertrag; der frühere Heavy-Run-Stack ist entfernt |
 | Menschlicher Scratchpad / Notiz-UI | Nein | — |
 | Checkbare Todo-/Progress-UI | Nein | (Tasks existieren im System; keine Checkbox-Fläche) |
 | Kanban-Board-UI | Nein (als Produkt) | historisch Board-Pfad, depriorisiert |
@@ -263,7 +268,7 @@ Sortiert nach **ADE-Definitionstreue**, nicht nach Hype:
 1. **Orientierung:** wer läuft, wer wartet, Fokus, Namen, Layout  
 2. **Steuerung:** spawn, send, voice, safety, close with confirm  
 3. **Peer-Vertrag:** ehrliche Zustellung, Inbox-Pull, keine Fake-Orchestration  
-4. **Ergebnis sehen:** Preview / controlled release  
+4. **Ergebnis sehen:** Preview / scoped result presentation
 5. **Kontinuität light:** Memory + (optional) Progress-Object — **nicht** Wiki  
 
 ### Wahrscheinlich wichtig, aber dünn halten

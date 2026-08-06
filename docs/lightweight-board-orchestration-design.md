@@ -15,6 +15,11 @@
 > [`docs/current-state.md`](./current-state.md). Agents dürfen aus diesem
 > Dokument keine Pflicht ableiten, einen Lead/Orchestrator zu wählen oder MCP
 > als alleinigen Zustellweg zu verwenden.
+>
+> Alle Abschnitte darunter — auch Überschriften wie „Current state“,
+> `heavyRunsEnabled` und die MCP-Board-Schemas — sind der Entwurfs-/Reviewstand
+> vom 2026-07-31. Sie sind keine Beschreibung des aktuellen Quellcodes und
+> dürfen nicht als Implementierungsanweisung verwendet werden.
 
 ---
 
@@ -39,7 +44,7 @@ kept only to explain why the explicit Board compatibility surface exists.
 
 ## Background & Motivation
 
-### Current state (what exists today)
+### Historical code snapshot (what existed in that design round)
 
 | Layer | Role today | Primary files |
 | --- | --- | --- |

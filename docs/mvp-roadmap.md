@@ -1,4 +1,10 @@
-# MVP Roadmap
+# MVP Roadmap (historical)
+
+> Diese Roadmap beschreibt die ursprüngliche Tauri-/React-Planung. Sie ist
+> abgeschlossen bzw. überholt und keine Bauanleitung für den aktuellen Stand.
+> PaintADE läuft heute nativ mit Swift/AppKit und dem peer-first-Vertrag; siehe
+> [`docs/current-state.md`](./current-state.md) und
+> [`docs/first-session.md`](./first-session.md).
 
 ## Phase 0: Repository Foundation
 
@@ -62,4 +68,3 @@ App: Sends the task to Chase and says it did so.
 User: Focus Chase.
 App: Brings Chase to the main pane and confirms it.
 ```
-

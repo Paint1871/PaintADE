@@ -7,21 +7,27 @@
 > Peer-Kommunikation ist rollenneutral, Inbox/Memory sind direkt nutzbar, und
 > kein Agent muss zum Orchestrator gemacht werden.
 
+> **Wichtig:** Alle folgenden Tabellen und Formulierungen sind ein eingefrorener
+> historischer Snapshot. Besonders `heavyRunsEnabled`, `run *`, `next-task`,
+> Claim-Gates und ein „Reaktivieren“ schwerer Runs beschreiben keinen gültigen
+> aktuellen Pfad. Für die heutige Board-Kompatibilität siehe
+> [`docs/board-runbook.md`](./board-runbook.md).
+
 Stand: nach der Orchestrierungs-Runde (Run-Modell, Event-Spur, Bridge-Verben,
 Run-Übersicht). Dieses Dokument beschreibt die Autorisierungsregeln, die
 ehrlichen Sicherheitsgrenzen und den Skizzenpfad für echte Isolation.
 
-## Product default: Board Orchestration (lightweight)
+## Historischer Snapshot: Board Orchestration (lightweight)
 
-Since the board vertical ship, **product orchestration defaults to the
-lightweight board path**. Heavy runs (claim/ack, G1–G8, RunCenter tick/nudge)
-are **parked, not deleted**.
+In diesem älteren Snapshot defaultete die Produkt-Orchestrierung auf den
+leichten Board-Pfad. Schwere Runs (Claim/Ack, G1–G8, RunCenter-Tick/Nudge)
+waren damals geparkt; im heutigen Main-Stand sind sie entfernt.
 
 | Flag | Location | Default |
 | --- | --- | --- |
 | `heavyRunsEnabled` | `~/Library/Application Support/PaintADE/config.json` | **`false`** |
 
-When `heavyRunsEnabled == false`:
+Für diesen historischen Snapshot galt bei `heavyRunsEnabled == false`:
 
 | Surface | Behavior |
 | --- | --- |
@@ -32,12 +38,13 @@ When `heavyRunsEnabled == false`:
 | UI | Run-Übersicht menu hidden; Arbeitsübersicht remains |
 | Providers | Board spawn includes **qwen** and **grok** (no MCP preflight for card open) |
 
-When `heavyRunsEnabled == true`: legacy heavy run semantics restore; board verbs
-remain available in parallel.
+Die damalige Notiz „bei `heavyRunsEnabled == true` schwere Runs wiederherstellen“
+ist heute nicht mehr gültig; Board-Verben bleiben nur als explizite
+Kompatibilität bestehen.
 
 Full design: `docs/lightweight-board-orchestration-design.md`.
 
-### Board verbs (short ACL)
+### Board verbs im historischen Snapshot (short ACL)
 
 | Verb | user | Lead (orchestrator title-bar) | Worker |
 | --- | --- | --- | --- |
@@ -130,7 +137,7 @@ ist formal vollständig — ob die Inhalte stimmen, bleibt Verantwortung des
 Orchestrators/Nutzers. „completed" ist ein App-Zustand nach Strukturprüfung;
 Terminal-Text des Orchestrators bewirkt nichts.
 
-## Same-User-Grenze (ehrlich)
+## Same-User-Grenze (historische Referenz; aktuelle Kurzform in current-state)
 
 Das Token-Modell trennt **Benutzer** und **veraltete Sitzungen**, nicht aber
 einen bösartigen Prozess **desselben Logins**:
@@ -170,7 +177,7 @@ Keine dieser Stufen ist in v1 umgesetzt; die aktuelle Architektur ist darauf
 ausgelegt, sie nachzurüsten, ohne das Protokoll zu brechen (Identität ist
 bereits serverseitig abgeleitet, Limits und Audit existieren).
 
-## Pause / Resume / Cancel — Semantik
+## Entfernte Run-Semantik (historische Referenz)
 
 - **Pause** stoppt die Laufzeituhr und verweigert neue Arbeit des
   Orchestrators; **Worker-Reports laufen weiter** (ein finishender Worker ist

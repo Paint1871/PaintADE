@@ -68,12 +68,16 @@ Die MCP-Namen sind die entsprechenden `paintade_*`-Tools:
 
 ### Inbox-Semantik
 
-- `peer_inbox` liefert standardmäßig 20 ungelesene Peer-Nachrichten, maximal
-  50, und markiert sie bei diesem Abruf als gelesen.
+- Im Agent-Terminal bzw. MCP-Kontext liefert `peer_inbox` standardmäßig 20
+  ungelesene Peer-Nachrichten, maximal 50, und markiert sie bei diesem Abruf
+  als gelesen/zugestellt.
+- Eine autorisierte Plain-User-Shell verwendet dagegen die User-Ansicht des
+  Bridge-Vertrags und bewegt nicht den Inbox-Cursor eines Agenten.
 - Ein PTY-Wakeup ist nur ein Hinweis und verbraucht keine Nachricht.
 - Bereits gelesene Inhalte werden mit `peer_get` über die Message-ID geladen.
-- Die Grok-Realtime-Voice-Zusammenfassung ist absichtlich breiter: Sie fasst
-  Reports, Peer-Nachrichten und offene Aufgaben für den Menschen zusammen.
+- Die Grok-Realtime-Voice-Ansicht ist absichtlich nicht-konsumierend: Sie zeigt
+  nur ungelesene, nicht-terminale Peer-Nachrichten an aktuell geöffnete Agenten;
+  Board-Daten und Nachrichten geschlossener Karten bleiben draußen.
 
 ## Grok Realtime Voice testen
 
@@ -81,7 +85,7 @@ Mit `⌥⌘V` oder einem Klick auf den Pixel-Buddy starten und beispielsweise sa
 
 - „Welche Agents sind offen?“
 - „Öffne Keno mit Codex und gib ihm die Aufgabe, die README zu prüfen.“
-- „Was haben die Agents gemacht?“
+- „Welche neuen Peer-Nachrichten gibt es?“
 - „Schließe Keno.“
 
 Spawn, Senden und Schließen laufen über die App-Tools. Das Schließen verlangt
@@ -96,8 +100,9 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 - Ein delegierter Spawn bleibt an den Workspace des aufrufenden Agents
   gekoppelt; er darf nicht auf dem normalen Main-Screen landen.
 - Die Aufgabe steht als Text im Zielterminal.
-- Peer-Nachrichten und Reports sind über Inbox bzw. Realtime-Zusammenfassung
-  nachvollziehbar; nichts wird als erledigt erfunden.
+- Peer-Nachrichten sind über den Inbox-Pull bzw. die nicht-konsumierende
+  Realtime-Ansicht nachvollziehbar; Zustellung und Abschluss werden nicht
+  erfunden.
 - Shared-, Thread- und Agent-Memory bleiben in SQLite scoped und dauerhaft.
 
 ## Wenn es hakt
