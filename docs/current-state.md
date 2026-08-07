@@ -19,6 +19,43 @@ Stack ist entfernt. Der explizite Board-Pfad bleibt als kleine, getrennte
 Kompatibilität für bestehende UI-/Workspace-Daten erhalten; er ist weder
 Voraussetzung für Peer-Kommunikation noch Teil des MCP-Peer-Vertrags.
 
+## Erststart und Onboarding
+
+Ein leerer Workspace legt beim ersten Start nicht mehr automatisch zwei
+Provider-Karten an. Stattdessen öffnet PaintADE ein versioniertes,
+sessionübergreifendes Onboarding-Panel im eigenen Fullscreen-Space. Solange es
+sichtbar ist, bleibt es als modales Vordergrund-Panel über Agenten- und
+Browserkarten verankert; bei einem kurzen Fullscreen-Screen-Randfall wartet es
+auf einen gültigen Workspace-Fensterrahmen, statt eine leere Ghost-Fläche am
+Bildschirmrand zu zeigen. Die feste Karte passt sich außerdem an die reale
+Displayhöhe an und besitzt bei langen Provider-/Setup-Listen einen Scrollbereich.
+Es führt durch:
+
+1. kurze Orientierung zu Canvas, Peers und optionaler Voice;
+2. einen rein lesenden PATH-Check für die lokalen Provider-CLIs und die
+   sichtbare Capability (`native-mcp`, `cli-fallback` oder `unavailable`);
+3. die Auswahl der Standardseite oder eines neuen/geöffneten Projekts;
+4. die session-lokale Provider-Berechtigung für neue Agenten (`Normal`, `Auto`
+   oder `CLI-YOLO`; der riskantere `YOLO`-Pfad verlangt weiterhin eine
+   ausdrückliche Bestätigung);
+5. die optionale Grok-Voice-Entscheidung. `Ja, Voice verbinden` verwendet die
+   bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber noch keine
+   Mikrofon-Session; `Später` lässt den Voice-Pfad ausgeschaltet;
+6. den Start eines ausgewählten Agents und eine feste, harmlose
+   Beispielaufgabe als normale `PeerMessage`;
+7. einen echten Abschlussbildschirm, bevor die Fläche wieder freigegeben wird.
+
+Die Beispielaufgabe nutzt denselben User-Peer-Versand und dasselbe flüchtige
+Command-Feedback wie der normale Command-Dock. Ihr Zustandsnachweis bleibt die
+durable PeerMessage (`queued` → `delivered` → `processing` → `complete|failed`),
+nicht der PTY-Wakeup. Der Onboarding-Zustand speichert nur Navigation,
+Provider-ID, Setup-Auswahl und stabile Session-Referenzen; Eingabetext und
+Verlauf werden nicht darin abgelegt. Ein unterbrochener Ablauf wird beim nächsten App-Start nicht
+automatisch erneut eingeblendet; **View → Onboarding erneut öffnen…** ist der
+bewusste Reopen-Pfad. Bei einem vorhandenen gespeicherten Workspace wird die Karte
+restauriert und das Onboarding nicht störend eingeblendet. Über **View →
+Onboarding erneut öffnen…** kann es jederzeit wieder gestartet werden.
+
 ## Entfernt: Claim-/Heavy-Run-/Orchestrator-Stack
 
 Die frühere TaskActivity-/Claim-Lifecycle, RunCenter-/RunModel-/RunBriefing-
@@ -111,6 +148,29 @@ Fehlt zusätzlich die CLI-Fallback-Installation, wird jede Zeile zu
 fehlgeschlagener MCP-Setup-Versuch wird nicht als erfolgreicher Native-Pfad
 ausgegeben.
 
+## Sichtbare Agenten- und Auftragszustände
+
+Jede Agentenkarte zeigt ihren dauerhaften Status als leisen Metadatenlauf in
+derselben Kopfzeile wie Provider, Capability und Berechtigungsmodus. Es gibt
+keine separate Statusfläche: normale Zustände verwenden dieselbe `·`-Trennung
+und Typografie wie die Nachbarwerte; Fehler werden zurückhaltend rot markiert.
+Die vollständige Detail- bzw. Fehlerursache bleibt über Tooltip und
+Accessibility-Text erreichbar. Die gemeinsame Projektion verwendet:
+
+- `AGENT · STARTET` und `AGENT · BEREIT` für den Karten-Lifecycle;
+- `AUFTRAG · ERSTELLT`, `ZUGESTELLT`, `IN ARBEIT`, `FERTIG` und `FEHLER` für
+  den Peer-Auftrag;
+- konkrete Fehlerarten wie `CLI fehlt`, `Workspace nicht verfügbar`,
+  Start-Timeout, `Peer-Kanal nicht verfügbar` und Persistenzfehler.
+
+`queued` wird für Menschen als `ERSTELLT` angezeigt. `ZUGESTELLT` erscheint
+erst, wenn der Agent seine Inbox tatsächlich abholt; ein PTY-Wecksignal ist
+kein Zustellbeleg. Auch ein queued-Auftrag mit fehlgeschlagenem Wake-up wird
+rot als `AUFTRAG · FEHLER` erklärt, statt den Nutzer auf Terminal-Output zu
+verweisen. Dieselbe Statusprojektion wird in Agentenkarte, Aktivitätsübersicht,
+Fokusleiste und Command-Suche verwendet; Icon, Text und Farbe ergänzen sich
+und die Erklärung ist als Tooltip/Accessibility-Text verfügbar.
+
 Die externe Laufzeit bleibt ebenfalls begrenzt: Die Bridge besitzt pro
 PaintADE-Prozess eine `flock`-basierte `instance.lock`; eine zweite App-Instanz
 beendet sich fail-closed, bevor sie Session-, Inbox- oder Outbox-Dateien leert.
@@ -181,7 +241,12 @@ blau-lilaner Neonpunkt mit kurzer Nachziehspur vom Buddy zum Ziel dargestellt.
 Der Zielpunkt ist im normalen Canvas die Agentenkarte und im Fokusmodus die
 sichtbare Agentenzeile im Rail. Die Sternschnuppe ist eine Präsentations-
 Bestätigung des App-seitigen Hand-offs; der tatsächliche Zustellstatus bleibt
-separat und wird nur durch den Delivery-Receipt bestätigt.
+separat und wird erst durch den durable Inbox-Pull zu `delivered` bestätigt.
+
+Fehler der Grok-Realtime-Verbindung erscheinen zusätzlich als rote `FEHLER`-
+Zeile im flüchtigen Command-Verlauf und mit der konkreten Ursache im Dock-
+Tooltip/Accessibility-Text. Die absichtlich verborgene Buddy-Blase ist damit
+nicht mehr die einzige sichtbare Fehlerquelle.
 
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
@@ -206,6 +271,11 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
   wird das normale Canvas-Layout wiederhergestellt.
 - `paintade_send` für Peer-Nachrichten mit Confirmation-Gate; der Rückgabestatus
   stammt aus dem dauerhaften Peer-Bus.
+- `paintade_list_images` liefert gespeicherte Buddy-Bildartefakte nur als
+  Metadaten mit stabiler ID und Anzeigename. `paintade_send` kann mit einer
+  ausdrücklich gesetzten `image_id` genau ein solches Bild als Referenz in den
+  Ziel-Workspace kopieren und in den Voice-Auftrag aufnehmen. Ein manueller
+  Bild-Drop ist davon getrennt und darf keine Peer-Nachricht erzeugen.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
   Der Name ist optional: Bei „schließ den/ihn/diesen Agenten“ verwendet Grok
   den zuletzt fokussierten Agenten oder — wenn genau einer offen ist — diesen;
@@ -234,13 +304,21 @@ UI-Orientierung:
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
   sichtbarem Grok-Realtime-Statusschalter.
-- Texteingaben aus Dock und Command-Suche verwenden denselben
-  `FeedbackChannel` wie Fusion Voice. Eine kleine, ungerahmte Statuszeile über
-  dem Dock zeigt Routing, Bestätigung, Peer-Inbox, Zustell-/Arbeitsübergänge
-  und Abschluss bzw. Fehler; ein Klick öffnet den kurzen Verlauf in einer
-  zurückhaltenden Pixel-Glass-Fläche.
-  Eingabetext und Verlauf bleiben flüchtig und werden weder in SessionStore
-  noch im Audit-Log gespeichert.
+- Dock, Command-Suche und Fusion Voice haben einen gemeinsamen Ingress und
+  verwenden pro Befehl genau einen flüchtigen `CommandFeedbackEntry`. Die
+  Statuszeile oberhalb des Docks zeigt dieselbe Zustandsfolge für Text und
+  Sprache: `routing` → optional `awaitingConfirmation` → `delivering`/
+  `queued` → `delivered` → `working` → `completed` bzw. `failed`.
+  Bestätigungsantworten („Ja“/„Nein“) erzeugen keine zweite Zeile, sondern
+  aktualisieren den ursprünglichen Befehl; ein Ablauf wird als `expired`, eine
+  Ablehnung als `cancelled` sichtbar. Grok-Realtime-Tools hängen sich an
+  denselben Feedback-Kanal, einschließlich Peer-Zustellung und Bestätigungen.
+  Ein Klick öffnet den kurzen Verlauf in einer zurückhaltenden Pixel-Glass-
+  Fläche. Eingabetext und Verlauf bleiben flüchtig und werden weder in
+  SessionStore noch im Audit-Log gespeichert.
+- Agentenkarten zeigen ihren aktuellen Agenten-, Auftrag- und Fehlerstatus in
+  einem persistenten, einzeiligen Metadatenlauf im Kartenkopf; dieselben Werte
+  erscheinen in Übersicht, Fokus-Rail und Command-Suche.
 - Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden
   Terminal-Controller und PTYs erhalten, aber nur Terminalkarten aus dem
@@ -277,6 +355,14 @@ UI-Orientierung:
   „Fokusmodus beenden“ stellt die vorherige Anordnung wieder her.
 - Pixel-Buddy unten rechts; die Infoblase bleibt im aktuellen Produktionsmodus
   verborgen.
+- Bildfluss und Auftragsgrenze: Ein Bild auf die Canvas-Fläche legt ein
+  Artefakt in den Buddy. Ein manueller Drop aus dem Buddy in ein Agent-Terminal
+  kopiert die Datei in den Ziel-Workspace und fügt nur eine nicht absendende
+  `Bildreferenz` in den aktuellen Composer ein; der Nutzer schreibt und sendet
+  den Prompt selbst. Dabei entsteht weder eine `PeerMessage` noch ein
+  Peer-Wakeup, und das Artefakt bleibt für spätere Nutzung gespeichert. Nur
+  ein ausdrücklicher Voice-Auftrag mit `paintade_list_images` und `image_id`
+  materialisiert die Referenz gemeinsam mit einer neuen PeerMessage.
 - Der Image Inspector öffnet sich zunächst neben dem Buddy, lässt sich am
   Kopfbereich frei verschieben und über den Griff unten rechts zwischen
   260×210 und 900×760 Pixeln skalieren; Position und Größe bleiben während
@@ -363,11 +449,11 @@ Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
 und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Aktueller Stand: **`PaintADE --selftest` → 64 passed, 0 failed**;
+Aktueller Stand: **`PaintADE --selftest` → 66 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
 Spawn-Namen); `swift test` deckt SafetyGate, Retention, Bridge/Qwen/PTY-,
-OpenCode-, Projektpfad-, Bildmanifest- und PersistenceCoordinator-Fälle ab
-(24 XCTest-Fälle).
+OpenCode-, Projektpfad-, Bildmanifest-, PersistenceCoordinator- und
+Onboarding- und AgentCardStatus-Fälle ab (35 XCTest-Fälle).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
@@ -376,6 +462,9 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
 
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — App-Wiring, Voice-Tools,
   Workspace-Anker, Bridge und Menüs.
+- `PaintADE-mac/Sources/PaintADE/Onboarding.swift` und
+  `OnboardingPanel.swift` — versionierter Erststart, Provider-PATH-Check,
+  Projektauswahl und erster Peer-Handoff.
 - `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` — Realtime-Client,
   Tool-Schemas, Buddy und Infoblase; Audio-Backpressure und Handshake-Timeouts.
 - `PaintADE-mac/Sources/PaintADE/BrowserNavigation.swift` und

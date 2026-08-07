@@ -16,10 +16,43 @@ protocol FeedbackChannel: AnyObject {
 
     /// Peer-first equivalent for normal user-to-agent messages.
     func peerMessageCreated(_ message: PeerMessage)
+
+    /// Explicit, session-only lifecycle feedback. Speech-only channels use
+    /// the default no-op implementation; the command dock consumes it.
+    func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String?
+    )
 }
 
 extension FeedbackChannel {
     func peerMessageCreated(_ message: PeerMessage) {}
+    func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String? = nil
+    ) {}
+
+    func commandRouting(_ detail: String = "Wird verarbeitet") {
+        commandState(.routing, detail: detail, targetName: nil)
+    }
+
+    func commandAwaitingConfirmation(_ detail: String, targetName: String? = nil) {
+        commandState(.awaitingConfirmation, detail: detail, targetName: targetName)
+    }
+
+    func commandComplete(_ detail: String, targetName: String? = nil) {
+        commandState(.completed, detail: detail, targetName: targetName)
+    }
+
+    func commandFailed(_ detail: String, targetName: String? = nil) {
+        commandState(.failed, detail: detail, targetName: targetName)
+    }
+
+    func commandCancelled(_ detail: String) {
+        commandState(.cancelled, detail: detail, targetName: nil)
+    }
 }
 
 // MARK: - Session-only command feedback
@@ -33,6 +66,8 @@ enum CommandFeedbackState: String, Equatable {
     case working
     case completed
     case failed
+    case cancelled
+    case expired
 
     var label: String {
         switch self {
@@ -44,6 +79,8 @@ enum CommandFeedbackState: String, Equatable {
         case .working: return "ARBEITET"
         case .completed: return "FERTIG"
         case .failed: return "FEHLER"
+        case .cancelled: return "ABGEBROCHEN"
+        case .expired: return "ABGELAUFEN"
         }
     }
 }
@@ -52,6 +89,7 @@ struct CommandFeedbackEntry: Equatable, Identifiable {
     let id: String
     let input: String
     let source: InputSource
+    var sourceLabel: String?
     var targetName: String?
     var state: CommandFeedbackState
     var detail: String
@@ -65,11 +103,16 @@ final class CommandFeedbackCenter {
     var onChanged: (([CommandFeedbackEntry]) -> Void)?
 
     @discardableResult
-    func begin(input: String, source: InputSource) -> CommandFeedbackChannel {
+    func begin(
+        input: String,
+        source: InputSource,
+        displaySource: String? = nil
+    ) -> CommandFeedbackChannel {
         let entry = CommandFeedbackEntry(
             id: UUID().uuidString,
             input: input.trimmingCharacters(in: .whitespacesAndNewlines),
             source: source,
+            sourceLabel: displaySource,
             targetName: nil,
             state: .routing,
             detail: "Wird verarbeitet",
@@ -94,16 +137,19 @@ final class CommandFeedbackCenter {
         let response = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !response.isEmpty else { return }
         entries[index].detail = response
-        if entries[index].peerMessageID == nil {
-            let lower = response.lowercased()
-            if response.contains("?") || lower.contains("soll ich") || lower.contains("wirklich") || lower.contains("bestät") {
-                entries[index].state = .awaitingConfirmation
-            } else if lower.contains("fehl") || lower.contains("konnte nicht") || lower.contains("fehler") {
-                entries[index].state = .failed
-            } else {
-                entries[index].state = .completed
-            }
-        }
+        notify()
+    }
+
+    fileprivate func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String?,
+        for entryID: String
+    ) {
+        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        entries[index].state = state
+        entries[index].detail = detail
+        if let targetName { entries[index].targetName = targetName }
         notify()
     }
 
@@ -156,6 +202,54 @@ final class CommandFeedbackChannel: FeedbackChannel {
         self.entryID = entryID
     }
 
+    var executionID: String { entryID }
+
     func respond(_ text: String) { center?.respond(text, for: entryID) }
     func peerMessageCreated(_ message: PeerMessage) { center?.peerMessageCreated(message, for: entryID) }
+    func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String? = nil
+    ) {
+        center?.commandState(state, detail: detail, targetName: targetName, for: entryID)
+    }
+}
+
+/// Fans feedback out to the visible dock and, for Fusion Voice, the spoken
+/// channel. It deliberately has no persistence of its own.
+final class CompositeFeedbackChannel: FeedbackChannel {
+    private let channels: [FeedbackChannel]
+
+    init(_ channels: [FeedbackChannel]) {
+        self.channels = channels
+    }
+
+    func respond(_ text: String) {
+        channels.forEach { $0.respond(text) }
+    }
+
+    func peerMessageCreated(_ message: PeerMessage) {
+        channels.forEach { $0.peerMessageCreated(message) }
+    }
+
+    func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String? = nil
+    ) {
+        channels.forEach { $0.commandState(state, detail: detail, targetName: targetName) }
+    }
+}
+
+/// Used for a confirmation answer that belongs to an existing command entry.
+/// It prevents a second visual history row from being created for “Ja” or
+/// “Nein”, while the original entry receives the terminal state.
+final class SilentFeedbackChannel: FeedbackChannel {
+    func respond(_ text: String) {}
+    func peerMessageCreated(_ message: PeerMessage) {}
+    func commandState(
+        _ state: CommandFeedbackState,
+        detail: String,
+        targetName: String? = nil
+    ) {}
 }

@@ -24,6 +24,7 @@ final class FocusAgentRail: NSObject {
         let kind: Kind
         let activity: AgentActivity?
         let launchState: AgentLaunchState?
+        let cardStatus: AgentCardStatus?
     }
 
     private final class DocumentView: NSView {
@@ -114,7 +115,8 @@ final class FocusAgentRail: NSObject {
             setAccessibilityRole(.button)
             switch entry.kind {
             case .agent:
-                setAccessibilityLabel("Agent \(entry.title), \(entry.detail)")
+                let status = entry.cardStatus?.primary
+                setAccessibilityLabel("Agent \(entry.title), \(status?.title ?? entry.detail), \(status?.detail ?? entry.detail)")
                 setAccessibilityHelp("Agentenfokus öffnen")
             case .browser:
                 setAccessibilityLabel("Browser \(entry.title), \(entry.detail)")
@@ -181,6 +183,17 @@ final class FocusAgentRail: NSObject {
             case .browser:
                 return entry.accentColor
             case .agent:
+                if let status = entry.cardStatus {
+                    switch status.primary.tone {
+                    case .starting, .warning: return Accent.amber.color
+                    case .ready: return Theme.textDim.withAlphaComponent(0.86)
+                    case .queued: return Accent.blue.color
+                    case .delivered: return Accent.cyan.color
+                    case .processing: return Accent.purple.color
+                    case .complete: return Accent.mint.color
+                    case .failed: return Accent.red.color
+                    }
+                }
                 if entry.launchState == .failed { return Accent.red.color }
                 switch entry.activity ?? .idle {
                 case .busy: return Accent.cyan.color

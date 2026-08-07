@@ -10,15 +10,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
     private lazy var settingsPanel = SettingsPanel()
+    private let onboardingStore = OnboardingStore()
+    private lazy var onboardingPanel = OnboardingPanelController()
+    private var onboardingCoordinator: OnboardingCoordinator?
     private var hotKey: HotKeyController?
     private var voice: VoiceCoordinator?
     private var grokRealtimeVoice: GrokRealtimeVoiceController?
     private var grokRealtimePanel: GrokRealtimeVoicePanel?
+    private var grokRealtimeError: String?
     private let imageArtifacts = PaintADEImageArtifactStore()
     private enum GrokPendingConfirmation {
-        case peerSend(toID: String, toName: String, text: String, conversationID: String?, replyToID: String?)
-        case closeAgent(id: String, name: String)
-        case closeBrowser(id: String)
+        case peerSend(toID: String, toName: String, text: String, conversationID: String?, replyToID: String?, imageID: String?, feedback: FeedbackChannel)
+        case closeAgent(id: String, name: String, feedback: FeedbackChannel)
+        case closeBrowser(id: String, feedback: FeedbackChannel)
     }
     private var pendingGrokConfirmation: GrokPendingConfirmation?
     private var pendingGrokConfirmationExpiry: DispatchWorkItem?
@@ -163,6 +167,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.attach(to: backgroundWindow)
         activityOverview.screenProvider = workspaceScreen
         settingsPanel.screenProvider = workspaceScreen
+        onboardingPanel.screenProvider = workspaceScreen
+        onboardingPanel.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
+        onboardingPanel.attach(to: backgroundWindow)
+        let onboarding = OnboardingCoordinator(
+            windowManager: windowManager,
+            panel: onboardingPanel,
+            store: onboardingStore
+        )
+        onboarding.onSendExample = { [weak self] agentName in
+            guard let self else { return nil }
+            let input = "Sag \(agentName): \(OnboardingCoordinator.sampleTask)"
+            let feedback = self.commandFeedback.begin(input: input, source: .typed, displaySource: "Onboarding")
+            self.commandFeedbackPanel.show()
+            guard let message = self.windowManager.sendPeerMessageFromUser(
+                toName: agentName,
+                text: OnboardingCoordinator.sampleTask
+            ) else {
+                let detail = self.windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."
+                feedback.commandFailed(detail, targetName: agentName)
+                feedback.respond(detail)
+                return nil
+            }
+            feedback.peerMessageCreated(message)
+            return message
+        }
+        onboarding.onSelectPermissionMode = { [weak self] mode in
+            self?.selectAgentPermissionMode(mode) ?? false
+        }
+        onboarding.onEnableVoiceBuddy = { [weak self] enabled in
+            self?.selectGrokRealtimeBuddyEnabled(enabled)
+            self?.onboardingCoordinator?.refresh()
+        }
+        onboarding.onConnectVoice = { [weak self] in
+            self?.startGrokOAuthLogin()
+            self?.onboardingCoordinator?.refresh()
+        }
+        onboarding.onNewProject = { [weak self] in self?.showNewProjectDialog() }
+        onboarding.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
+        onboardingCoordinator = onboarding
         windowManager.onCanvasViewportChanged = { [weak self] viewport in
             self?.backgroundView?.setCanvasViewport(viewport)
         }
@@ -187,6 +230,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         voice.onVoiceTranscript = { [weak self] transcript in
             self?.commandBar.setLastTranscript(transcript)
+        }
+        voice.onVoiceCommand = { [weak self] transcript in
+            self?.submitCommand(transcript, source: .voice)
         }
         self.voice = voice
 
@@ -214,9 +260,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onPeerMessageChanged = { [weak self] message in
             self?.commandFeedback.update(message)
+            self?.onboardingCoordinator?.peerMessageChanged(message)
+        }
+        windowManager.onAgentRecordChanged = { [weak self] record in
+            self?.onboardingCoordinator?.agentRecordChanged(record)
         }
         windowManager.onImageDropped = { [weak self] controller, url in
-            self?.deliverImageArtifact(url, to: controller) ?? false
+            self?.stageImageArtifact(url, to: controller) ?? false
         }
         // Board compatibility housekeeping remains explicit and independent
         // from the removed Heavy Run stack.
@@ -236,10 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.windowManager.openBrowser()
         }
         commandBar.onTypedCommand = { [weak self] text in
-            guard let self else { return }
-            let feedback = self.commandFeedback.begin(input: text, source: .typed)
-            self.commandFeedbackPanel.show()
-            self.voice?.dispatch(text, source: .typed, feedback: feedback)
+            self?.submitCommand(text, source: .typed)
         }
         commandBar.onMicClick = { [weak self] in
             self?.voice?.toggleDictation()
@@ -379,11 +426,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
+            self?.onboardingCoordinator?.refresh()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
             self.rebuildProjektMenu()
             self.commandBar.setProjectLabel(self.windowManager.currentProject?.name ?? "(Standard)")
+            self.onboardingCoordinator?.refresh()
         }
         rebuildProjektMenu()
 
@@ -399,10 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.windowManager.openBrowser()
         }
         popup.onDispatchTyped = { [weak self] text in
-            guard let self else { return }
-            let feedback = self.commandFeedback.begin(input: text, source: .typed)
-            self.commandFeedbackPanel.show()
-            self.voice?.dispatch(text, source: .typed, feedback: feedback)
+            self?.submitCommand(text, source: .typed)
         }
         popup.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         popup.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
@@ -456,6 +502,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Keep the app alive (the dock persists) even when all agent windows are closed.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Single ingress for the typed dock, Command-Center and Fusion Voice.
+    /// The command entry is visual for both modalities; Fusion Voice also
+    /// receives the same response through the configured speech channel.
+    private func submitCommand(_ text: String, source: InputSource) {
+        guard let voice else { return }
+
+        // “Ja”/“Nein” belongs to the already visible command. Do not create a
+        // second history row for the confirmation answer itself.
+        if voice.isAwaitingConfirmation {
+            commandFeedbackPanel.show()
+            let answerFeedback: FeedbackChannel = source == .voice
+                ? windowManager.speech
+                : SilentFeedbackChannel()
+            voice.dispatch(text, source: source, feedback: answerFeedback)
+            return
+        }
+
+        let visual = commandFeedback.begin(
+            input: text,
+            source: source,
+            displaySource: source == .voice ? "FUSION VOICE" : "TEXT"
+        )
+        commandFeedbackPanel.show()
+        let feedback: FeedbackChannel = source == .voice
+            ? CompositeFeedbackChannel([visual, windowManager.speech])
+            : visual
+        voice.dispatch(text, source: source, feedback: feedback)
     }
 
     // PaintADE owns workspace persistence through SessionStore/WindowManager.
@@ -560,7 +635,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard startupFullscreenAttempts < 2 else {
             NSLog("[Workspace] fullscreen unavailable after startup retries; restoring cards in the current space")
             ensureWorkspace()
-            windowManager.bringAllToFront()
             return
         }
 
@@ -585,18 +659,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !didCreateWorkspace {
             didCreateWorkspace = true
             commandBar.show()
-            windowManager.restoreOrCreateDefaults()
+            let restoreResult = windowManager.restoreOrCreateDefaults(createDefaults: false)
+            // The Buddy is another child window and normally becomes key when
+            // it is first shown. Create it before the first-run panel so the
+            // onboarding can make the final focus/order decision.
+            ensureGrokRealtimePanel()
+            onboardingCoordinator?.showIfNeeded(workspace: restoreResult)
             let queued = pendingDesktopURLs
             pendingDesktopURLs.removeAll()
             queued.forEach(handleDesktopURL)
         } else {
-            // Re-anchor against the (possibly full-screen) visibleFrame —
-            // fixes the race where full-screen completes after the safety net.
-            reanchorWorkspaceOverlays()
+            // Restore cards first, then put workspace overlays (especially
+            // the modal onboarding) back above all canvas children.
+            ensureGrokRealtimePanel()
             windowManager.bringAllToFront()
+            reanchorWorkspaceOverlays()
         }
         scheduleWorkspaceOverlayReanchor()
-        ensureGrokRealtimePanel()
     }
 
     /// Throttle state for the spoken URL refusal (every attempt is audited;
@@ -1324,6 +1403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "orchestrator": record.isOrchestrator,
         ]
         if let workspace = record.workspace { data["workspace"] = workspace }
+        if let failureKind = record.failureKind { data["failureKind"] = failureKind.rawValue }
         if let reason = record.failureReason { data["failureReason"] = reason }
         return data
     }
@@ -1380,6 +1460,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.reanchorWorkspace()
         activityOverview.reanchorWorkspace()
         settingsPanel.reanchorWorkspace()
+        onboardingPanel.attach(to: backgroundWindow)
+        onboardingPanel.reanchorWorkspace()
         grokRealtimePanel?.reanchorWorkspace()
     }
 
@@ -1432,6 +1514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openBrowser(_ sender: Any?) {
         windowManager.openBrowser()
+    }
+
+    @objc private func openOnboarding(_ sender: Any?) {
+        onboardingCoordinator?.show(force: true)
     }
 
     private func confirmCloseAgent(named name: String) {
@@ -1519,13 +1605,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: Grok Realtime Voice
 
     private func updateGrokRealtimeDockState(_ stateText: String? = nil) {
+        if let stateText,
+           stateText.localizedCaseInsensitiveContains("fehler") {
+            grokRealtimeError = stateText
+        }
         let state: GrokVoiceDockState
         if grokRealtimeVoice?.isRunning == true {
             state = .active
         } else if grokRealtimeVoice?.isActive == true {
             state = .starting
-        } else if stateText?.localizedCaseInsensitiveContains("fehler") == true {
-            state = .error
+        } else if let error = grokRealtimeError, !error.isEmpty {
+            state = .error(error)
         } else {
             state = .off
         }
@@ -1576,6 +1666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async {
                 self?.grokOAuthLogin = nil
                 self?.settingsPanel.refreshIfVisible()
+                self?.onboardingCoordinator?.refresh()
                 self?.windowManager.speech.respond("Grok-OAuth wurde aktualisiert.")
             }
         }
@@ -1592,16 +1683,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         clearGrokConfirmation()
         pendingGrokConfirmation = confirmation
         let expiry = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingGrokConfirmation != nil else { return }
+            guard let self, let pending = self.pendingGrokConfirmation else { return }
             self.pendingGrokConfirmation = nil
             self.pendingGrokConfirmationExpiry = nil
+            let feedback = self.grokFeedback(for: pending)
+            feedback.commandState(.expired, detail: "Bestätigung abgelaufen", targetName: nil)
+            feedback.respond("Die Bestätigung ist abgelaufen. Ich habe nichts ausgeführt.")
             PaintADELog.event("GrokVoice", "confirmation expired")
         }
         pendingGrokConfirmationExpiry = expiry
         DispatchQueue.main.asyncAfter(deadline: .now() + grokConfirmationTTL, execute: expiry)
     }
 
-    private func clearGrokConfirmation() {
+    private func grokFeedback(for pending: GrokPendingConfirmation) -> FeedbackChannel {
+        switch pending {
+        case .peerSend(_, _, _, _, _, _, let feedback): return feedback
+        case .closeAgent(_, _, let feedback): return feedback
+        case .closeBrowser(_, let feedback): return feedback
+        }
+    }
+
+    private func clearGrokConfirmation(
+        state: CommandFeedbackState? = nil,
+        detail: String? = nil
+    ) {
+        if let state, let pending = pendingGrokConfirmation {
+            let feedback = grokFeedback(for: pending)
+            feedback.commandState(state, detail: detail ?? state.label, targetName: nil)
+            if let detail { feedback.respond(detail) }
+        }
         pendingGrokConfirmationExpiry?.cancel()
         pendingGrokConfirmationExpiry = nil
         pendingGrokConfirmation = nil
@@ -1620,6 +1730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         ensureGrokRealtimePanel(forceShow: true)
+        grokRealtimeError = nil
         grokRealtimeVoice?.stop()
         let controller = GrokRealtimeVoiceController(
             model: config.grokRealtimeModel,
@@ -1648,10 +1759,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel?.updateTranscript(transcript)
         }
         controller.onError = { [weak self, weak panel] message in
-            self?.clearGrokConfirmation()
+            let hadPendingGrokConfirmation = self?.pendingGrokConfirmation != nil
+            self?.clearGrokConfirmation(
+                state: .failed,
+                detail: "Grok-Realtime-Verbindung fehlgeschlagen: \(message)"
+            )
             self?.windowManager.speech.setSuppressed(false)
             panel?.updateError(message)
-            self?.updateGrokRealtimeDockState("Fehler")
+            self?.grokRealtimeError = message
+            if !hadPendingGrokConfirmation, let self {
+                let feedback = self.commandFeedback.begin(
+                    input: "Grok Voice",
+                    source: .voice,
+                    displaySource: "GROK VOICE"
+                )
+                self.commandFeedbackPanel.show()
+                feedback.commandFailed(message)
+            }
+            self?.updateGrokRealtimeDockState(message)
             self?.updateGrokRealtimeMenuItem()
         }
         controller.onStopped = { [weak self] in
@@ -1681,11 +1806,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func stopGrokRealtimeVoice(showPanel: Bool = true) {
+        grokRealtimeError = nil
         grokRealtimeVoice?.stop()
         grokRealtimeVoice = nil
         updateGrokRealtimeDockState()
         windowManager.speech.setSuppressed(false)
-        clearGrokConfirmation()
+        clearGrokConfirmation(
+            state: .cancelled,
+            detail: "Grok Voice wurde beendet; die offene Bestätigung ist verworfen."
+        )
         grokRealtimePanel?.setSpeaking(false)
         grokRealtimePanel?.updateState("Bereit")
         grokRealtimePanel?.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
@@ -1739,31 +1868,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @discardableResult
-    private func deliverImageArtifact(_ url: URL, to controller: AgentWindowController) -> Bool {
+    private func stageImageArtifact(_ url: URL, to controller: AgentWindowController) -> Bool {
         let artifact = imageArtifacts.artifact(storedAt: url) ?? imageArtifacts.ingest(sourceURL: url)
         guard let artifact else { return false }
 
         do {
             let materializedURL = try imageArtifacts.materializedURL(for: artifact, workspace: controller.workspace)
-            let task = """
-            Bild-Artefakt aus PaintADE:
-            Datei: \(materializedURL.path)
-            Anzeigename: \(artifact.displayName)
-
-            Bitte öffne und analysiere diese Bilddatei im Rahmen der aktuellen Aufgabe. Die Datei liegt im Workspace und kann von dir direkt gelesen werden.
-            """
-            let delivered = windowManager.sendPeerMessageFromUser(
-                toName: controller.name,
-                text: task
-            ) != nil
-            if delivered {
-                imageArtifacts.remove(artifact)
-                if config.grokRealtimeBuddyEnabled {
-                    ensureGrokRealtimePanel()
-                    grokRealtimePanel?.showImageDelivered(to: controller.name, name: artifact.displayName)
-                }
+            // A manual drop is only a non-submitting reference insertion. It
+            // deliberately bypasses sendPeerMessageFromUser(), so no durable
+            // PeerMessage, inbox wake-up, or automatic provider work is
+            // created. The artifact remains in the Buddy inventory for later
+            // reuse or an explicit Voice send.
+            let reference = "Bildreferenz: \(PaintADEMCPSession.shellQuote(materializedURL.path)) "
+            let inserted = controller.insertManualText(reference)
+            if config.grokRealtimeBuddyEnabled {
+                ensureGrokRealtimePanel()
+                grokRealtimePanel?.showImageStaged(
+                    to: controller.name,
+                    name: artifact.displayName,
+                    path: materializedURL.path,
+                    inserted: inserted
+                )
             }
-            return delivered
+            return true
         } catch {
             return false
         }
@@ -1823,6 +1950,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handleGrokRealtimeTool(name: String, arguments: [String: Any]) -> [String: Any] {
+        let feedback = beginGrokFeedback(for: name)
+        let result = handleGrokRealtimeTool(name: name, arguments: arguments, feedback: feedback)
+        finalizeGrokFeedback(feedback, result: result)
+        return result
+    }
+
+    private func beginGrokFeedback(for toolName: String) -> FeedbackChannel {
+        if let pending = pendingGrokConfirmation,
+           let feedback = grokConfirmationFeedback(for: toolName, pending: pending) {
+            return feedback
+        }
+        let feedback = commandFeedback.begin(
+            input: "Grok: \(toolName)",
+            source: .voice,
+            displaySource: "GROK VOICE"
+        )
+        commandFeedbackPanel.show()
+        return feedback
+    }
+
+    private func grokConfirmationFeedback(
+        for toolName: String,
+        pending: GrokPendingConfirmation
+    ) -> FeedbackChannel? {
+        switch toolName {
+        case "paintade_confirm_send":
+            if case let .peerSend(_, _, _, _, _, _, feedback) = pending { return feedback }
+        case "paintade_confirm_close":
+            if case let .closeAgent(_, _, feedback) = pending { return feedback }
+        case "paintade_confirm_close_browser":
+            if case let .closeBrowser(_, feedback) = pending { return feedback }
+        default:
+            break
+        }
+        return nil
+    }
+
+    private func finalizeGrokFeedback(_ feedback: FeedbackChannel, result: [String: Any]) {
+        if result["confirmationRequired"] as? Bool == true {
+            let detail = (result["message"] as? String) ?? "Bestätigung erforderlich."
+            feedback.commandAwaitingConfirmation(detail)
+            feedback.respond(detail)
+            return
+        }
+        if result["cancelled"] as? Bool == true {
+            let detail = (result["message"] as? String) ?? "Aktion abgebrochen."
+            feedback.commandCancelled(detail)
+            feedback.respond(detail)
+            return
+        }
+        if result["peerMessage"] is [String: Any] {
+            // The durable PeerMessage callback already set queued/delivered/
+            // processing/complete on this same feedback entry.
+            return
+        }
+        let ok = result["ok"] as? Bool == true
+        let detail = (result[ok ? "message" : "error"] as? String)
+            ?? (ok ? (result["summary"] as? String) ?? "Grok-Aktion abgeschlossen." : "Grok-Aktion fehlgeschlagen.")
+        if ok {
+            feedback.commandComplete(detail)
+        } else {
+            feedback.commandFailed(detail)
+        }
+        feedback.respond(detail)
+    }
+
+    private func handleGrokRealtimeTool(
+        name: String,
+        arguments: [String: Any],
+        feedback: FeedbackChannel
+    ) -> [String: Any] {
         switch name {
         case "paintade_list_agents":
             let records = Dictionary(uniqueKeysWithValues: windowManager.agentRecords().map { ($0.id, $0) })
@@ -1843,6 +2041,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var result: [String: Any] = ["ok": true, "agents": rows]
             if let focusedName { result["focusedAgent"] = focusedName }
             return result
+
+        case "paintade_list_images":
+            let formatter = ISO8601DateFormatter()
+            let images = imageArtifacts.artifacts.map { artifact in
+                [
+                    "id": artifact.id,
+                    "name": artifact.displayName,
+                    "createdAt": formatter.string(from: artifact.createdAt),
+                ] as [String: Any]
+            }
+            return [
+                "ok": true,
+                "count": images.count,
+                "images": images,
+            ]
 
         case "paintade_preview":
             let rawURL = cleanGrokArgument(arguments["url"], max: 12_000)
@@ -1944,7 +2157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Schließen einer Browserkarte."]
             }
             if !config.bypassesConfirmations {
-                armGrokConfirmation(.closeBrowser(id: target.id))
+                armGrokConfirmation(.closeBrowser(id: target.id, feedback: feedback))
                 return [
                     "ok": false,
                     "confirmationRequired": true,
@@ -2023,6 +2236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return failure
             }
             if let message = outcome.message {
+                feedback.peerMessageCreated(message)
                 return [
                     "ok": true,
                     "message": "\(outcome.launch.name) wurde geöffnet; der Erstauftrag liegt als Peer-Nachricht in seiner Inbox.",
@@ -2105,7 +2319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let record = windowManager.agentRecord(idOrName: target) else {
                     return ["ok": false, "error": "Der Agent ist nicht mehr geöffnet."]
                 }
-                armGrokConfirmation(.closeAgent(id: record.id, name: record.name))
+                armGrokConfirmation(.closeAgent(id: record.id, name: record.name, feedback: feedback))
                 return [
                     "ok": false,
                     "confirmationRequired": true,
@@ -2123,7 +2337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let pending = pendingGrokConfirmation else {
                 return ["ok": false, "error": "Es wartet keine Bestätigung zum Beenden eines Agents."]
             }
-            guard case let .closeAgent(targetID, targetName) = pending else {
+            guard case let .closeAgent(targetID, targetName, _) = pending else {
                 return ["ok": false, "error": "Es wartet keine Bestätigung zum Beenden eines Agents."]
             }
             clearGrokConfirmation()
@@ -2140,7 +2354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let pending = pendingGrokConfirmation else {
                 return ["ok": false, "error": "Es wartet keine Bestätigung zum Schließen einer Browserkarte."]
             }
-            guard case let .closeBrowser(targetID) = pending else {
+            guard case let .closeBrowser(targetID, _) = pending else {
                 return ["ok": false, "error": "Es wartet keine Bestätigung zum Schließen einer Browserkarte."]
             }
             clearGrokConfirmation()
@@ -2223,6 +2437,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   let text = cleanGrokArgument(arguments["text"], max: PeerMessaging.maxMessageLength) else {
                 return ["ok": false, "error": "Ziel oder Nachricht fehlt bzw. ist zu lang."]
             }
+            let imageID = cleanGrokArgument(arguments["image_id"], max: 160)
+            guard !arguments.keys.contains("image_id") || imageID != nil else {
+                return ["ok": false, "error": "image_id ist ungültig."]
+            }
+            if let imageID, imageArtifacts.artifact(id: imageID) == nil {
+                return ["ok": false, "error": "Kein gespeichertes Bild mit dieser image_id gefunden."]
+            }
             let conversationID = cleanGrokArgument(arguments["conversation_id"], max: PeerMessaging.maxConversationIDLength)
             let replyToID = cleanGrokArgument(arguments["reply_to"], max: 160)
             guard !arguments.keys.contains("conversation_id") || conversationID != nil,
@@ -2242,7 +2463,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     toName: targetRecord.name,
                     text: text,
                     conversationID: conversationID,
-                    replyToID: replyToID
+                    replyToID: replyToID,
+                    imageID: imageID,
+                    feedback: feedback
                 ))
                 return [
                     "ok": false,
@@ -2254,14 +2477,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 to: targetRecord.id,
                 text: text,
                 conversationID: conversationID,
-                replyToID: replyToID
+                replyToID: replyToID,
+                imageID: imageID,
+                feedback: feedback
             )
 
         case "paintade_confirm_send":
             guard let pending = pendingGrokConfirmation else {
                 return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
             }
-            guard case let .peerSend(toID, _, text, conversationID, replyToID) = pending else {
+            guard case let .peerSend(toID, _, text, conversationID, replyToID, imageID, pendingFeedback) = pending else {
                 return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
             }
             let approved = arguments["approved"] as? Bool ?? false
@@ -2273,7 +2498,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 to: toID,
                 text: text,
                 conversationID: conversationID,
-                replyToID: replyToID
+                replyToID: replyToID,
+                imageID: imageID,
+                feedback: pendingFeedback
             )
 
         default:
@@ -2285,15 +2512,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         to: String,
         text: String,
         conversationID: String? = nil,
-        replyToID: String? = nil
+        replyToID: String? = nil,
+        imageID: String? = nil,
+        feedback: FeedbackChannel? = nil
     ) -> [String: Any] {
+        guard let targetRecord = windowManager.agentRecord(idOrName: to) else {
+            return ["ok": false, "error": "Kein geöffneter PaintADE-Agent namens \(to)."]
+        }
+        let targetName = targetRecord.name
+        var finalText = text
+        var imageName: String?
+        if let imageID {
+            guard let artifact = imageArtifacts.artifact(id: imageID) else {
+                return ["ok": false, "error": "Das gespeicherte Bild ist nicht mehr verfügbar."]
+            }
+            do {
+                let materializedURL = try imageArtifacts.materializedURL(
+                    for: artifact,
+                    workspace: targetRecord.workspace
+                )
+                finalText += "\n\nBildreferenz aus PaintADE:\nDatei: \(materializedURL.path)\nAnzeigename: \(artifact.displayName)\n\nBitte verwende diese Bilddatei als Referenz für den Auftrag."
+                imageName = artifact.displayName
+            } catch {
+                return ["ok": false, "error": "Die Bildreferenz konnte nicht im Agent-Workspace vorbereitet werden."]
+            }
+        }
+        feedback?.commandState(
+            .delivering,
+            detail: "Peer-Nachricht wird an \(targetName) zugestellt",
+            targetName: targetName
+        )
         guard let message = windowManager.sendPeerMessageFromUser(
             toName: to,
-            text: text,
+            text: finalText,
             conversationID: conversationID,
             replyToID: replyToID
         ) else {
             return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."]
+        }
+        feedback?.peerMessageCreated(message)
+        if let imageName, config.grokRealtimeBuddyEnabled {
+            ensureGrokRealtimePanel()
+            grokRealtimePanel?.showImageReferenced(to: message.targetName, name: imageName)
         }
         return [
             "ok": true,
@@ -2334,8 +2594,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.setAutoArrangeMode(mode)
     }
 
-    private func selectAgentPermissionMode(_ mode: AgentPermissionMode) {
-        guard mode != windowManager.currentAgentPermissionMode else { return }
+    @discardableResult
+    private func selectAgentPermissionMode(_ mode: AgentPermissionMode) -> Bool {
+        guard mode != windowManager.currentAgentPermissionMode else { return true }
         if mode == .yolo {
             let alert = NSAlert()
             alert.messageText = "CLI-YOLO für neue Fenster aktivieren?"
@@ -2343,7 +2604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             alert.alertStyle = .warning
             alert.addButton(withTitle: "CLI-YOLO aktivieren")
             alert.addButton(withTitle: "Abbrechen")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
         windowManager.setAgentPermissionMode(mode)
         config.agentPermissionMode = mode
@@ -2355,6 +2616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .yolo: response = "CLI-YOLO gilt für neue Agenten."
         }
         windowManager.speech.respond(response)
+        return true
     }
 
     @objc private func toggleCommandCenter(_ sender: Any?) {
@@ -2498,6 +2760,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandCenterItem.target = self
         viewMenu.addItem(commandCenterItem)
         self.commandCenterItem = commandCenterItem
+        let onboardingItem = NSMenuItem(
+            title: "Onboarding erneut öffnen…",
+            action: #selector(openOnboarding(_:)),
+            keyEquivalent: ""
+        )
+        onboardingItem.target = self
+        viewMenu.addItem(onboardingItem)
         viewMenu.addItem(NSMenuItem.separator())
 
         let chooseBgItem = NSMenuItem(

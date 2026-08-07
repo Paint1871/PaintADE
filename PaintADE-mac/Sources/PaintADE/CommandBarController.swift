@@ -227,7 +227,7 @@ enum GrokVoiceDockState: Equatable {
     case off
     case starting
     case active
-    case error
+    case error(String)
 
     var color: NSColor {
         switch self {
@@ -243,7 +243,7 @@ enum GrokVoiceDockState: Equatable {
         case .off: return "Grok Voice aus · Klick zum Starten"
         case .starting: return "Grok Voice startet … · Klick zum Stoppen"
         case .active: return "Grok Voice aktiv · Klick zum Stoppen"
-        case .error: return "Grok Voice mit Fehler beendet · Klick zum Neustart"
+        case .error(let reason): return "Grok Voice Fehler: \(reason) · Klick zum Neustart"
         }
     }
 
@@ -252,7 +252,7 @@ enum GrokVoiceDockState: Equatable {
         case .off: return "Grok Voice aus"
         case .starting: return "Grok Voice startet"
         case .active: return "Grok Voice aktiv"
-        case .error: return "Grok Voice mit Fehler beendet"
+        case .error(let reason): return "Grok Voice Fehler: \(reason)"
         }
     }
 }
@@ -1190,7 +1190,7 @@ final class CommandFeedbackPanelController {
 
     private func render(_ entries: [CommandFeedbackEntry]) {
         if let latest = entries.first {
-            let source = latest.source == .voice ? "VOICE" : "TEXT"
+            let source = latest.sourceLabel ?? (latest.source == .voice ? "VOICE" : "TEXT")
             let target = latest.targetName.map { " → \($0)" } ?? ""
             summaryButton.title = "\(latest.state.label)  ·  \(source)\(target)  ·  \(short(latest.detail, 58))"
             summaryButton.contentTintColor = color(for: latest.state)
@@ -1244,8 +1244,9 @@ final class CommandFeedbackPanelController {
     private func rowText(_ entry: CommandFeedbackEntry) -> String {
         let seconds = max(0, Int(Date().timeIntervalSince(entry.createdAt)))
         let age = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m"
+        let source = entry.sourceLabel ?? (entry.source == .voice ? "VOICE" : "TEXT")
         let target = entry.targetName.map { " → \($0)" } ?? ""
-        return "\(entry.state.label.padding(toLength: 14, withPad: " ", startingAt: 0)) \(short(entry.detail, 62))\(target)  \(age)"
+        return "\(entry.state.label.padding(toLength: 14, withPad: " ", startingAt: 0)) \(source.padding(toLength: 12, withPad: " ", startingAt: 0)) \(short(entry.detail, 56))\(target)  \(age)"
     }
 
     private func short(_ value: String, _ limit: Int) -> String {
@@ -1261,6 +1262,7 @@ final class CommandFeedbackPanelController {
         case .working: return Accent.purple.color
         case .completed: return Accent.mint.color
         case .failed: return Accent.red.color
+        case .cancelled, .expired: return Accent.amber.color
         }
     }
 }

@@ -112,7 +112,9 @@ voice by default. It is started/stopped with `⌥⌘V` or the Pixel-Buddy and us
 native macOS audio plus a WebSocket; no browser/WebView is part of the current
 voice transport. Its app tools remain app-owned and gated: list/spawn agents,
 present previews, inspect/focus/close browser cards by metadata, send peer
-messages, confirmed close, unread peer summary, and scoped memory read/write.
+messages, list stored image metadata and explicitly send an image reference,
+confirmed close, unread peer summary, and scoped memory read/write. A manual
+image drop into a terminal is only staged text and never enters the Peer bus.
 It is role-neutral: no orchestrator needs to be elected.
 
 While Realtime is active, normal TTS confirmations are suppressed to prevent

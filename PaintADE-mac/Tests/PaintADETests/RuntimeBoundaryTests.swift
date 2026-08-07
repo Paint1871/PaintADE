@@ -421,12 +421,19 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertEqual(store.artifacts.count, 1)
         XCTAssertEqual(artifact.id, "good")
         XCTAssertFalse(artifact.displayName.contains(".."))
+        XCTAssertEqual(store.artifact(id: "good"), artifact)
+        XCTAssertNil(store.artifact(id: "missing"))
 
         let workspace = root.appendingPathComponent("workspace", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let materialized = try store.materializedURL(for: artifact, workspace: workspace.path)
         XCTAssertTrue(materialized.path.hasPrefix(workspace.path + "/assets/paintade-images/"))
         XCTAssertFalse(materialized.lastPathComponent.contains(".."))
+        // Workspace materialization is a reference operation. The stored
+        // Buddy artifact remains available for a later explicit Voice send;
+        // manual terminal drops must not consume it.
+        XCTAssertEqual(store.artifacts.count, 1)
+        XCTAssertEqual(store.artifact(id: "good")?.storedURL, artifact.storedURL)
     }
 
     func testGrokServerErrorIncludesProviderMessage() {

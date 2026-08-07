@@ -30,20 +30,48 @@ oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
    PaintADE liest `~/.grok/auth.json` und kopiert keinen Token in die
    PaintADE-Konfiguration.
 
-## Schnelltest in der Oberfläche
+## Erststart über das Onboarding
+
+Bei einem leeren Workspace öffnet PaintADE automatisch das Onboarding. Das
+Panel bleibt dabei im Vordergrund des PaintADE-Space über den Karten. Es legt
+zunächst keine Agenten an und fragt keine Mikrofonberechtigung an. Wenn du den
+Ablauf unterbrichst, erscheint er beim nächsten Start nicht automatisch erneut;
+öffne ihn dann bewusst über **View → Onboarding erneut öffnen…**.
+
+1. **Los geht’s** wählen und einen Provider mit gefundener CLI auswählen.
+2. Auf der Workspace-Seite die Standardseite verwenden oder ein Projekt
+   anlegen/öffnen.
+3. Die Berechtigung für neue Provider-Prozesse wählen: **Normal**, **Auto**
+   oder — nach einer zusätzlichen Warnung — **CLI-YOLO**.
+4. Entscheiden, ob Grok Realtime Voice verbunden werden soll. **Ja, Voice
+   verbinden** nutzt die bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber
+   noch keine Mikrofon-Session; **Später** lässt Voice ausgeschaltet.
+5. **Agent starten** wählen. Die neue Karte bleibt im PaintADE-Fullscreen-
+   Space; der Status zeigt, ob der Provider noch startet, bereit ist oder
+   eine lokale Voraussetzung fehlt.
+6. Sobald der Agent bereit ist, **Beispielaufgabe senden** wählen. PaintADE
+   legt dabei eine normale PeerMessage an, zeigt ihren belegbaren Status und
+   führt danach noch über einen expliziten Abschluss zurück zur Arbeitsfläche.
+
+Danach **Zur Arbeitsfläche** wählen. Weitere Agenten öffnest du unten im
+Command-Dock über **+**. Ein Orchestrator-Schalter ist für den Peer-Pfad nicht
+nötig. Das Onboarding speichert keine Aufgaben- oder Verlaufstexte. Über
+**View → Onboarding erneut öffnen…** lässt es sich erneut durchlaufen.
+
+### Manueller Fallback
+
+Wenn du den geführten Ablauf überspringst:
 
 1. Unten im In-App-Dock **+** wählen und z. B. Codex öffnen. PaintADE vergibt
    einen eindeutigen, leicht aussprechbaren Namen wie `Rumi`, `Keno` oder
-   `Piko`.
-2. Noch einmal **+** wählen und einen zweiten Peer öffnen, zum Beispiel
-   `Keno` mit Claude oder Codex. Ein Orchestrator-Schalter ist nicht nötig.
-3. In der Command Bar eine Nachricht an einen Peer senden:
+   `Piko`. Noch einmal **+** öffnet einen zweiten Peer, zum Beispiel Claude
+   oder Codex. Danach in der Command Bar eine Nachricht an einen Peer senden:
 
    ```text
    Sag Keno: Recherchiere die aktuelle Architektur und schicke mir eine kurze Zusammenfassung.
    ```
 
-4. Die Nachricht liegt als Peer-Nachricht in der Inbox des Ziels (ein PTY-
+2. Die Nachricht liegt als Peer-Nachricht in der Inbox des Ziels (ein PTY-
    Wakeup ist nur ein Hinweis). Der Agent holt sie mit `paintade peer_inbox`
    bzw. dem MCP-Äquivalent. Die Kommunikation ist kein Claim-/Heavy-Run-
    Workflow.
@@ -111,7 +139,8 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 
 ## Erwartetes Ergebnis
 
-- Beide Agenten sind im PaintADE-Fullscreen-Space sichtbar.
+- Der im Onboarding gestartete Agent ist im PaintADE-Fullscreen-Space sichtbar;
+  über **+** können weitere Peers folgen.
 - Ein delegierter Spawn bleibt an den Workspace des aufrufenden Agents
   gekoppelt; er darf nicht auf dem normalen Main-Screen landen.
 - Die Aufgabe ist als Peer-Nachricht in der Inbox des Ziels nachvollziehbar

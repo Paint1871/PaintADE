@@ -521,7 +521,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate(generation: UInt64) {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einer Peer-Nachricht startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, aktuelle Peer-Inbox, Peer-Nachrichten und Shared Memory. Die aktuelle Inbox ist peer-first: Sie zeigt nur neue, ungelesene Nachrichten für aktuell geöffnete Agenten; Board-Kompatibilitätsdaten sind kein aktueller Peer-Auftrag. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach offenen Browserkarten oder Research-Previews fragt, rufe paintade_list_browsers auf; es liefert Titel, URL, Quelle sowie Local-Preview- und Fokusstatus, aber niemals Seiteninhalt. Wenn der Nutzer eine Browserkarte fokussieren möchte, nutze paintade_focus_browser. Wenn der Nutzer wieder alle Karten sehen möchte, nutze paintade_exit_focus. Zum Beenden einer Browserkarte nutze paintade_close_browser; reference ist optional, bei „schließ den Browser“ lässt du es weg. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close_browser auf. Wenn mehrere Browserkarten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Titel oder der ID. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Melde Peer-Nachrichten nur als gespeichert oder zugestellt, wenn das Tool diesen Status tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Browserkarten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einer Peer-Nachricht startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, aktuelle Peer-Inbox, Peer-Nachrichten und Shared Memory. Die aktuelle Inbox ist peer-first: Sie zeigt nur neue, ungelesene Nachrichten für aktuell geöffnete Agenten; Board-Kompatibilitätsdaten sind kein aktueller Peer-Auftrag. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach offenen Browserkarten oder Research-Previews fragt, rufe paintade_list_browsers auf; es liefert Titel, URL, Quelle sowie Local-Preview- und Fokusstatus, aber niemals Seiteninhalt. Wenn der Nutzer eine Browserkarte fokussieren möchte, nutze paintade_focus_browser. Wenn der Nutzer wieder alle Karten sehen möchte, nutze paintade_exit_focus. Zum Beenden einer Browserkarte nutze paintade_close_browser; reference ist optional, bei „schließ den Browser“ lässt du es weg. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close_browser auf. Wenn mehrere Browserkarten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Titel oder der ID. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Wenn der Nutzer ein gespeichertes Bild als Referenz für einen Voice-Auftrag verwenden möchte, rufe zuerst paintade_list_images auf. Bei genau einem passenden Bild oder einer eindeutig genannten Bild-ID sende paintade_send mit image_id; dadurch wird die Bilddatei ausdrücklich in den Ziel-Workspace kopiert und im Peer-Auftrag referenziert. Ein bloßer manueller Bild-Drop ist dagegen kein Auftrag und darf von Voice nicht als bereits versendet gemeldet werden. Bei mehreren passenden Bildern frage nach dem Anzeigenamen oder der stabilen ID. Melde Peer-Nachrichten nur als gespeichert oder zugestellt, wenn das Tool diesen Status tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Browserkarten, Nachrichten, Ergebnisse oder Memory-Einträge.",
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
@@ -892,9 +892,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         ["type": "function", "name": "paintade_close_agent", "description": "Beende einen geöffneten PaintADE-Agenten. name ist optional: Ohne name oder bei „den/ihn/diesen Agenten“ verwendet PaintADE den zuletzt fokussierten Agenten oder den einzigen offenen Agenten. Wenn PaintADE confirmationRequired zurückgibt, frage den Nutzer nach Ja oder Nein und bestätige danach mit paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Konkreter Agentenname; bei einem Pronomen oder dem aktuellen Fokus weglassen."]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_confirm_close", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden eines Agents.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_inbox", "description": "Lies neue, ungelesene Peer-Nachrichten für aktuell geöffnete Agenten. Das Tool zeigt keine Board-Kompatibilitätsdaten und keine Nachrichten für geschlossene oder ersetzte Agenten. Dieses Tool immer verwenden, wenn der Nutzer nach neuen Agent-Nachrichten fragt.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 50]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_images", "description": "Liste die im PaintADE-Buddy gespeicherten Bildartefakte als Metadaten mit stabiler ID und Anzeigename. Liefert niemals Bildinhalt oder Vorschauen.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_write", "description": "Speichere eine bewusste Nutzerentscheidung oder ein Faktum im gemeinsamen PaintADE-Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_send", "description": "Sende eine direkte Peer-Nachricht an einen geöffneten PaintADE-Agenten. Der Empfänger liest sie über seine aktuelle paintade_inbox; die Nachricht wird dauerhaft mit queued/delivered/processing/complete/failed gespeichert. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_send", "description": "Sende eine direkte Peer-Nachricht an einen geöffneten PaintADE-Agenten. Der Empfänger liest sie über seine aktuelle paintade_inbox; die Nachricht wird dauerhaft mit queued/delivered/processing/complete/failed gespeichert. Für ein gespeichertes Bild zuerst paintade_list_images nutzen und die stabile image_id ausdrücklich mitgeben; nur dieser Voice-Auftrag kopiert das Bild als Referenz in den Ziel-Workspace. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "image_id": ["type": "string", "maxLength": 160, "description": "Optionale stabile ID eines gespeicherten Buddy-Bildes; niemals bei einem bloßen manuellen Drop setzen."], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_confirm_send", "description": "Bestätige oder verwerfe die zuletzt wartende Peer-Nachricht nach einem klaren Ja oder Nein.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
     ]
 
@@ -1526,13 +1527,33 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         }
     }
 
-    func showImageDelivered(to targetName: String, name: String) {
+    func showImageStaged(to targetName: String, name: String, path: String, inserted: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Bild an \(targetName)"
+            self.stateLabel.stringValue = "Bildreferenz vorbereitet"
             self.stateLabel.textColor = Accent.cyan.color
-            self.transcriptLabel.stringValue = "\(name) liegt jetzt im Agent-Workspace."
+            self.transcriptLabel.stringValue = inserted
+                ? "\(name) ist im Workspace von \(targetName). Ergänze jetzt deinen Prompt; es wurde kein Auftrag gesendet."
+                : "\(name) ist unter \(path) im Workspace von \(targetName). Es wurde kein Auftrag gesendet."
+            let generation = self.dispatchGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+                guard let self, generation == self.dispatchGeneration else { return }
+                self.stateLabel.stringValue = self.currentStateText
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    ? Accent.red.color
+                    : Accent.mint.color
+            }
+        }
+    }
+
+    func showImageReferenced(to targetName: String, name: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.showSpeechBubble()
+            self.stateLabel.stringValue = "Bildreferenz an \(targetName)"
+            self.stateLabel.textColor = Accent.cyan.color
+            self.transcriptLabel.stringValue = "\(name) wurde für den ausdrücklichen Voice-Auftrag in den Agent-Workspace kopiert."
             let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
                 guard let self, generation == self.dispatchGeneration else { return }
@@ -1552,7 +1573,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = count > 1
                 ? "\(name) liegt beim Buddy. Thumbnail anklicken für alle Bilder."
-                : "\(name) liegt beim Buddy. Zieh es in ein Agent-Terminal."
+                : "\(name) liegt beim Buddy. Zieh es in ein Agent-Terminal; danach ergänzt du den Prompt selbst."
             let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
                 guard let self, generation == self.dispatchGeneration else { return }
@@ -1656,6 +1677,8 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         }
     }
 
+    /// This callback is invoked only after the target agent's inbox pull has
+    /// advanced the durable row to `delivered`.
     func showDispatchDelivered(to targetName: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1664,7 +1687,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.showSpeechBubble()
             self.stateLabel.stringValue = "Zustellung bestätigt"
             self.stateLabel.textColor = Accent.mint.color
-            self.transcriptLabel.stringValue = "PaintADE hat die Aufgabe an \(targetName) übergeben."
+            self.transcriptLabel.stringValue = "\(targetName) hat den Auftrag aus dem Peer-Posteingang abgeholt."
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText

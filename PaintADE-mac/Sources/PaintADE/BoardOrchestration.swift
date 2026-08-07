@@ -425,13 +425,20 @@ extension WindowManager {
             if let r = w.lastResult {
                 let who = r.origin == .user ? "du hast markiert" : (r.origin == .worker ? "Worker" : "App")
                 let statusDE = BoardFormatting.statusGerman(r.status)
-                feedback.respond("\(w.name): \(statusDE) (\(who)) — \(String(r.text.prefix(180)))")
+                let message = "\(w.name): \(statusDE) (\(who)) — \(String(r.text.prefix(180)))"
+                feedback.commandComplete(message, targetName: w.name)
+                feedback.respond(message)
             } else if w.state == .working {
-                feedback.respond("\(w.name) arbeitet noch — kein Ergebnis auf dem Board. Karte: Fertig, oder Voice: „\(w.name) ist fertig: …“.")
+                let message = "\(w.name) arbeitet noch — kein Ergebnis auf dem Board. Karte: Fertig, oder Voice: „\(w.name) ist fertig: …“."
+                feedback.commandComplete(message, targetName: w.name)
+                feedback.respond(message)
             } else {
-                feedback.respond("\(w.name) ist bereit, kein Ergebnis auf dem Board.")
+                let message = "\(w.name) ist bereit, kein Ergebnis auf dem Board."
+                feedback.commandComplete(message, targetName: w.name)
+                feedback.respond(message)
             }
         } catch {
+            feedback.commandFailed("Collect fehlgeschlagen — Worker nicht auf dem Board.")
             feedback.respond("Collect fehlgeschlagen — Worker nicht auf dem Board.")
         }
     }
@@ -440,6 +447,7 @@ extension WindowManager {
     func speakBoardStatus(feedback: FeedbackChannel) {
         ensureBoardSession()
         guard let snap = try? boardCenter.snapshot(for: .user) else {
+            feedback.commandFailed("Kein aktives Board.")
             feedback.respond("Kein aktives Board.")
             return
         }
@@ -452,9 +460,13 @@ extension WindowManager {
             parts.append("\(stale.count) hängend")
         }
         if working.isEmpty && idle.isEmpty {
-            feedback.respond("Board leer — Lead \(lead).")
+            let message = "Board leer — Lead \(lead)."
+            feedback.commandComplete(message)
+            feedback.respond(message)
         } else {
-            feedback.respond(parts.joined(separator: ", ") + ".")
+            let message = parts.joined(separator: ", ") + "."
+            feedback.commandComplete(message)
+            feedback.respond(message)
         }
     }
 
@@ -468,11 +480,13 @@ extension WindowManager {
         ensureBoardSession()
         guard let agentID = boardCenter.resolveAgentID(nameOrID: nameOrID)
                 ?? boardController(agentIDOrName: nameOrID)?.agentID else {
+            feedback.commandFailed("Worker nicht auf dem Board.")
             feedback.respond("Worker nicht auf dem Board.")
             return
         }
         guard let worker = boardCenter.worker(agentID: agentID),
               let assignmentId = worker.assignment?.id else {
+            feedback.commandFailed("Keine offene Board-Aufgabe — nichts zu melden.", targetName: nameOrID)
             feedback.respond("Keine offene Board-Aufgabe — nichts zu melden.")
             return
         }
@@ -492,10 +506,14 @@ extension WindowManager {
             }
             auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
             notifyBoardActivityChanged()
-            feedback.respond("\(worker.name) als \(BoardFormatting.statusGerman(status)) markiert (du).")
+            let message = "\(worker.name) als \(BoardFormatting.statusGerman(status)) markiert (du)."
+            feedback.commandComplete(message, targetName: worker.name)
+            feedback.respond(message)
         } catch let error as BoardError {
+            feedback.commandFailed(error.germanMessage)
             feedback.respond(error.germanMessage)
         } catch {
+            feedback.commandFailed("Ergebnis konnte nicht geschrieben werden.")
             feedback.respond("Ergebnis konnte nicht geschrieben werden.")
         }
     }

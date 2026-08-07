@@ -96,6 +96,12 @@ final class PaintADEImageArtifactStore {
         return artifacts.first { $0.storedURL.standardizedFileURL.path == path }
     }
 
+    func artifact(id: String) -> PaintADEImageArtifact? {
+        let needle = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        return artifacts.first { $0.id == needle }
+    }
+
     func materializedURL(for artifact: PaintADEImageArtifact, workspace: String?) throws -> URL {
         guard let workspace, !workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return artifact.storedURL

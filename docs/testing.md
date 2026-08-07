@@ -21,8 +21,8 @@ Erwartung (2026-08-07):
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (24 Fälle: SafetyGate, Privacy/Retention, Runtime-/Pfad-/Manifest-Grenzen, PersistenceCoordinator) |
-| `PaintADE --selftest` | **64 passed, 0 failed** |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (37 Fälle inkl. Onboarding-Policy, Setup-Auswahl und Provider-PATH-Check) |
+| `PaintADE --selftest` | **66 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, Preview, Limits) |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
 
@@ -35,12 +35,18 @@ Bridge-Helfer.
 - **Selftest:** Peer-Statusmaschine und CAS/late-wake, transaktionaler Inbox-
   Pull, Projektpfad-Policy, fail-closed SQLite, Bridge-Autorität, Provider-
   Capability-Matrix, Bridge-Lock, Grok-Audio-Backpressure, PTY-Identität,
-  Board-Kompatibilität, Layout-/Projekt-Scope — ohne echte OAuth/Mic-Session.
+  Board-Kompatibilität, Command-Feedback-Lifecycle und Layout-/Projekt-Scope —
+  ohne echte OAuth/Mic-Session.
 - **XCTest:** u. a. SafetyGate nach Rewrite, Audit-Rotation und Dateirechte,
   Peer-/Memory-Retention (nur terminale/alte Zeilen), Bridge zweite Instanz /
   CLI-Timeout, Qwen-Symlink- und Qwen/Gemini-Recovery-Leases, OpenCode-JSONC-
   Probe, Projektpfad-Symlinkgrenzen, Bildmanifest-Traversal/Symlinkschutz,
-  PersistenceCoordinator-Debounce und atomarer Layout-Snapshot.
+  PersistenceCoordinator-Debounce, atomarer Layout-Snapshot und die gemeinsame
+  Command-Feedback-Zustandsfolge für Text, Fusion Voice und Bestätigungen.
+  Zusätzlich prüft `OnboardingTests` den Fresh-vs.-Restore-Entscheid, die
+  siebenstufige Navigation mit Berechtigungs-/Voice-/Abschluss-Schritt,
+  rückwärts kompatible Setup-Defaults, den versionierten Navigationszustand
+  und den direkten Provider-PATH-Check ohne Shell-Aufruf.
 
 ## Optionale Live-Prüfung
 
@@ -49,14 +55,48 @@ bewusst kein Pflicht-CI-Lauf. Sie benötigen lokale Provider-Anmeldungen bzw.
 Systemrechte und werden manuell als Bundle geprüft:
 
 1. `./build_app.sh debug && open PaintADE.app` ausführen.
-2. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
+2. Bei einer frischen lokalen Session prüfen, dass das Onboarding ohne
+   automatisch erzeugte Agenten erscheint; Provider-CLI auswählen, Projekt
+   optional anlegen/öffnen, Berechtigungsmodus festlegen, Voice verbinden oder
+   überspringen, Agent starten und die Beispiel-PeerMessage bis zum
+   belegbaren Status verfolgen. Nach der eingereihten Nachricht muss ein
+   eigener Abschlussbildschirm erscheinen.
+3. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
-3. Eine Peer-Nachricht senden, im Zielagenten `paintade peer_inbox` ziehen und
-   anschließend `paintade peer_complete` ausführen.
-4. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen.
-5. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
+4. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im
+   Kartenkopf von `ERSTELLT` über `ZUGESTELLT` und `IN ARBEIT` bis `FERTIG`
+   oder `FEHLER` prüfen. Bei
+   Bedarf den Kopfbereich überfahren, um die vollständige Ursache bzw. den
+   letzten Auftragstext als Tooltip zu prüfen. Im Zielagenten
+   `paintade peer_inbox` ziehen und anschließend `paintade peer_complete`
+   ausführen.
+5. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen.
+6. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und
-   leere Bestätigungszustände nach Abbruch prüfen.
+   leere Bestätigungszustände nach Abbruch prüfen. Einen absichtlichen Voice-
+   Verbindungsfehler muss der Command-Verlauf als rote `FEHLER`-Zeile mit
+   Ursache zeigen.
+7. Für denselben ungefährlichen Befehl einmal im Text-Dock und einmal über
+   Fusion Voice auslösen. Die Statuszeile muss jeweils mit `PRÜFE` beginnen;
+   bei einer Peer-Nachricht folgen `ZUSTELLUNG`/`EINGEREIHT`, später
+   `ANGEKOMMEN`, `ARBEITET` und erst nach einem nachweisbaren Peer-Abschluss
+   `FERTIG`. Provider- und Voice-Entscheidungen dürfen die Vordergrundkarte
+   nicht hinter Terminalfenster verlieren; bei einer Fullscreen-Transition
+   darf keine leere Ghost-Fläche am Rand erscheinen. Die Antwort auf eine
+   Sicherheitsfrage darf keine zweite
+   Verlaufzeile erzeugen.
+8. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
+   Close-Aktion prüfen. Die ursprüngliche `GROK VOICE`-Zeile muss sich von
+   `BESTÄTIGUNG` zu `ABGEBROCHEN`/`FERTIG` bzw. zur Peer-Zustellung bewegen;
+   nach 20 Sekunden muss sie `ABGELAUFEN` zeigen. Der Buddy-Effekt ist nur der
+   App-seitige Hand-off und kein Zustellbeleg.
+9. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
+   Buddy in ein Agent-Terminal ziehen und kontrollieren, dass nur eine nicht
+   absendende `Bildreferenz` im Composer erscheint, keine neue PeerMessage bzw.
+   kein Peer-Wakeup entsteht und der Nutzer den Prompt selbst mit Return senden
+   kann. Danach über Grok Voice `paintade_list_images` und einen ausdrücklichen
+   `paintade_send` mit `image_id` prüfen; erst dieser Voice-Auftrag darf die
+   Bildreferenz mit einer PeerMessage versenden.
 
 Dieser Lauf darf nur mit Testdaten erfolgen. Zugangsdaten werden aus der
 lokalen Provider-/OAuth-Konfiguration gelesen und weder in Testargumente noch

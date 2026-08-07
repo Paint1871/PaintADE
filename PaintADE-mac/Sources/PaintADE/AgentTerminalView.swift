@@ -372,6 +372,17 @@ final class AgentTerminalView: LocalProcessTerminalView {
         return true
     }
 
+    /// Insert a user-facing reference without submitting it and without
+    /// consuming the automatic-input permit. Manual image drops use this
+    /// path so the user can continue composing a prompt in the provider TUI;
+    /// it is deliberately not a peer wake-up or an app-authored task.
+    @discardableResult
+    func insertUserText(_ text: String) -> Bool {
+        guard !text.isEmpty, providerHasLaunched || launchCommand == nil else { return false }
+        process.send(data: ArraySlice(Array(text.utf8)))
+        return true
+    }
+
     private func writeProgrammaticInput(_ text: String) {
         promptEpoch += 1
         promptEvidence.reset()

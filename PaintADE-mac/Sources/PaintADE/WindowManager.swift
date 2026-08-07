@@ -263,6 +263,10 @@ final class WindowManager {
     /// Session registry: stable id → live agent facts. Closed agents leave
     /// the registry; their persisted window id survives for restore.
     private var agentRegistry: [String: AgentRecord] = [:]
+    /// Session projection of the durable peer rows addressed to each open
+    /// card. The SQLite row remains authoritative; this cache only lets every
+    /// visual surface update without repeatedly scraping terminal output.
+    private var peerMessagesByTarget: [String: [PeerMessage]] = [:]
     /// Capability registry: per-card agent tokens (SHA256-keyed, in-memory,
     /// per-launch). Provider cards only — plain terminals stay user-equal.
     let agentCapabilities = BridgeAgentRegistry()
@@ -346,6 +350,9 @@ final class WindowManager {
     private var workspaceFrameResolver = WorkspaceFrameResolver()
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
+    /// Lightweight lifecycle snapshot for workspace overlays such as the
+    /// first-session onboarding. The durable registry remains authoritative.
+    var onAgentRecordChanged: ((AgentRecord) -> Void)?
     /// User-originated peer messages are surfaced separately so the Buddy can
     /// animate the actual durable hand-off.
     var onUserPeerMessageDispatched: ((PeerMessage) -> Void)?
@@ -356,8 +363,8 @@ final class WindowManager {
     var onPeerMessageChanged: ((PeerMessage) -> Void)?
     private(set) var lastSendTaskFailureMessage: String?
     /// Called when an image is dropped into an agent terminal. The app shell
-    /// owns artifact storage and task delivery; WindowManager only routes the
-    /// event from the correct card.
+    /// owns artifact storage and reference staging; WindowManager only routes
+    /// the event from the correct card. A manual drop is not a peer task.
     var onImageDropped: ((AgentWindowController, URL) -> Bool)?
     /// Compact, content-free audit trail (wired to the app's AuditRecorder).
     var auditEvent: ((AuditEvent) -> Void)?
@@ -408,29 +415,34 @@ final class WindowManager {
         auditEvent?(AuditEvent(action: "yolo.provider", source: "user", target: "", outcome: mode.rawValue, detail: "CLI-Berechtigungen neue Fenster"))
     }
 
-    /// Restore the persisted desktop layout, or open two default agents on first launch.
-    func restoreOrCreateDefaults() {
+    /// Restore the persisted desktop layout. Default cards remain available
+    /// for explicit legacy callers; the current app startup passes
+    /// `createDefaults: false` and lets onboarding guide the first spawn.
+    @discardableResult
+    func restoreOrCreateDefaults(createDefaults: Bool = true) -> WorkspaceRestoreResult {
         guard store.isOperational else {
             reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-unavailable")
-            return
+            return .unavailable
         }
         let stored = store.loadWindows()
         guard store.isOperational else {
             reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-query")
-            return
+            return .unavailable
         }
         if stored.isEmpty {
             // Read all persisted card tables before creating default agents;
             // a browser-query failure must never look like a clean first run.
-            restoreBrowsers()
-            guard store.isOperational else { return }
-            openWindow(for: providers[0]) // Codex / Chase
-            openWindow(for: providers[1]) // Claude / Marshall
+            let restoredBrowsers = restoreBrowsers()
+            guard store.isOperational else { return .unavailable }
+            let hasPersistedWorkspace = restoredBrowsers || !projects.isEmpty
+            guard createDefaults else { return hasPersistedWorkspace ? .restored : .empty }
+            openWindow(for: providers[0]) // Codex / Piko
+            openWindow(for: providers[1]) // Claude / Keno
             // First launch gets a helpful team layout once. After that, the
             // canvas camera is never changed implicitly by open/close events.
             arrangeWindows()
             saveNow()
-            return
+            return .restored
         }
         var removedInvalidRestores = false
         for sw in stored {
@@ -481,8 +493,8 @@ final class WindowManager {
         }
         // F3: restored crown badge must rebind board lead + wake (session was archived).
         rebindBoardLeadAfterRestore()
-        restoreBrowsers()
-        guard store.isOperational else { return }
+        _ = restoreBrowsers()
+        guard store.isOperational else { return .unavailable }
         // A session can contain cards from several projects. Restore their
         // PTYs all at once, but only present the selected project's cards.
         applyWorldFrames()
@@ -490,6 +502,7 @@ final class WindowManager {
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = currentProjectWindows.last?.name
+        return .restored
     }
 
     /// After layout restore: if a card is the explicit Board lead, start a board session,
@@ -563,12 +576,14 @@ final class WindowManager {
         let shouldActivate = belongsToCurrentProject
             && CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
         guard controller.show(frame: displayFrame(for: world), activate: shouldActivate) else {
+            let failureSource = sourceAgentID.flatMap { agentRegistry[$0]?.name } ?? "user"
             windows.removeAll { $0 === controller }
             agentRegistry.removeValue(forKey: controller.agentID)
+            peerMessagesByTarget.removeValue(forKey: controller.agentID)
             discardUnshownController(controller)
             auditEvent?(AuditEvent(
                 action: "agent.failed",
-                source: sourceAgentID.flatMap { agentRegistry[$0]?.name } ?? "user",
+                source: failureSource,
                 target: name,
                 outcome: "failed",
                 detail: controller.launchFailureReason == nil ? "launch" : "launch-failed"
@@ -682,6 +697,7 @@ final class WindowManager {
             name: controller.name,
             providerID: controller.provider.id,
             state: state,
+            failureKind: nil,
             failureReason: nil,
             capability: controller.deliveryCapability,
             isOrchestrator: controller.isOrchestrator,
@@ -690,6 +706,76 @@ final class WindowManager {
             readyAt: nil,
             depth: depth
         )
+        refreshPeerMessageCache(for: controller.agentID)
+        refreshCardStatus(for: controller)
+        if let record = agentRegistry[controller.agentID] {
+            onAgentRecordChanged?(record)
+        }
+    }
+
+    private func refreshPeerMessageCache(for agentID: String) {
+        guard store.isOperational else { return }
+        peerMessagesByTarget[agentID] = store.loadPeerMessages(
+            targetAgentID: agentID,
+            limit: PeerMessaging.maxInboxLimit
+        )
+    }
+
+    private func cachePeerMessage(_ message: PeerMessage) {
+        var messages = peerMessagesByTarget[message.targetAgentID] ?? []
+        if let index = messages.firstIndex(where: { $0.id == message.id }) {
+            messages[index] = message
+        } else {
+            messages.append(message)
+        }
+        messages.sort {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id < $1.id
+        }
+        if messages.count > PeerMessaging.maxInboxLimit {
+            messages = Array(messages.suffix(PeerMessaging.maxInboxLimit))
+        }
+        peerMessagesByTarget[message.targetAgentID] = messages
+    }
+
+    private func publishPeerMessage(_ message: PeerMessage) {
+        let previousStatus = peerMessagesByTarget[message.targetAgentID]?
+            .first(where: { $0.id == message.id })?.status
+        cachePeerMessage(message)
+        onPeerMessageChanged?(message)
+        if let controller = windows.first(where: { $0.agentID == message.targetAgentID }) {
+            refreshCardStatus(for: controller)
+        }
+        // A user-originated message is truly delivered only after the target
+        // agent's inbox pull advances the durable row. A PTY wake is not this
+        // receipt and must never paint the success state.
+        if message.senderAgentID == nil,
+           message.status == .delivered,
+           previousStatus != .delivered {
+            onUserPeerMessageDeliveryChanged?(message, true)
+        }
+    }
+
+    private func cardStatus(for controller: AgentWindowController) -> AgentCardStatus {
+        let record = agentRegistry[controller.agentID]
+        let messages = peerMessagesByTarget[controller.agentID] ?? []
+        // Keep active work visible until it settles. Otherwise a newer
+        // completed receipt could hide an older task that is still running.
+        let taskMessage = messages.last(where: { !$0.status.isTerminal }) ?? messages.last
+        let queuedTaskCount = messages.filter { !$0.status.isTerminal }.count
+        return AgentCardStatus(
+            launchState: record?.state ?? .created,
+            launchFailureKind: record?.failureKind ?? controller.launchFailureKind,
+            launchFailureReason: record?.failureReason ?? controller.launchFailureReason,
+            capability: record?.capability ?? controller.deliveryCapability,
+            capabilityFailureReason: controller.capabilityFailureReason,
+            task: taskMessage.map(AgentTaskStatus.init),
+            queuedTaskCount: queuedTaskCount
+        )
+    }
+
+    private func refreshCardStatus(for controller: AgentWindowController) {
+        controller.updateCardStatus(cardStatus(for: controller))
     }
 
     /// Suffix duplicate names ("Chase" -> "Chase 2") so every open window can
@@ -762,9 +848,12 @@ final class WindowManager {
             guard let self, var record = self.agentRegistry[c.agentID] else { return }
             record.capability = capability
             if capability == .unavailable, record.failureReason == nil {
-                record.failureReason = "PaintADE-MCP/CLI nicht verfügbar"
+                record.failureKind = .peerChannelUnavailable
+                record.failureReason = c.capabilityFailureReason ?? AgentFailureKind.peerChannelUnavailable.defaultReason
             }
             self.agentRegistry[c.agentID] = record
+            self.refreshCardStatus(for: c)
+            self.onAgentRecordChanged?(record)
             self.onActivityChanged?()
         }
         controller.onBoardAssignmentTimedOut = { [weak self] controller, assignmentIDs in
@@ -815,6 +904,7 @@ final class WindowManager {
         record.state = state
         if state == .ready { record.readyAt = Date() }
         if state == .failed {
+            record.failureKind = controller.launchFailureKind ?? .unknown
             record.failureReason = controller.launchFailureReason ?? "\(controller.provider.label)-CLI fehlt"
             if controller.isProviderMissing || controller.launchFailureReason != nil {
                 record.capability = .unavailable
@@ -824,6 +914,8 @@ final class WindowManager {
         if state == .failed {
             auditEvent?(AuditEvent(action: "agent.failed", source: controller.name, target: controller.name, outcome: "failed", detail: controller.provider.id))
         }
+        refreshCardStatus(for: controller)
+        onAgentRecordChanged?(record)
         onActivityChanged?()
     }
 
@@ -838,6 +930,8 @@ final class WindowManager {
         guard record.state != .ready else { return }
         record.state = .ready
         record.readyAt = record.readyAt ?? Date()
+        record.failureKind = nil
+        record.failureReason = nil
         agentRegistry[agentID] = record
         auditEvent?(AuditEvent(
             action: "agent.ready",
@@ -846,6 +940,10 @@ final class WindowManager {
             outcome: "mcp",
             detail: "tool-confirmed"
         ))
+        if let controller = windows.first(where: { $0.agentID == agentID }) {
+            refreshCardStatus(for: controller)
+        }
+        onAgentRecordChanged?(record)
         onActivityChanged?()
     }
 
@@ -863,6 +961,7 @@ final class WindowManager {
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
         agentOverviewProxies.removeValue(forKey: ObjectIdentifier(controller))?.hide()
         agentRegistry.removeValue(forKey: controller.agentID)
+        peerMessagesByTarget.removeValue(forKey: controller.agentID)
         agentCapabilities.revoke(agentID: controller.agentID)
         if orchestratorName?.caseInsensitiveCompare(controller.name) == .orderedSame {
             orchestratorName = nil
@@ -901,6 +1000,7 @@ final class WindowManager {
         agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
         agentOverviewProxies.removeValue(forKey: ObjectIdentifier(controller))?.hide()
         agentRegistry.removeValue(forKey: controller.agentID)
+        peerMessagesByTarget.removeValue(forKey: controller.agentID)
         // The card's capability dies with the card: a surviving PTY (if any)
         // can no longer authenticate as this agent.
         agentCapabilities.revoke(agentID: controller.agentID)
@@ -1297,12 +1397,13 @@ final class WindowManager {
         return true
     }
 
-    private func restoreBrowsers() {
-        guard store.isOperational else { return }
+    @discardableResult
+    private func restoreBrowsers() -> Bool {
+        guard store.isOperational else { return false }
         let storedBrowsers = store.loadBrowsers()
         guard store.isOperational else {
             reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "browser-query")
-            return
+            return false
         }
         for browser in storedBrowsers {
             guard let url = URL(string: browser.url), BrowserNavigation.isWebURL(url) else { continue }
@@ -1323,6 +1424,7 @@ final class WindowManager {
         // saved cards are back, give browsers the same shared layout pass as
         // agents instead of leaving an old browser frame on top of the team.
         if autoArrangeMode == .automatic { arrangeWindows() }
+        return !storedBrowsers.isEmpty
     }
 
     private enum CanvasCard {
@@ -1391,14 +1493,16 @@ final class WindowManager {
         return currentProjectWindows
             .filter { $0.agentID != focusedAgentID }
             .map { controller in
-                FocusAgentRail.Entry(
+                let status = cardStatus(for: controller)
+                return FocusAgentRail.Entry(
                     target: .agent(controller.agentID),
                     title: controller.name,
-                    detail: controller.provider.label,
+                    detail: "\(controller.provider.label) · \(status.primary.title)",
                     accentColor: controller.provider.accent.color,
                     kind: .agent,
                     activity: controller.recorder.activity(now: moment),
-                    launchState: agentRegistry[controller.agentID]?.state ?? .created
+                    launchState: agentRegistry[controller.agentID]?.state ?? .created,
+                    cardStatus: status
                 )
             }
     }
@@ -1417,7 +1521,8 @@ final class WindowManager {
                     accentColor: Accent.cyan.color,
                     kind: .browser,
                     activity: nil,
-                    launchState: nil
+                    launchState: nil,
+                    cardStatus: nil
                 )
             }
     }
@@ -1638,6 +1743,7 @@ final class WindowManager {
         let workspace: String?
         let isOrchestrator: Bool
         let capability: ProviderDelivery.Capability
+        let cardStatus: AgentCardStatus
     }
 
     func agents() -> [AgentInfo] {
@@ -1648,7 +1754,8 @@ final class WindowManager {
                 provider: $0.provider,
                 workspace: $0.workspace,
                 isOrchestrator: $0.isOrchestrator,
-                capability: agentRegistry[$0.agentID]?.capability ?? $0.deliveryCapability
+                capability: agentRegistry[$0.agentID]?.capability ?? $0.deliveryCapability,
+                cardStatus: cardStatus(for: $0)
             )
         }
     }
@@ -1888,7 +1995,7 @@ final class WindowManager {
         _ = targetController.wakeForPeerMessage(messageID: message.id)
         let stored = store.loadPeerMessage(id: message.id) ?? message
         guard store.isOperational else { throw PeerMessagingError.persistence }
-        onPeerMessageChanged?(stored)
+        publishPeerMessage(stored)
         if authority == .user {
             onUserPeerMessageDispatched?(stored)
         }
@@ -1932,7 +2039,6 @@ final class WindowManager {
 
     private func handlePeerDeliveryReceipt(messageID: String, delivered: Bool) {
         guard let message = store.loadPeerMessage(id: messageID), !message.status.isTerminal else { return }
-        let acceptedReceipt = delivered
         if delivered {
             // The PTY/control write only delivered the wake-up. The message
             // becomes delivered when the agent actually reads its inbox.
@@ -1944,11 +2050,7 @@ final class WindowManager {
             // processing, or terminal message backwards.
             guard PeerMessageStatusMachine.canApplyWakeFailure(to: message) else {
                 if let current = store.loadPeerMessage(id: messageID) {
-                    onPeerMessageChanged?(current)
-                    if current.senderAgentID == nil {
-                        let wasRead = current.inboxReadAt != nil || current.deliveredAt != nil
-                        onUserPeerMessageDeliveryChanged?(current, wasRead)
-                    }
+                    publishPeerMessage(current)
                 }
                 onActivityChanged?()
                 return
@@ -1962,10 +2064,12 @@ final class WindowManager {
             )
         }
         if let current = store.loadPeerMessage(id: messageID) {
-            onPeerMessageChanged?(current)
-            if current.senderAgentID == nil {
-                let wasRead = current.inboxReadAt != nil || current.deliveredAt != nil
-                onUserPeerMessageDeliveryChanged?(current, acceptedReceipt || wasRead)
+            publishPeerMessage(current)
+            if !delivered,
+               current.senderAgentID == nil,
+               current.status == .queued,
+               current.inboxReadAt == nil {
+                onUserPeerMessageDeliveryChanged?(current, false)
             }
         }
         onActivityChanged?()
@@ -1985,7 +2089,7 @@ final class WindowManager {
                     limit: max(1, min(limit, PeerMessaging.maxInboxLimit))
                 )
                 for message in messages {
-                    onPeerMessageChanged?(message)
+                    publishPeerMessage(message)
                 }
                 if !messages.isEmpty { onActivityChanged?() }
                 return messages
@@ -2072,7 +2176,7 @@ final class WindowManager {
             expectedStatus: message.status
         ) else { throw PeerMessagingError.persistence }
         let updated = store.loadPeerMessage(id: id) ?? message
-        onPeerMessageChanged?(updated)
+        publishPeerMessage(updated)
         onActivityChanged?()
         return updated
     }
@@ -2201,7 +2305,8 @@ final class WindowManager {
                     isOrchestrator: controller.isOrchestrator,
                     launchState: agentRegistry[controller.agentID]?.state ?? .created,
                     capability: agentRegistry[controller.agentID]?.capability
-                        ?? ProviderDelivery.capability(providerID: controller.provider.id, workspace: controller.workspace)
+                        ?? ProviderDelivery.capability(providerID: controller.provider.id, workspace: controller.workspace),
+                    cardStatus: cardStatus(for: controller)
                 )
             },
             messages: store.loadPeerMessages(limit: 6),

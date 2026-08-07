@@ -12,6 +12,7 @@ struct WorkspaceActivityOverview {
         let isOrchestrator: Bool
         let launchState: AgentLaunchState
         let capability: ProviderDelivery.Capability
+        let cardStatus: AgentCardStatus
     }
 
     struct Browser {

@@ -228,31 +228,34 @@ final class ActivityOverviewPanel {
     }
 
     private func makeAgentRow(_ agent: WorkspaceActivityOverview.Agent) -> NSButton {
-        // Launch state outranks terminal activity: a failed CLI is the
-        // relevant fact, a booting card should not read as "bereit".
-        let status: (String, NSColor) = switch agent.launchState {
-        case .failed: ("CLI fehlt", Accent.red.color)
-        case .created: ("startet", Theme.textDim)
-        case .ready: switch agent.activity {
-            case .busy: ("arbeitet", Accent.cyan.color)
-            case .waiting: ("wartet", Accent.mint.color)
-            case .idle: ("bereit", Theme.textDim)
-            }
-        }
+        let status = agent.cardStatus.primary
         let title = agent.isOrchestrator ? "\(agent.name)  ·  BOARD LEAD" : agent.name
         let row = compactRow(
             title: title,
-            subtitle: "\(agent.provider.label.uppercased()) · \(agent.capability.rawValue)",
-            trailing: status.0,
-            color: status.1,
+            subtitle: "\(agent.provider.label.uppercased()) · \(agent.capability.rawValue) · \(status.title)",
+            trailing: status.title,
+            color: statusColor(for: status.tone),
             symbol: agent.provider.symbol
         )
         row.target = self
         row.action = #selector(focusAgent(_:))
         row.agentName = agent.name
-        row.toolTip = agent.lastLine?.isEmpty == false ? agent.lastLine : "Agent fokussieren"
-        row.setAccessibilityLabel("\(agent.name), \(status.0), fokussieren")
+        row.toolTip = "\(status.title) · \(status.detail)"
+        row.setAccessibilityLabel("\(agent.name), \(status.title), \(status.detail), fokussieren")
         return row
+    }
+
+    private func statusColor(for tone: AgentCardStatusTone) -> NSColor {
+        switch tone {
+        case .starting: return Accent.amber.color
+        case .ready: return Theme.textDim
+        case .queued: return Accent.blue.color
+        case .delivered: return Accent.cyan.color
+        case .processing: return Accent.purple.color
+        case .complete: return Accent.mint.color
+        case .warning: return Accent.amber.color
+        case .failed: return Accent.red.color
+        }
     }
 
     private func makeBoardWorkerRow(_ worker: BoardWorker) -> NSView {

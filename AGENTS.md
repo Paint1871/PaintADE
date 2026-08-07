@@ -49,6 +49,25 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 ## Aktuelle Produktregeln
 
 - PaintADE ist eine native macOS-App; der aktive Stack ist Swift/AppKit.
+- Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
+  zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
+  Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste
+  Beispiel-PeerMessage und ein expliziter Abschluss. Das Panel bleibt als
+  modales Vordergrund-Panel im PaintADE-Space über den Karten verankert, passt
+  sich an die reale Fullscreen-Höhe an und zeigt während einer Space-Transition
+  keine leere Ghost-Fläche. Ein unterbrochener Ablauf wird beim nächsten Start
+  nicht automatisch wiederholt; **View → Onboarding erneut öffnen…** startet
+  ihn bewusst erneut. Ein vorhandener Workspace wird direkt restauriert.
+  Navigation und Session-IDs dürfen persistieren, Aufgaben- und Verlaufstext
+  nicht.
+- Agentenkarten zeigen dauerhaft den erklärten Lifecycle und den letzten
+  Peer-Auftrag als leisen, einzeiligen Metadatenlauf im Kartenkopf, direkt
+  neben Provider, Capability und Berechtigungsmodus:
+  `AGENT · STARTET/BEREIT`, `AUFTRAG · ERSTELLT/ZUGESTELLT/IN ARBEIT/FERTIG/FEHLER`
+  sowie konkrete CLI-, Workspace-, Timeout-, Peer- und Persistenzfehler. Die
+  vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
+  `ZUGESTELLT` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
+  Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
 - Die Agent-Kommunikation ist peer-first und rollenneutral. Kein Agent muss automatisch Orchestrator sein, und es soll kein riesiger Manual-Prompt in jede Übergabe injiziert werden.
 - Agents und Grok Voice können über `paintade_preview` eine Ergebnis-Preview öffnen: genau eine `http`/`https`-URL oder ein relativer `.html`/`.htm`-Pfad im eigenen bzw. aktuellen Workspace; lokale Previews sind temporär und brauchen keine Task-ID.
 - Die automatische Canvas-Anordnung behandelt Agenten- und Browserkarten gemeinsam. „Nur neue Karten“ vergibt für beide den nächsten Layout-Slot; „Automatisch“ ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an. Der explizite Befehl „Fenster automatisch anordnen“ bleibt immer verfügbar.
@@ -59,12 +78,17 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Ein Spawn mit Erstnachricht wird bei einem Persistenzfehler zurückgerollt. Nur wenn auch der Rollback nicht persistiert werden kann, wird ein expliziter Teilzustand mit stabiler Agent-ID und Retry-Hinweis ausgegeben.
 - Projektordner werden als einzelne, validierte Komponenten unter `~/Documents/PaintADE-Projekte` angelegt. `.`, `..`, leere Namen, Separatoren und Control Characters werden abgelehnt; Basis- und Zielpfad-Symlinks werden nicht verfolgt, der real aufgelöste Pfad muss unter der Basis bleiben, und ein leerer neu erzeugter Ordner wird bei einem nachgelagerten Fehler sicher bereinigt.
 - SQLite-Initialisierung sowie relevante Query-Fehler sind fail-closed; `busy_timeout` und ein gemeinsamer transaktionaler Layout-Snapshot für Agenten- und Browserkarten liefern Fehler an das UI zurück. Layout-Fehler werden als content-freies Feedback/Audit-Ereignis sichtbar gemacht.
-- Text aus dem unteren Command-Dock und der Command-Suche läuft durch denselben
-  `FeedbackChannel` wie Fusion Voice. Eine kleine, ungerahmte Statuszeile oberhalb
-  des Docks zeigt Routing, Bestätigung, Peer-Inbox, Zustellung/Arbeit und
-  Abschluss; der aufgeklappte Verlauf nutzt eine zurückhaltende Pixel-Glass-Fläche.
-  Eingabetext und Verlauf bleiben session-only und werden weder persistiert noch
-  auditiert.
+- Command-Dock, Command-Suche und Fusion Voice laufen über denselben Ingress
+  und einen flüchtigen `CommandFeedbackEntry` pro Befehl. Die ungerahmte
+  Statuszeile oberhalb des Docks zeigt Routing, optionale Bestätigung,
+  Zustellung/Inbox, Arbeit und Abschluss; Ablehnung und Ablauf bleiben als
+  `cancelled` bzw. `expired` sichtbar. Grok-Realtime-Tools verwenden denselben
+  Kanal und dieselbe ursprüngliche Zeile für Bestätigungen. Der aufgeklappte
+  Verlauf nutzt eine zurückhaltende Pixel-Glass-Fläche; Eingabetext und Verlauf
+  bleiben session-only und werden weder persistiert noch auditiert.
+- Grok-Realtime-Transportfehler erscheinen zusätzlich als rote FEHLER-Zeile im
+  flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
+  nicht nur im Terminal oder in versteckten Logs sichtbar.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
 - „Fokussiere <Agent>“ aktiviert den temporären Spotlight-Fokus: Das ausgewählte echte Terminal wird groß links gezeigt, die übrigen Agenten erscheinen rechts in einer schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter stehen Browserkarten mit dezenter Abschnittstrennung in denselben klickbaren Zeilen; ein Klick wechselt die große Primärkarte zwischen Agent und Browser. `paintade_exit_focus` bzw. „Zeig wieder alle Agenten“ stellt das vorherige Layout wieder her.
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
@@ -76,10 +100,10 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
 - Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten.
 - Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche aber absichtlich verborgen. Buddy und Bild-Tray bleiben sichtbar; der untere Command-Dock zeigt den Grok-Realtime-Zustand separat. Buddy, Dock-Schalter und `⌥⌘V` müssen denselben Start-/Stop-Toggle verwenden.
-- Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — dafür gilt weiterhin der separate Delivery-Receipt.
+- Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — `delivered` gilt erst nach dem durable Inbox-Pull des Ziel-Agenten.
 - Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Bestätigungsaktionen halten stabile IDs, verfallen nach 20 Sekunden und werden bei Realtime-Abbruch gelöscht. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
 - Grok Voice kann Browserkarten über `paintade_list_browsers` als Metadaten auflisten, über `paintade_focus_browser` fokussieren und über `paintade_close_browser` plus `paintade_confirm_close_browser` mit Bestätigung schließen. Seiteninhalt wird dabei nie an Voice übergeben; bei mehreren Karten braucht Voice eine stabile ID oder einen eindeutigen Titel.
-- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Übergabe; Thumbnail-X → gespeichertes Artefakt löschen. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert.
+- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Bildreferenz nur vorbereiten und den manuellen Prompt nicht absenden; ein ausdrücklicher Voice-Auftrag kann über `paintade_list_images`/`image_id` eine PeerMessage mit Bildreferenz senden; Thumbnail-X → gespeichertes Artefakt löschen. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert.
 - Fullscreen-, Fensteranker- und Resize-Logik nicht nebenbei ändern. Diese Bereiche hängen zusammen und müssen nach Swift-Änderungen mit Build/App-Test geprüft werden.
 
 ## Typische Befehle

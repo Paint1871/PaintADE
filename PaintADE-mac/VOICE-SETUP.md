@@ -23,6 +23,19 @@ Fusion Voice wendet den SafetyGate **nach** einem optionalen Task-Rewrite auf
 den tatsächlich versendeten finalen Text an und zitiert diesen in der
 Bestätigungsfrage. Ein Rewrite ist keine Shell-Sandbox.
 
+## Gemeinsames Command-Feedback
+
+Ein Befehl aus dem Text-Dock, der Command-Suche oder Fusion Voice wird über
+denselben Eingang verarbeitet. Oberhalb des Docks bleibt dafür genau eine
+flüchtige Zeile sichtbar: Routing, optionale Bestätigung, Peer-Zustellung,
+Inbox-Abholung, Arbeit und erst danach Abschluss. „Ja“ und „Nein“ führen die
+ursprüngliche Zeile weiter; sie erzeugen keinen zweiten Verlaufseintrag.
+
+Grok-Realtime-Tools verwenden denselben Feedback-Kanal. Der Buddy-/Neon-
+Hand-off zeigt nur, dass PaintADE die Aktion angenommen hat. `ANGEKOMMEN`,
+`ARBEITET` und `FERTIG` werden erst aus dem dauerhaften Peer-Status abgeleitet;
+ein Bestätigungs-Timeout erscheint als `ABGELAUFEN`.
+
 ## Grok Realtime Voice
 
 1. Installiere die Grok Build CLI und melde dich einmal mit der vorhandenen
@@ -40,7 +53,10 @@ Der Realtime-Agent kann Agenten auflisten und als gleichberechtigte Peers
 spawnen, Peer-Nachrichten senden, HTML-Ergebnisse präsentieren, Browserkarten
 mit Metadaten auflisten/fokussieren und mit Bestätigung schließen, den
 nicht-konsumierenden aktuellen Peer-Posteingang geöffneter Agenten anzeigen
-sowie Shared Memory lesen/schreiben. Board-Kompatibilitätsdaten und
+sowie Shared Memory lesen/schreiben. Für gespeicherte Buddy-Bilder nutzt Voice
+zuerst `paintade_list_images` und sendet bei einem ausdrücklichen Auftrag
+`paintade_send` mit `image_id`; ein manueller Drop in ein Terminal bleibt eine
+nicht absendende Bildreferenz. Board-Kompatibilitätsdaten, Bildinhalte und
 Seiteninhalte werden dabei nicht an Voice übergeben. Für einfache Peer-Agenten
 ist kein Orchestrator erforderlich.
 
@@ -240,8 +256,9 @@ Grok Realtime ist in PaintADE nativ implementiert: OAuth-/OIDC-Sitzung aus
 `~/.grok/auth.json`, kurzlebiges Realtime-Secret, native macOS-Audioengine und
 WebSocket. `grok-voice-latest` und `eve` sind die Defaults. Der Pfad unterstützt
 Agent-Liste, Peer-Spawn, Peer-Send, HTML-Previews, Browserkarten-Metadaten mit
-Fokus/Bestätigungs-Schließen, den nicht-konsumierenden Peer-Posteingang und
-Shared Memory.
+Fokus/Bestätigungs-Schließen, gespeicherte Bildreferenzen über
+`paintade_list_images`/`image_id`, den nicht-konsumierenden Peer-Posteingang
+und Shared Memory.
 
 `qwen3.5-omni-flash-realtime` ist **nicht** der aktuelle Realtime-Pfad. Die
 Fusion-Pipeline (Whisper → Parser/LLM-Router → SafetyGate) bleibt als separater

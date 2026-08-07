@@ -31,6 +31,7 @@ struct AgentRecord: Equatable {
     var name: String
     let providerID: String
     var state: AgentLaunchState
+    var failureKind: AgentFailureKind?
     var failureReason: String?
     var capability: ProviderDelivery.Capability
     var isOrchestrator: Bool

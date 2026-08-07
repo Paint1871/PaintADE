@@ -243,8 +243,15 @@ enum SelfTest {
         check("terminal input submits with carriage return", TerminalInput.submitting("fertig") == "fertig\r" && TerminalInput.submitting("fertig\r") == "fertig\r")
         let feedbackCenter = CommandFeedbackCenter()
         let feedbackChannel = feedbackCenter.begin(input: "Sende an Worker", source: .typed)
+        feedbackChannel.commandComplete("Peer-Nachricht an Worker eingereiht")
         feedbackChannel.respond("Peer-Nachricht an Worker eingereiht")
         check("command feedback completes ordinary typed replies", feedbackCenter.entries.first?.state == .completed)
+        let confirmationChannel = feedbackCenter.begin(input: "Sende an Worker", source: .voice, displaySource: "FUSION VOICE")
+        confirmationChannel.commandAwaitingConfirmation("Soll ich das senden?", targetName: "Worker")
+        confirmationChannel.respond("Soll ich das senden?")
+        check("command feedback keeps confirmation visible", feedbackCenter.entries.first?.state == .awaitingConfirmation && feedbackCenter.entries.first?.targetName == "Worker")
+        confirmationChannel.commandState(.expired, detail: "Bestätigung abgelaufen", targetName: nil)
+        check("command feedback exposes expired confirmations", feedbackCenter.entries.first?.state == .expired)
         let feedbackPeerChannel = feedbackCenter.begin(input: "Bitte prüfen", source: .typed)
         let feedbackPeer = PeerMessage(
             id: "feedback-peer",

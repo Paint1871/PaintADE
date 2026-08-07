@@ -183,6 +183,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var titleLabel: NSTextField!
     private var titleBarHeightConstraint: NSLayoutConstraint!
     private var closeButton: WindowCloseButton!
+    private var lastCardStatus: AgentCardStatus?
     private var boardStrip: NSView!
     private var boardStripHeight: NSLayoutConstraint!
     private var boardDoneButton: NSButton!
@@ -224,6 +225,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// reached the provider channel; `false` means it expired before a write.
     var onPeerDeliveryFlushed: ((AgentWindowController, String, Bool) -> Void)?
     /// A file dropped from the Buddy's image inventory into this terminal.
+    /// The app stages a reference; it must not turn the drop into a peer task.
     var onImageDrop: ((AgentWindowController, URL) -> Bool)?
     /// User tapped Done/Blocked/Failed on the card board strip (user-origin result).
     var onBoardUserResultRequest: ((AgentWindowController, BoardResultStatus) -> Void)?
@@ -240,6 +242,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var isProviderMissing: Bool { didReportMissingProviderCLI }
     private(set) var deliveryCapability: ProviderDelivery.Capability
     var launchFailureReason: String?
+    private(set) var launchFailureKind: AgentFailureKind?
+    private(set) var capabilityFailureReason: String?
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
     /// stay user-equivalent (no identity vars in their PTY).
@@ -323,6 +327,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         // the provider recognisable at a glance without Mac-style traffic UI.
         titleLabel = NSTextField(labelWithString: "")
         titleLabel.font = Theme.mono(11)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleLabel)
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
@@ -333,6 +341,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleDivider.translatesAutoresizingMaskIntoConstraints = false
         titleBar.addSubview(titleDivider)
         titleDividerView = titleDivider
+
+        updateCardStatus(AgentCardStatus(
+            launchState: .created,
+            launchFailureKind: nil,
+            launchFailureReason: nil,
+            capability: deliveryCapability,
+            capabilityFailureReason: nil,
+            task: nil,
+            queuedTaskCount: 0
+        ))
 
         // Board result strip (user override for non-MCP workers) — hidden until assign.
         boardStrip = NSView()
@@ -547,6 +565,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         titleBarHeightConstraint.constant = max(18, 26 * scale)
         terminal.font = Theme.mono(max(8, 12 * scale))
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if let lastCardStatus { updateCardStatus(lastCardStatus) }
     }
 
     private func setChromeHovering(_ hovering: Bool) {
@@ -554,13 +573,56 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         closeButton?.animator().alphaValue = alpha
     }
 
+    /// Apply the shared card projection. The lifecycle fact is rendered as a
+    /// quiet text run in the same metadata line as provider and capability;
+    /// the tooltip/accessibility detail carries the full explanation.
+    func updateCardStatus(_ status: AgentCardStatus) {
+        lastCardStatus = status
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
+
+    private func compactStatusTitle(for status: AgentCardStatus) -> String {
+        let line = status.primary
+        let title: String
+        switch line.title {
+        case "AGENT · STARTET": title = "STARTET"
+        case "AGENT · BEREIT": title = "BEREIT"
+        case "AGENT · FEHLER":
+            switch status.launchFailureKind {
+            case .cliMissing: title = "CLI FEHLT"
+            case .workspaceUnavailable: title = "WORKSPACE FEHLT"
+            case .launchTimeout: title = "START FEHLER"
+            case .peerChannelUnavailable: title = "MCP FEHLER"
+            case .persistence: title = "PERSISTENZ FEHLER"
+            case .unknown, nil: title = "FEHLER"
+            }
+        case "PEER-KANAL · FEHLER": title = "MCP FEHLER"
+        default: title = line.title
+        }
+        return title.lowercased()
+    }
+
+    private func statusColor(for tone: AgentCardStatusTone) -> NSColor {
+        switch tone {
+        case .starting: return Accent.amber.color
+        case .ready: return Theme.textDim
+        case .queued: return Accent.blue.color
+        case .delivered: return Accent.cyan.color
+        case .processing: return Accent.purple.color
+        case .complete: return Accent.mint.color
+        case .warning: return Accent.amber.color
+        case .failed: return Accent.red.color
+        }
+    }
+
     /// Fail closed when a persisted workspace no longer exists. This helper
     /// is intentionally small so the launch guard cannot fall back to the
     /// user's home directory or start a provider in an unintended folder.
-    private func failLaunch(reason: String, notify: Bool) {
+    private func failLaunch(reason: String, kind: AgentFailureKind, notify: Bool) {
         guard !didReportLaunchFailure else { return }
         didReportLaunchFailure = true
         launchFailureReason = reason
+        launchFailureKind = kind
         updateDeliveryCapability(.unavailable)
         onLaunchStateChanged?(.failed)
         if notify { onLaunchFailure?(self, reason) }
@@ -574,6 +636,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
                 failLaunch(
                     reason: "Der Workspace ist nicht verfügbar.",
+                    kind: .workspaceUnavailable,
                     notify: true
                 )
                 return false
@@ -841,6 +904,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func setOrchestrator(_ enabled: Bool) {
         isOrchestrator = enabled
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if let lastCardStatus { updateCardStatus(lastCardStatus) }
     }
 
     private func makeBoardStripButton(title: String, color: NSColor, width: CGFloat = 36) -> NSButton {
@@ -882,6 +946,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         return terminal.sendAutomaticInput(text)
     }
 
+    /// Add non-submitting text to the provider's current composer. This is
+    /// intentionally separate from sendInput()/peer wake-ups: a manual image
+    /// drop may provide a path, but the user still owns the prompt and Return.
+    @discardableResult
+    func insertManualText(_ text: String) -> Bool {
+        terminal.insertUserText(text)
+    }
+
     @objc private func boardStripDone() {
         onBoardUserResultRequest?(self, .done)
     }
@@ -905,6 +977,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         scrimView?.layer?.backgroundColor = Theme.terminalInk.withAlphaComponent(0.008).cgColor
         titleDividerView?.layer?.backgroundColor = Theme.border.withAlphaComponent(0.55).cgColor
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if let lastCardStatus { updateCardStatus(lastCardStatus) }
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
@@ -1097,9 +1170,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         if let issue, !didReportMissingWorkspaceMCP {
             didReportMissingWorkspaceMCP = true
+            capabilityFailureReason = issue
             onWorkspaceMCPUnavailable?(self, issue)
         }
+        if capability != .unavailable, !didReportMissingWorkspaceMCP {
+            capabilityFailureReason = nil
+        }
         setWindowTitle(missingCLI: didReportMissingProviderCLI)
+        if let lastCardStatus { updateCardStatus(lastCardStatus) }
     }
 
     private func prepareWorkspaceMCP() -> Bool {
@@ -1227,26 +1305,51 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 .foregroundColor: NSColor.systemRed.withAlphaComponent(0.72),
             ]))
         }
+
+        // The lifecycle fact is deliberately another attributed run in this
+        // exact metadata string. Reusing the same middle-dot separator,
+        // spacing, font and baseline makes it indistinguishable from yolo and
+        // the MCP capability beside it; there is no second badge geometry.
+        if let status = lastCardStatus {
+            let line = status.primary
+            let lifecycleColor = statusColor(for: line.tone)
+            let lifecycleAlpha: CGFloat = line.tone == .failed ? 0.84 : 0.52
+            result.append(NSAttributedString(string: "  ·  \(compactStatusTitle(for: status))", attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: max(7, 9 * displayedCanvasScale), weight: .medium),
+                .foregroundColor: lifecycleColor.withAlphaComponent(lifecycleAlpha),
+            ]))
+        }
         titleLabel.attributedStringValue = result
 
         // Risk detail lives off-chrome so title bars stay fleet-quiet.
+        var tooltipLines: [String] = []
         if let badge = launchConfiguration.badge, badge.hasPrefix("yolo") {
             let unsandboxed = launchConfiguration.command?.contains("sandbox") == true
                 || launchConfiguration.command?.contains("dangerously-bypass") == true
-            titleLabel.toolTip = unsandboxed
+            tooltipLines.append(unsandboxed
                 ? "CLI-YOLO · Sandbox umgangen (unsandboxed)"
-                : "CLI-YOLO · Anbieter-Bestätigungen übersprungen"
+                : "CLI-YOLO · Anbieter-Bestätigungen übersprungen")
         } else if let badge = launchConfiguration.badge {
-            titleLabel.toolTip = "Agenten-Rechte: \(badge)"
-        } else {
-            titleLabel.toolTip = nil
+            tooltipLines.append("Agenten-Rechte: \(badge)")
         }
+        if let status = lastCardStatus {
+            let line = status.primary
+            tooltipLines.append("\(line.title) · \(line.detail)")
+            titleLabel.setAccessibilityLabel("\(name), \(provider.label), \(line.title), \(line.detail)")
+        } else {
+            titleLabel.setAccessibilityLabel("\(name), \(provider.label)")
+        }
+        titleLabel.toolTip = tooltipLines.isEmpty ? nil : tooltipLines.joined(separator: "\n")
     }
 
     private func providerLaunchTimedOut() {
         guard expectsProviderLaunch, !didReportMissingProviderCLI, !didReportLaunchFailure else { return }
         expectsProviderLaunch = false
-        failLaunch(reason: "\(provider.label) hat innerhalb von \(Int(AgentTerminalView.providerLaunchTimeout))s keinen interaktiven Prompt geliefert.", notify: true)
+        failLaunch(
+            reason: "\(provider.label) hat innerhalb von \(Int(AgentTerminalView.providerLaunchTimeout))s keinen interaktiven Prompt geliefert.",
+            kind: .launchTimeout,
+            notify: true
+        )
         terminal.terminateProcessTree()
     }
 
@@ -1260,6 +1363,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
               recentLaunchOutput.contains("command not found") else { return }
         didReportMissingProviderCLI = true
         deliveryCapability = .unavailable
+        launchFailureKind = .cliMissing
         launchFailureReason = "\(provider.label)-CLI fehlt"
         onCapabilityChanged?(self, .unavailable)
         expectsProviderLaunch = false
