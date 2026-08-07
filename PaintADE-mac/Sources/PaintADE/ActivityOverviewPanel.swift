@@ -242,7 +242,7 @@ final class ActivityOverviewPanel {
         let title = agent.isOrchestrator ? "\(agent.name)  ·  BOARD LEAD" : agent.name
         let row = compactRow(
             title: title,
-            subtitle: agent.provider.label.uppercased(),
+            subtitle: "\(agent.provider.label.uppercased()) · \(agent.capability.rawValue)",
             trailing: status.0,
             color: status.1,
             symbol: agent.provider.symbol

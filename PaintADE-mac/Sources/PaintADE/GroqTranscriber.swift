@@ -4,12 +4,12 @@ import Foundation
 /// Fast, accurate, supports German. Requires an API key (see AppConfig).
 enum GroqTranscriber {
     enum TranscriptionError: Error, LocalizedError {
-        case httpStatus(Int, String)
+        case httpStatus(Int)
         case noText
 
         var errorDescription: String? {
             switch self {
-            case .httpStatus(let code, let body): return "Groq HTTP \(code): \(body)"
+            case .httpStatus(let code): return "Groq HTTP \(code)"
             case .noText: return "Keine Transkription erhalten"
             }
         }
@@ -54,8 +54,8 @@ enum GroqTranscriber {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            let message = String(data: data, encoding: .utf8) ?? ""
-            throw TranscriptionError.httpStatus(http.statusCode, message)
+            _ = data
+            throw TranscriptionError.httpStatus(http.statusCode)
         }
 
         if let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

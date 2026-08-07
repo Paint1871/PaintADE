@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// The wire protocol between the `paintade` CLI and the desktop app.
 ///
@@ -268,6 +269,10 @@ enum BridgeFilePermissions {
     /// swallowed.
     @discardableResult
     static func ensureRestrictedDirectory(_ url: URL) -> Bool {
+        guard !isSymbolicLink(url) else {
+            PaintADELog.event("Bridge", "security rejection", fields: ["reason": "symbolic-link-directory"])
+            return false
+        }
         do {
             try FileManager.default.createDirectory(
                 at: url,
@@ -275,14 +280,25 @@ enum BridgeFilePermissions {
                 attributes: [.posixPermissions: NSNumber(value: directoryMode)]
             )
         } catch {
-            NSLog("[Bridge] SECURITY: could not create directory \(url.path): \(error)")
+            PaintADELog.failure("Bridge", "directory creation failed", error: error)
+            return false
+        }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard !isSymbolicLink(url),
+              let type = attributes?[.type] as? FileAttributeType,
+              type == .typeDirectory else {
+            PaintADELog.event("Bridge", "security rejection", fields: ["reason": "not-directory"])
             return false
         }
         guard chmod(url.path, mode_t(directoryMode)) == 0 else {
-            NSLog("[Bridge] SECURITY: could not restrict \(url.path) to 0700 — bridge files may be readable by others")
+            PaintADELog.event("Bridge", "security rejection", fields: ["reason": "directory-mode"])
             return false
         }
         return true
+    }
+
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
     }
 
     /// Writes data to a file that is 0600 from the moment it exists and is
@@ -300,18 +316,18 @@ enum BridgeFilePermissions {
     static func writeRestricted(_ data: Data, to url: URL) -> Bool {
         let descriptor = open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode_t(fileMode))
         guard descriptor >= 0 else {
-            NSLog("[Bridge] SECURITY: could not open \(url.path) for restricted write (errno \(errno), symlink or permissions)")
+            PaintADELog.event("Bridge", "restricted write rejected", fields: ["reason": "open-failed", "errno": String(errno)])
             return false
         }
         guard fchmod(descriptor, mode_t(fileMode)) == 0 else {
-            NSLog("[Bridge] SECURITY: could not force 0600 on \(url.path)")
+            PaintADELog.event("Bridge", "restricted write rejected", fields: ["reason": "file-mode"])
             close(descriptor)
             try? FileManager.default.removeItem(at: url)
             return false
         }
         var info = stat()
         guard fstat(descriptor, &info) == 0, Int(info.st_mode & 0o7777) == fileMode else {
-            NSLog("[Bridge] SECURITY: mode verification failed for \(url.path)")
+            PaintADELog.event("Bridge", "restricted write rejected", fields: ["reason": "mode-verification"])
             close(descriptor)
             try? FileManager.default.removeItem(at: url)
             return false
@@ -322,7 +338,7 @@ enum BridgeFilePermissions {
             try handle.close()
             return true
         } catch {
-            NSLog("[Bridge] SECURITY: write failed for \(url.path): \(error)")
+            PaintADELog.failure("Bridge", "restricted write failed", error: error)
             try? handle.close()
             try? FileManager.default.removeItem(at: url)
             return false
@@ -338,7 +354,7 @@ enum BridgeFilePermissions {
             "tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
         )
         guard writeRestricted(data, to: temporary) else {
-            NSLog("[Bridge] SECURITY: could not stage \(destination.lastPathComponent)")
+            PaintADELog.event("Bridge", "atomic stage failed")
             return false
         }
         let renamed: Bool = temporary.withUnsafeFileSystemRepresentation { (source: UnsafePointer<CChar>?) -> Bool in
@@ -350,11 +366,60 @@ enum BridgeFilePermissions {
         }
         guard renamed else {
             try? FileManager.default.removeItem(at: temporary)
-            NSLog("[Bridge] SECURITY: could not publish \(destination.lastPathComponent)")
+            PaintADELog.event("Bridge", "atomic publish failed")
             return false
         }
         return true
     }
+}
+
+/// Owns the bridge directory for exactly one live PaintADE process.
+///
+/// The descriptor stays open for the lifetime of the server.  `flock` is
+/// released by the kernel when the app crashes, so a stale lock file does not
+/// block the next launch and a second instance can never clear the first
+/// instance's inbox/outbox before it has acquired ownership.
+final class BridgeInstanceLock {
+    private let url: URL
+    private var descriptor: Int32 = -1
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    var isHeld: Bool { descriptor >= 0 }
+
+    func acquire() -> Bool {
+        if descriptor >= 0 { return true }
+        let fd = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, mode_t(BridgeFilePermissions.fileMode))
+        guard fd >= 0 else { return false }
+        guard fchmod(fd, mode_t(BridgeFilePermissions.fileMode)) == 0 else {
+            close(fd)
+            return false
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              Int(info.st_mode & 0o7777) == BridgeFilePermissions.fileMode else {
+            close(fd)
+            return false
+        }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return false
+        }
+        descriptor = fd
+        return true
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        _ = flock(descriptor, LOCK_UN)
+        close(descriptor)
+        descriptor = -1
+    }
+
+    deinit { release() }
 }
 
 /// Watches `bridge/inbox/`, validates + executes requests on the main queue,
@@ -372,10 +437,17 @@ final class BridgeServer {
     private let resolveAuthority: AuthorityResolver
     private let handler: Handler
     private let ioQueue = DispatchQueue(label: "PaintADE.bridge.io")
+    private let instanceLock: BridgeInstanceLock
     private var directoryFD: Int32 = -1
     private var source: DispatchSourceFileSystemObject?
     private var sweepTimer: Timer?
     private var isSweeping = false
+    private var didStart = false
+
+    /// A response left behind by a timed-out CLI is useful only briefly.  The
+    /// CLI removes responses it receives; this TTL covers the race where the
+    /// app finishes after the caller has already timed out.
+    static let artifactRetention: TimeInterval = 120
 
     /// Injected for tests / non-default layouts.
     init(
@@ -384,10 +456,14 @@ final class BridgeServer {
         resolveAuthority: @escaping AuthorityResolver,
         handler: @escaping Handler
     ) {
-        self.directory = directory ?? BridgeSession.directory
+        let bridgeDirectory = directory ?? BridgeSession.directory
+        self.directory = bridgeDirectory
         self.userToken = userToken
         self.resolveAuthority = resolveAuthority
         self.handler = handler
+        self.instanceLock = BridgeInstanceLock(
+            url: bridgeDirectory.appendingPathComponent("instance.lock")
+        )
     }
 
     var sessionToken: String { userToken }
@@ -395,10 +471,23 @@ final class BridgeServer {
     /// Security-relevant filesystem failures, surfaced to the audit trail —
     /// "logged loudly" means visible in the activity overview, not only NSLog.
     var onPermissionsFailure: ((String) -> Void)?
+    /// Called when the server cannot safely own the bridge directory.  The
+    /// app treats this as a startup failure instead of silently sharing files.
+    var onStartFailure: ((String) -> Void)?
 
-    func start() {
+    @discardableResult
+    func start() -> Bool {
+        guard !didStart else { return true }
         let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
         let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
+        guard BridgeFilePermissions.ensureRestrictedDirectory(directory) else {
+            onStartFailure?("Bridge-Verzeichnis konnte nicht owner-only angelegt werden.")
+            return false
+        }
+        guard instanceLock.acquire() else {
+            onStartFailure?("PaintADE läuft bereits; die zweite Bridge-Instanz wurde sicher beendet.")
+            return false
+        }
         // Owner-only directories: the token and request traffic are nobody
         // else's business. If ANY directory cannot be made 0700, the USER
         // capability is not published into the under-restricted tree —
@@ -411,37 +500,46 @@ final class BridgeServer {
         clearDirectory(inbox)
         clearDirectory(outbox)
         if directoriesRestricted {
-            writeSessionFile()
+            _ = writeSessionFile()
         } else {
+            removeSessionFile()
             onPermissionsFailure?("Bridge-Verzeichnisse nicht owner-only — session.json nicht veröffentlicht")
         }
 
         // Vnode events for promptness + a slow timer as a belt-and-braces
         // sweep (directory event sources can coalesce or miss edge cases).
         directoryFD = open(inbox.path, O_EVTONLY)
-        if directoryFD >= 0 {
-            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD, eventMask: [.write, .rename, .delete], queue: ioQueue)
-            source.setEventHandler { [weak self] in self?.scheduleSweep() }
-            source.setCancelHandler { [fd = directoryFD] in close(fd) }
-            source.resume()
-            self.source = source
+        guard directoryFD >= 0 else {
+            onStartFailure?("Bridge-Inbox konnte nicht überwacht werden.")
+            stop()
+            return false
         }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: directoryFD, eventMask: [.write, .rename, .delete], queue: ioQueue)
+        source.setEventHandler { [weak self] in self?.scheduleSweep() }
+        source.setCancelHandler { [fd = directoryFD] in close(fd) }
+        source.resume()
+        self.source = source
         sweepTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.scheduleSweep()
         }
+        didStart = true
         scheduleSweep()
+        return true
     }
 
     func stop() {
+        didStart = false
         sweepTimer?.invalidate()
         sweepTimer = nil
         source?.cancel()
         source = nil
+        directoryFD = -1
+        removeSessionFile()
+        instanceLock.release()
     }
 
     deinit {
-        sweepTimer?.invalidate()
-        source?.cancel()
+        stop()
     }
 
     /// Coalesces bursts of inode events into one sweep.
@@ -467,6 +565,7 @@ final class BridgeServer {
         for requestURL in requests {
             handleRequestFile(requestURL)
         }
+        sweepExpiredArtifacts()
     }
 
     private func handleRequestFile(_ url: URL) {
@@ -540,11 +639,11 @@ final class BridgeServer {
         atomicWrite(BridgeProtocol.encodeResponse(response), to: destination)
     }
 
-    private func writeSessionFile() {
+    private func writeSessionFile() -> Bool {
         guard let liveness = BridgeSession.processLiveness else {
             NSLog("[Bridge] SECURITY: session.json not published — process liveness unavailable")
             onPermissionsFailure?("session.json nicht veröffentlicht — Prozessidentität nicht prüfbar")
-            return
+            return false
         }
         let session: [String: Any] = [
             "v": BridgeProtocol.version,
@@ -557,7 +656,7 @@ final class BridgeServer {
             "start": liveness.start,
         ]
         let url = directory.appendingPathComponent("session.json")
-        guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: session, options: [.sortedKeys]) else { return false }
         // One publish path for everything (tmp + rename): a CLI polling
         // during startup can never observe a truncated/half-written
         // session.json, and the file is 0600-verified before rename.
@@ -568,8 +667,9 @@ final class BridgeServer {
             NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
             try? FileManager.default.removeItem(at: url)
             onPermissionsFailure?("session.json nicht auf 0600 verifiziert — nicht veröffentlicht")
-            return
+            return false
         }
+        return true
     }
 
     /// Responses publish through the one audited atomic path (restricted
@@ -582,7 +682,41 @@ final class BridgeServer {
     }
 
     private func clearDirectory(_ url: URL) {
+        guard !BridgeFilePermissions.isSymbolicLink(url) else { return }
         let entries = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
         for entry in entries { try? FileManager.default.removeItem(at: entry) }
+    }
+
+    private func removeSessionFile() {
+        let url = directory.appendingPathComponent("session.json")
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Deletes only PaintADE bridge artifacts that have exceeded the bounded
+    /// retention window.  Unknown files are left untouched so a diagnostic
+    /// artifact cannot be mistaken for a request or response.
+    private func sweepExpiredArtifacts() {
+        let now = Date()
+        let directories = [
+            directory.appendingPathComponent("inbox", isDirectory: true),
+            directory.appendingPathComponent("outbox", isDirectory: true),
+        ]
+        for folder in directories {
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for entry in entries {
+                let name = entry.lastPathComponent
+                let isRequest = name.hasSuffix(BridgeProtocol.requestSuffix)
+                let isResponse = name.hasSuffix(BridgeProtocol.responseSuffix)
+                let isTemporary = name.contains(".tmp")
+                guard isRequest || isResponse || isTemporary else { continue }
+                let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? nil
+                guard let modified, now.timeIntervalSince(modified) > Self.artifactRetention else { continue }
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
     }
 }

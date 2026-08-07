@@ -260,7 +260,7 @@ enum IntentRouter {
         guard let key = config.groqApiKey, !key.isEmpty else { return .unknown }
 
         if !breaker.allowCall() {
-            print("[Router] circuit open — skipping Groq (parser-only / speakBack)")
+            PaintADELog.event("Router", "circuit open; skipping Groq")
             return .unknown
         }
 
@@ -276,23 +276,27 @@ enum IntentRouter {
                     userMessage: transcript,
                     apiKey: key
                 )
-                print("[Router] \(model) verdict: \(raw)")
+                PaintADELog.sensitive("Router", "model response", value: raw, fields: ["model": model])
                 let decision = normalize(raw, openNames: context.agents, lastFocused: context.lastFocused)
-                print("[Router] lane=\(decision.lane.rawValue)")
+                PaintADELog.event("Router", "decision", fields: ["model": model, "lane": decision.lane.rawValue])
                 breaker.recordSuccess()
                 return decision
             } catch let error as GroqChat.ChatError {
                 switch error {
-                case .httpStatus(let code, _) where code == 404 || code == 429:
-                    print("[Router] \(model) unavailable (HTTP \(code)) — trying fallback model")
+                case .httpStatus(let code) where code == 404 || code == 429:
+                    PaintADELog.event("Router", "model unavailable", fields: [
+                        "model": model,
+                        "status": String(code),
+                        "fallback": "true",
+                    ])
                     continue
                 default:
-                    print("[Router] error: \(error.localizedDescription)")
+                    PaintADELog.failure("Router", "route failed", error: error, fields: ["model": model])
                     noteHardFailure()
                     return .unknown
                 }
             } catch {
-                print("[Router] error: \(error.localizedDescription)")
+                PaintADELog.failure("Router", "route failed", error: error, fields: ["model": model])
                 noteHardFailure()
                 return .unknown
             }
@@ -305,7 +309,10 @@ enum IntentRouter {
     private static func noteHardFailure() {
         breaker.recordFailure()
         if breaker.isOpen() {
-            print("[Router] circuit OPEN for \(Int(breaker.cooldown))s after \(breaker.threshold) failures")
+            PaintADELog.event("Router", "circuit opened", fields: [
+                "cooldownSeconds": String(Int(breaker.cooldown)),
+                "threshold": String(breaker.threshold),
+            ])
         }
     }
 }

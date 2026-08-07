@@ -3,6 +3,10 @@
 > **Aktueller Hinweis:** Dieses Design beschreibt nur den Fusion-Intent-Router.
 > Es ist nicht der Grok-Realtime-Voice-Pfad und macht keinen Orchestrator nötig.
 > Für die Gesamtarchitektur [`docs/current-state.md`](./current-state.md) lesen.
+> SafetyGate läuft nach dem optionalen Task-Rewrite auf dem finalen Text
+> (`SafetyGate.requiresConfirmation`). UI-Hinweise wie „ListenIndicator“ im
+> Text unten sind historisch; der sichtbare Mic-/Statuszustand sitzt heute in
+> der Command-Bar.
 
 **Stance:** *Hybrid LLM intent router.* The keyword parser (`IntentParser.swift`) stays as the
 deterministic, offline, zero-latency fast path. Anything it cannot resolve is routed to a

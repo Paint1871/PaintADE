@@ -43,14 +43,17 @@ oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
    Sag Keno: Recherchiere die aktuelle Architektur und schicke mir eine kurze Zusammenfassung.
    ```
 
-4. Das Zielterminal erhält eine normale Textaufgabe. Die Kommunikation ist
-   kein schwerer Run- oder MCP-Claim-Workflow.
+4. Die Nachricht liegt als Peer-Nachricht in der Inbox des Ziels (ein PTY-
+   Wakeup ist nur ein Hinweis). Der Agent holt sie mit `paintade peer_inbox`
+   bzw. dem MCP-Äquivalent. Die Kommunikation ist kein Claim-/Heavy-Run-
+   Workflow.
 
 ## Peer-CLI-Test
 
 Aus einem Agent-Terminal oder einer autorisierten PaintADE-Shell:
 
 ```bash
+paintade peer_spawn codex --task "Prüfe die aktuelle README-Struktur."
 paintade peer_spawn codex Keno --task "Prüfe die aktuelle README-Struktur."
 paintade peer_send Keno "Bitte nenne die drei wichtigsten Verbesserungen."
 paintade peer_inbox
@@ -66,18 +69,30 @@ Die MCP-Namen sind die entsprechenden `paintade_*`-Tools:
 `paintade_memory_write`, `paintade_memory_read` und
 `paintade_memory_search`.
 
+Bei `peer_spawn` bzw. `paintade_spawn` ist der Name optional. Ohne Namen
+vergibt PaintADE einen eindeutigen Namen; `provider` bleibt verpflichtend.
+Die Agentenkarte zeigt zusätzlich ihre MCP-Capability (`native-mcp`,
+`cli-fallback` oder `unavailable`); eine nicht verfügbare Native-Konfiguration
+wird nicht als erfolgreicher MCP-Pfad behandelt.
+
 ### Inbox-Semantik
 
 - Im Agent-Terminal bzw. MCP-Kontext liefert `peer_inbox` standardmäßig 20
-  ungelesene Peer-Nachrichten, maximal 50, und markiert sie bei diesem Abruf
-  als gelesen/zugestellt.
+  ungelesene Peer-Nachrichten, maximal 50, und markiert den gesamten Batch in
+  einer SQLite-Transaktion als gelesen/zugestellt (SQL-CAS gegen den
+  beobachteten Status). Bei Fehler wird vollständig zurückgerollt.
 - Eine autorisierte Plain-User-Shell verwendet dagegen die User-Ansicht des
   Bridge-Vertrags und bewegt nicht den Inbox-Cursor eines Agenten.
-- Ein PTY-Wakeup ist nur ein Hinweis und verbraucht keine Nachricht.
+- Ein PTY-Wakeup ist nur ein Hinweis und verbraucht keine Nachricht. Ein
+  verspäteter Wake-Fehler setzt gelesene, laufende oder terminale Nachrichten
+  nicht auf `queued` zurück.
 - Bereits gelesene Inhalte werden mit `peer_get` über die Message-ID geladen.
 - Die Grok-Realtime-Voice-Ansicht ist absichtlich nicht-konsumierend: Sie zeigt
   nur ungelesene, nicht-terminale Peer-Nachrichten an aktuell geöffnete Agenten;
   Board-Daten und Nachrichten geschlossener Karten bleiben draußen.
+- Schlägt die optionale Erstnachricht eines Spawns fehl, nimmt PaintADE die
+  neue Karte zurück (`rolledBack`) oder meldet einen expliziten `partial`-
+  Zustand mit stabiler Agent-ID — nie einen stillen Teilerfolg.
 
 ## Grok Realtime Voice testen
 
@@ -99,7 +114,8 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 - Beide Agenten sind im PaintADE-Fullscreen-Space sichtbar.
 - Ein delegierter Spawn bleibt an den Workspace des aufrufenden Agents
   gekoppelt; er darf nicht auf dem normalen Main-Screen landen.
-- Die Aufgabe steht als Text im Zielterminal.
+- Die Aufgabe ist als Peer-Nachricht in der Inbox des Ziels nachvollziehbar
+  (nicht als stiller „done“-Status und nicht nur als PTY-Wake).
 - Peer-Nachrichten sind über den Inbox-Pull bzw. die nicht-konsumierende
   Realtime-Ansicht nachvollziehbar; Zustellung und Abschluss werden nicht
   erfunden.
@@ -110,9 +126,11 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 | Symptom | Prüfung |
 | --- | --- |
 | „CLI fehlt“ | `command -v codex`, `command -v claude` usw. und den Bundle-Start verwenden |
+| Capability `unavailable` | Titel der Karte; MCP-Setup/CLI-Fallback und Workspace prüfen (`docs/current-state.md`) |
 | Realtime startet nicht | OAuth in `~/.grok/auth.json`, Einstellungen → Verbindungen und Mic-Rechte prüfen |
 | Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen |
 | Historische Nachricht gesucht | `paintade peer_get <message-id>` statt erneutem Inbox-Poll |
+| Zweite App-Instanz / Bridge-Fehler | Nur eine PaintADE-Instanz; Bridge ist single-instance-gesperrt |
 | Agent auf falschem Bildschirm | App neu als Bundle starten; Workspace-Anker und Child-Window-Vererbung prüfen |
 | Normale Sprache doppelt | Realtime-Verbindung stoppen oder prüfen, ob die normale TTS-Ausgabe unterdrückt wird |
 

@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-06
+**Stand:** 2026-08-07
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -55,6 +55,12 @@ Die gleichwertigen CLI-Verben sind `preview`, `peer_spawn`, `peer_send`, `peer_i
 capability-geschützte `paintade`-CLI; er ist keine zweite Autorität und kein
 Reasoning-Orchestrator.
 
+Beim Spawn ist nur `provider` verpflichtend. `name` und `task` sind optional;
+ohne Namen vergibt PaintADE einen eindeutigen Anzeigenamen, und ein Erstauftrag
+wird als normale Peer-Nachricht in der neuen Inbox gespeichert. CLI und MCP
+verwenden denselben Vertrag: `paintade peer_spawn codex --task "…"` ist gültig,
+ebenso `paintade_spawn` mit nur `provider`.
+
 `paintade_preview` ist die kleine Präsentationsfläche für Agent-Ergebnisse:
 Es akzeptiert genau eine `http`/`https`-URL (auch einen lokalen Dev-Server) oder
 einen relativen `.html`/`.htm`-Pfad. Bei Agent-Aufrufen wird der Pfad gegen den
@@ -70,6 +76,12 @@ Datei- oder Custom-Scheme-URLs.
 - Nur ungelesene Nachrichten werden geliefert.
 - Ein erfolgreicher Pull markiert sie als gelesen/zugestellt; eine reine
   Wake-up-Nachricht verbraucht sie nicht.
+- Der Pull markiert den gesamten gelieferten Batch in einer SQLite-Transaktion.
+  Bei einem Fehler wird vollständig zurückgerollt; Statusupdates verwenden
+  einen SQL-Compare-and-Swap gegen den beim Lesen beobachteten Status.
+- Ein verspäteter Wake-Fehler darf nur eine weiterhin ungelesene `queued`-
+  Nachricht annotieren. Bereits gelesene, laufende oder terminale Nachrichten
+  bleiben unverändert; identische Callbacks sind idempotent.
 - Alte Nachrichten werden gezielt mit `peer_get` gelesen, nicht durch erneutes
   Abrufen einer großen Inbox.
 - Eine autorisierte Plain-User-Shell erhält eine User-Ansicht und bewegt nicht
@@ -77,12 +89,64 @@ Datei- oder Custom-Scheme-URLs.
   identitätsgebundene Agenten-Inbox.
 - Shared-, Thread- und Agent-Memory wird nur bei Bedarf über Tools gelesen und
   nicht pauschal in jeden Prompt kopiert.
+- Ein nicht-operationaler SQLite-Store wird auch in den lesenden Peer-/Memory-
+  Fassaden als Persistenzfehler gemeldet; ein leerer Query-Rückgabewert darf
+  keinen scheinbar leeren Inbox- oder Memory-Zustand vortäuschen.
+
+Die sichtbare Provider-Capability beschreibt ausschließlich den MCP-Zugang der
+jeweiligen Karte: `native-mcp` bedeutet, dass der provider-eigene, session-lokale
+MCP-Pfad den gebündelten PaintADE-Helper erreicht; `cli-fallback` bedeutet, dass
+die capability-geschützte PaintADE-CLI verfügbar ist; `unavailable` bedeutet,
+dass keiner der beiden Pfade sicher vorbereitet werden konnte. Die Matrix ist:
+
+| Provider | Native Voraussetzung | Ohne nativen Pfad |
+| --- | --- | --- |
+| Claude, Codex | gebündelter Helper und session-lokale Provider-Konfiguration | `cli-fallback` |
+| OpenCode | reguläre JSON/JSONC-Konfiguration enthält einen strukturierten `paintade`-Server mit dem gebündelten Helper | `cli-fallback` |
+| Gemini, Qwen | gültiger Workspace und temporäre Workspace-Lease | `cli-fallback` |
+| Grok und sonstige Provider | `cli-fallback` | `unavailable` |
+
+Fehlt zusätzlich die CLI-Fallback-Installation, wird jede Zeile zu
+`unavailable`. Die Karte zeigt diese Capability direkt im Titel; ein
+fehlgeschlagener MCP-Setup-Versuch wird nicht als erfolgreicher Native-Pfad
+ausgegeben.
+
+Die externe Laufzeit bleibt ebenfalls begrenzt: Die Bridge besitzt pro
+PaintADE-Prozess eine `flock`-basierte `instance.lock`; eine zweite App-Instanz
+beendet sich fail-closed, bevor sie Session-, Inbox- oder Outbox-Dateien leert.
+`session.json` wird beim geordneten Stop entfernt, und verwaiste Request-,
+Response- und temporäre Bridge-Dateien werden nach einer kurzen TTL bereinigt.
+CLI und MCP verwenden für einen einzelnen Bridge-Aufruf ein endliches Timeout
+und melden einen Timeout separat von einer bestätigten Zustellung.
+
+Qwen verwendet `.qwen/settings.json` als session-lokale Lease. `.qwen` und
+`settings.json` müssen reguläre, nicht verlinkte Pfade sein; eine Recovery-Datei
+wird vor der verwalteten Konfiguration veröffentlicht und erlaubt nach einem
+App-Absturz die Wiederherstellung der unveränderten Nutzerkonfiguration. Die
+Recovery prüft zusätzlich die Prozess-Startidentität. Gemini verwendet dieselbe
+Vorveröffentlichungs- und Identitätsregel. OpenCode wird nur lesend und
+strukturell aus JSON/JSONC geprüft; ein unvollständiger Probe darf nie
+`native-mcp` vortäuschen. Provider-PTYs starten nicht mehr in einem gelöschten
+Workspace und werden über eine identitätsgeprüfte Prozesswurzel beendet.
+Grok Realtime begrenzt die Audio-Pufferung auf den neuesten Frame, trennt
+Control-Nachrichten vom Audio-Versand und beendet Start/Handshake mit festen
+Timeouts. Ein Verbindungsfehler räumt Voice-Zustand, TTS-Unterdrückung und
+offene Voice-Bestätigungen gemeinsam auf.
 
 Die nativen Grok-Realtime-Tools folgen demselben Peer-Vertrag: `paintade_send`
 legt eine normale `PeerMessage` in die Ziel-Inbox, und ein optionaler Erstauftrag
 bei `paintade_spawn_agent` wird nach dem Öffnen der Karte ebenfalls als
-Peer-Nachricht angelegt. Der Realtime-Handler verwendet dafür ausschließlich
-den Peer-Bus.
+Peer-Nachricht angelegt. Schlägt diese Erstnachricht fehl, nimmt PaintADE die
+neue Karte vor der Fehlermeldung zurück; falls auch das Persistieren des
+Rollbacks scheitert, wird stattdessen ein explizites `partial`-Ergebnis mit
+stabiler Agent-ID und Retry-Hinweis geliefert. Der Realtime-Handler verwendet
+dafür ausschließlich den Peer-Bus.
+
+Bestätigungen für Voice-Sends und Close-Aktionen halten stabile Agent-/Browser-
+IDs statt flüchtiger Namen und verfallen nach 20 Sekunden. Beim asynchronen
+Voice-Rewrite wird der einzelne Confirmation-Slot bereits während der
+Vorbereitung reserviert, sodass ein zweiter Auftrag die wartende Aktion nicht
+ersetzen kann. Ein Realtime-Verbindungsfehler löscht diesen Zustand ebenfalls.
 
 `paintade_inbox` in der Voice-Oberfläche ist eine nicht-konsumierende
 Benutzeransicht: Sie zeigt nur ungelesene, nicht-terminale Peer-Nachrichten,
@@ -187,6 +251,18 @@ UI-Orientierung:
   erscheinen die vorherigen Karten mit ihrem eigenen Layout wieder. Karten
   ohne Workspace-Zuordnung gehören nur zur projektlosen Standardseite und
   werden auf einer ausgewählten Projektseite ausgeblendet.
+- Neue Projektordner werden ausschließlich als einzelne, validierte
+  Verzeichnis-Komponente unter `~/Documents/PaintADE-Projekte` angelegt.
+  `.`, `..`, Separatoren, Control Characters und leere Namen werden abgelehnt;
+  der Basisordner und der Zielname dürfen keine Symlinks sein, und nach dem
+  Anlegen wird der real aufgelöste Pfad erneut gegen die Basis geprüft. Ein
+  leerer, in diesem Vorgang neu erzeugter Ordner wird bei einem nachgelagerten
+  Persistenzfehler sicher wieder entfernt.
+- SQLite-Schema- und Queryfehler führen zu einem geschlossenen Store statt zu
+  stillen leeren Defaults. Agenten- und Browser-Layout werden als ein
+  gemeinsamer SQLite-Snapshot transaktional gespeichert; ein Fehler wird
+  einmal pro Fehlerstrecke als content-freies Feedback und Audit-Ereignis
+  angezeigt.
 - Browserkarten für Research und Ergebnis-Previews; lokale HTML-Previews sind
   temporär, Webkarten bleiben wie bisher als Workspace-Fenster erhalten.
 - Die Canvas-Anordnung gilt für Agenten- und Browserkarten gemeinsam: „Nur neue
@@ -205,6 +281,10 @@ UI-Orientierung:
   Kopfbereich frei verschieben und über den Griff unten rechts zwischen
   260×210 und 900×760 Pixeln skalieren; Position und Größe bleiben während
   der Session erhalten.
+- Bildartefakte validieren beim Laden Manifest-Dateinamen als einzelne sichere
+  Komponenten, lehnen Symlink-Dateien ab und sanitizen Anzeigenamen vor einer
+  Workspace-Kopie. Ein Symlink am privaten Artefaktverzeichnis wird nicht
+  verfolgt; Workspace-Kopien bleiben außerhalb der PaintADE-Retention.
 
 ## Sicherheit und Identität
 
@@ -219,6 +299,25 @@ App-YOLO (`confirmMode`) und Provider-/CLI-YOLO
 Textaufgaben fragen standardmäßig nach Bestätigung.
 Eine Preview-Anfrage ist keine Agentenaufgabe und benötigt keine Task-ID; bei
 lokalen Dateien begrenzt PaintADE den Zugriff auf den jeweiligen Workspace.
+
+Der SafetyGate klassifiziert den tatsächlich versendeten Text. Bei Voice wird
+ein optionaler Task-Rewrite zuerst abgeschlossen; erst danach wird der finale
+Text geprüft und in der Bestätigungsfrage vollständig angezeigt. Ein Rewrite
+ist damit keine Sanitizer- oder Shell-Sandbox-Grenze. Provider-Rechte und die
+CLI bleiben eine zusätzliche, getrennte Schutzschicht.
+
+Normale Logs und Auditdaten bleiben content-free: Transkripte, Aufgaben,
+Audiodaten, Modellantworten und HTTP-Response-Bodies werden nicht geschrieben.
+Rohdiagnostik ist nur über den ausdrücklich lokalen Schalter
+`PAINTADE_DEBUG_DIAGNOSTICS=1` verfügbar und darf nicht in Bugs, CI oder
+Commits landen.
+
+PaintADE-Retention ist festgelegt: `audit.jsonl` rotiert bei 1 MiB oder nach
+30 Tagen und behält zwei owner-only Archive; terminale Peer-Nachrichten werden
+nach 90 Tagen, Memory-Einträge nach 180 Tagen bereinigt. Queued-, delivered-
+und processing-Nachrichten bleiben erhalten. Das Bildartefakt-Verzeichnis ist
+`0700`, seine Dateien `0600`; gelieferte Kopien im Workspace werden niemals
+von dieser Bereinigung gelöscht.
 
 ## Branch- und Arbeitsablauf
 
@@ -244,20 +343,31 @@ Build/Selftest sowie die App-Oberfläche prüfen. Die untracked Datei
 
 ```bash
 cd /Users/lennox/Documents/PaintADE/PaintADE-mac
+swift build
+swift test
+swift run PaintADE --selftest
+swift run PaintADEMCP --selftest
 ./build_app.sh debug
 ./PaintADE.app/Contents/MacOS/PaintADE --selftest
-swift run PaintADEMCP --selftest
 ```
 
-### Selftest (2026-08-06)
+Details und manuelle Live-Checks: [`docs/testing.md`](./testing.md). Die
+macOS-GitHub-Action (`.github/workflows/macos.yml`) führt Build, XCTest,
+beide Selftests und Bundle-Lint aus.
+
+### Selftest (2026-08-07)
 
 Der Selftest prüft jetzt ausschließlich den aktuellen Peer-/Workspace-Vertrag,
-Bridge-Autorität, Provider-Readiness, die explizite Board-Kompatibilität sowie
-Layout- und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
+Bridge-Autorität, Provider-Readiness, Runtime-Grenzen (Lock, Capability, Audio-
+Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
+und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Nach der Bereinigung: **`PaintADE --selftest` → 40 passed, 0 failed**;
-`PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag.
+Aktueller Stand: **`PaintADE --selftest` → 64 passed, 0 failed**;
+`PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
+Spawn-Namen); `swift test` deckt SafetyGate, Retention, Bridge/Qwen/PTY-,
+OpenCode-, Projektpfad-, Bildmanifest- und PersistenceCoordinator-Fälle ab
+(24 XCTest-Fälle).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
@@ -267,17 +377,34 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
 - `PaintADE-mac/Sources/PaintADE/AppDelegate.swift` — App-Wiring, Voice-Tools,
   Workspace-Anker, Bridge und Menüs.
 - `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` — Realtime-Client,
-  Tool-Schemas, Buddy und Infoblase.
+  Tool-Schemas, Buddy und Infoblase; Audio-Backpressure und Handshake-Timeouts.
 - `PaintADE-mac/Sources/PaintADE/BrowserNavigation.swift` und
   `BrowserWindowController.swift` — URL-/Workspace-Prüfung und Browserkarten.
 - `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — Peer-Statusmaschine,
   Inbox-Limits und Memory-Datenmodell.
+- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite fail-closed, CAS,
+  transaktionaler Inbox-Pull, Retention.
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — Agenten, Fenster,
-  Spawn, Close, Workspace-Vererbung.
+  Spawn/Rollback, Close, Workspace-Vererbung, Layout-Save-Feedback.
+- `PaintADE-mac/Sources/PaintADE/ProjectPathPolicy.swift` — Projektordner-
+  Grenze unter `PaintADE-Projekte`.
+- `PaintADE-mac/Sources/PaintADE/ProviderDelivery.swift` und
+  `MCPIntegration.swift` — Capability-Matrix und Workspace-MCP-Leases.
+- `PaintADE-mac/Sources/PaintADE/BridgeServer.swift` — Single-Instance-Lock und
+  Bridge-Transport.
 - `PaintADE-mac/Sources/PaintADE/BoardCenter.swift`, `BoardModel.swift` und
   `BoardOrchestration.swift` — explizite Board-Kompatibilität; nicht mit dem
   peer-first MCP-Vertrag verwechseln.
 - `PaintADE-mac/Sources/PaintADE/WorkspaceActivityOverview.swift` und
   `ActivityOverviewPanel.swift` — flüchtige Peer-/Workspace-Übersicht.
+- `PaintADE-mac/Sources/PaintADE/SafeLogging.swift` und
+  `StorageRetention.swift` — content-freie Diagnostik und lokale Retention.
+- `PaintADE-mac/Sources/PaintADE/PersistenceCoordinator.swift` — testbarer
+  Save-Debounce-Seam; Snapshotbildung und SQLite-Fehlerbehandlung bleiben im
+  `WindowManager`.
+- `PaintADE-mac/Sources/PaintADE/SafetyGate.swift` und
+  `VoiceCoordinator.swift` — finale Textklassifikation nach Rewrite.
 - `PaintADE-mac/Sources/PaintADEMCP/main.swift` — MCP-Facade und Tool-Liste.
 - `PaintADE-mac/Tools/paintade` — CLI-Vertrag.
+- `PaintADE-mac/Tests/PaintADETests/` — XCTest-Ziel.
+- `.github/workflows/macos.yml` — CI.

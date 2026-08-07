@@ -1,8 +1,8 @@
 # Board Orchestration PR1 Review
 
-> **Historischer Review.** Dieser PR-Stand beschreibt den Board-Pfad. Neue
-> Agents verwenden für den aktuellen rollenneutralen Peer-Vertrag
-> [`docs/current-state.md`](./current-state.md).
+> **Historischer Review (2026-07-31).** Board-Pfad und damalige Selftest-Zahlen.
+> Aktueller Peer-Vertrag und Tests:
+> [`docs/current-state.md`](./current-state.md), [`docs/testing.md`](./testing.md).
 
 | Field | Value |
 | --- | --- |

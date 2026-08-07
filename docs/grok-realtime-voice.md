@@ -44,10 +44,24 @@ MCP `paintade_inbox` remains the consuming pull (default
 20, hard cap 50), while historical bodies are read explicitly with
 `paintade_get_message`; a PTY wake-up never consumes a message.
 
+Optional first tasks on `paintade_spawn_agent` use the same peer-spawn path as
+CLI/MCP (rollback or explicit `partial` on first-message failure). Mutating
+tools still go through PaintADE confirmation gates; a connection drop clears
+pending send/close confirmations and restores normal TTS.
+
 The configured model defaults to `grok-voice-latest`; the model alias is kept
 in PaintADE config so xAI can move the underlying voice snapshot without a
 PaintADE update. Voice usage still counts against the limits of the connected
 Grok subscription/account.
+
+## Runtime limits
+
+- Outbound audio is back-pressured: only the latest frame is retained when the
+  socket stalls (`GrokAudioSendBuffer` capacity 1); control/tool traffic uses a
+  separate queue so it is not blocked behind audio.
+- Handshake and client-secret request timeouts are finite (15s).
+- `finishStart` / stop share the same cleanup path (socket, audio, pending
+  buffers). Dock, Buddy and TTS-suppression state reset together.
 
 ## Usage protection
 

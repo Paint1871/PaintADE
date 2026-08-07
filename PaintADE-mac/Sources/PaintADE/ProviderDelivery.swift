@@ -4,10 +4,65 @@ import Foundation
 /// The provider matrix only answers how PaintADE MCP is made available; it
 /// does not create claims, runs, assignments, or orchestration state.
 enum ProviderDelivery {
-    static let mcpProviderIDs = ["claude", "codex", "gemini", "opencode"]
+    /// `native-mcp` means the provider's own MCP discovery path points at the
+    /// bundled helper for this card.  Every provider still has the explicit
+    /// `paintade` CLI bridge as a fallback when that native path is absent.
+    enum Capability: String, CaseIterable, Equatable {
+        case nativeMCP = "native-mcp"
+        case cliFallback = "cli-fallback"
+        case unavailable
+    }
+
+    /// Providers with a verified, session-local MCP setup. Qwen owns a
+    /// workspace lease just like Gemini; it is not a Board-only exception.
+    static let mcpProviderIDs = ["claude", "codex", "gemini", "opencode", "qwen"]
 
     static func supportsPeerMCP(_ providerID: String) -> Bool {
         mcpProviderIDs.contains(providerID)
+    }
+
+    /// Resolve the capability visible to bridge, spawn and UI consumers. The
+    /// pure arguments make the matrix testable without a bundled app or a
+    /// provider login.
+    static func capability(
+        providerID: String,
+        workspace: String?,
+        helperAvailable: Bool,
+        cliFallbackAvailable: Bool,
+        nativeConfigured: Bool? = nil
+    ) -> Capability {
+        guard helperAvailable || cliFallbackAvailable else { return .unavailable }
+        guard helperAvailable else { return .cliFallback }
+
+        switch providerID {
+        case "claude", "codex":
+            return .nativeMCP
+        case "gemini", "qwen":
+            return workspace?.isEmpty == false ? .nativeMCP : .cliFallback
+        case "opencode":
+            // OpenCode is user-configured and PaintADE never writes that
+            // global file. An omitted probe must therefore be treated as
+            // unverified, not as proof of native MCP availability.
+            guard nativeConfigured == true else {
+                return cliFallbackAvailable ? .cliFallback : .unavailable
+            }
+            return .nativeMCP
+        default:
+            return cliFallbackAvailable ? .cliFallback : .unavailable
+        }
+    }
+
+    static func capability(providerID: String, workspace: String? = nil) -> Capability {
+        let nativeConfigured: Bool? = providerID == "opencode"
+            ? isMCPConfigured(providerID: providerID, workspace: workspace)
+            : nil
+        return capability(
+            providerID: providerID,
+            workspace: workspace,
+            helperAvailable: PaintADEMCPSession.helperURL() != nil,
+            cliFallbackAvailable: PaintADETooling.helperDirectory != nil,
+            nativeConfigured: nativeConfigured
+        )
     }
 
     /// Checks whether a card can prepare its session-local MCP connection.
@@ -21,7 +76,8 @@ enum ProviderDelivery {
             return OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(helper: helper)
         case "gemini":
             return WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
-                || workspace != nil
+        case "qwen":
+            return QwenProjectMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
         default:
             return false
         }

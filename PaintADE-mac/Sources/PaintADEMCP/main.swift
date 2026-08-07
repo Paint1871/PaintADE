@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Local stdio MCP facade.  It intentionally delegates every action to the
 /// capability-protected `paintade` client, so it cannot become a second
@@ -86,12 +87,14 @@ enum PaintADEMCP {
             }
         case "paintade_spawn":
             guard let provider = string(input, "provider", max: 40),
-                  peerProviderIDs.contains(provider),
-                  let worker = string(input, "name", max: 80) else {
-                toolResult(id, "provider and name are required", true); return
+                  peerProviderIDs.contains(provider) else {
+                toolResult(id, "provider is required and must be a supported peer provider", true); return
             }
             command = "peer_spawn"
-            arguments = [provider, worker]
+            arguments = [provider]
+            if let worker = string(input, "name", max: 80) {
+                arguments.append(worker)
+            }
             if let task = string(input, "task", max: 12_000) {
                 arguments += ["--task", task]
             }
@@ -205,6 +208,9 @@ enum PaintADEMCP {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { return ("PaintADE client missing.", 1) }
         let process = Process(); let stdout = Pipe(); let stderr = Pipe()
         process.executableURL = executable; process.arguments = [command] + arguments + ["--json"]
+        var childEnvironment = environment
+        childEnvironment["PAINTADE_BRIDGE_TIMEOUT_SECONDS"] = String(Int(invokeTimeoutSeconds))
+        process.environment = childEnvironment
         process.standardOutput = stdout; process.standardError = stderr
         let group = DispatchGroup()
         group.enter()
@@ -220,14 +226,21 @@ enum PaintADEMCP {
         let outputGroup = DispatchGroup()
         var stdoutData = Data()
         var stderrData = Data()
+        let outputLock = NSLock()
         outputGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            stdoutData = stdout.fileHandleForReading.readDataToEndOfFile()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            outputLock.lock()
+            stdoutData = data
+            outputLock.unlock()
             outputGroup.leave()
         }
         outputGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            stderrData = stderr.fileHandleForReading.readDataToEndOfFile()
+            let data = stderr.fileHandleForReading.readDataToEndOfFile()
+            outputLock.lock()
+            stderrData = data
+            outputLock.unlock()
             outputGroup.leave()
         }
         let waitResult = group.wait(timeout: .now() + invokeTimeoutSeconds)
@@ -236,9 +249,11 @@ enum PaintADEMCP {
             // Brief grace for terminate; then escalate so we never block the MCP loop.
             let killWait = group.wait(timeout: .now() + 2)
             if killWait == .timedOut {
-                process.interrupt()
+                _ = kill(process.processIdentifier, SIGKILL)
                 _ = group.wait(timeout: .now() + 1)
             }
+            try? stdout.fileHandleForReading.close()
+            try? stderr.fileHandleForReading.close()
             _ = outputGroup.wait(timeout: .now() + 2)
             return (
                 "PaintADE client timed out after \(Int(invokeTimeoutSeconds))s (\(command)). Bridge busy or app not responding.",
@@ -246,9 +261,13 @@ enum PaintADEMCP {
             )
         }
         outputGroup.wait()
-        let output = String(decoding: stdoutData, as: UTF8.self)
+        outputLock.lock()
+        let capturedStdout = stdoutData
+        let capturedStderr = stderrData
+        outputLock.unlock()
+        let output = String(decoding: capturedStdout, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let error = String(decoding: stderrData, as: UTF8.self)
+        let error = String(decoding: capturedStderr, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (output.isEmpty ? error : output, process.terminationStatus)
     }
@@ -310,7 +329,7 @@ enum PaintADEMCP {
             "paintade_spawn",
             "Spawn another equal peer. No lead or orchestrator role is assigned.",
             ["provider": peerProviders, "name": agentName, "task": optionalText, "conversation_id": conversationID],
-            ["provider", "name"]
+            ["provider"]
         ),
         tool(
             "paintade_send",
@@ -428,6 +447,14 @@ enum PaintADEMCP {
             ok = false
         } else {
             print("PASS  MCP paintade_spawn provider enum (includes qwen/grok)")
+        }
+        if (spawnSchema["required"] as? [String]) == ["provider"],
+           spawnProps["name"] is [String: Any],
+           spawnProps["task"] is [String: Any] {
+            print("PASS  MCP paintade_spawn optional name contract")
+        } else {
+            print("FAIL  MCP paintade_spawn optional name contract")
+            ok = false
         }
 
         guard let send = tools.first(where: { ($0["name"] as? String) == "paintade_send" }),

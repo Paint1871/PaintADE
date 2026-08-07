@@ -6,12 +6,12 @@ import Foundation
 /// schema conformance — the normalize pass repairs or rejects).
 enum GroqChat {
     enum ChatError: Error, LocalizedError {
-        case httpStatus(Int, String)
+        case httpStatus(Int)
         case noContent
 
         var errorDescription: String? {
             switch self {
-            case .httpStatus(let code, let body): return "Groq chat HTTP \(code): \(body)"
+            case .httpStatus(let code): return "Groq chat HTTP \(code)"
             case .noContent: return "no content from chat completion"
             }
         }
@@ -55,8 +55,8 @@ enum GroqChat {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            let message = String(data: data, encoding: .utf8) ?? ""
-            throw ChatError.httpStatus(http.statusCode, message)
+            _ = data
+            throw ChatError.httpStatus(http.statusCode)
         }
 
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],

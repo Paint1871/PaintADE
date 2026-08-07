@@ -10,10 +10,13 @@
 | **Ship cut line** | [`docs/v1-ship-bar.md`](./v1-ship-bar.md) |
 | **Intent** | Collect what the market signals as important in an **Agent Desktop Environment (ADE)**, map it to PaintADE, and **draw a line** so we do not drift into an allround productivity suite |
 
-> **Snapshot-Hinweis (2026-08-05):** Die Matrix „Was PaintADE heute schon
-> abdeckt“ und die folgenden Produktideen sind Research-/Diskussionsmaterial,
-> keine aktuelle Implementierungsbeschreibung. Bei Abweichungen gelten
-> [`docs/current-state.md`](./current-state.md) und der aktuelle Quellcode.
+> **Snapshot-Hinweis (2026-08-05, fortgeschrieben 2026-08-06):** Die Matrix
+> „Was PaintADE heute schon abdeckt“ und die folgenden Produktideen sind
+> Research-/Diskussionsmaterial, keine Implementierungsbeschreibung. Seit dem
+> Snapshot sind u. a. Inbox-CAS, SafetyGate post-rewrite, Bridge-Lock,
+> Capabilities, Retention und XCTest/CI gelandet. Bei Abweichungen gelten
+> [`docs/current-state.md`](./current-state.md),
+> [`docs/testing.md`](./testing.md) und der aktuelle Quellcode.
 
 ---
 

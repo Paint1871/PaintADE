@@ -128,6 +128,10 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// Captured immediately after forkpty. This pins process-tree cleanup to
     /// the exact shell instance, not merely a PID that macOS may later reuse.
     private var rootProcessStart: String?
+    private var rootProcessPID: Int32?
+    private var rootIdentityGeneration = 0
+    private var providerLaunchTimeoutWork: DispatchWorkItem?
+    static let providerLaunchTimeout: TimeInterval = 30
     var onImageDrop: ((URL) -> Bool)?
     private var isImageDropTarget = false
 
@@ -209,6 +213,7 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// conservative input boundary.  This is separate from launch readiness:
     /// a CLI can be launched yet busy rendering/tool-calling.
     var onInputReadinessChanged: ((Bool) -> Void)?
+    var onProviderLaunchTimeout: (() -> Void)?
     private var providerHasLaunched = false
     private var automaticInputPermit = ProviderInputPermit()
     private var promptEvidence = ProviderPromptEvidence()
@@ -228,6 +233,8 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// nil = plain shell (no CLI to launch).
     func setLaunchCommand(_ command: String?) {
         launchCommand = command
+        providerLaunchTimeoutWork?.cancel()
+        providerLaunchTimeoutWork = nil
         codexANSIRewriter.reset()
         readiness.configure(command: command)
         promptEvidence.reset()
@@ -245,16 +252,41 @@ final class AgentTerminalView: LocalProcessTerminalView {
     }
 
     func captureRootProcessIdentity() {
-        // `forkpty` returns before `ps` necessarily observes the child. A
-        // short bounded retry avoids downgrading normal shutdown to an
-        // unpinned PID while keeping card launch responsive.
-        for _ in 0..<5 {
-            if let start = ProcessTreeTermination.startTime(for: process.shellPid) {
-                rootProcessStart = start
-                return
+        rootProcessPID = process.shellPid
+        rootProcessStart = nil
+        rootIdentityGeneration += 1
+        let generation = rootIdentityGeneration
+        let pid = process.shellPid
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            // forkpty can publish the child a few scheduling turns after
+            // returning. Retry for a bounded 1.5s without blocking AppKit.
+            for _ in 0..<30 {
+                if let start = ProcessTreeTermination.startTime(for: pid) {
+                    DispatchQueue.main.async {
+                        guard let self, self.rootIdentityGeneration == generation,
+                              self.rootProcessPID == pid else { return }
+                        self.rootProcessStart = start
+                    }
+                    return
+                }
+                usleep(50_000)
             }
-            Thread.sleep(forTimeInterval: 0.02)
+            NSLog("[PTY] root process identity unavailable for pid \(pid); direct-child cleanup fallback remains armed")
         }
+    }
+
+    func cancelProviderLaunchTimeout() {
+        providerLaunchTimeoutWork?.cancel()
+        providerLaunchTimeoutWork = nil
+    }
+
+    /// Arms the complete startup handshake deadline, including the initial
+    /// shell prompt. This is called immediately after forkpty; otherwise a
+    /// shell that never produces a prompt could wait forever before the
+    /// provider-specific timer is reached.
+    func beginProviderLaunchTimeout() {
+        guard launchCommand?.isEmpty == false, !providerHasLaunched else { return }
+        scheduleProviderLaunchTimeout()
     }
 
     /// Stop a provider session as a tree, not just its interactive shell.
@@ -262,12 +294,22 @@ final class AgentTerminalView: LocalProcessTerminalView {
     /// final signal to the shell; we first end the currently attached
     /// provider/MCP descendants while they are still discoverable by PPID.
     func terminateProcessTree() {
-        // `LocalProcess.terminate()` blindly signals its numeric shellPid.
-        // Do not invoke it unless that PID still proves to be the exact
-        // forkpty shell we launched; an exited/recycled PID must never cause
-        // PaintADE to signal a different user's process.
-        guard ProcessTreeTermination.isCurrent(pid: process.shellPid, expectedStart: rootProcessStart) else { return }
-        ProcessTreeTermination.terminateDescendants(of: process.shellPid, expectedRootStart: rootProcessStart)
+        let pid = rootProcessPID ?? process.shellPid
+        if let rootProcessStart {
+            guard ProcessTreeTermination.isCurrent(pid: pid, expectedStart: rootProcessStart) else { return }
+            ProcessTreeTermination.terminateDescendants(of: pid, expectedRootStart: rootProcessStart)
+            terminate()
+            return
+        }
+        guard ProcessTreeTermination.isDirectChildOfCurrentProcess(pid) else {
+            NSLog("[PTY] refusing unpinned process cleanup for pid \(pid)")
+            return
+        }
+        ProcessTreeTermination.terminateDescendants(
+            of: pid,
+            expectedRootStart: nil,
+            requireDirectChild: true
+        )
         terminate()
     }
 
@@ -285,6 +327,7 @@ final class AgentTerminalView: LocalProcessTerminalView {
             }
             break
         case .ready:
+            cancelProviderLaunchTimeout()
             providerHasLaunched = true
             _ = automaticInputPermit.observePrompt()
             notifyInputReadiness(true)
@@ -390,5 +433,20 @@ final class AgentTerminalView: LocalProcessTerminalView {
 
     private func notifyReady() {
         DispatchQueue.main.async { [weak self] in self?.onLaunchSent?() }
+    }
+
+    private func scheduleProviderLaunchTimeout() {
+        cancelProviderLaunchTimeout()
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, !self.providerHasLaunched, self.launchCommand?.isEmpty == false else { return }
+            self.onProviderLaunchTimeout?()
+        }
+        providerLaunchTimeoutWork = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.providerLaunchTimeout, execute: timeout)
+    }
+
+    deinit {
+        providerLaunchTimeoutWork?.cancel()
+        rootIdentityGeneration += 1
     }
 }

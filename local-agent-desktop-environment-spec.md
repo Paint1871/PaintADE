@@ -1,13 +1,16 @@
 # Local Agent Desktop Environment mit Voice Control
 
-> **Aktueller Implementierungs-Hinweis (2026-08-04):** Dies ist die ursprüngliche
+> **Aktueller Implementierungs-Hinweis (2026-08-06):** Dies ist die ursprüngliche
 > Produkt-/Anforderungsskizze. Für den tatsächlich laufenden Stand zuerst
 > [`docs/current-state.md`](docs/current-state.md) lesen. PaintADE ist aktuell
 > eine native Swift/AppKit-Anwendung mit einem rollenneutralen Peer-Bus; der
 > frühere Orchestrator-zentrierte Wortlaut unten ist keine Voraussetzung. Grok
 > Realtime Voice ist implementiert, der Fusion-Voice-Pfad bleibt separat, und
 > nur die explizite Board-Kompatibilität ist erhalten. Der frühere
-> Claim-/Heavy-Run-Stack ist entfernt und nicht reaktivierbar.
+> Claim-/Heavy-Run-Stack ist entfernt und nicht reaktivierbar. Hardening zu
+> Inbox-CAS, Spawn-Rollback, SafetyGate post-rewrite, Bridge-Lock, Capabilities
+> und Retention ist gelandet — siehe `docs/current-state.md` und
+> `docs/testing.md`.
 
 ## Kurzbeschreibung
 

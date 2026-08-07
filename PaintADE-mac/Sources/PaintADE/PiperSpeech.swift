@@ -48,12 +48,12 @@ final class PiperSpeech: NSObject, AVAudioPlayerDelegate {
             try? input.fileHandleForWriting.close()
             process.waitUntilExit()
         } catch {
-            print("[Piper] run error: \(error)")
+            PaintADELog.failure("Piper", "process failed", error: error)
             return nil
         }
 
         guard process.terminationStatus == 0, FileManager.default.fileExists(atPath: outURL.path) else {
-            print("[Piper] synthesis failed (status \(process.terminationStatus))")
+            PaintADELog.event("Piper", "synthesis failed", fields: ["status": String(process.terminationStatus)])
             return nil
         }
         return outURL
@@ -68,7 +68,7 @@ final class PiperSpeech: NSObject, AVAudioPlayerDelegate {
             tempFiles.append(url)
             p.play()
         } catch {
-            print("[Piper] playback error: \(error)")
+            PaintADELog.failure("Piper", "playback failed", error: error)
             try? FileManager.default.removeItem(at: url)
             onFailure?()
         }

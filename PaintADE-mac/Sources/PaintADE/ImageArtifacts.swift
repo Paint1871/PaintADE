@@ -32,7 +32,20 @@ final class PaintADEImageArtifactStore {
 
     init(directory: URL = PaintADEPaths.imageArtifactsDirectory) {
         self.directory = directory
-        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard !Self.isSymbolicLink(directory) else {
+            PaintADELog.event("Images", "artifact directory rejected", fields: ["reason": "symlink"])
+            return
+        }
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard Self.isRealDirectory(directory) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        } catch {
+            PaintADELog.failure("Images", "artifact directory unavailable", error: error)
+        }
+        hardenPermissions()
         load()
     }
 
@@ -45,6 +58,7 @@ final class PaintADEImageArtifactStore {
 
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard Self.isRealDirectory(directory) else { return nil }
 
             let id = UUID().uuidString.lowercased()
             let name = Self.safeName(source.deletingPathExtension().lastPathComponent)
@@ -52,6 +66,16 @@ final class PaintADEImageArtifactStore {
             let storedFilename = "\(id)-\(name).\(extensionName)"
             let destination = directory.appendingPathComponent(storedFilename)
             try fileManager.copyItem(at: source, to: destination)
+            guard Self.isRegularFile(destination), !Self.isSymbolicLink(destination) else {
+                try? fileManager.removeItem(at: destination)
+                return nil
+            }
+            do {
+                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            } catch {
+                try? fileManager.removeItem(at: destination)
+                throw error
+            }
 
             let artifact = PaintADEImageArtifact(
                 id: id,
@@ -78,17 +102,32 @@ final class PaintADEImageArtifactStore {
         }
 
         let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+        let assetsDirectory = workspaceURL.appendingPathComponent("assets", isDirectory: true)
         let destinationDirectory = workspaceURL
             .appendingPathComponent("assets", isDirectory: true)
             .appendingPathComponent("paintade-images", isDirectory: true)
+        guard !Self.isSymbolicLink(assetsDirectory),
+              !Self.isSymbolicLink(destinationDirectory) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        guard Self.isRealDirectory(destinationDirectory) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
 
-        let destination = destinationDirectory.appendingPathComponent(
-            "\(artifact.id.prefix(8))-\(artifact.displayName)"
-        )
+        let safeID = Self.safePathComponent(String(artifact.id.prefix(16)))
+        let safeDisplayName = Self.safeDisplayName(artifact.displayName)
+        let destination = destinationDirectory.appendingPathComponent("\(safeID)-\(safeDisplayName)")
+        guard !Self.isSymbolicLink(destination) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         if !fileManager.fileExists(atPath: destination.path) {
             try fileManager.copyItem(at: artifact.storedURL, to: destination)
         }
+        guard !Self.isSymbolicLink(destination), Self.isRegularFile(destination) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
         return destination
     }
 
@@ -106,17 +145,26 @@ final class PaintADEImageArtifactStore {
     }
 
     private func load() {
+        hardenPermissions()
+        guard Self.isRealDirectory(directory),
+              !Self.isSymbolicLink(manifestURL),
+              Self.isRegularFile(manifestURL) else {
+            return
+        }
         guard let data = try? Data(contentsOf: manifestURL),
               let records = try? JSONDecoder().decode([PersistedImageArtifact].self, from: data) else {
             return
         }
 
         artifacts = records.compactMap { record in
+            guard Self.isSafeStoredFilename(record.storedFilename) else { return nil }
             let storedURL = directory.appendingPathComponent(record.storedFilename)
-            guard fileManager.fileExists(atPath: storedURL.path) else { return nil }
+            guard Self.isContained(storedURL, in: directory),
+                  !Self.isSymbolicLink(storedURL),
+                  Self.isRegularFile(storedURL) else { return nil }
             return PaintADEImageArtifact(
                 id: record.id,
-                displayName: record.displayName,
+                displayName: Self.safeDisplayName(record.displayName),
                 storedURL: storedURL,
                 createdAt: record.createdAt
             )
@@ -132,11 +180,98 @@ final class PaintADEImageArtifactStore {
                 createdAt: $0.createdAt
             )
         }
-        if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: manifestURL, options: .atomic)
-            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
+        if let data = try? JSONEncoder().encode(records),
+           Self.isRealDirectory(directory),
+           !Self.isSymbolicLink(manifestURL) {
+            do {
+                try data.write(to: manifestURL, options: .atomic)
+                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
+            } catch {
+                PaintADELog.failure("Images", "artifact manifest unavailable", error: error)
+            }
         }
+        hardenPermissions()
         onChanged?(artifacts)
+    }
+
+    /// Image artifacts are PaintADE-owned private data. This intentionally
+    /// touches only the artifact directory, never a delivered workspace copy.
+    private func hardenPermissions() {
+        guard Self.isRealDirectory(directory) else { return }
+        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let entries = (try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for entry in entries {
+            if (try? fileManager.destinationOfSymbolicLink(atPath: entry.path)) != nil { continue }
+            var isDirectory = ObjCBool(false)
+            guard fileManager.fileExists(atPath: entry.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: entry.path)
+        }
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        guard !isSymbolicLink(url) else { return false }
+        var isDirectory = ObjCBool(false)
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        guard !isSymbolicLink(url),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else {
+            return false
+        }
+        return type == .typeRegular
+    }
+
+    private static func isContained(_ url: URL, in directory: URL) -> Bool {
+        let directoryPath = directory.standardizedFileURL.path
+        let filePath = url.standardizedFileURL.path
+        return filePath.hasPrefix(directoryPath + "/")
+    }
+
+    private static func isSafeStoredFilename(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              value != ".",
+              value != "..",
+              !value.contains("/"),
+              !value.contains("\\"),
+              !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return false
+        }
+        return true
+    }
+
+    private static func safePathComponent(_ value: String) -> String {
+        let scalars = value.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" {
+                return Character(String(scalar))
+            }
+            return "-"
+        }
+        let result = String(scalars).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return result.isEmpty ? "image" : String(result.prefix(80))
+    }
+
+    private static func safeDisplayName(_ value: String) -> String {
+        let scalars = value.unicodeScalars.map { scalar -> Character in
+            if CharacterSet.alphanumerics.contains(scalar)
+                || scalar == "-" || scalar == "_" || scalar == "." {
+                return Character(String(scalar))
+            }
+            return "-"
+        }
+        let result = String(scalars)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".-"))
+        return result.isEmpty ? "image.png" : String(result.prefix(160))
     }
 
     private static func safeName(_ value: String) -> String {

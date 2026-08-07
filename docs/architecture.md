@@ -1,8 +1,12 @@
 # Architecture Notes
 
+> **Stand:** 2026-08-06. Operative Produktwahrheit und Abnahmekriterien stehen in
+> [`docs/current-state.md`](./current-state.md). Dieses Dokument beschreibt die
+> Verantwortungsgrenzen der nativen Swift/AppKit-Implementierung.
+
 ## System Shape
 
-PaintADE should be a local desktop control layer around cloud-based CLI agents.
+PaintADE is a local desktop control layer around cloud-based CLI agents.
 
 The app owns:
 
@@ -11,8 +15,13 @@ The app owns:
 - session names and metadata
 - voice command interpretation
 - spoken confirmations
-- local state and logs
-- **Peer collaboration** (product default): direct peer messages, durable inbox state, delivery wakeups, and shared/thread/agent memory in SQLite. No elected orchestrator is required.
+- local state, logs, audit and retention
+- **Peer collaboration** (product default): direct peer messages, durable inbox
+  state with transactional pull + SQL-CAS, delivery wakeups, spawn rollback /
+  `partial` outcomes, and shared/thread/agent memory in SQLite. No elected
+  orchestrator is required; spawn requires only a provider (name/task optional).
+- **Provider MCP capability** per card: `native-mcp`, `cli-fallback`, or
+  `unavailable` (single matrix in `ProviderDelivery` + docs).
 - **Explicit Board compatibility**: file-backed workers + assignments under
   `boards/<session>/`, PTY envelopes with 90s fail-to-idle, CAS results. It is
   separate from the Peer bus and is not exposed through the MCP peer tool list.
@@ -32,15 +41,13 @@ The cloud CLIs own:
 
 The desktop shell renders the workspace, agent panes, status bar, desktop switcher, and command surfaces.
 
-It should support:
+It supports:
 
-- focused agent view
-- split layouts
-- grid layouts
-- project desktops
-- shared Canvas navigation for agent and browser cards
-- agent list
-- session status indicators
+- focused agent view (temporary spotlight + focus rail)
+- arrangement policies (manual / new-card / automatic) for agent and browser cards
+- project desktops as separate canvas pages with live PTYs preserved
+- shared Canvas world frames; camera navigation exists but is **frozen by default**
+- agent list and session status indicators (including MCP capability on the title)
 
 ### Terminal Runtime
 
@@ -48,10 +55,11 @@ The terminal runtime owns PTY processes for each agent.
 
 Responsibilities:
 
-- start a CLI in a workspace
+- start a CLI only in an existing workspace directory (deleted workspaces fail closed; no silent `$HOME` fallback when a workspace is set)
 - stream PTY output into the native SwiftTerm terminal surface
 - write user or voice-generated input into the PTY
-- detect process exit
+- capture process identity for tree termination; fall back to direct-child cleanup when identity is missing
+- detect process exit and bounded provider-launch timeouts
 - store recent output for summaries and status
 
 ### Session Registry
@@ -108,8 +116,10 @@ messages, confirmed close, unread peer summary, and scoped memory read/write.
 It is role-neutral: no orchestrator needs to be elected.
 
 While Realtime is active, normal TTS confirmations are suppressed to prevent
-two voices speaking at once. `qwen3.5-omni-flash-realtime` is not the current
-implementation.
+two voices speaking at once. Audio is back-pressured (latest frame only),
+control traffic is separate, and handshake/request timeouts are finite. Stop
+and connection failure share cleanup (including pending confirmations and TTS
+suppression). `qwen3.5-omni-flash-realtime` is not the current implementation.
 
 Fusion intent example:
 
@@ -123,28 +133,30 @@ Fusion intent example:
 
 ### Safety Layer
 
-The safety layer decides whether an action needs confirmation.
+The safety layer decides whether an action needs confirmation. It is a
+classifier, **not** a shell sandbox: provider CLI rights remain a separate
+boundary.
 
-Require confirmation for:
+- After an optional Voice task rewrite, SafetyGate classifies the **exact final
+  text** that would be sent (and the original). Harmless source + dangerous
+  rewrite requires a new confirmation that quotes the final text.
+- Typed, Fusion and Realtime confirmation paths share the same rules.
+- Require confirmation for dangerous task patterns (e.g. `rm`, package installs,
+  `git push` / force, process kill / agent close in default modes).
 
-- deleting files
-- killing processes
-- running arbitrary shell commands outside an agent session
-- package installs
-- git push or release actions
-- exposing secrets
-- sending large tasks to many agents at once
+Normal diagnostics are content-free (`PaintADELog`); raw transcripts/tasks/model
+bodies are only available with the local `PAINTADE_DEBUG_DIAGNOSTICS=1` switch.
 
 ### Orchestration Layer
 
 PaintADE coordinates multiple agents through a stable peer protocol, not fuzzy conventions:
 
-- **Peer bus:** agents address one another by stable ids or names; messages persist independently of the current PTY delivery attempt and expose `queued → delivered → processing → complete|failed`. A PTY/control wake-up is only a hint and never consumes the message. The receiving agent calls the MCP tool `paintade_inbox` or the CLI command `paintade peer_inbox`; that call returns unread messages once (default 20, hard cap 50) and records `inbox_read_at`. Historical messages are fetched explicitly with `paintade_get_message`. Agents can answer with a direct message using `reply_to`.
-- **Voice entry:** user voice messages take the same peer path through `sendPeerMessageFromUser`; the explicit Board compatibility path remains separate so an agent capability can never be confused with user voice authority.
-- **Cross-agent memory:** `shared` memory is workspace-wide, `thread` memory is keyed by `conversation_id`, and `agent` memory is private to its owner. The app enforces scope access; the agents do not need a coordinator to share context.
-
+- **Peer bus:** agents address one another by stable ids or names; messages persist independently of the current PTY delivery attempt and expose `queued → delivered → processing → complete|failed`. A PTY/control wake-up is only a hint and never consumes the message. The receiving agent calls the MCP tool `paintade_inbox` or the CLI command `paintade peer_inbox`; that call returns unread messages once (default 20, hard cap 50) inside a SQLite transaction, advances status with SQL compare-and-swap against the observed status, and records `inbox_read_at`. A late wake failure may only annotate still-unread `queued` messages. Historical messages are fetched explicitly with `paintade_get_message`. Agents can answer with a direct message using `reply_to`.
+- **Spawn:** only `provider` is required. Optional first task is a normal peer message; on persistence failure the new card is rolled back, or an explicit `partial` outcome with stable agent id is returned if layout cleanup cannot be saved.
+- **Voice entry:** user voice messages take the same peer path through `sendPeerMessageFromUser`; the explicit Board compatibility path remains separate so an agent capability can never be confused with user voice authority. Grok Realtime inbox is a non-consuming unread snapshot for open cards only.
+- **Cross-agent memory:** `shared` memory is workspace-wide, `thread` memory is keyed by `conversation_id`, and `agent` memory is private to its owner. The app enforces scope access; the agents do not need a coordinator to share context. Terminal peer messages older than 90 days and memory older than 180 days are pruned; non-terminal messages are retained.
 - **Ids:** every agent card and every peer message carries a stable UUID beside its display name. Agent ids persist with the window layout; addressing between agents uses exact ids, while name resolution remains only as a human/voice fallback.
-- **Launch states:** cards report `created` → `ready`/`failed` as observed from the terminal (best effort — the provider CLI's "command not found" is a real failure signal; queued input is dropped there).
+- **Launch states:** cards report `created` → `ready`/`failed` as observed from the terminal (best effort — the provider CLI's "command not found" is a real failure signal; queued input is dropped there). Capability state is reported separately on the card.
 - **Board lifecycle:** the explicit Board compatibility path uses its own
   assignment/result records and is not part of the PeerMessage lifecycle.
 
@@ -152,6 +164,7 @@ PaintADE coordinates multiple agents through a stable peer protocol, not fuzzy c
 
 The `paintade` CLI talks to the running app over a token-protected request/response protocol:
 
+- **Single instance:** one live PaintADE process owns the bridge directory via `flock` on `instance.lock`. A second instance fails closed before clearing inbox/outbox/session files. Ordered stop removes `session.json`; orphaned artifacts expire after a short TTL. CLI/MCP calls use a finite timeout.
 - **Transport:** atomic files under `~/Library/Application Support/PaintADE/bridge/` — the CLI writes `inbox/<id>.req.json` (tmp + rename), the app answers `outbox/<id>.res.json`, the CLI polls. Requests execute at-most-once (unlink before handling), responses publish via rename so a poller never sees partial writes.
 - **Capabilities:** identity is decided server-side from the presented secret, never claimed. Two classes (32 random bytes each, constant-time compared, SHA256-keyed in an in-memory per-launch registry): a USER capability published only in a 0600 `session.json` (plain terminals and external shells authenticate as the user), and per-card AGENT tokens injected only into provider PTYs (`PAINTADE_AGENT_TOKEN`; `PAINTADE_TOKEN` carries the same value — never the user token). `PAINTADE_AGENT_ID`/`_NAME` are display-only labels; mismatches against the resolved identity are audited (`bridge.identity-mismatch`). Missing/unknown identity grants *nothing* — the CLI fails instead of falling through to user rights in agent context. Peer ACL: agents may send messages, read their own inbox, complete messages addressed to them, and use shared/thread memory; the explicit Board ACL remains lead-bound for compatibility.
 - **Trust boundary:** the user login session. 0700 dirs / 0600 files stop other accounts and casual browsing; a determined same-user process can still read `session.json` and thereby act as the user — documented limitation, not a solvable gap without a privileged helper.
@@ -164,12 +177,25 @@ cards or a relative HTML preview in their workspace; local file previews are
 temporary, while regular browser-card URL/title/geometry state may persist.
 Page content is never sent to Voice or the Peer bus.
 
+### Persistence
+
+- SQLite schema setup and `busy_timeout` are fail-closed; a broken store does not
+  pretend empty defaults.
+- Layout saves are transactional; failures surface once as content-free UI
+  feedback and audit. Debounce timing is owned by `PersistenceCoordinator`.
+- New project folders are single validated components under
+  `~/Documents/PaintADE-Projekte` (`ProjectPathPolicy`); real paths must stay
+  under the base.
+- Image artifacts live in a `0700` directory with `0600` files; workspace copies
+  are never cleaned by app retention.
+
 ### Audit Trail
 
 Every external action is logged compactly to `audit.jsonl`: bridge calls
 (including rejected attempts), lifecycle events, peer delivery outcomes, Board
 compatibility events, and YOLO toggles. Fields are who/what/target/outcome/time
-plus non-sensitive detail — never message text, results, or page content.
+plus non-sensitive detail — never message text, results, or page content. The
+file rotates at 1 MiB or 30 days and keeps two owner-only archives.
 
 ## First Implementation Principle
 

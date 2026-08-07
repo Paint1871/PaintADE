@@ -21,6 +21,17 @@ enum PeerMessageStatus: String, CaseIterable, Equatable {
     /// failed one, a later retry must create a new message instead of
     /// reopening the old fact. Repeating the current state stays idempotent.
     static func allowsTransition(from: Self, to: Self) -> Bool {
+        PeerMessageStatusMachine.allowsTransition(from: from, to: to)
+    }
+}
+
+/// Pure status rules shared by SQLite CAS updates and the AppKit delivery
+/// callbacks. Keeping the wake/inbox ordering here makes late-callback
+/// regressions testable without constructing a WindowManager.
+enum PeerMessageStatusMachine {
+    static let wakeFailureMessage = "Peer-Wakeup konnte nicht zugestellt werden."
+
+    static func allowsTransition(from: PeerMessageStatus, to: PeerMessageStatus) -> Bool {
         guard from != to else { return true }
         switch from {
         case .queued:
@@ -33,6 +44,27 @@ enum PeerMessageStatus: String, CaseIterable, Equatable {
         case .complete, .failed:
             return false
         }
+    }
+
+    /// A failed PTY wake may only annotate a still-queued, still-unread
+    /// message. Once the inbox cursor moved, the callback is stale.
+    static func canApplyWakeFailure(to message: PeerMessage) -> Bool {
+        message.status == .queued && message.inboxReadAt == nil
+    }
+
+    /// Computes the durable result of an inbox pull. A legacy/in-flight
+    /// message that is already processing is marked read without regressing it
+    /// to delivered; a queued message advances exactly once.
+    static func afterInboxPull(_ message: PeerMessage, at date: Date) -> PeerMessage? {
+        guard !message.status.isTerminal, message.inboxReadAt == nil else { return nil }
+        var updated = message
+        updated.inboxReadAt = date
+        updated.error = nil
+        if updated.status == .queued {
+            updated.status = .delivered
+            updated.deliveredAt = updated.deliveredAt ?? date
+        }
+        return updated
     }
 }
 

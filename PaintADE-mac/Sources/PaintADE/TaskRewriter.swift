@@ -53,26 +53,40 @@ enum TaskRewriter {
                     .first { !$0.isEmpty } ?? ""
                 let result = firstLine.trimmingCharacters(in: CharacterSet(charactersIn: " \"'`*"))
                 if result.isEmpty {
-                    print("[Rewrite] \(model): empty result (raw head: \(raw.prefix(160))) — keeping original")
+                    PaintADELog.event("Rewrite", "empty result", fields: [
+                        "model": model,
+                        "inputLength": String(trimmed.count),
+                    ])
                     return task
                 }
                 if result.count > 250 {
-                    print("[Rewrite] \(model): oversized result (\(result.count) chars, raw head: \(raw.prefix(160))) — keeping original")
+                    PaintADELog.event("Rewrite", "oversized result", fields: [
+                        "model": model,
+                        "inputLength": String(trimmed.count),
+                        "outputLength": String(result.count),
+                    ])
                     return task
                 }
-                print("[Rewrite] \(model): '\(trimmed)' -> '\(result)'")
+                PaintADELog.sensitive("Rewrite", "rewrite completed", value: result, fields: [
+                    "model": model,
+                    "inputLength": String(trimmed.count),
+                ])
                 return result
             } catch let error as GroqChat.ChatError {
                 switch error {
-                case .httpStatus(let code, _) where code == 404 || code == 429:
-                    print("[Rewrite] \(model) unavailable (HTTP \(code)) — trying fallback model")
+                case .httpStatus(let code) where code == 404 || code == 429:
+                    PaintADELog.event("Rewrite", "model unavailable", fields: [
+                        "model": model,
+                        "status": String(code),
+                        "fallback": "true",
+                    ])
                     continue
                 default:
-                    print("[Rewrite] error: \(error.localizedDescription) — keeping original")
+                    PaintADELog.failure("Rewrite", "rewrite failed", error: error, fields: ["model": model])
                     return task
                 }
             } catch {
-                print("[Rewrite] error: \(error.localizedDescription) — keeping original")
+                PaintADELog.failure("Rewrite", "rewrite failed", error: error, fields: ["model": model])
                 return task
             }
         }

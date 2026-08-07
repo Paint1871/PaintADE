@@ -1,0 +1,35 @@
+name: PaintADE macOS
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: PaintADE-mac
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Swift targets
+        run: swift build
+
+      - name: Run XCTest target
+        run: swift test
+
+      - name: Run PaintADE selftest
+        run: swift run PaintADE --selftest
+
+      - name: Run MCP selftest
+        run: swift run PaintADEMCP --selftest
+
+      - name: Build and lint app bundle
+        run: |
+          ./build_app.sh debug
+          plutil -lint PaintADE.app/Contents/Info.plist
+          test -x PaintADE.app/Contents/MacOS/PaintADE
+          test -x PaintADE.app/Contents/Resources/paintade
+          test -x PaintADE.app/Contents/Resources/paintade-mcp
+          PaintADE.app/Contents/MacOS/PaintADE --selftest

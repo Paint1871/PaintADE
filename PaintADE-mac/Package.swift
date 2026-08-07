@@ -22,6 +22,11 @@ let package = Package(
         .executableTarget(
             name: "PaintADEMCP",
             path: "Sources/PaintADEMCP"
+        ),
+        .testTarget(
+            name: "PaintADETests",
+            dependencies: ["PaintADE"],
+            path: "Tests/PaintADETests"
         )
     ]
 )

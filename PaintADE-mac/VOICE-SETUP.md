@@ -19,6 +19,9 @@ PaintADE hat zwei getrennte Voice-Pfade:
 
 Grok Realtime ersetzt nicht die Sicherheitslogik der Fusion-Pipeline. Seine
 mutierenden App-Tools laufen ebenfalls durch PaintADEs Confirmation-Gates.
+Fusion Voice wendet den SafetyGate **nach** einem optionalen Task-Rewrite auf
+den tatsächlich versendeten finalen Text an und zitiert diesen in der
+Bestätigungsfrage. Ein Rewrite ist keine Shell-Sandbox.
 
 ## Grok Realtime Voice
 
@@ -47,6 +50,12 @@ die automatische Abschaltung aus, maximal sind 3600 Sekunden.
 
 Wenn Realtime läuft, unterdrückt PaintADE die normalen TTS-Bestätigungen, damit
 Realtime-Stimme und Qwen/Grok/Piper/System-TTS nicht gleichzeitig sprechen.
+Bei Stop oder Verbindungsabbruch werden offene Voice-Bestätigungen geleert und
+die TTS-Unterdrückung zurückgesetzt. Audio- und Handshake-Pfade sind begrenzt
+(Backpressure, Timeouts); Details: [`docs/grok-realtime-voice.md`](../docs/grok-realtime-voice.md).
+
+Normale Logs bleiben content-free. Rohdiagnostik (Transkripte/Tasks) nur lokal
+über `PAINTADE_DEBUG_DIAGNOSTICS=1` und nicht teilen.
 
 ## 1. Config-Datei
 

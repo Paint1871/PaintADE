@@ -1,8 +1,12 @@
 # PaintADE Hardening Audit — 2026-08-02
 
 > **Historische Momentaufnahme vom 2026-08-02.** Dieses Audit dokumentiert den
-> damaligen Prüfstand. Aktuelle Architektur, Voice-Tools und Inbox-Semantik
-> stehen in [`docs/current-state.md`](./current-state.md).
+> damaligen Prüfstand. Spätere Hardening-Arbeit (2026-08-06 deep-dive: CAS,
+> Bridge-Lock, SafetyGate post-rewrite, Retention, XCTest/CI) ist in
+> [`docs/current-state.md`](./current-state.md),
+> [`docs/testing.md`](./testing.md) und
+> [`docs/agent-workplan-deep-dive-2026-08-06.md`](./agent-workplan-deep-dive-2026-08-06.md)
+> nachvollziehbar.
 
 ## Ergebnis
 

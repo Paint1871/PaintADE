@@ -6,7 +6,8 @@
 > und [`docs/first-session.md`](./first-session.md) lesen. Peer-Spawns,
 > Peer-Send, Inbox und Memory brauchen keine Orchestrator-Rolle. Der entfernte
 > Heavy-Run-Stack und `heavyRunsEnabled` sind keine gültigen Voraussetzungen
-> mehr.
+> mehr. MCP listet **keine** Board-Tools; Board läuft nur über die expliziten
+> CLI-/Bridge-Verben `spawn` / `assign` / `result` / `collect` / `board`.
 
 Die MCP-Facade listet ausschließlich den aktuellen Peer-Vertrag. `paintade_spawn`
 im MCP ist daher ein Peer-Spawn und kein Board-Spawn; der folgende Board-Workflow

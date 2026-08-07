@@ -1,8 +1,15 @@
 # Lightweight Board Orchestration (PaintADE)
 
+> **Historisches Design.** Beschreibt den expliziten Board-/Lead-Pfad und den
+> früheren `heavyRunsEnabled`-Park. Der aktuelle Produktvertrag ist peer-first
+> und rollenneutral; Claim-/Heavy-Run ist entfernt. Für Betrieb und MCP siehe
+> [`docs/current-state.md`](./current-state.md) und
+> [`docs/board-runbook.md`](./board-runbook.md). Die Tabellen unten sind
+> Entwurfs-/Reviewstand, keine offene Bauanleitung.
+
 | Field | Value |
 | --- | --- |
-| **Status** | Shipped (PR1–PR4); see post-ship scan/ideas + hardening follow-ups |
+| **Status** | Historical design (PR1–PR4 shipped as Board **compatibility** only; not the peer-first product path) |
 | **Author** | — |
 | **Date** | 2026-07-31 |
 | **Audience** | Senior engineers implementing multi-agent orchestration |

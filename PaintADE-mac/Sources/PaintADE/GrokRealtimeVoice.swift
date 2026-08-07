@@ -126,6 +126,38 @@ enum GrokVoiceBrowserCloseTarget {
 /// pi-spacexai, but the product path is now entirely native: AVAudioEngine
 /// captures and plays PCM audio, URLSessionWebSocketTask carries Realtime
 /// events, and PaintADE's existing tool bridge handles agent actions.
+struct GrokAudioSendBuffer: Equatable {
+    let capacity: Int
+    private(set) var frames: [String] = []
+    private(set) var droppedFrames = 0
+
+    init(capacity: Int = 1) {
+        self.capacity = max(1, capacity)
+    }
+
+    @discardableResult
+    mutating func enqueue(_ frame: String) -> Bool {
+        guard !frame.isEmpty else { return false }
+        var dropped = false
+        if frames.count >= capacity {
+            frames.removeFirst()
+            droppedFrames += 1
+            dropped = true
+        }
+        frames.append(frame)
+        return dropped
+    }
+
+    mutating func dequeue() -> String? {
+        guard !frames.isEmpty else { return nil }
+        return frames.removeFirst()
+    }
+
+    mutating func removeAll() {
+        frames.removeAll(keepingCapacity: true)
+    }
+}
+
 final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     typealias ToolHandler = (_ name: String, _ arguments: [String: Any]) -> [String: Any]
 
@@ -136,6 +168,8 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         case invalidClientSecret
         case invalidServerResponse
         case connectionFailed
+        case handshakeTimedOut
+        case server(String)
 
         var errorDescription: String? {
             switch self {
@@ -151,6 +185,13 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                 return "xAI hat eine ungültige Realtime-Antwort geliefert."
             case .connectionFailed:
                 return "Grok Realtime konnte nicht verbunden werden."
+            case .handshakeTimedOut:
+                return "Grok Realtime hat den Session-Handshake nicht rechtzeitig bestätigt."
+            case .server(let message):
+                let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty
+                    ? "Grok Realtime hat einen Sitzungsfehler gemeldet."
+                    : "Grok Realtime: \(String(clean.prefix(400)))"
             }
         }
     }
@@ -161,7 +202,17 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private let idleTimeout: TimeInterval
     private let toolHandler: ToolHandler
     private let audioQueue = DispatchQueue(label: "com.paintade.grok-native-audio", qos: .userInitiated)
+    private let audioQueueKey = DispatchSpecificKey<Void>()
+    private let controlQueue = DispatchQueue(label: "com.paintade.grok-native-control", qos: .userInitiated)
     private let toolQueue = DispatchQueue(label: "com.paintade.grok-native-tools", qos: .userInitiated)
+    /// At most two capture callbacks may be waiting for the serial audio
+    /// worker. A stalled socket therefore drops frames at the edge instead
+    /// of growing a GCD block queue.
+    private let audioWorkGate = DispatchSemaphore(value: 2)
+    private let stateLock = NSLock()
+    private var runtimeGeneration: UInt64 = 0
+    static let requestTimeout: TimeInterval = 15
+    static let handshakeTimeout: TimeInterval = 15
 
     private var urlSession: URLSession?
     private var socket: URLSessionWebSocketTask?
@@ -169,16 +220,28 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private var playerNode: AVAudioPlayerNode?
     private var inputConverter: AVAudioConverter?
     private var inputTargetFormat: AVAudioFormat?
+    private var pendingAudio = GrokAudioSendBuffer(capacity: 1)
+    private var audioSendInFlight = false
     private var isStarting = false
     private var shouldRun = false
     private var didInstallInputTap = false
     private var transcriptBuffer = ""
     private var idleTimer: DispatchSourceTimer?
+    private var handshakeTimeoutWork: DispatchWorkItem?
     private var lastSpeechAt = Date()
 
     /// UI-facing state. All callbacks are delivered on the main queue.
-    private(set) var isRunning = false
-    var isActive: Bool { isStarting || isRunning }
+    private var runningState = false
+    var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return runningState
+    }
+    var isActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isStarting || runningState
+    }
     var onStateChanged: ((String) -> Void)?
     var onTranscript: ((String) -> Void)?
     var onSpeakingChanged: ((Bool) -> Void)?
@@ -199,61 +262,105 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         self.idleTimeout = max(0, idleTimeout)
         self.toolHandler = toolHandler
         super.init()
+        audioQueue.setSpecific(key: audioQueueKey, value: ())
     }
 
     deinit {
         stop()
     }
 
+    private func isCurrent(_ generation: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return shouldRun && runtimeGeneration == generation
+    }
+
+    private func currentSocketGeneration(
+        session: URLSession,
+        task: URLSessionWebSocketTask
+    ) -> UInt64? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard shouldRun, urlSession === session, socket === task else { return nil }
+        return runtimeGeneration
+    }
+
     func start() {
-        guard !isStarting, !isRunning else { return }
-        NSLog("[GrokNative] start requested model=\(model) voice=\(voice)")
+        stateLock.lock()
+        guard !isStarting, !runningState else {
+            stateLock.unlock()
+            return
+        }
+        runtimeGeneration &+= 1
+        let generation = runtimeGeneration
         isStarting = true
         shouldRun = true
+        stateLock.unlock()
+        NSLog("[GrokNative] start requested model=\(model) voice=\(voice)")
         publishState("Mikrofon wird vorbereitet …")
         requestMicrophoneAccess { [weak self] granted in
             guard let self else { return }
+            guard self.isCurrent(generation) else { return }
             guard granted else {
-                self.finishStart(with: VoiceError.microphoneDenied)
+                self.finishStart(with: VoiceError.microphoneDenied, generation: generation)
                 return
             }
             Task { [weak self] in
-                await self?.connect()
+                await self?.connect(generation: generation)
             }
         }
     }
 
     func stop() {
-        let wasActive = isRunning || isStarting || shouldRun
+        let wasActive = cleanupRuntime()
         NSLog("[GrokNative] stop requested active=\(wasActive)")
-        shouldRun = false
-        isStarting = false
-        isRunning = false
-        socket?.cancel(with: .goingAway, reason: nil)
-        socket = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
-        stopAudio()
         if wasActive {
             publishState("Bereit")
             DispatchQueue.main.async { [weak self] in self?.onStopped?() }
         }
     }
 
-    private func connect() async {
+    @discardableResult
+    private func cleanupRuntime() -> Bool {
+        stateLock.lock()
+        let wasActive = runningState || isStarting || shouldRun
+        runtimeGeneration &+= 1
+        shouldRun = false
+        isStarting = false
+        runningState = false
+        let timeout = handshakeTimeoutWork
+        handshakeTimeoutWork = nil
+        let activeSocket = socket
+        socket = nil
+        let activeSession = urlSession
+        urlSession = nil
+        stateLock.unlock()
+        timeout?.cancel()
+        activeSocket?.cancel(with: .goingAway, reason: nil)
+        activeSession?.invalidateAndCancel()
+        audioQueue.async { [weak self] in
+            self?.pendingAudio.removeAll()
+            self?.audioSendInFlight = false
+        }
+        stopAudio()
+        return wasActive
+    }
+
+    private func connect(generation: UInt64) async {
         do {
             let bearer = try await oauth.bearerToken()
-            guard shouldRun else { return }
+            guard isCurrent(generation) else { return }
             let clientSecret = try await requestClientSecret(bearer: bearer)
-            guard shouldRun else { return }
-            try openSocket(clientSecret: clientSecret)
+            guard isCurrent(generation) else { return }
+            try openSocket(clientSecret: clientSecret, generation: generation)
         } catch {
-            finishStart(with: error)
+            finishStart(with: error, generation: generation)
         }
     }
 
     private func requestClientSecret(bearer: String) async throws -> String {
         var request = URLRequest(url: URL(string: "https://api.x.ai/v1/realtime/client_secrets")!)
+        request.timeoutInterval = Self.requestTimeout
         request.httpMethod = "POST"
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -273,7 +380,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         return value
     }
 
-    private func openSocket(clientSecret: String) throws {
+    private func openSocket(clientSecret: String, generation: UInt64) throws {
         guard let url = URL(string: "wss://api.x.ai/v1/realtime?model=\(model.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? model)") else {
             throw VoiceError.connectionFailed
         }
@@ -283,32 +390,62 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         // which cannot set Authorization during a WebSocket handshake.
         request.setValue("Bearer \(clientSecret)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = Self.requestTimeout
         NSLog("[GrokNative] opening websocket model=\(model)")
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        urlSession = session
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = Self.requestTimeout
+        configuration.timeoutIntervalForResource = Self.requestTimeout
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         let task = session.webSocketTask(with: request)
+        stateLock.lock()
+        guard shouldRun, runtimeGeneration == generation else {
+            stateLock.unlock()
+            session.invalidateAndCancel()
+            return
+        }
+        urlSession = session
         socket = task
+        stateLock.unlock()
         task.resume()
-        receiveNext()
+        receiveNext(generation: generation)
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            self.stateLock.lock()
+            let stillStarting = self.isStarting && !self.runningState
+            self.stateLock.unlock()
+            guard stillStarting else { return }
+            self.finishStart(with: VoiceError.handshakeTimedOut, generation: generation)
+        }
+        stateLock.lock()
+        handshakeTimeoutWork?.cancel()
+        handshakeTimeoutWork = timeout
+        stateLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.handshakeTimeout, execute: timeout)
         publishState("Verbinde mit Grok Realtime …")
     }
 
-    private func receiveNext() {
-        guard shouldRun, let socket else { return }
+    private func receiveNext(generation: UInt64) {
+        stateLock.lock()
+        guard shouldRun, runtimeGeneration == generation, let socket else {
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
         socket.receive { [weak self] result in
             guard let self else { return }
+            guard self.isCurrent(generation) else { return }
             switch result {
             case .success(let message):
-                self.handle(message)
-                self.receiveNext()
+                self.handle(message, generation: generation)
+                self.receiveNext(generation: generation)
             case .failure(let error):
-                guard self.shouldRun else { return }
-                self.finishStart(with: error)
+                self.finishStart(with: error, generation: generation)
             }
         }
     }
 
-    private func handle(_ message: URLSessionWebSocketTask.Message) {
+    private func handle(_ message: URLSessionWebSocketTask.Message, generation: UInt64) {
+        guard isCurrent(generation) else { return }
         let data: Data?
         switch message {
         case .string(let text): data = text.data(using: .utf8)
@@ -345,20 +482,35 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         case "response.done":
             publishSpeaking(false)
         case "response.function_call_arguments.done":
-            handleToolCall(event)
+            handleToolCall(event, generation: generation)
         case "error":
             let errorObject = event["error"] as? [String: Any]
             let message = errorObject?["message"] as? String ?? "Unbekannter Realtime-Fehler"
-            publishError(message)
+            // A server error terminates this Realtime session. Keeping the
+            // socket alive here would leave Voice active while the app-side
+            // confirmation and TTS state still belong to a failed session.
+            finishStart(with: VoiceError.server(message), generation: generation)
         case "session.created", "session.updated":
-            if !isRunning {
+            stateLock.lock()
+            let needsAudio = shouldRun && runtimeGeneration == generation && !runningState
+            stateLock.unlock()
+            if needsAudio {
                 do {
                     try startAudio()
+                    guard isCurrent(generation) else {
+                        stopAudio()
+                        return
+                    }
+                    stateLock.lock()
+                    let timeout = handshakeTimeoutWork
+                    handshakeTimeoutWork = nil
                     isStarting = false
-                    isRunning = true
+                    runningState = true
+                    stateLock.unlock()
+                    timeout?.cancel()
                     publishState("Verbunden · sprich los")
                 } catch {
-                    finishStart(with: error)
+                    finishStart(with: error, generation: generation)
                 }
             }
         default:
@@ -366,7 +518,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func sendSessionUpdate() {
+    private func sendSessionUpdate(generation: UInt64) {
         let session: [String: Any] = [
             "voice": voice,
             "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einer Peer-Nachricht startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, aktuelle Peer-Inbox, Peer-Nachrichten und Shared Memory. Die aktuelle Inbox ist peer-first: Sie zeigt nur neue, ungelesene Nachrichten für aktuell geöffnete Agenten; Board-Kompatibilitätsdaten sind kein aktueller Peer-Auftrag. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach offenen Browserkarten oder Research-Previews fragt, rufe paintade_list_browsers auf; es liefert Titel, URL, Quelle sowie Local-Preview- und Fokusstatus, aber niemals Seiteninhalt. Wenn der Nutzer eine Browserkarte fokussieren möchte, nutze paintade_focus_browser. Wenn der Nutzer wieder alle Karten sehen möchte, nutze paintade_exit_focus. Zum Beenden einer Browserkarte nutze paintade_close_browser; reference ist optional, bei „schließ den Browser“ lässt du es weg. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close_browser auf. Wenn mehrere Browserkarten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Titel oder der ID. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Melde Peer-Nachrichten nur als gespeichert oder zugestellt, wenn das Tool diesen Status tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Browserkarten, Nachrichten, Ergebnisse oder Memory-Einträge.",
@@ -388,10 +540,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
             ],
             "tools": Self.tools,
         ]
-        send(["type": "session.update", "session": session])
+        send(["type": "session.update", "session": session], generation: generation)
     }
 
-    private func handleToolCall(_ event: [String: Any]) {
+    private func handleToolCall(_ event: [String: Any], generation: UInt64) {
         guard let name = event["name"] as? String,
               let callID = event["call_id"] as? String else { return }
         let rawArguments = event["arguments"] as? String ?? "{}"
@@ -411,23 +563,88 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                     "call_id": callID,
                     "output": Self.jsonString(result),
                 ],
-            ])
-            self.send(["type": "response.create"])
+            ], generation: generation)
+            self.send(["type": "response.create"], generation: generation)
             self.publishState(result["confirmationRequired"] as? Bool == true ? "Warte auf deine Bestätigung …" : "PaintADE verarbeitet …")
         }
     }
 
-    private func send(_ object: [String: Any]) {
+    private func send(_ object: [String: Any], generation: UInt64? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let text = String(data: data, encoding: .utf8) else { return }
-        audioQueue.async { [weak self] in
-            self?.socket?.send(.string(text)) { [weak self] error in
-                if let error { self?.publishError(error.localizedDescription) }
+        // Control messages have their own queue. They never wait behind the
+        // audio producer when the network is slow.
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let valid = self.shouldRun
+                && (generation == nil || self.runtimeGeneration == generation)
+            let socket = self.socket
+            self.stateLock.unlock()
+            guard valid, let socket else { return }
+            socket.send(.string(text)) { [weak self] error in
+                guard let error else { return }
+                guard let self else { return }
+                if let generation, self.isCurrent(generation) {
+                    self.finishStart(with: error, generation: generation)
+                } else if generation == nil {
+                    self.finishStart(with: error)
+                }
+            }
+        }
+    }
+
+    private func flushAudioIfPossible() {
+        stateLock.lock()
+        let active = shouldRun
+        let generation = runtimeGeneration
+        let socket = self.socket
+        stateLock.unlock()
+        guard !audioSendInFlight, active, let socket else {
+            if socket == nil { pendingAudio.removeAll() }
+            return
+        }
+        guard let payload = pendingAudio.dequeue() else { return }
+        let object: [String: Any] = [
+            "type": "input_audio_buffer.append",
+            "audio": payload,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let text = String(data: data, encoding: .utf8) else { return }
+        audioSendInFlight = true
+        socket.send(.string(text)) { [weak self] error in
+            guard let self else { return }
+            self.audioQueue.async {
+                self.audioSendInFlight = false
+                if let error {
+                    self.pendingAudio.removeAll()
+                    if self.isCurrent(generation) {
+                        self.finishStart(with: error, generation: generation)
+                    }
+                } else {
+                    self.flushAudioIfPossible()
+                }
             }
         }
     }
 
     private func startAudio() throws {
+        if DispatchQueue.getSpecific(key: audioQueueKey) != nil {
+            try startAudioOnAudioQueue()
+            return
+        }
+        var capturedError: Error?
+        audioQueue.sync {
+            do {
+                try startAudioOnAudioQueue()
+            } catch {
+                capturedError = error
+            }
+        }
+        if let capturedError { throw capturedError }
+    }
+
+    private func startAudioOnAudioQueue() throws {
         guard audioEngine == nil else { return }
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
@@ -445,8 +662,11 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         // mono Realtime buffer terminate the process with an AVFAudio
         // channel-count exception.
         engine.connect(player, to: engine.mainMixerNode, format: target)
+        stateLock.lock()
         inputConverter = converter
         inputTargetFormat = target
+        lastSpeechAt = Date()
+        stateLock.unlock()
         input.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) { [weak self] buffer, _ in
             self?.capture(buffer)
         }
@@ -462,12 +682,16 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         player.play()
         audioEngine = engine
         playerNode = player
-        lastSpeechAt = Date()
         startIdleMonitor()
     }
 
     private func capture(_ buffer: AVAudioPCMBuffer) {
-        guard shouldRun, let converter = inputConverter, let target = inputTargetFormat else { return }
+        stateLock.lock()
+        let active = shouldRun
+        let converter = inputConverter
+        let target = inputTargetFormat
+        stateLock.unlock()
+        guard active, let converter, let target else { return }
         let ratio = target.sampleRate / max(1, buffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio)) + 1))
         guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
@@ -494,13 +718,20 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         let rms = sqrt(energy / Double(max(1, pcm.count)))
         let data = Data(bytes: pcm, count: pcm.count * MemoryLayout<Int16>.size)
         let payload = data.base64EncodedString()
+        guard audioWorkGate.wait(timeout: .now()) == .success else { return }
         audioQueue.async { [weak self] in
+            defer { self?.audioWorkGate.signal() }
             guard let self else { return }
             // The audio still reaches xAI for server-side VAD, but only real
             // speech resets the local idle guard. A silent microphone must not
             // keep a paid Realtime session alive forever.
-            if rms >= 0.012 { self.lastSpeechAt = Date() }
-            self.send(["type": "input_audio_buffer.append", "audio": payload])
+            if rms >= 0.012 {
+                self.stateLock.lock()
+                self.lastSpeechAt = Date()
+                self.stateLock.unlock()
+            }
+            _ = self.pendingAudio.enqueue(payload)
+            self.flushAudioIfPossible()
         }
     }
 
@@ -510,8 +741,13 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
-            guard let self, self.shouldRun, self.isRunning else { return }
-            guard Date().timeIntervalSince(self.lastSpeechAt) >= self.idleTimeout else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let active = self.shouldRun && self.runningState
+            let lastSpeechAt = self.lastSpeechAt
+            self.stateLock.unlock()
+            guard active else { return }
+            guard Date().timeIntervalSince(lastSpeechAt) >= self.idleTimeout else { return }
             self.idleTimer?.cancel()
             self.idleTimer = nil
             self.publishState("Voice beendet · Inaktivität")
@@ -573,6 +809,14 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func stopAudio() {
+        if DispatchQueue.getSpecific(key: audioQueueKey) != nil {
+            stopAudioOnAudioQueue()
+        } else {
+            audioQueue.sync { stopAudioOnAudioQueue() }
+        }
+    }
+
+    private func stopAudioOnAudioQueue() {
         stopIdleMonitor()
         if let engine = audioEngine, didInstallInputTap {
             engine.inputNode.removeTap(onBus: 0)
@@ -583,22 +827,19 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         if let playerNode { audioEngine?.detach(playerNode) }
         playerNode = nil
         audioEngine = nil
+        stateLock.lock()
         inputConverter = nil
         inputTargetFormat = nil
+        stateLock.unlock()
     }
 
-    private func finishStart(with error: Error) {
-        guard shouldRun else { return }
-        isStarting = false
-        isRunning = false
-        shouldRun = false
-        socket?.cancel(with: .goingAway, reason: nil)
-        socket = nil
-        urlSession?.invalidateAndCancel()
-        urlSession = nil
-        stopAudio()
+    private func finishStart(with error: Error, generation: UInt64? = nil) {
+        if let generation, !isCurrent(generation) { return }
+        let wasActive = cleanupRuntime()
+        guard wasActive else { return }
         publishError(error.localizedDescription)
         publishState("Fehler · Voice nicht verbunden")
+        DispatchQueue.main.async { [weak self] in self?.onStopped?() }
     }
 
     private func requestMicrophoneAccess(completion: @escaping (Bool) -> Void) {
@@ -660,15 +901,16 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     // MARK: URLSessionWebSocketDelegate
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol webSocketProtocol: String?) {
+        guard let generation = currentSocketGeneration(session: session, task: webSocketTask) else { return }
         NSLog("[GrokNative] websocket opened protocol=\(webSocketProtocol ?? "none")")
         publishState("Realtime verbunden · Audio wird gestartet …")
-        sendSessionUpdate()
+        sendSessionUpdate(generation: generation)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        guard let generation = currentSocketGeneration(session: session, task: webSocketTask) else { return }
         NSLog("[GrokNative] websocket closed code=\(closeCode.rawValue)")
-        guard shouldRun else { return }
-        finishStart(with: VoiceError.connectionFailed)
+        finishStart(with: VoiceError.connectionFailed, generation: generation)
     }
 }
 

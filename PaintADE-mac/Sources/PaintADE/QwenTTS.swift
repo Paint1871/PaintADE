@@ -119,22 +119,20 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
                 )
             } catch {
                 // Retry without instruction when Instruct is the failure mode.
-                let msg = error.localizedDescription.lowercased()
-                let looksLikeBadInstruction = self.instruction != nil && (
-                    msg.contains("instruction") || msg.contains("invalidparameter")
-                )
+                let looksLikeBadInstruction = self.instruction != nil
+                    && (error as? TTSError)?.isInstructionRelated == true
                 if looksLikeBadInstruction {
-                    print("[QwenTTS] instruction rejected — retrying without instruction")
+                    PaintADELog.event("QwenTTS", "instruction rejected; retrying without instruction")
                     do {
                         try await self.synthesizeAndPlay(
                             trimmed, generation: gen, allowInstruction: false, onFailure: onFailure
                         )
                         return
                     } catch {
-                        print("[QwenTTS] \(error.localizedDescription)")
+                        PaintADELog.failure("QwenTTS", "fallback synthesis failed", error: error)
                     }
                 } else {
-                    print("[QwenTTS] \(error.localizedDescription)")
+                    PaintADELog.failure("QwenTTS", "synthesis failed", error: error)
                 }
                 await MainActor.run {
                     guard gen == self.generation else { return }
@@ -177,14 +175,19 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
 
     private enum TTSError: Error, LocalizedError {
         case badURL
-        case httpStatus(Int, String)
+        case httpStatus(Int, instructionRelated: Bool = false)
         case noAudioURL
         case downloadFailed
+
+        var isInstructionRelated: Bool {
+            if case .httpStatus(_, let instructionRelated) = self { return instructionRelated }
+            return false
+        }
 
         var errorDescription: String? {
             switch self {
             case .badURL: return "invalid DashScope URL"
-            case .httpStatus(let code, let body): return "Qwen TTS HTTP \(code): \(body)"
+            case .httpStatus(let code, _): return "Qwen TTS HTTP \(code)"
             case .noAudioURL: return "Qwen TTS response had no audio URL"
             case .downloadFailed: return "Qwen TTS audio download failed"
             }
@@ -249,15 +252,22 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
 
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw TTSError.httpStatus(http.statusCode, String(body.prefix(300)))
+            let body = String(data: data, encoding: .utf8)?.lowercased() ?? ""
+            throw TTSError.httpStatus(
+                http.statusCode,
+                instructionRelated: body.contains("instruction") || body.contains("invalidparameter")
+            )
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TTSError.noAudioURL
         }
         if let code = json["code"] as? String, !code.isEmpty {
             let message = (json["message"] as? String) ?? code
-            throw TTSError.httpStatus(400, message)
+            throw TTSError.httpStatus(
+                400,
+                instructionRelated: (code + " " + message).lowercased().contains("instruction")
+                    || (code + " " + message).lowercased().contains("invalidparameter")
+            )
         }
         let audioURLString: String? = {
             if let output = json["output"] as? [String: Any],
@@ -283,7 +293,11 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
         guard let audioURL = URL(string: secure) else {
             throw TTSError.noAudioURL
         }
-        print("[QwenTTS] audio ready (\(channel.rawValue) / \(model) / \(voice))")
+        PaintADELog.event("QwenTTS", "audio ready", fields: [
+            "channel": channel.rawValue,
+            "model": model,
+            "voice": voice,
+        ])
         return audioURL
     }
 
@@ -325,7 +339,7 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
                 return
             }
         } catch {
-            print("[QwenTTS] playback error: \(error)")
+            PaintADELog.failure("QwenTTS", "playback failed", error: error)
             try? FileManager.default.removeItem(at: url)
             onFailure?()
         }

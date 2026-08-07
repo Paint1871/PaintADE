@@ -11,26 +11,43 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
 - Der normale MCP-Vertrag ist **peer-first und rollenneutral**. Kein Agent muss
   zum Orchestrator gemacht werden. `paintade_spawn`/`paintade peer_spawn`,
   `paintade_send`/`peer_send`, Pull-Inbox und scoped Memory bilden den aktuellen
-  Kollaborationspfad.
+  Kollaborationspfad. Beim Spawn ist nur `provider` Pflicht; Name und Erstauftrag
+  sind optional.
 - `paintade_inbox` im MCP-Pfad liest ungelesene Peer-Nachrichten einmalig
-  (Standard 20, Maximum 50). Historie wird mit `paintade_get_message` gelesen;
-  Wake-ups sind keine Zustellung.
+  (Standard 20, Maximum 50) und markiert den Batch **transaktional**. Historie
+  wird mit `paintade_get_message` gelesen; Wake-ups sind keine Zustellung.
+  Statusübergänge laufen per SQL-CAS; verspätete Wake-Fehler setzen gelesene
+  oder terminale Nachrichten nicht zurück.
+- Spawn mit Erstnachricht ist rollback-fähig; nur wenn auch der Layout-Rollback
+  scheitert, kommt ein explizites `partial`-Ergebnis mit stabiler Agent-ID.
+- Providerkarten zeigen `native-mcp` / `cli-fallback` / `unavailable`. Die Bridge
+  ist pro Prozess single-instance-gesperrt; SQLite ist fail-closed mit
+  `busy_timeout`; Projektordner sind unter `~/Documents/PaintADE-Projekte`
+  hart begrenzt.
+- SafetyGate klassifiziert den **finalen** Text nach optionalem Voice-Rewrite.
+  Normale Logs sind content-free (`PAINTADE_DEBUG_DIAGNOSTICS=1` nur lokal).
+  Audit rotiert; Peer-/Memory-Retention und Bildartefakt-Rechte sind definiert.
 - Der Grok-Realtime-Voice-Agent ist nativ über die vorhandene
   `~/.grok/auth.json`-OAuth-Sitzung angebunden. Er kann Agenten öffnen,
   schließen (mit Confirmation), HTML-Previews präsentieren, Browserkarten
   per Metadaten fokussieren/schließen, Nachrichten senden, eine
   nicht-konsumierende Peer-Inbox anzeigen und Shared Memory lesen/schreiben.
+  Audio/Handshake sind begrenzt; Verbindungsabbruch räumt Bestätigungen und
+  TTS-Unterdrückung auf.
 - PaintADEs Fullscreen-Hintergrundfenster ist der Space-Anker für Agent-Karten
   und Buddy. Delegierte Spawns erben den Workspace, damit sie nicht auf dem
-  Main-Monitor landen.
+  Main-Monitor landen. Canvas-Navigation ist standardmäßig eingefroren.
 - Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt. Der explizite
   Board-Pfad bleibt als getrennte UI-/Workspace-Kompatibilität bestehen und
   ist nicht die aktuelle MCP-Produktannahme.
+- Automatisierte Prüfung: `swift test` (XCTest), `PaintADE --selftest`
+  (**64** Checks), `PaintADEMCP --selftest`, optional Bundle + CI unter
+  `.github/workflows/macos.yml`. Details: [`docs/testing.md`](./docs/testing.md).
 
 Der Arbeitsstand dieser Übergabe liegt auf `main`; der bestätigte Snapshot wird
 auf `release` veröffentlicht. Vor einem Commit immer `git status` prüfen.
 Aufgabenbezogene Branches sind kurzlebig und werden nach dem Merge entfernt;
-die aktuelle untracked Gauntlet-Datei gehört nicht zu dieser Arbeit.
+die Datei `docs/gauntlet-loop-racing-game-prompt.md` gehört nicht zu dieser Arbeit.
 
 ## Context
 
@@ -77,20 +94,25 @@ summary is:
 - Shared Canvas world frames and camera navigation for agent and browser cards;
   manual, new-card and automatic arrangement policies; temporary focus rail
   with a live primary card and text/status rows instead of terminal snapshots.
-- Peer-first MCP/CLI collaboration: `paintade_spawn`/`peer_spawn`, send,
-  consuming inbox pull, explicit history lookup, message completion and scoped
-  memory. The explicit Board commands remain compatibility only; the removed
-  Claim-/Heavy-Run-/Orchestrator stack is not part of the product contract.
+- Peer-first MCP/CLI collaboration: `paintade_spawn`/`peer_spawn` (name and
+  first task optional), send, transactional consuming inbox pull with SQL-CAS,
+  explicit history lookup, message completion and scoped memory. The explicit
+  Board commands remain compatibility only; the removed Claim-/Heavy-Run-/
+  Orchestrator stack is not part of the product contract.
+- Provider MCP capability visible on cards (`native-mcp` / `cli-fallback` /
+  `unavailable`); bridge single-instance lock; fail-closed SQLite; project-path
+  policy; content-free logs and documented retention.
 - Grok Realtime Voice through `~/.grok/auth.json`, with peer send/spawn,
   browser metadata controls, HTML previews, focus/close confirmations and the
   non-consuming unread peer view. Fusion Voice remains the separate
-  push-to-talk/parser/SafetyGate path.
+  push-to-talk/parser/SafetyGate path (final text re-gated after rewrite).
 - Image artifacts flow through the Buddy inventory/tray/preview and can be
   dropped into an agent terminal. Command-bar text and Command Center input
   share the session-only `FeedbackChannel`.
-- Headless verification on the current Main snapshot is `PaintADE --selftest`
-  (40 checks) plus the peer-only `PaintADEMCP --selftest`; live provider,
-  OAuth, microphone and visual checks remain separate.
+- Headless verification on the current Main snapshot: `swift test`,
+  `PaintADE --selftest` (**64** checks), peer-only `PaintADEMCP --selftest`,
+  and the macOS GitHub Action. Live provider, OAuth, microphone and visual
+  checks remain separate (`docs/testing.md`).
 
 Key files:
 
@@ -117,39 +139,48 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/ProviderShortcut.swift` — typed-only exact provider shortcuts ("agy" → Gemini, terminal aliases)
 - `PaintADE-mac/Sources/PaintADE/AgentWindowController.swift` — one agent window (chrome + terminal + sendInput)
 - `PaintADE-mac/Sources/PaintADE/AgentTerminalView.swift` — terminal that auto-launches the provider CLI
-- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout, PeerMessages, and scoped memory (schema v12)
+- `PaintADE-mac/Sources/PaintADE/SessionStore.swift` — SQLite persistence for the desktop layout, PeerMessages, and scoped memory (schema v12); fail-closed init, CAS updates, transactional inbox pull, retention prune
+- `PaintADE-mac/Sources/PaintADE/ProjectPathPolicy.swift` — single-component project folder boundary under `PaintADE-Projekte`
+- `PaintADE-mac/Sources/PaintADE/PersistenceCoordinator.swift` — debounced layout-save seam
+- `PaintADE-mac/Sources/PaintADE/SafeLogging.swift` — content-free diagnostics; raw content only with `PAINTADE_DEBUG_DIAGNOSTICS=1`
+- `PaintADE-mac/Sources/PaintADE/StorageRetention.swift` — audit / peer / memory retention constants
 - `PaintADE-mac/Sources/PaintADE/IntentParser.swift` — natural-language parser: verb tables, two-pass recipient scan, leftmost-connector task slicing, `ParseResult` (intent/smallTalk/incomplete/none); `fuzzyMatch(_:in:)` also used by the window manager
 - `PaintADE-mac/Sources/PaintADE/Phonetics.swift` — Kölner Phonetik name resolution ("Ski" → Skye), tiered exact → Levenshtein → phonetic
 - `PaintADE-mac/Sources/PaintADE/CannedReplies.swift` — butler-toned replies for small talk + cut-off sentences
 - `PaintADE-mac/Sources/PaintADE/SpeechController.swift` — hold-Control push-to-talk capture (session state machine) + STT dispatch (Groq, local fallback)
 - `PaintADE-mac/Sources/PaintADE/GroqTranscriber.swift` — cloud STT via Groq's OpenAI-compatible Whisper endpoint (prompt-conditioned)
-- `PaintADE-mac/Sources/PaintADE/GroqChat.swift` — Groq chat-completions client for the intent router
+- `PaintADE-mac/Sources/PaintADE/GroqChat.swift` — Groq chat-completions client for the intent router (errors expose status codes, not response bodies)
 - `PaintADE-mac/Sources/PaintADE/IntentRouter.swift` — LLM router: system prompt + flat JSON contract + normalize-or-reject + model fallback
-- `PaintADE-mac/Sources/PaintADE/TaskRewriter.swift` — task-fragment → clean imperative before PTY typing (small Groq model, fidelity fallback)
-- `PaintADE-mac/Sources/PaintADE/SafetyGate.swift` — dangerous-text classification + yes/no confirmation matching
+- `PaintADE-mac/Sources/PaintADE/TaskRewriter.swift` — voice task-fragment → clean imperative (small Groq model, fidelity fallback); not a sanitizer
+- `PaintADE-mac/Sources/PaintADE/SafetyGate.swift` — dangerous-text classification on original **and** final text + yes/no confirmation matching
 - `PaintADE-mac/Sources/PaintADE/TerminalRecorder.swift` — per-window PTY output ring buffer + busy/waiting/idle heuristic
-- `PaintADE-mac/Sources/PaintADE/ListenIndicator.swift` — floating "🎙 Hört zu …" pill
 - `PaintADE-mac/Sources/PaintADE/PiperSpeech.swift` — local neural TTS via the Piper CLI
-- `PaintADE-mac/Sources/PaintADE/VoiceCoordinator.swift` — transcript -> (echo guard) -> parser -> router -> (SafetyGate confirmation) -> action -> spoken reply; barge-in; proactive completion watcher
+- `PaintADE-mac/Sources/PaintADE/VoiceCoordinator.swift` — transcript -> (echo guard) -> parser -> router -> rewrite (voice) -> SafetyGate on final text -> action -> spoken reply; barge-in; proactive completion watcher
 - `PaintADE-mac/Sources/PaintADE/SpeechFeedback.swift` — spoken confirmations (Piper with system-voice fallback), interrupt, `EchoGuard`
 - `PaintADE-mac/Sources/PaintADE/AppConfig.swift` — config.json loader (all keys, see above)
 - `PaintADE-mac/VOICE-SETUP.md` — Groq + Piper + router + safety setup guide (German)
 - `docs/intent-router-llm-design.md` — full router design doc (JSON schema, system prompt, written during the design panel)
-- `PaintADE-mac/Sources/PaintADE/BridgeServer.swift` — token-protected request/response bridge (pure `BridgeProtocol` codec + atomic-file transport), session.json capability token
-- `PaintADE-mac/Sources/PaintADE/AgentProtocol.swift` — stable agent ids, launch states (created/ready/failed), launch results
-- `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — durable direct-message lifecycle and scoped memory model
+- `PaintADE-mac/Sources/PaintADE/BridgeServer.swift` — token-protected request/response bridge (`BridgeInstanceLock`, pure `BridgeProtocol` codec + atomic-file transport), session.json capability token, artifact TTL
+- `PaintADE-mac/Sources/PaintADE/AgentProtocol.swift` — stable agent ids, launch states (created/ready/failed), launch results, peer-spawn outcomes (`partial` / `rolledBack`)
+- `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — durable direct-message lifecycle, status machine, scoped memory model
+- `PaintADE-mac/Sources/PaintADE/ProviderDelivery.swift` — launch commands + MCP capability matrix
+- `PaintADE-mac/Sources/PaintADE/MCPIntegration.swift` — workspace MCP leases (Gemini/Qwen symlink-safe + recovery)
 - `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — PTY env with token/agent-id injection; no orchestration contract
-- `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + append-only jsonl recorder
-- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the bridge, `--json` envelope, exit-code contract
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless current-contract tests (40 checks)
+- `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + rotating jsonl recorder
+- `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the bridge, `--json` envelope, exit-code contract, finite timeout
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless current-contract tests (**64** checks)
+- `PaintADE-mac/Tests/PaintADETests/` — XCTest target (SafetyGate, retention/privacy, runtime boundaries, PersistenceCoordinator)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views
+- `.github/workflows/macos.yml` — CI: build, `swift test`, selftests, bundle lint
+- `docs/testing.md` — test/privacy runbook
 
 ## Verified Commands
 
 ```bash
 cd PaintADE-mac
 swift build
+swift test
 swift run PaintADE --selftest
 swift run PaintADEMCP --selftest
 ./build_app.sh debug
@@ -158,6 +189,7 @@ open PaintADE.app
 
 # Current peer CLI against a running app:
 Tools/paintade agents
+Tools/paintade peer_spawn codex --task "Prüfe die aktuelle README-Struktur."
 Tools/paintade peer_spawn codex Keno --task "Prüfe die aktuelle README-Struktur."
 Tools/paintade peer_send Keno "Bitte nenne die drei wichtigsten Verbesserungen."
 Tools/paintade peer_inbox

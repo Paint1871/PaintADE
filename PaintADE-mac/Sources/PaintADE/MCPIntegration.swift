@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Provider CLIs remain their own processes, but supported clients can start
 /// this bundled stdio server as a child.  The child inherits the card-scoped
@@ -46,7 +47,11 @@ enum PaintADEMCPSession {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
-            chmod(file.path, 0o600)
+            guard chmod(file.path, 0o600) == 0,
+                  BridgeFilePermissions.mode(of: file) == 0o600 else {
+                try? FileManager.default.removeItem(at: file)
+                return nil
+            }
             return file
         } catch {
             return nil
@@ -74,13 +79,144 @@ enum OpenCodeMCPConfiguration {
         ]
         for candidate in candidates {
             guard (try? FileManager.default.destinationOfSymbolicLink(atPath: candidate.path)) == nil,
+                  isRegularFile(candidate),
                   let data = try? Data(contentsOf: candidate),
-                  let text = String(data: data, encoding: .utf8) else { continue }
-            // JSONC comments make a strict JSON decode inappropriate here;
-            // require both the server key and the exact current helper path.
-            if text.contains("\"paintade\"") && text.contains(helper.path) { return true }
+                  hasCompatiblePaintADEServer(data: data, helper: helper) else { continue }
+            return true
         }
         return false
+    }
+
+    static func hasCompatiblePaintADEServer(data: Data, helper: URL) -> Bool {
+        guard let root = parseJSONC(data) else { return false }
+        return containsPaintADEServer(in: root, helper: helper)
+    }
+
+    private static func parseJSONC(_ data: Data) -> Any? {
+        guard let source = String(data: data, encoding: .utf8) else { return nil }
+        let withoutComments = removeComments(from: Array(source.utf8))
+        let withoutTrailingCommas = removeTrailingCommas(from: withoutComments)
+        return try? JSONSerialization.jsonObject(with: Data(withoutTrailingCommas))
+    }
+
+    private static func removeComments(from bytes: [UInt8]) -> [UInt8] {
+        var result: [UInt8] = []
+        var inString = false
+        var escaped = false
+        var inLineComment = false
+        var inBlockComment = false
+        var index = 0
+        while index < bytes.count {
+            let byte = bytes[index]
+            let next = index + 1 < bytes.count ? bytes[index + 1] : 0
+            if inLineComment {
+                if byte == 10 || byte == 13 {
+                    inLineComment = false
+                    result.append(byte)
+                }
+                index += 1
+                continue
+            }
+            if inBlockComment {
+                if byte == 42 && next == 47 {
+                    inBlockComment = false
+                    index += 2
+                } else {
+                    if byte == 10 || byte == 13 { result.append(byte) }
+                    index += 1
+                }
+                continue
+            }
+            if inString {
+                result.append(byte)
+                if escaped {
+                    escaped = false
+                } else if byte == 92 {
+                    escaped = true
+                } else if byte == 34 {
+                    inString = false
+                }
+                index += 1
+                continue
+            }
+            if byte == 34 {
+                inString = true
+                result.append(byte)
+                index += 1
+            } else if byte == 47 && next == 47 {
+                inLineComment = true
+                index += 2
+            } else if byte == 47 && next == 42 {
+                inBlockComment = true
+                index += 2
+            } else {
+                result.append(byte)
+                index += 1
+            }
+        }
+        return result
+    }
+
+    private static func removeTrailingCommas(from bytes: [UInt8]) -> [UInt8] {
+        var result: [UInt8] = []
+        var inString = false
+        var escaped = false
+        var index = 0
+        while index < bytes.count {
+            let byte = bytes[index]
+            if inString {
+                result.append(byte)
+                if escaped {
+                    escaped = false
+                } else if byte == 92 {
+                    escaped = true
+                } else if byte == 34 {
+                    inString = false
+                }
+                index += 1
+                continue
+            }
+            if byte == 34 {
+                inString = true
+                result.append(byte)
+                index += 1
+                continue
+            }
+            if byte == 44 {
+                var lookahead = index + 1
+                while lookahead < bytes.count, bytes[lookahead] == 9 || bytes[lookahead] == 10 || bytes[lookahead] == 13 || bytes[lookahead] == 32 {
+                    lookahead += 1
+                }
+                if lookahead < bytes.count, bytes[lookahead] == 125 || bytes[lookahead] == 93 {
+                    index += 1
+                    continue
+                }
+            }
+            result.append(byte)
+            index += 1
+        }
+        return result
+    }
+
+    private static func containsPaintADEServer(in value: Any, helper: URL) -> Bool {
+        if let dictionary = value as? [String: Any] {
+            if let server = dictionary["paintade"] as? [String: Any],
+               let command = server["command"] as? String,
+               URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL {
+                return true
+            }
+            return dictionary.values.contains { containsPaintADEServer(in: $0, helper: helper) }
+        }
+        if let array = value as? [Any] {
+            return array.contains { containsPaintADEServer(in: $0, helper: helper) }
+        }
+        return false
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else { return false }
+        return type == .typeRegular
     }
 }
 
@@ -103,6 +239,7 @@ enum WorkspaceMCPConfiguration {
 
     private struct RecoveryRecord: Codable {
         let pid: Int32
+        let processStart: String?
         let configurationPath: String
         let managedDataBase64: String
         let originalDataBase64: String?
@@ -185,11 +322,9 @@ enum WorkspaceMCPConfiguration {
         let createdAgentsDirectory = !files.fileExists(atPath: agentsDirectory.path)
         do {
             try files.createDirectory(at: agentsDirectory, withIntermediateDirectories: true)
-            guard writeAtomically(managedData, to: configurationURL, mode: 0o600) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
             let recovery = RecoveryRecord(
                 pid: getpid(),
+                processStart: BridgeSession.processLiveness?.start,
                 configurationPath: configurationURL.standardizedFileURL.path,
                 managedDataBase64: managedData.base64EncodedString(),
                 originalDataBase64: originalData?.base64EncodedString(),
@@ -198,15 +333,20 @@ enum WorkspaceMCPConfiguration {
             )
             guard let recoveryData = try? JSONEncoder().encode(recovery),
                   writeAtomically(recoveryData, to: recoveryURL, mode: 0o600) else {
-                // Publishing a managed config without a recovery record would
-                // make a crash leave it behind. Best-effort rollback now.
+                throw CocoaError(.fileWriteUnknown)
+            }
+            // Publish the managed config only after the recovery record is
+            // durable. A crash between these writes is then recoverable: the
+            // next process sees the record and removes it when the config is
+            // not yet equal to the managed bytes.
+            guard writeAtomically(managedData, to: configurationURL, mode: 0o600) else {
                 _ = restore(originalData: originalData, originalMode: originalMode,
                             configurationURL: configurationURL, createdAgentsDirectory: createdAgentsDirectory,
                             recoveryURL: recoveryURL)
                 throw CocoaError(.fileWriteUnknown)
             }
         } catch {
-            NSLog("[MCP] could not create workspace-local Gemini configuration: \(error.localizedDescription)")
+            PaintADELog.failure("MCP", "workspace configuration create failed", error: error)
             return nil
         }
         sessions[key] = Session(
@@ -242,7 +382,7 @@ enum WorkspaceMCPConfiguration {
                       configurationURL: session.configurationURL,
                       createdAgentsDirectory: session.createdAgentsDirectory,
                       recoveryURL: session.recoveryURL) else {
-            NSLog("[MCP] could not restore workspace configuration")
+            PaintADELog.event("MCP", "workspace configuration restore failed")
             return
         }
     }
@@ -301,10 +441,16 @@ enum WorkspaceMCPConfiguration {
               let managedData = Data(base64Encoded: record.managedDataBase64) else {
             return false
         }
-        guard !processIsAlive(record.pid) else { return false }
+        guard !isSymbolicLink(configurationURL) else { return false }
+        guard !processIsAlive(record.pid, expectedStart: record.processStart) else { return false }
         let originalData = record.originalDataBase64.flatMap { Data(base64Encoded: $0) }
         guard (try? Data(contentsOf: configurationURL)) == managedData else {
             try? files.removeItem(at: recoveryURL)
+            let directory = configurationURL.deletingLastPathComponent()
+            if record.createdAgentsDirectory,
+               (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                try? files.removeItem(at: directory)
+            }
             return true
         }
         return restore(originalData: originalData, originalMode: record.originalMode,
@@ -324,6 +470,15 @@ enum WorkspaceMCPConfiguration {
             try? files.removeItem(at: recoveryURL)
             return true
         }
+        if !files.fileExists(atPath: configurationURL.path) {
+            try? files.removeItem(at: recoveryURL)
+            let directory = configurationURL.deletingLastPathComponent()
+            if createdAgentsDirectory,
+               (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                try? files.removeItem(at: directory)
+            }
+            return true
+        }
         do {
             try files.removeItem(at: configurationURL)
             try? files.removeItem(at: recoveryURL)
@@ -338,8 +493,17 @@ enum WorkspaceMCPConfiguration {
         }
     }
 
-    private static func processIsAlive(_ pid: Int32) -> Bool {
+    private static func processIsAlive(_ pid: Int32, expectedStart: String?) -> Bool {
         guard pid > 0 else { return false }
+        if let expectedStart, !expectedStart.isEmpty {
+            guard let actualStart = ProcessTreeTermination.startTime(for: pid) else {
+                // Recovery must fail closed when process identity cannot be
+                // proved. A missing ps result is not proof that the old owner
+                // is gone.
+                return true
+            }
+            return actualStart == expectedStart
+        }
         if kill(pid, 0) == 0 { return true }
         return errno == EPERM
     }
@@ -348,8 +512,8 @@ enum WorkspaceMCPConfiguration {
 // MARK: - Qwen Code project MCP (`.qwen/settings.json`)
 
 /// Qwen Code loads MCP from project-scope `.qwen/settings.json` (`mcpServers`).
-/// Without this entry, Rocky has **zero** `paintade_*` tools — board result
-/// and collect cannot work through MCP. PaintADE leases a `paintade` server
+/// Without this entry, Qwen has **zero** `paintade_*` tools — peer messages
+/// and memory cannot work through MCP. PaintADE leases a `paintade` server
 /// for the card workspace (same spirit as Gemini's `.agents` lease): never
 /// clobber a user-managed paintade entry; restore on last card close.
 enum QwenProjectMCPConfiguration {
@@ -359,7 +523,20 @@ enum QwenProjectMCPConfiguration {
         var count: Int
         let configurationURL: URL
         let originalData: Data?
+        let originalMode: Int?
         let managedData: Data
+        let createdQwenDirectory: Bool
+        let recoveryURL: URL
+        let ownsConfiguration: Bool
+    }
+
+    private struct RecoveryRecord: Codable {
+        let pid: Int32
+        let processStart: String?
+        let configurationPath: String
+        let managedDataBase64: String
+        let originalDataBase64: String?
+        let originalMode: Int?
         let createdQwenDirectory: Bool
     }
 
@@ -373,6 +550,7 @@ enum QwenProjectMCPConfiguration {
         let qwenDirectory = workspaceURL.appendingPathComponent(".qwen", isDirectory: true)
         let configurationURL = qwenDirectory.appendingPathComponent("settings.json")
         let key = configurationURL.standardizedFileURL.path
+        let recoveryURL = qwenDirectory.appendingPathComponent(".paintade-mcp-lease.json")
 
         lock.lock()
         defer { lock.unlock() }
@@ -383,12 +561,24 @@ enum QwenProjectMCPConfiguration {
         }
 
         let files = FileManager.default
+        guard isDirectory(workspaceURL) else { return nil }
+        guard !isSymbolicLink(qwenDirectory) else { return nil }
+        if files.fileExists(atPath: qwenDirectory.path) {
+            guard isDirectory(qwenDirectory) else { return nil }
+        }
+        guard recoverStaleLease(configurationURL: configurationURL, recoveryURL: recoveryURL) else { return nil }
+
         let originalData: Data?
+        let originalMode: Int?
         if files.fileExists(atPath: configurationURL.path) {
-            guard let data = try? Data(contentsOf: configurationURL) else { return nil }
+            guard !isSymbolicLink(configurationURL), isRegularFile(configurationURL),
+                  let data = try? Data(contentsOf: configurationURL),
+                  let mode = BridgeFilePermissions.mode(of: configurationURL) else { return nil }
             originalData = data
+            originalMode = mode
         } else {
             originalData = nil
+            originalMode = nil
         }
 
         var root: [String: Any] = [:]
@@ -398,7 +588,13 @@ enum QwenProjectMCPConfiguration {
             }
             root = object
         }
-        var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
+        let servers: [String: Any]
+        if let storedServers = root["mcpServers"] {
+            guard let dictionary = storedServers as? [String: Any] else { return nil }
+            servers = dictionary
+        } else {
+            servers = [:]
+        }
         // Existing paintade entry: only accept if it already points at our helper.
         if let existing = servers["paintade"] as? [String: Any],
            let command = existing["command"] as? String {
@@ -409,23 +605,28 @@ enum QwenProjectMCPConfiguration {
                     count: 1,
                     configurationURL: configurationURL,
                     originalData: originalData,
+                    originalMode: originalMode,
                     managedData: originalData ?? Data(),
-                    createdQwenDirectory: false
+                    createdQwenDirectory: false,
+                    recoveryURL: recoveryURL,
+                    ownsConfiguration: false
                 )
                 return Lease(key: key)
             }
             // Foreign paintade entry — do not overwrite.
             return nil
         }
+        if servers["paintade"] != nil { return nil }
 
-        servers["paintade"] = [
+        var updatedServers = servers
+        updatedServers["paintade"] = [
             "command": helper.path,
             "args": [] as [String],
             // Skip interactive approval for card-spawned workers.
             "trust": true,
-            "description": "PaintADE board tools (spawn/assign/result/collect)",
+            "description": "PaintADE peer tools (send/inbox/memory)",
         ]
-        root["mcpServers"] = servers
+        root["mcpServers"] = updatedServers
         if root["$version"] == nil { root["$version"] = 4 }
 
         guard JSONSerialization.isValidJSONObject(root),
@@ -436,12 +637,41 @@ enum QwenProjectMCPConfiguration {
         }
 
         let createdQwenDirectory = !files.fileExists(atPath: qwenDirectory.path)
+        let managedMode = BridgeFilePermissions.fileMode
+        let recovery = RecoveryRecord(
+            pid: getpid(),
+            processStart: BridgeSession.processLiveness?.start,
+            configurationPath: configurationURL.standardizedFileURL.path,
+            managedDataBase64: managedData.base64EncodedString(),
+            originalDataBase64: originalData?.base64EncodedString(),
+            originalMode: originalMode,
+            createdQwenDirectory: createdQwenDirectory
+        )
+        guard let recoveryData = try? JSONEncoder().encode(recovery) else { return nil }
         do {
-            try files.createDirectory(at: qwenDirectory, withIntermediateDirectories: true)
-            try managedData.write(to: configurationURL, options: .atomic)
-            chmod(configurationURL.path, 0o600)
+            try files.createDirectory(
+                at: qwenDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+            if createdQwenDirectory {
+                guard chmod(qwenDirectory.path, mode_t(0o700)) == 0 else {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            }
+            guard writeAtomically(recoveryData, to: recoveryURL, mode: managedMode) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            guard writeAtomically(managedData, to: configurationURL, mode: managedMode) else {
+                try? files.removeItem(at: recoveryURL)
+                throw CocoaError(.fileWriteUnknown)
+            }
         } catch {
-            NSLog("[MCP] could not write Qwen project MCP settings: \(error.localizedDescription)")
+            PaintADELog.failure("MCP", "Qwen configuration write failed", error: error)
+            if createdQwenDirectory,
+               (try? files.contentsOfDirectory(atPath: qwenDirectory.path).isEmpty) == true {
+                try? files.removeItem(at: qwenDirectory)
+            }
             return nil
         }
 
@@ -449,10 +679,13 @@ enum QwenProjectMCPConfiguration {
             count: 1,
             configurationURL: configurationURL,
             originalData: originalData,
+            originalMode: originalMode,
             managedData: managedData,
-            createdQwenDirectory: createdQwenDirectory
+            createdQwenDirectory: createdQwenDirectory,
+            recoveryURL: recoveryURL,
+            ownsConfiguration: true
         )
-        NSLog("[MCP] Qwen project paintade MCP leased at \(configurationURL.path)")
+        PaintADELog.event("MCP", "Qwen project lease acquired")
         return Lease(key: key)
     }
 
@@ -468,32 +701,180 @@ enum QwenProjectMCPConfiguration {
         }
         sessions.removeValue(forKey: lease.key)
         let files = FileManager.default
+        guard session.ownsConfiguration else { return }
         // If the user edited settings after us, leave their file alone.
         guard (try? Data(contentsOf: session.configurationURL)) == session.managedData else {
+            try? files.removeItem(at: session.recoveryURL)
             return
         }
         if let original = session.originalData {
-            try? original.write(to: session.configurationURL, options: .atomic)
-            chmod(session.configurationURL.path, 0o600)
+            guard let originalMode = session.originalMode,
+                  writeAtomically(original, to: session.configurationURL, mode: originalMode) else {
+                NSLog("[MCP] could not restore Qwen project MCP settings")
+                return
+            }
+            try? files.removeItem(at: session.recoveryURL)
         } else {
-            try? files.removeItem(at: session.configurationURL)
+            guard !isSymbolicLink(session.configurationURL), isRegularFile(session.configurationURL) else {
+                NSLog("[MCP] refusing to remove non-regular Qwen settings")
+                return
+            }
+            do {
+                try files.removeItem(at: session.configurationURL)
+                try files.removeItem(at: session.recoveryURL)
+            } catch {
+                PaintADELog.failure("MCP", "Qwen configuration removal failed", error: error)
+                return
+            }
             let dir = session.configurationURL.deletingLastPathComponent()
             if session.createdQwenDirectory,
                (try? files.contentsOfDirectory(atPath: dir.path).isEmpty) == true {
-                try? files.removeItem(at: dir)
+                do { try files.removeItem(at: dir) }
+                catch { PaintADELog.failure("MCP", "Qwen directory cleanup failed", error: error) }
             }
         }
     }
 
     static func hasCompatiblePaintADEServer(helper: URL?, workspace: String?) -> Bool {
         guard let helper, let workspace, !workspace.isEmpty else { return false }
-        let config = URL(fileURLWithPath: workspace, isDirectory: true)
-            .appendingPathComponent(".qwen/settings.json")
-        guard let data = try? Data(contentsOf: config),
+        let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+        let qwenDirectory = workspaceURL.appendingPathComponent(".qwen", isDirectory: true)
+        let config = qwenDirectory.appendingPathComponent("settings.json")
+        guard isDirectory(workspaceURL),
+              !isSymbolicLink(qwenDirectory),
+              isDirectory(qwenDirectory),
+              !isSymbolicLink(config),
+              isRegularFile(config),
+              let data = try? Data(contentsOf: config),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let servers = root["mcpServers"] as? [String: Any],
               let server = servers["paintade"] as? [String: Any],
               let command = server["command"] as? String else { return false }
         return URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL
+    }
+
+    /// Recovery is intentionally conservative: only the exact bytes written
+    /// by PaintADE are restored, only after the recorded process is gone, and
+    /// any user edit wins over the lease record.
+    static func recoverStaleLease(configurationURL: URL, recoveryURL: URL) -> Bool {
+        let files = FileManager.default
+        guard files.fileExists(atPath: recoveryURL.path) else { return true }
+        let qwenDirectory = configurationURL.deletingLastPathComponent()
+        guard !isSymbolicLink(qwenDirectory), isDirectory(qwenDirectory),
+              !isSymbolicLink(recoveryURL), isRegularFile(recoveryURL),
+              let data = try? Data(contentsOf: recoveryURL),
+              let record = try? JSONDecoder().decode(RecoveryRecord.self, from: data),
+              record.configurationPath == configurationURL.standardizedFileURL.path,
+              let managedData = Data(base64Encoded: record.managedDataBase64) else {
+            return false
+        }
+        guard !isSymbolicLink(configurationURL) else { return false }
+        guard !processIsAlive(record.pid, expectedStart: record.processStart) else { return false }
+        let originalData = record.originalDataBase64.flatMap { Data(base64Encoded: $0) }
+        guard (try? Data(contentsOf: configurationURL)) == managedData else {
+            try? files.removeItem(at: recoveryURL)
+            if record.createdQwenDirectory,
+               (try? files.contentsOfDirectory(atPath: qwenDirectory.path).isEmpty) == true {
+                try? files.removeItem(at: qwenDirectory)
+            }
+            return true
+        }
+        return restore(
+            originalData: originalData,
+            originalMode: record.originalMode,
+            configurationURL: configurationURL,
+            createdQwenDirectory: record.createdQwenDirectory,
+            recoveryURL: recoveryURL
+        )
+    }
+
+    private static func restore(
+        originalData: Data?, originalMode: Int?, configurationURL: URL,
+        createdQwenDirectory: Bool, recoveryURL: URL
+    ) -> Bool {
+        let files = FileManager.default
+        if let originalData {
+            guard let originalMode,
+                  writeAtomically(originalData, to: configurationURL, mode: originalMode) else {
+                return false
+            }
+            try? files.removeItem(at: recoveryURL)
+            return true
+        }
+        if !files.fileExists(atPath: configurationURL.path) {
+            try? files.removeItem(at: recoveryURL)
+            let directory = configurationURL.deletingLastPathComponent()
+            if createdQwenDirectory,
+               (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                try? files.removeItem(at: directory)
+            }
+            return true
+        }
+        guard !isSymbolicLink(configurationURL), isRegularFile(configurationURL) else { return false }
+        do {
+            try files.removeItem(at: configurationURL)
+            try files.removeItem(at: recoveryURL)
+            let directory = configurationURL.deletingLastPathComponent()
+            if createdQwenDirectory,
+               (try? files.contentsOfDirectory(atPath: directory.path).isEmpty) == true {
+                try? files.removeItem(at: directory)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func writeAtomically(_ data: Data, to url: URL, mode: Int) -> Bool {
+        let directory = url.deletingLastPathComponent()
+        guard !isSymbolicLink(directory), isDirectory(directory), !isSymbolicLink(url) else { return false }
+        let temporary = url.appendingPathExtension("paintade-tmp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        do {
+            try data.write(to: temporary, options: .atomic)
+        } catch {
+            return false
+        }
+        guard chmod(temporary.path, mode_t(mode)) == 0,
+              BridgeFilePermissions.mode(of: temporary) == mode,
+              !isSymbolicLink(url) else { return false }
+        let renamed = temporary.withUnsafeFileSystemRepresentation { source in
+            guard let source else { return false }
+            return url.withUnsafeFileSystemRepresentation { destination in
+                guard let destination else { return false }
+                return rename(source, destination) == 0
+            }
+        }
+        return renamed
+    }
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    private static func isRegularFile(_ url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else { return false }
+        return type == .typeRegular
+    }
+
+    private static func isDirectory(_ url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else { return false }
+        return type == .typeDirectory
+    }
+
+    private static func processIsAlive(_ pid: Int32, expectedStart: String?) -> Bool {
+        guard pid > 0 else { return false }
+        if let expectedStart, !expectedStart.isEmpty {
+            guard let actualStart = ProcessTreeTermination.startTime(for: pid) else {
+                // Without a process-start identity, do not risk restoring a
+                // live owner's configuration based on a missing ps result.
+                return true
+            }
+            return actualStart == expectedStart
+        }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 }

@@ -412,7 +412,7 @@ final class CommandCenterPopup {
             candidates.append(PopupResult(
                 kind: .agent,
                 title: "\(agent.name) · \(agent.provider.label)\(agent.isOrchestrator ? " · Board-Lead" : "")",
-                subtitle: agent.provider.label,
+                subtitle: "\(agent.provider.label) · \(agent.capability.rawValue)",
                 hint: "↵ fokus",
                 symbol: agent.provider.symbol,
                 accent: agent.provider.accent,

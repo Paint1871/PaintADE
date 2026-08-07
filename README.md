@@ -52,21 +52,24 @@ The native desktop is working:
 - Agent awareness: real status answers from terminal activity ("Rumi arbeitet noch — zuletzt: …", "Keno ist fertig und wartet auf deine Antwort")
 - Spoken German confirmations for every action (butler-toned, ≤ 2 sentences)
 - **Canvas arrangement policy:** settings offers `Manuell` (default), `Bei neuen Karten` (only the incoming agent or browser gets a layout slot), and `Automatisch` (reflows agent and browser cards on open/close/restore). The explicit `Fenster ▸ Fenster automatisch anordnen` command always remains available. Every policy preserves the current Canvas camera.
-- **Canvas navigation:** Agent and browser cards now retain canonical world frames, projected through a persisted camera. Scroll on empty desktop space pans all cards together; pinch zooms around the workspace center (**28–200%**); and `Fenster ▸ Canvas zentrieren` (⌘0) restores a clear deterministic view without corrupting card positions. The grid, camera and world frames persist across relaunches and adapt to the current display.
+- **Canvas navigation:** the canonical world-frame/camera implementation remains in the codebase, but navigation is **frozen by default** (`canvasNavigationEnabled=false`) while the current desktop uses the plain 1:1 arrangement surface. Scroll/pinch are therefore no-ops unless the local config explicitly enables the feature; the explicit arrange command remains available.
 - **In-app research browser:** open it from `+`, `Fenster ▸ Neuer Browser`, Spotlight, typed `Browser`, or voice („Öffne einen Browser“); it has an address bar, search handling, back/forward, reload and native web gestures, and moves/zooms with the Canvas. URL, title and card geometry persist across relaunches; regular browser navigation accepts HTTP/HTTPS only. Relative `.html`/`.htm` files are available through the separately scoped, temporary `paintade_preview` path. A browser launched through an agent's local client is visibly and persistently attributed to that agent, without saving cookies or page contents.
-- **Multi-agent collaboration (peer product path):** agents are equal peers. No agent must be elected as orchestrator, and no large orchestration manual is injected. Every provider card gets the `paintade` client in `PATH` over the **token-protected bridge**. Voice messages now enter the same peer bus as agent messages. Peer messages persist as `queued → delivered → processing → complete|failed`; a wake-up only signals availability, while `paintade_inbox` returns unread messages once (default 20, hard cap 50) and history is addressed with `paintade_get_message`. Shared, thread-scoped and agent-scoped memory persist in SQLite (schema v12). Delegated spawns inherit the PaintADE workspace anchor so new cards stay in the PaintADE Space.
+- **Multi-agent collaboration (peer product path):** agents are equal peers. No agent must be elected as orchestrator, and no large orchestration manual is injected. Every provider card gets the `paintade` client in `PATH` over the **token-protected bridge**. Voice messages now enter the same peer bus as agent messages. Peer messages persist as `queued → delivered → processing → complete|failed`; a wake-up only signals availability, while `paintade_inbox` returns unread messages once (default 20, hard cap 50) in a SQLite transaction with SQL-CAS, and history is addressed with `paintade_get_message`. Shared, thread-scoped and agent-scoped memory persist in SQLite (schema v12). Delegated spawns inherit the PaintADE workspace anchor so new cards stay in the PaintADE Space.
   - Peer CLI: `paintade peer_spawn <provider> [name] [--task "…"]` · `paintade peer_send <name-or-id> "…"` · `paintade peer_inbox` · `paintade peer_get <message-id>` · `paintade peer_complete <message-id> <processing|complete|failed>` · `paintade memory_write/read/search`
   - MCP peer tools: `paintade_list_agents`, `paintade_spawn`, `paintade_send`, `paintade_inbox`, `paintade_get_message`, `paintade_complete_message`, `paintade_memory_write`, `paintade_memory_read`, `paintade_memory_search`.
   - Explicit Board compatibility remains available through `spawn`, `assign`, `result`, `collect`, and `board`; it is separate from Peer/MCP messages and is not advertised by the MCP server.
   - **Capability model:** provider agent cards authenticate with per-card tokens (`PAINTADE_AGENT_TOKEN`) and may send peer messages, read their own inbox, complete messages addressed to them, and use shared/thread memory. Plain terminals and external shells authenticate as the real user via the per-launch capability in `session.json`. A claimed agent id is advisory only (mismatches are audited as `bridge.identity-mismatch`); an absent identity grants *nothing* — stripping env vars makes calls fail instead of escalating. Documented boundary: the user login session — 0700/0600 keep other accounts and casual browsing out, a determined same-user process can still read `session.json` (that process has the user's powers anyway)
+  - **Provider MCP capability:** cards show `native-mcp`, `cli-fallback`, or `unavailable` in their title. Claude/Codex/OpenCode use the native helper when available; Gemini/Qwen require a workspace lease for native MCP; other providers use the protected CLI fallback when available. The complete matrix is in [`docs/current-state.md`](./docs/current-state.md).
   - Peer messages use their own durable lifecycle; Board assignments, when used, remain an explicit compatibility path and are not Peer messages.
 - **Controlled browser previews:** agents open HTTP/HTTPS browser cards or relative HTML previews in their workspace. PaintADE does not expose page contents to Voice, inject them into Peer messages, or persist them as research releases.
 - **Grok Realtime tools:** the native Voice Agent can list/spawn agents without an orchestrator, present HTML previews, inspect/focus/close browser cards by metadata, close agents with a confirmation step, send peer messages, read the non-consuming unread peer snapshot for currently open cards, and read/write shared memory. Board compatibility data is not part of that inbox view.
 - **Two separate YOLO settings:** *App-YOLO* (safety menu) skips PaintADE's own task/close confirmations; *CLI-YOLO* (agent-rights menu) applies provider permission flags to new windows only — session-scoped, never written into provider configs, and Codex is loudly badged `YOLO · UNSANDBOXED`. External delegation stays gate-protected by default on every entry path
-- **Audit trail:** external actions (bridge calls, rejected attempts, spawns/failures, peer delivery, Board compatibility, YOLO toggles) are logged compactly — who/what/outcome/time, never message text or page content — to `~/Library/Application Support/PaintADE/audit.jsonl`, with the newest events shown in the Arbeitsübersicht
+- **Audit trail:** external actions (bridge calls, rejected attempts, spawns/failures, peer delivery, Board compatibility, YOLO toggles) are logged compactly — who/what/outcome/time, never message text, transcript, model output, HTTP body or page content — to `~/Library/Application Support/PaintADE/audit.jsonl`, with the newest events shown in the Arbeitsübersicht. The file rotates at 1 MiB or 30 days and keeps two owner-only archives; see [Test- und Privacy-Runbook](./docs/testing.md)
 - **Arbeitsübersicht:** settings menu „Arbeitsübersicht anzeigen" opens a compact, read-only workspace map: agents, browser cards, recent Peer-Nachrichten and the latest audit events. Message bodies and web-page content do not enter the persisted overview.
-- Session persistence: the desktop layout (open windows incl. stable agent ids, positions, sizes) and peer state are saved to SQLite (schema v12) and restored on launch
-- The former Claim-/Heavy-Run-/Orchestrator stack is removed. Headless self-test (`swift run PaintADE --selftest`) covers the current peer/board/provider/security core; MCP helper self-test remains available
+- Session persistence: the desktop layout (open windows incl. stable agent ids, positions, sizes) and peer state are saved to SQLite (schema v12) and restored on launch. Terminal peer messages older than 90 days and memory entries older than 180 days are retained only according to the documented cleanup policy; active/non-terminal messages are not removed
+- Bridge single-instance lock, fail-closed SQLite, transactional peer inbox with SQL-CAS, spawn rollback/`partial` on first-message failure, project-path policy under `~/Documents/PaintADE-Projekte`, content-free logs (`PAINTADE_DEBUG_DIAGNOSTICS=1` local only), and documented retention (audit / peer / memory / image permissions)
+- SafetyGate re-classifies the **final** text after an optional Voice rewrite; a rewrite is not a shell sandbox
+- The former Claim-/Heavy-Run-/Orchestrator stack is removed. Headless verification: `swift test`, `swift run PaintADE --selftest` (**64** current-contract checks), `swift run PaintADEMCP --selftest`; CI in `.github/workflows/macos.yml`. Live provider/OAuth/mic remain manual (`docs/testing.md`)
 
 The Swift app lives in `PaintADE-mac/`.
 
@@ -74,7 +77,10 @@ The Swift app lives in `PaintADE-mac/`.
 
 ```bash
 cd PaintADE-mac
-swift run
+swift build
+swift test
+swift run PaintADE --selftest
+swift run PaintADEMCP --selftest
 ```
 
 For voice control (microphone + speech recognition permissions), launch the signed
@@ -82,20 +88,22 @@ bundle instead — `swift run` cannot request those permissions:
 
 ```bash
 cd PaintADE-mac
-./build_app.sh
+./build_app.sh debug
 open PaintADE.app
 ```
 
 ## Docs
 
-- **[Erste Session / Happy Path](./docs/first-session.md)** (German) — 20‑Min-Script vor Closed Test
+- **[Current State](./docs/current-state.md)** — canonical current implementation and agent handoff
+- **[Erste Session / Happy Path](./docs/first-session.md)** (German) — Peer-first Einstieg
+- **[Test- und Privacy-Runbook](./docs/testing.md)** — XCTest, CI, Selftests, Retention
 - **[v1 Ship Bar](./docs/v1-ship-bar.md)** — Lifetime 25–50 $, Gate A/B/C, Scope
-- [Gate A Run Log](./docs/gate-a-run-log.md) — historisches Protokoll der 10×-Live-Lauf-Planung
-- [Product Spec](./local-agent-desktop-environment-spec.md) (German)
 - [Architecture Notes](./docs/architecture.md)
+- [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
+- [Grok Realtime Voice](./docs/grok-realtime-voice.md)
+- [Handoff](./HANDOFF.md) — operational state for contributors (`READ FIRST` is current; later sections may be historical)
+- [Product Spec](./local-agent-desktop-environment-spec.md) (German, historical sketch — not the running contract)
+- [Gate A Run Log](./docs/gate-a-run-log.md) — historisches Protokoll der 10×-Live-Lauf-Planung
 - [Historische Runs: Autorisierung, Grenzen, Isolation](./docs/runs.md) (German)
 - [MVP Roadmap (historical)](./docs/mvp-roadmap.md)
-- [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) (German)
-- [MCP / Voice Audit](./docs/mcp-voice-audit-2026-08-01.md)
-- [Handoff](./HANDOFF.md) — operational state for contributors
-- [Current State](./docs/current-state.md) — canonical current implementation and agent handoff
+- [MCP / Voice Audit (historical)](./docs/mcp-voice-audit-2026-08-01.md)

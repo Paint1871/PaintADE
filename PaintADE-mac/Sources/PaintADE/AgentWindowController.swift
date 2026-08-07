@@ -37,13 +37,30 @@ enum ProcessTreeTermination {
         return start.isEmpty ? nil : start
     }
 
+    /// A launch-time fallback is safe only while the shell is still a direct
+    /// child of this PaintADE process. It covers the short race in which ps
+    /// has not published the start timestamp yet without ever treating a
+    /// recycled, unrelated PID as PaintADE-owned.
+    static func isDirectChildOfCurrentProcess(_ pid: Int32) -> Bool {
+        guard pid > 0,
+              let output = processTable(arguments: ["-p", "\(pid)", "-o", "ppid="]),
+              let parent = output.split(whereSeparator: \.isWhitespace).first,
+              let parentPID = Int32(parent) else { return false }
+        return parentPID == ProcessInfo.processInfo.processIdentifier
+    }
+
     static func isCurrent(pid: Int32, expectedStart: String?) -> Bool {
         guard let expectedStart, !expectedStart.isEmpty else { return false }
         return startTime(for: pid) == expectedStart
     }
 
-    static func terminateDescendants(of root: Int32, expectedRootStart: String? = nil) {
+    static func terminateDescendants(
+        of root: Int32,
+        expectedRootStart: String? = nil,
+        requireDirectChild: Bool = false
+    ) {
         guard root > 0, let output = processIdentityTable() else { return }
+        if requireDirectChild && !isDirectChildOfCurrentProcess(root) { return }
         let snapshot = parseProcessIdentities(output)
         if let expectedRootStart,
            snapshot.first(where: { $0.pid == root })?.startedAt != expectedRootStart {
@@ -160,6 +177,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var didPrepareWorkspaceMCP = false
     private var workspaceMCPAvailable = true
     private var didReportMissingWorkspaceMCP = false
+    private var didReportLaunchFailure = false
     private(set) var window: FloatingWindow!
     private var terminal: AgentTerminalView!
     private var titleLabel: NSTextField!
@@ -195,6 +213,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     var onVisualContentChanged: ((AgentWindowController) -> Void)?
     var onDidBecomeKey: ((AgentWindowController) -> Void)?
     var onProviderUnavailable: ((AgentWindowController) -> Void)?
+    var onLaunchFailure: ((AgentWindowController, String) -> Void)?
     /// Board assignment ids that timed out while still queued (90s board receipt).
     var onBoardAssignmentTimedOut: ((AgentWindowController, [String]) -> Void)?
     /// Board lead-wake envelopes that never flushed.
@@ -212,12 +231,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// implicitly at init; ready/failed are terminal-observed best effort).
     var onLaunchStateChanged: ((AgentLaunchState) -> Void)?
     var onWorkspaceMCPUnavailable: ((AgentWindowController, String) -> Void)?
+    var onCapabilityChanged: ((AgentWindowController, ProviderDelivery.Capability) -> Void)?
 
     /// Rolling tail of this agent's terminal output (status answers).
     let recorder = TerminalRecorder()
     /// The provider CLI reported missing — this card will never accept
     /// provider work in this session; new deliveries are refused.
     var isProviderMissing: Bool { didReportMissingProviderCLI }
+    private(set) var deliveryCapability: ProviderDelivery.Capability
+    var launchFailureReason: String?
     /// Per-card capability token minted by the app's agent registry; set by
     /// the WindowManager before launch. Provider cards only — plain shells
     /// stay user-equivalent (no identity vars in their PTY).
@@ -236,6 +258,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         self.workspace = workspace
         self.permissionMode = permissionMode
         self.launchConfiguration = provider.launchConfiguration(for: permissionMode)
+        self.deliveryCapability = ProviderDelivery.capability(providerID: provider.id, workspace: workspace)
         super.init()
         build()
     }
@@ -381,12 +404,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 self.abandonPendingInputs()
                 return
             }
+            self.expectsProviderLaunch = false
             self.isReadyForInput = true
             self.onLaunchStateChanged?(.ready)
             // The terminal owns the input permit.  `onInputReadinessChanged`
             // may already have queued a true value, or may run immediately
             // after this callback; never mint a second permit here.
             self.flushNextPendingInputIfSafe()
+        }
+        terminal.onProviderLaunchTimeout = { [weak self] in
+            self?.providerLaunchTimedOut()
         }
         terminal.onInputReadinessChanged = { [weak self] isSafe in
             guard let self else { return }
@@ -472,14 +499,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         ])
     }
 
-    func show(at origin: NSPoint, activate: Bool = true) {
+    @discardableResult
+    func show(at origin: NSPoint, activate: Bool = true) -> Bool {
         window.setFrameOrigin(origin)
-        launch(activate: activate)
+        return launch(activate: activate)
     }
 
-    func show(frame: NSRect, activate: Bool = true) {
+    @discardableResult
+    func show(frame: NSRect, activate: Bool = true) -> Bool {
         window.setFrame(frame, display: true)
-        launch(activate: activate)
+        return launch(activate: activate)
     }
 
     /// Attach this card to PaintADE's background window. This is deliberately
@@ -525,7 +554,34 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         closeButton?.animator().alphaValue = alpha
     }
 
-    private func launch(activate: Bool) {
+    /// Fail closed when a persisted workspace no longer exists. This helper
+    /// is intentionally small so the launch guard cannot fall back to the
+    /// user's home directory or start a provider in an unintended folder.
+    private func failLaunch(reason: String, notify: Bool) {
+        guard !didReportLaunchFailure else { return }
+        didReportLaunchFailure = true
+        launchFailureReason = reason
+        updateDeliveryCapability(.unavailable)
+        onLaunchStateChanged?(.failed)
+        if notify { onLaunchFailure?(self, reason) }
+    }
+
+    private func launch(activate: Bool) -> Bool {
+        guard !isClosed else { return false }
+        let directory: String
+        if let workspace {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
+                failLaunch(
+                    reason: "Der Workspace ist nicht verfügbar.",
+                    notify: true
+                )
+                return false
+            }
+            directory = workspace
+        } else {
+            directory = NSHomeDirectory()
+        }
         window.alphaValue = 0
         if activate {
             window.makeKeyAndOrderFront(nil)
@@ -537,17 +593,6 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             window.orderFront(nil)
         }
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        // Project cwd — a missing/trashed folder falls back to home, never
-        // refuses the window.
-        var directory = NSHomeDirectory()
-        if let workspace {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue {
-                directory = workspace
-            } else {
-                NSLog("[Window] workspace missing, falling back to home: \(workspace)")
-            }
-        }
         _ = prepareWorkspaceMCP()
         // MCP injection is session-scoped; peer work itself stays in the
         // durable inbox and is never pasted into the provider terminal.
@@ -564,14 +609,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             ),
             currentDirectory: directory
         )
+        if expectsProviderLaunch {
+            terminal.beginProviderLaunchTimeout()
+        }
         terminal.captureRootProcessIdentity()
         if expectsProviderLaunch {
-            // Only interpret the shell response directly after our own launch
-            // command. A later user command must not relabel the whole window.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-                self?.expectsProviderLaunch = false
-                self?.recentLaunchOutput = ""
-            }
+            // Keep the handshake window open until the provider is observed
+            // or the terminal's bounded launch timeout settles it. A fixed
+            // eight-second cutoff used to let a slow provider fall back to a
+            // raw shell without a visible failure.
+            recentLaunchOutput = ""
         }
         window.makeFirstResponder(terminal)
         // Gentle fade-in (Reduce Motion: appear instantly).
@@ -580,6 +627,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             timingFunction: CAMediaTimingFunction(name: .easeOut),
             changes: { [weak self] in self?.window.animator().alphaValue = 1 }
         )
+        return true
     }
 
     func close() {
@@ -1037,53 +1085,105 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         qwenMCPLease = nil
     }
 
-    private func prepareWorkspaceMCP() -> Bool {
-        let helper = PaintADEMCPSession.helperURL()
+    private func updateDeliveryCapability(
+        _ capability: ProviderDelivery.Capability,
+        issue: String? = nil
+    ) {
+        workspaceMCPAvailable = capability == .nativeMCP
+        let changed = deliveryCapability != capability
+        deliveryCapability = capability
+        if changed {
+            onCapabilityChanged?(self, capability)
+        }
+        if let issue, !didReportMissingWorkspaceMCP {
+            didReportMissingWorkspaceMCP = true
+            onWorkspaceMCPUnavailable?(self, issue)
+        }
+        setWindowTitle(missingCLI: didReportMissingProviderCLI)
+    }
 
-        // Qwen Code: project-scope `.qwen/settings.json` mcpServers (not Claude inject flags).
+    private func prepareWorkspaceMCP() -> Bool {
+        if didPrepareWorkspaceMCP { return workspaceMCPAvailable }
+        didPrepareWorkspaceMCP = true
+        let helper = PaintADEMCPSession.helperURL()
+        let fallbackAvailable = PaintADETooling.helperDirectory != nil
+
+        guard let helper else {
+            updateDeliveryCapability(
+                fallbackAvailable ? .cliFallback : .unavailable,
+                issue: "PaintADE-MCP ist nicht im App-Bundle verfügbar."
+            )
+            return false
+        }
+
         if provider.id == "qwen" {
-            if qwenMCPLease != nil { return true }
-            if let helper,
-               let lease = QwenProjectMCPConfiguration.acquire(helper: helper, workspace: workspace) {
-                qwenMCPLease = lease
-                workspaceMCPAvailable = true
-                didPrepareWorkspaceMCP = true
-                if didReportMissingWorkspaceMCP {
-                    didReportMissingWorkspaceMCP = false
-                    setWindowTitle(missingCLI: didReportMissingProviderCLI)
-                }
+            if qwenMCPLease != nil {
+                updateDeliveryCapability(.nativeMCP)
                 return true
             }
-            workspaceMCPAvailable = QwenProjectMCPConfiguration.hasCompatiblePaintADEServer(
-                helper: helper, workspace: workspace
-            )
-            didPrepareWorkspaceMCP = true
-            return workspaceMCPAvailable
-        }
-
-        // Providers without a supported peer-MCP setup fail closed immediately.
-        guard ProviderDelivery.supportsPeerMCP(provider.id) else { return false }
-
-        if provider.id != "gemini" {
-            // OpenCode re-reads config each call; Claude/Codex need the helper.
-            return ProviderDelivery.isMCPConfigured(providerID: provider.id, workspace: workspace)
-        }
-        // Gemini adapter: workspace lease (or compatible user-managed entry).
-        if workspaceMCPLease != nil { return true }
-        if let helper,
-           let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
-            workspaceMCPLease = lease
-            workspaceMCPAvailable = true
-            didPrepareWorkspaceMCP = true
-            if didReportMissingWorkspaceMCP {
-                didReportMissingWorkspaceMCP = false
-                setWindowTitle(missingCLI: didReportMissingProviderCLI)
+            if let lease = QwenProjectMCPConfiguration.acquire(helper: helper, workspace: workspace) {
+                qwenMCPLease = lease
+                updateDeliveryCapability(.nativeMCP)
+                return true
             }
+            if QwenProjectMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace) {
+                updateDeliveryCapability(.nativeMCP)
+                return true
+            }
+            updateDeliveryCapability(
+                fallbackAvailable ? .cliFallback : .unavailable,
+                issue: "Qwen-MCP konnte für diesen Workspace nicht sicher vorbereitet werden."
+            )
+            return false
+        }
+
+        guard ProviderDelivery.supportsPeerMCP(provider.id) else {
+            updateDeliveryCapability(fallbackAvailable ? .cliFallback : .unavailable)
+            return false
+        }
+
+        if provider.id == "claude" || provider.id == "codex" {
+            let prepared = PaintADEMCPSession.command(
+                base: launchConfiguration.command,
+                providerID: provider.id
+            )
+            let native = provider.id == "claude"
+                ? prepared?.contains("--mcp-config") == true
+                : prepared?.contains("mcp_servers.paintade") == true
+            updateDeliveryCapability(
+                native ? .nativeMCP : (fallbackAvailable ? .cliFallback : .unavailable),
+                issue: native ? nil : "Der session-lokale MCP-Aufbau für \(provider.label) ist fehlgeschlagen."
+            )
+            return native
+        }
+
+        if provider.id == "opencode" {
+            let native = ProviderDelivery.isMCPConfigured(providerID: provider.id, workspace: workspace)
+            updateDeliveryCapability(
+                native ? .nativeMCP : (fallbackAvailable ? .cliFallback : .unavailable),
+                issue: native ? nil : "OpenCode verweist nicht auf den aktuellen PaintADE-MCP-Helper."
+            )
+            return native
+        }
+
+        if workspaceMCPLease != nil {
+            updateDeliveryCapability(.nativeMCP)
             return true
         }
-        workspaceMCPAvailable = WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace)
-        didPrepareWorkspaceMCP = true
-        return workspaceMCPAvailable
+        if let lease = WorkspaceMCPConfiguration.acquire(helper: helper, workspace: workspace) {
+            workspaceMCPLease = lease
+            updateDeliveryCapability(.nativeMCP)
+            return true
+        }
+        if WorkspaceMCPConfiguration.hasCompatiblePaintADEServer(helper: helper, workspace: workspace) {
+            updateDeliveryCapability(.nativeMCP)
+            return true
+        }
+        updateDeliveryCapability(
+            fallbackAvailable ? .cliFallback : .unavailable,
+            issue: "Gemini-MCP konnte für diesen Workspace nicht sicher vorbereitet werden."
+        )
+        return false
     }
 
     private func setWindowTitle(missingCLI: Bool = false) {
@@ -1102,6 +1202,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let result = NSMutableAttributedString(string: name, attributes: baseAttributes)
         result.append(NSAttributedString(string: "  ·  ", attributes: separatorAttributes))
         result.append(NSAttributedString(string: provider.label.lowercased(), attributes: providerAttributes))
+        let capabilityColor: NSColor = switch deliveryCapability {
+        case .nativeMCP: Accent.mint.color.withAlphaComponent(0.68)
+        case .cliFallback: Accent.amber.color.withAlphaComponent(0.72)
+        case .unavailable: NSColor.systemRed.withAlphaComponent(0.78)
+        }
+        result.append(NSAttributedString(string: "  ·  \(deliveryCapability.rawValue)", attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: max(7, 8 * displayedCanvasScale), weight: .medium),
+            .foregroundColor: capabilityColor,
+        ]))
         // Permission mode is a whisper, not a banner. Full risk text is on the tooltip.
         if let badge = launchConfiguration.badge {
             let badgeColor: NSColor = badge.hasPrefix("yolo")
@@ -1134,6 +1243,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
     }
 
+    private func providerLaunchTimedOut() {
+        guard expectsProviderLaunch, !didReportMissingProviderCLI, !didReportLaunchFailure else { return }
+        expectsProviderLaunch = false
+        failLaunch(reason: "\(provider.label) hat innerhalb von \(Int(AgentTerminalView.providerLaunchTimeout))s keinen interaktiven Prompt geliefert.", notify: true)
+        terminal.terminateProcessTree()
+    }
+
     private func inspectProviderLaunchOutput(_ slice: ArraySlice<UInt8>) {
         guard expectsProviderLaunch,
               !didReportMissingProviderCLI,
@@ -1143,7 +1259,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard recentLaunchOutput.contains(command),
               recentLaunchOutput.contains("command not found") else { return }
         didReportMissingProviderCLI = true
+        deliveryCapability = .unavailable
+        launchFailureReason = "\(provider.label)-CLI fehlt"
+        onCapabilityChanged?(self, .unavailable)
         expectsProviderLaunch = false
+        terminal.cancelProviderLaunchTimeout()
         // Never let a queued peer or board wake-up fall through to the raw
         // shell after a missing provider command.
         pendingInputTimeout?.cancel()

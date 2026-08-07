@@ -46,7 +46,7 @@ final class GrokTTS: NSObject, AVAudioPlayerDelegate {
                     self.play(audio, onFailure: onFailure)
                 }
             } catch {
-                print("[GrokTTS] synthesis failed: \(error.localizedDescription)")
+                PaintADELog.failure("GrokTTS", "synthesis failed", error: error)
                 await MainActor.run {
                     guard gen == self.generation else { return }
                     onFailure?()
@@ -126,9 +126,9 @@ final class GrokTTS: NSObject, AVAudioPlayerDelegate {
                 onFailure?()
                 return
             }
-            print("[GrokTTS] speaking via xAI voice=\(voice)")
+            PaintADELog.event("GrokTTS", "speaking", fields: ["voice": voice])
         } catch {
-            print("[GrokTTS] playback failed: \(error.localizedDescription)")
+            PaintADELog.failure("GrokTTS", "playback failed", error: error)
             player = nil
             onFailure?()
         }

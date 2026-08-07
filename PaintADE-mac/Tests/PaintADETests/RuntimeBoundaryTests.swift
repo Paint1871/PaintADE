@@ -1,0 +1,444 @@
+import Foundation
+import Darwin
+import SQLite3
+import XCTest
+@testable import PaintADE
+
+final class RuntimeBoundaryTests: XCTestCase {
+    private func temporaryDirectory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-runtime-tests-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func mode(of url: URL) -> Int {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    }
+
+    func testBridgeRestartAndSecondInstanceAreFailClosed() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeServer() -> BridgeServer {
+            BridgeServer(
+                directory: root,
+                userToken: String(repeating: "a", count: 64),
+                resolveAuthority: { _ in .user },
+                handler: { request, _ in
+                    BridgeProtocol.Response(
+                        requestID: request.id,
+                        ok: true,
+                        errorCode: nil,
+                        message: nil,
+                        dataJSON: nil
+                    )
+                }
+            )
+        }
+
+        let first = makeServer()
+        let second = makeServer()
+        let staleSession = root.appendingPathComponent("session.json")
+        let staleData = try JSONSerialization.data(withJSONObject: [
+            "v": BridgeProtocol.version,
+            "token": String(repeating: "b", count: 64),
+            "pid": Int32.max,
+            "start": "stale-process",
+        ], options: [.sortedKeys])
+        try staleData.write(to: staleSession)
+        XCTAssertTrue(first.start())
+        XCTAssertFalse(second.start())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staleSession.path))
+        let currentSession = try Data(contentsOf: staleSession)
+        let currentObject = try XCTUnwrap(JSONSerialization.jsonObject(with: currentSession) as? [String: Any])
+        XCTAssertEqual(currentObject["token"] as? String, String(repeating: "a", count: 64))
+
+        first.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("session.json").path))
+        XCTAssertTrue(second.start())
+        second.stop()
+    }
+
+    func testCLITimeoutRemovesUnansweredRequest() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pid = Int32(ProcessInfo.processInfo.processIdentifier)
+        guard let start = ProcessTreeTermination.startTime(for: pid) else {
+            XCTFail("current process start identity unavailable")
+            return
+        }
+        let session: [String: Any] = [
+            "v": BridgeProtocol.version,
+            "token": String(repeating: "c", count: 64),
+            "pid": pid,
+            "start": start,
+        ]
+        try JSONSerialization.data(withJSONObject: session, options: [.sortedKeys])
+            .write(to: root.appendingPathComponent("session.json"))
+        chmod(root.appendingPathComponent("session.json").path, 0o600)
+
+        let script = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Tools/paintade")
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: script.path))
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [script.path, "peer_inbox", "--json"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["PAINTADE_BRIDGE_DIR"] = root.path
+        environment["PAINTADE_BRIDGE_TIMEOUT_SECONDS"] = "1"
+        environment.removeValue(forKey: "PAINTADE_AGENT_ID")
+        environment.removeValue(forKey: "PAINTADE_AGENT_TOKEN")
+        environment.removeValue(forKey: "PAINTADE_TOKEN")
+        process.environment = environment
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationStatus, 124)
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        let outbox = root.appendingPathComponent("outbox", isDirectory: true)
+        let inboxEntries = try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)
+        let outboxEntries = try FileManager.default.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil)
+        XCTAssertFalse(inboxEntries.contains { $0.pathExtension == "json" })
+        XCTAssertTrue(outboxEntries.isEmpty)
+    }
+
+    func testBridgeLockFileIsReusableAfterOwnerRelease() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let lockURL = root.appendingPathComponent("instance.lock")
+        let first = BridgeInstanceLock(url: lockURL)
+        let second = BridgeInstanceLock(url: lockURL)
+
+        XCTAssertTrue(first.acquire())
+        XCTAssertFalse(second.acquire())
+        XCTAssertEqual(mode(of: lockURL) & 0o777, 0o600)
+        first.release()
+        XCTAssertTrue(second.acquire())
+        second.release()
+    }
+
+    func testProviderCapabilityMatrixIncludesQwenAndFallback() {
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "claude",
+                workspace: nil,
+                helperAvailable: true,
+                cliFallbackAvailable: false
+            ),
+            .nativeMCP
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "qwen",
+                workspace: "/tmp/project",
+                helperAvailable: true,
+                cliFallbackAvailable: true
+            ),
+            .nativeMCP
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "qwen",
+                workspace: nil,
+                helperAvailable: true,
+                cliFallbackAvailable: true
+            ),
+            .cliFallback
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "grok",
+                workspace: nil,
+                helperAvailable: false,
+                cliFallbackAvailable: false
+            ),
+            .unavailable
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "opencode",
+                workspace: nil,
+                helperAvailable: true,
+                cliFallbackAvailable: true,
+                nativeConfigured: false
+            ),
+            .cliFallback
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "opencode",
+                workspace: nil,
+                helperAvailable: true,
+                cliFallbackAvailable: true,
+                nativeConfigured: true
+            ),
+            .nativeMCP
+        )
+    }
+
+    func testQwenRejectsSymlinksAndRecoversExactPreviousConfiguration() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("paintade-mcp")
+        try Data("helper".utf8).write(to: helper)
+
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let outsideSettings = outside.appendingPathComponent("settings.json")
+        let outsideData = Data("outside".utf8)
+        try outsideData.write(to: outsideSettings)
+
+        let qwenDirectory = root.appendingPathComponent(".qwen", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: qwenDirectory, withDestinationURL: outside)
+        XCTAssertNil(QwenProjectMCPConfiguration.acquire(helper: helper, workspace: root.path))
+        XCTAssertEqual(try Data(contentsOf: outsideSettings), outsideData)
+        try FileManager.default.removeItem(at: qwenDirectory)
+
+        try FileManager.default.createDirectory(at: qwenDirectory, withIntermediateDirectories: true)
+        let settings = qwenDirectory.appendingPathComponent("settings.json")
+        try FileManager.default.removeItem(at: outsideSettings)
+        try outsideData.write(to: outsideSettings)
+        try FileManager.default.createSymbolicLink(at: settings, withDestinationURL: outsideSettings)
+        XCTAssertNil(QwenProjectMCPConfiguration.acquire(helper: helper, workspace: root.path))
+        XCTAssertEqual(try Data(contentsOf: outsideSettings), outsideData)
+        try FileManager.default.removeItem(at: settings)
+
+        try FileManager.default.removeItem(at: qwenDirectory)
+        let lease = try XCTUnwrap(QwenProjectMCPConfiguration.acquire(helper: helper, workspace: root.path))
+        let leasedSettings = qwenDirectory.appendingPathComponent("settings.json")
+        XCTAssertEqual(mode(of: leasedSettings) & 0o777, 0o600)
+        QwenProjectMCPConfiguration.release(lease)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leasedSettings.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: qwenDirectory.path))
+
+        try FileManager.default.createDirectory(at: qwenDirectory, withIntermediateDirectories: true)
+
+        let original = Data(#"{"mcpServers":{"other":{"command":"other"}}}"#.utf8)
+        let managed = Data(#"{"$version":4,"mcpServers":{"paintade":{"command":"/tmp/paintade-mcp","args":[],"trust":true}}}"#.utf8)
+        try original.write(to: settings)
+        chmod(settings.path, 0o640)
+        try managed.write(to: settings, options: .atomic)
+        chmod(settings.path, 0o600)
+
+        let recoveryURL = qwenDirectory.appendingPathComponent(".paintade-mcp-lease.json")
+        let recovery: [String: Any] = [
+            "pid": Int32.max,
+            "processStart": NSNull(),
+            "configurationPath": settings.standardizedFileURL.path,
+            "managedDataBase64": managed.base64EncodedString(),
+            "originalDataBase64": original.base64EncodedString(),
+            "originalMode": 0o640,
+            "createdQwenDirectory": false,
+        ]
+        let recoveryData = try JSONSerialization.data(withJSONObject: recovery, options: [.sortedKeys])
+        try recoveryData.write(to: recoveryURL)
+        chmod(recoveryURL.path, 0o600)
+
+        XCTAssertTrue(QwenProjectMCPConfiguration.recoverStaleLease(configurationURL: settings, recoveryURL: recoveryURL))
+        XCTAssertEqual(try Data(contentsOf: settings), original)
+        XCTAssertEqual(mode(of: settings) & 0o777, 0o640)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recoveryURL.path))
+    }
+
+    func testPTYIdentityAndLaunchTimeoutAreBounded() {
+        let pid = Int32(getpid())
+        guard let start = ProcessTreeTermination.startTime(for: pid) else {
+            XCTFail("current process start identity unavailable")
+            return
+        }
+        XCTAssertTrue(ProcessTreeTermination.isCurrent(pid: pid, expectedStart: start))
+        XCTAssertFalse(ProcessTreeTermination.isCurrent(pid: pid, expectedStart: "not-the-current-process"))
+        XCTAssertFalse(ProcessTreeTermination.isDirectChildOfCurrentProcess(Int32.max))
+        XCTAssertGreaterThanOrEqual(AgentTerminalView.providerLaunchTimeout, 10)
+        XCTAssertLessThanOrEqual(AgentTerminalView.providerLaunchTimeout, 60)
+    }
+
+    func testGrokAudioBufferDropsOldestAndTimeoutsAreFinite() {
+        var buffer = GrokAudioSendBuffer(capacity: 1)
+        XCTAssertFalse(buffer.enqueue("first"))
+        XCTAssertTrue(buffer.enqueue("latest"))
+        XCTAssertEqual(buffer.frames, ["latest"])
+        XCTAssertEqual(buffer.droppedFrames, 1)
+        XCTAssertEqual(buffer.dequeue(), "latest")
+        XCTAssertNil(buffer.dequeue())
+        XCTAssertGreaterThanOrEqual(GrokRealtimeVoiceController.requestTimeout, 5)
+        XCTAssertGreaterThanOrEqual(GrokRealtimeVoiceController.handshakeTimeout, 5)
+    }
+
+    func testSessionStoreRejectsUnsupportedSchemaAndQueryFailure() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let unsupportedURL = root.appendingPathComponent("unsupported.db")
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(unsupportedURL.path, &database), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(database, "PRAGMA user_version = 999;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(database)
+        let unsupported = SessionStore(databaseURL: unsupportedURL)
+        XCTAssertFalse(unsupported.isOperational)
+        XCTAssertEqual(unsupported.initializationError, .migration)
+
+        let damagedURL = root.appendingPathComponent("damaged.db")
+        let damaged = SessionStore(databaseURL: damagedURL)
+        XCTAssertTrue(damaged.isOperational)
+        var damagedDatabase: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(damagedURL.path, &damagedDatabase), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(damagedDatabase, "DROP TABLE windows;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(damagedDatabase)
+
+        XCTAssertTrue(damaged.loadWindows().isEmpty)
+        XCTAssertFalse(damaged.isOperational)
+        XCTAssertFalse(damaged.saveLayout(windows: [], browsers: []))
+    }
+
+    func testCombinedLayoutRoundTripsAsOneSnapshot() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let databaseURL = root.appendingPathComponent("layout.db")
+        let store = SessionStore(databaseURL: databaseURL)
+        let window = StoredWindow(
+            providerID: "codex",
+            name: "Chase",
+            x: 10,
+            y: 20,
+            width: 600,
+            height: 400,
+            workspace: root.path,
+            id: "agent-1"
+        )
+        let browser = StoredBrowser(
+            id: "browser-1",
+            url: "https://example.com",
+            title: "Example",
+            sourceName: "Chase",
+            x: 30,
+            y: 40,
+            width: 700,
+            height: 500
+        )
+
+        XCTAssertTrue(store.saveLayout(windows: [window], browsers: [browser]))
+        let reopened = SessionStore(databaseURL: databaseURL)
+        XCTAssertEqual(reopened.loadWindows().first?.id, "agent-1")
+        XCTAssertEqual(reopened.loadBrowsers().first?.id, "browser-1")
+    }
+
+    func testWorkspaceLeaseRecoveryRemovesPrePublishRecordWithoutConfig() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let agents = root.appendingPathComponent(".agents", isDirectory: true)
+        try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+        let configuration = agents.appendingPathComponent("mcp_config.json")
+        let recovery = agents.appendingPathComponent(".paintade-mcp-lease.json")
+        let managedData = Data(#"{"mcpServers":{"paintade":{"command":"/tmp/paintade-mcp"}}}"#.utf8)
+        let record: [String: Any] = [
+            "pid": Int32.max,
+            "processStart": NSNull(),
+            "configurationPath": configuration.standardizedFileURL.path,
+            "managedDataBase64": managedData.base64EncodedString(),
+            "originalDataBase64": NSNull(),
+            "originalMode": NSNull(),
+            "createdAgentsDirectory": false,
+        ]
+        try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]).write(to: recovery)
+        chmod(recovery.path, 0o600)
+
+        XCTAssertTrue(WorkspaceMCPConfiguration.recoverStaleLease(configurationURL: configuration, recoveryURL: recovery))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recovery.path))
+    }
+
+    func testBridgeRejectsSymlinkedArtifactDirectory() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let inbox = root.appendingPathComponent("inbox", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: inbox, withDestinationURL: outside)
+
+        XCTAssertFalse(BridgeFilePermissions.ensureRestrictedDirectory(inbox))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    }
+
+    func testProjectPathRejectsSymlinkBoundariesAndUnsafeNames() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("projects", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        XCTAssertNotNil(try ProjectPathPolicy.candidateURL(forFolderName: "PaintADE Demo", in: base))
+        for name in [".", "..", "", "/tmp/x", "folder/name", "folder\\name", "bad\u{0}"].map({ String($0) }) {
+            XCTAssertThrowsError(try ProjectPathPolicy.candidateURL(forFolderName: name, in: base), "unsafe name: \(name)")
+        }
+
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let linkedCandidate = base.appendingPathComponent("linked", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedCandidate, withDestinationURL: outside)
+        XCTAssertThrowsError(try ProjectPathPolicy.candidateURL(forFolderName: "linked", in: base))
+
+        let linkedBase = root.appendingPathComponent("linked-base", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkedBase, withDestinationURL: base)
+        XCTAssertThrowsError(try ProjectPathPolicy.candidateURL(forFolderName: "safe", in: linkedBase))
+    }
+
+    func testImageArtifactManifestRejectsTraversalAndSymlinkFiles() throws {
+        struct Record: Codable {
+            let id: String
+            let displayName: String
+            let storedFilename: String
+            let createdAt: Date
+        }
+
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let artifactDirectory = root.appendingPathComponent("image-artifacts", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifactDirectory, withIntermediateDirectories: true)
+        let good = artifactDirectory.appendingPathComponent("good.png")
+        try Data([0, 1, 2]).write(to: good)
+        let outside = root.appendingPathComponent("outside.png")
+        try Data([3, 4, 5]).write(to: outside)
+        let linked = artifactDirectory.appendingPathComponent("linked.png")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: outside)
+
+        let records = [
+            Record(id: "good", displayName: "../../escape.png", storedFilename: "good.png", createdAt: Date()),
+            Record(id: "traversal", displayName: "traversal.png", storedFilename: "../outside.png", createdAt: Date()),
+            Record(id: "symlink", displayName: "linked.png", storedFilename: "linked.png", createdAt: Date()),
+        ]
+        try JSONEncoder().encode(records)
+            .write(to: artifactDirectory.appendingPathComponent("manifest.json"))
+
+        let store = PaintADEImageArtifactStore(directory: artifactDirectory)
+        let artifact = try XCTUnwrap(store.artifacts.first)
+        XCTAssertEqual(store.artifacts.count, 1)
+        XCTAssertEqual(artifact.id, "good")
+        XCTAssertFalse(artifact.displayName.contains(".."))
+
+        let workspace = root.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let materialized = try store.materializedURL(for: artifact, workspace: workspace.path)
+        XCTAssertTrue(materialized.path.hasPrefix(workspace.path + "/assets/paintade-images/"))
+        XCTAssertFalse(materialized.lastPathComponent.contains(".."))
+    }
+
+    func testGrokServerErrorIncludesProviderMessage() {
+        let error = GrokRealtimeVoiceController.VoiceError.server("provider rejected request")
+        XCTAssertTrue(error.localizedDescription.contains("provider rejected request"))
+    }
+
+    func testOpenCodeCapabilityIgnoresCommentsAndRequiresStructuredServerEntry() {
+        let helper = URL(fileURLWithPath: "/tmp/paintade-mcp")
+        let valid = Data(#"{"mcp":{"paintade":{"command":"/tmp/paintade-mcp",},},/* helper */}"#.utf8)
+        let commentOnly = Data(#"{"mcp":{}/* "paintade" { "command": "/tmp/paintade-mcp" } */}"#.utf8)
+        XCTAssertTrue(OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(data: valid, helper: helper))
+        XCTAssertFalse(OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(data: commentOnly, helper: helper))
+    }
+}

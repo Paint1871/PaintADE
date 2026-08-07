@@ -104,13 +104,16 @@ final class SpeechController {
         ) { [weak self] _ in
             guard let self else { return }
             if self.session == .preRoll || self.session == .listening {
-                print("[Speech] app deactivated — cancelling hold session")
+                PaintADELog.event("Speech", "app deactivated; cancelling hold session")
                 self.disarm()
                 self.discard()
             }
             self.controlHeld = false
         }
-        print("[Speech] init — hold Control to talk; Groq configured: \(config.usesGroq), local recognizer available: \(localRecognizer?.isAvailable ?? false)")
+        PaintADELog.event("Speech", "initialized", fields: [
+            "groqConfigured": String(config.usesGroq),
+            "localRecognizerAvailable": String(localRecognizer?.isAvailable ?? false),
+        ])
     }
 
     deinit {
@@ -129,7 +132,7 @@ final class SpeechController {
     /// Settings saved mid-session (Groq key) — next transcription uses the new config.
     func applyConfig(_ config: AppConfig) {
         self.config = config
-        print("[Speech] config reloaded — Groq: \(config.usesGroq)")
+        PaintADELog.event("Speech", "configuration reloaded", fields: ["groqConfigured": String(config.usesGroq)])
     }
 
     /// Voice menu: start a hands-free session, or send a running menu session.
@@ -144,7 +147,7 @@ final class SpeechController {
         case .menu:
             scheduleSend()
         case .preRoll, .listening:
-            print("[Speech] hold-to-talk active — ignoring menu toggle")
+            PaintADELog.event("Speech", "menu toggle ignored during hold-to-talk")
         }
     }
 
@@ -280,7 +283,7 @@ final class SpeechController {
     private func discard() {
         guard let url = teardown() else { return }
         try? FileManager.default.removeItem(at: url)
-        print("[Speech] recording discarded")
+        PaintADELog.event("Speech", "recording discarded")
     }
 
     private func teardown() -> URL? {
@@ -311,7 +314,7 @@ final class SpeechController {
             requestMicPermission { [weak self] granted in
                 guard let self, gen == self.sessionGeneration else { return }
                 guard granted else {
-                    print("[Speech] microphone not authorized")
+                    PaintADELog.event("Speech", "microphone not authorized")
                     self.session = .none
                     self.sessionGeneration += 1
                     self.onStateChange?(false)
@@ -336,14 +339,14 @@ final class SpeechController {
         // sheet was open — do not start an orphaned recording. The audioFile
         // guard is a backstop against double completions on the same session.
         guard session != .none, audioFile == nil else {
-            print("[Speech] session ended during startup — not recording")
+            PaintADELog.event("Speech", "session ended during startup")
             return
         }
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else {
-            print("[Speech] invalid input format — microphone not ready?")
+            PaintADELog.event("Speech", "invalid input format")
             session = .none
             sessionGeneration += 1
             onStateChange?(false)
@@ -365,7 +368,7 @@ final class SpeechController {
 
             let max = DispatchWorkItem { [weak self] in
                 guard let self, self.session == .listening || self.session == .menu else { return }
-                print("[Speech] max recording duration reached — auto-stopping")
+                PaintADELog.event("Speech", "maximum recording duration reached; auto-stopping")
                 self.send()
             }
             maxTimer = max
@@ -384,9 +387,9 @@ final class SpeechController {
                 break
             }
 
-            print("[Speech] recording started (\(session.rawValue))")
+            PaintADELog.event("Speech", "recording started", fields: ["session": session.rawValue])
         } catch {
-            print("[Speech] recording failed: \(error)")
+            PaintADELog.failure("Speech", "recording failed", error: error)
             // Full cleanup — a leaked tap would crash the next installTap.
             audioEngine.stop()
             inputNode.removeTap(onBus: 0)
@@ -432,19 +435,19 @@ final class SpeechController {
                 )
                 try? FileManager.default.removeItem(at: url)
                 guard generation == self.transcriptGeneration else {
-                    print("[Speech] dropping stale Groq transcript")
+                PaintADELog.event("Speech", "dropping stale Groq transcript")
                     return
                 }
                 self.deliver(text, source: "Groq")
             } catch {
-                print("[Speech] Groq error: \(error.localizedDescription) — falling back to local STT")
+                PaintADELog.failure("Speech", "Groq transcription failed; falling back", error: error)
                 if self.localRecognizer?.isAvailable == true {
                     // The local path takes over ownership (and cleanup) of the file.
                     self.transcribeLocally(url, generation: generation)
                 } else {
                     try? FileManager.default.removeItem(at: url)
                     guard generation == self.transcriptGeneration else { return }
-                    self.onTranscript?(.failure(.network(error.localizedDescription)))
+                    self.onTranscript?(.failure(.network("request failed")))
                 }
             }
         }
@@ -452,7 +455,7 @@ final class SpeechController {
 
     private func transcribeLocally(_ url: URL, generation: Int) {
         guard let recognizer = localRecognizer, recognizer.isAvailable else {
-            print("[Speech] local recognizer unavailable")
+            PaintADELog.event("Speech", "local recognizer unavailable")
             try? FileManager.default.removeItem(at: url)
             guard generation == transcriptGeneration else { return }
             onTranscript?(.failure(.recognizerUnavailable))
@@ -461,7 +464,7 @@ final class SpeechController {
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             guard let self else { return }
             guard status == .authorized else {
-                print("[Speech] speech recognition not authorized")
+                PaintADELog.event("Speech", "speech recognition not authorized")
                 try? FileManager.default.removeItem(at: url)
                 DispatchQueue.main.async {
                     guard generation == self.transcriptGeneration else { return }
@@ -491,7 +494,7 @@ final class SpeechController {
                     settled = true
                     let ns = error as NSError
                     let noSpeech = ns.domain == "kAFAssistantErrorDomain" && ns.code == 1110
-                    print("[Speech] local recognition error: \(error.localizedDescription)")
+                    PaintADELog.failure("Speech", "local recognition failed", error: error)
                     try? FileManager.default.removeItem(at: url)
                     DispatchQueue.main.async {
                         guard generation == self.transcriptGeneration else { return }
@@ -506,9 +509,12 @@ final class SpeechController {
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixed = SpeechVocabulary.normalizeTranscript(raw)
         if fixed != raw {
-            print("[Speech] \(source) transcript: '\(raw)' → normalized: '\(fixed)'")
+            PaintADELog.sensitive("Speech", "transcript normalized", value: fixed, fields: [
+                "source": source,
+                "inputLength": String(raw.count),
+            ])
         } else {
-            print("[Speech] \(source) transcript: '\(fixed)'")
+            PaintADELog.sensitive("Speech", "transcript received", value: fixed, fields: ["source": source])
         }
         if fixed.isEmpty || SpeechController.isPromptEcho(fixed, prompt: recognitionPrompt) {
             onTranscript?(.failure(.noSpeech))
@@ -544,12 +550,12 @@ final class SpeechController {
     private func requestMicPermission(completion: @escaping (Bool) -> Void) {
         if #available(macOS 14.0, *) {
             AVAudioApplication.requestRecordPermission { granted in
-                print("[Speech] microphone permission: \(granted)")
+                PaintADELog.event("Speech", "microphone permission result", fields: ["granted": String(granted)])
                 DispatchQueue.main.async { completion(granted) }
             }
         } else {
             AVCaptureDevice.requestAccess(for: .audio) { granted in
-                print("[Speech] microphone permission: \(granted)")
+                PaintADELog.event("Speech", "microphone permission result", fields: ["granted": String(granted)])
                 DispatchQueue.main.async { completion(granted) }
             }
         }

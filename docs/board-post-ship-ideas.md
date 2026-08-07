@@ -12,9 +12,11 @@
 > **Historischer Strategie-Stand (2026-08-04):** Die Board-Ideen bleiben als
 > Entscheidungs- und Entwicklungsgeschichte erhalten. Für den aktuellen
 > Produktvertrag gilt der Peer-first-Pfad ohne Orchestrator; siehe
-> [`docs/current-state.md`](./current-state.md). Die Empfehlungen unten sind
-> keine Anweisung für neue Agents und dürfen nicht mit dem aktiven MCP-/Voice-
-> Verhalten verwechselt werden.
+> [`docs/current-state.md`](./current-state.md). Empfehlungen zu
+> `heavyRunsEnabled` / Mission Mode sind **nicht** reaktivierbar — der
+> Heavy-Run-Stack ist entfernt. Die Listen unten sind keine Anweisung für
+> neue Agents und dürfen nicht mit dem aktiven MCP-/Voice-Verhalten
+> verwechselt werden.
 
 ---
 

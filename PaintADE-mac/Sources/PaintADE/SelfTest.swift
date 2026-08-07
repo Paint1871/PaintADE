@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Darwin
 import SQLite3
 
 /// Small, current-contract regression suite. The test intentionally exercises
@@ -50,22 +51,89 @@ enum SelfTest {
         check("peer lifecycle permits delivery and completion", PeerMessageStatus.allowsTransition(from: .delivered, to: .processing) && PeerMessageStatus.allowsTransition(from: .processing, to: .complete))
         check("peer lifecycle keeps terminal messages closed", !PeerMessageStatus.allowsTransition(from: .complete, to: .processing))
         check("peer inbox wakeup contains only the inbox pointer", PeerMessaging.inboxWakeup.contains("paintade_inbox") && !PeerMessaging.inboxWakeup.contains(message.body))
+        var alreadyRead = message
+        alreadyRead.status = .delivered
+        alreadyRead.inboxReadAt = created.addingTimeInterval(1)
+        check("late wake failure cannot regress a read peer", !PeerMessageStatusMachine.canApplyWakeFailure(to: alreadyRead) && PeerMessageStatusMachine.afterInboxPull(alreadyRead, at: created.addingTimeInterval(2)) == nil)
         check(
             "voice inbox is limited to active, unread, non-terminal peers",
             PeerMessaging.currentVoiceInbox(from: [message], activeAgentIDs: ["worker-id"]).map(\.id) == ["msg-selftest"]
         )
         check("peer data omits no addressing identity", PeerMessaging.messageData(message)["targetAgentID"] as? String == "worker-id")
 
+        print("\nSafety and privacy:")
+        check(
+            "post-rewrite dangerous text still requires confirmation",
+            SafetyGate.requiresConfirmation(
+                originalText: "Prüfe die Dateien",
+                finalText: "rm -rf build",
+                confirmationMode: "dangerous",
+                bypassesConfirmations: false
+            )
+        )
+        check(
+            "normal diagnostic redaction hides content",
+            !PaintADELog.redacted("synthetic-secret", diagnosticsEnabled: false).contains("synthetic-secret")
+        )
+
         print("\nWorkspace persistence:")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-" + UUID().uuidString, isDirectory: true)
         let dbURL = root.appendingPathComponent("sessions.db")
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let projectBase = root.appendingPathComponent("PaintADE-Projekte", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectBase, withIntermediateDirectories: true)
+            let rejectedProjectNames = [".", "..", "/tmp/x", "..\\escape", "bad\u{0001}name"]
+            check("project path rejects traversal and control names", rejectedProjectNames.allSatisfy {
+                (try? ProjectPathPolicy.normalizedFolderName($0)) == nil
+            })
+            let safeNames = ["PaintADE Demo", "Äußere Ideen", "release-candidate"]
+            check("project path keeps normal names", safeNames.allSatisfy {
+                (try? ProjectPathPolicy.normalizedFolderName($0)) != nil
+            })
+            let safeProjectURL = try ProjectPathPolicy.candidateURL(forFolderName: "PaintADE Demo", in: projectBase)
+            try FileManager.default.createDirectory(at: safeProjectURL, withIntermediateDirectories: false)
+            let resolvedSafeProjectURL = safeProjectURL.resolvingSymlinksInPath().standardizedFileURL
+            let resolvedProjectBase = projectBase.resolvingSymlinksInPath().standardizedFileURL
+            check("project path stays below its base", ProjectPathPolicy.isStrictDescendant(resolvedSafeProjectURL, of: resolvedProjectBase))
+            check("project path rejects an outside candidate", (try? ProjectPathPolicy.candidateURL(forFolderName: "..", in: projectBase)) == nil)
+
             let store = SessionStore(databaseURL: dbURL)
+            check("session store initializes transactionally", store.isOperational && store.initializationError == nil)
             check("peer message saves", store.savePeerMessage(message))
             check("peer message round-trips", store.loadPeerMessage(id: message.id) == message)
-            check("peer message status updates", store.updatePeerMessage(id: message.id, status: .complete, completedAt: created.addingTimeInterval(2)))
+            check("peer message inbox pull precedes completion", (try? store.pullPeerInbox(targetAgentID: "worker-id", limit: 20).count) == 1)
+            check("peer message status updates", store.updatePeerMessage(id: message.id, status: .complete, completedAt: created.addingTimeInterval(2), expectedStatus: .delivered))
             check("updated peer message is terminal", store.loadPeerMessage(id: message.id)?.status == .complete)
+            check("status CAS refuses terminal regression", !store.updatePeerMessage(id: message.id, status: .queued, expectedStatus: .complete))
+            let wakeMessage = PeerMessage(
+                id: "msg-wake-selftest",
+                senderAgentID: "sender-id",
+                senderName: "Lead",
+                targetAgentID: "worker-id",
+                targetName: "Worker",
+                body: "Wake test",
+                conversationID: nil,
+                replyToID: nil,
+                status: .queued,
+                createdAt: created.addingTimeInterval(3),
+                deliveredAt: nil,
+                inboxReadAt: nil,
+                completedAt: nil,
+                error: nil
+            )
+            check("peer inbox pull marks a complete batch atomically", store.savePeerMessage(wakeMessage) && (try? store.pullPeerInbox(targetAgentID: "worker-id", limit: 20).count) == 1)
+            let lateWakeUpdate = store.updatePeerMessage(
+                id: wakeMessage.id,
+                status: .queued,
+                error: PeerMessageStatusMachine.wakeFailureMessage,
+                expectedStatus: .queued,
+                requireUnread: true
+            )
+            check("late wake CAS leaves delivered state intact", !lateWakeUpdate && store.loadPeerMessage(id: wakeMessage.id)?.status == .delivered && store.loadPeerMessage(id: wakeMessage.id)?.inboxReadAt != nil)
+            var conflictingRetry = wakeMessage
+            conflictingRetry.status = .failed
+            check("peer message retry cannot replace durable history", !store.savePeerMessage(conflictingRetry) && store.loadPeerMessage(id: wakeMessage.id)?.status == .delivered)
             let memory = PeerMemoryEntry(
                 id: "memory-selftest",
                 scope: .shared,
@@ -80,12 +148,12 @@ enum SelfTest {
             check("peer memory saves and searches", store.savePeerMemory(memory) && store.loadPeerMemory(query: "Peer-first").first?.key == "build-note")
             let window = StoredWindow(providerID: "claude", name: "Worker", x: 1, y: 2, width: 640, height: 400, workspace: root.path, id: "worker-id")
             let otherProjectWindow = StoredWindow(providerID: "codex", name: "Other", x: 5, y: 6, width: 640, height: 400, workspace: root.appendingPathComponent("other-project").path, id: "other-id")
-            store.saveWindows([window, otherProjectWindow])
+            check("window layout save returns success", store.saveWindows([window, otherProjectWindow]))
             let storedWindows = store.loadWindows()
             check("agent window layout round-trips", storedWindows.count == 2 && storedWindows.first?.id == "worker-id")
             check("project workspaces remain separate in persistence", storedWindows.last?.workspace?.hasSuffix("other-project") == true)
             let browser = StoredBrowser(id: "browser-selftest", url: "https://example.com", title: "Example", sourceName: "Worker", x: 3, y: 4, width: 700, height: 500)
-            store.saveBrowsers([browser])
+            check("browser layout save returns success", store.saveBrowsers([browser]))
             check("browser metadata round-trips without task/run affinity", store.loadBrowsers().first?.sourceName == "Worker")
             let retiredTables = Set(["task_activity", "runs", "run_events", "run_decisions", "research_releases"])
             var schemaDatabase: OpaquePointer?
@@ -105,6 +173,10 @@ enum SelfTest {
                 sqlite3_close(schemaDatabase)
             }
             check("fresh schema omits retired Claim/Run tables", presentRetiredTables.isEmpty)
+            let blockedDatabaseURL = root.appendingPathComponent("blocked-database", isDirectory: true)
+            try FileManager.default.createDirectory(at: blockedDatabaseURL, withIntermediateDirectories: false)
+            let blockedStore = SessionStore(databaseURL: blockedDatabaseURL)
+            check("invalid database path fails closed", !blockedStore.isOperational && blockedStore.initializationError == .unavailable && !blockedStore.saveWindows([]) && !blockedStore.saveBrowsers([]))
         } catch {
             check("temporary workspace database can be created", false)
         }
@@ -125,8 +197,43 @@ enum SelfTest {
         check("invalid authority is refused", BridgeAuthorityResolver.resolve(token: "bad", userToken: userToken, registry: registry) == .none)
         check("user authority resolves by capability", BridgeAuthorityResolver.resolve(token: userToken, userToken: userToken, registry: registry) == .user)
 
+        print("\nExternal runtime boundaries:")
+        let runtimeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("paintade-runtime-selftest-" + UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
+            let firstLock = BridgeInstanceLock(url: runtimeRoot.appendingPathComponent("instance.lock"))
+            let secondLock = BridgeInstanceLock(url: runtimeRoot.appendingPathComponent("instance.lock"))
+            check("bridge lock admits one live owner", firstLock.acquire() && !secondLock.acquire())
+            firstLock.release()
+            check("bridge lock is reusable after release", secondLock.acquire())
+            secondLock.release()
+            check("bridge artifacts have bounded retention", BridgeServer.artifactRetention >= 60 && BridgeServer.artifactRetention <= 300)
+            check(
+                "provider capability matrix includes native Qwen and fallback",
+                ProviderDelivery.capability(providerID: "qwen", workspace: runtimeRoot.path, helperAvailable: true, cliFallbackAvailable: true) == .nativeMCP
+                    && ProviderDelivery.capability(providerID: "qwen", workspace: nil, helperAvailable: true, cliFallbackAvailable: true) == .cliFallback
+                    && ProviderDelivery.capability(providerID: "grok", workspace: nil, helperAvailable: false, cliFallbackAvailable: false) == .unavailable
+            )
+            var audioBuffer = GrokAudioSendBuffer(capacity: 1)
+            _ = audioBuffer.enqueue("first")
+            let dropped = audioBuffer.enqueue("latest")
+            check("Grok audio backpressure keeps one latest frame", dropped && audioBuffer.frames == ["latest"] && audioBuffer.droppedFrames == 1)
+            let currentPID = Int32(ProcessInfo.processInfo.processIdentifier)
+            if let start = ProcessTreeTermination.startTime(for: currentPID) {
+                check("PTY process identity matches the live root", ProcessTreeTermination.isCurrent(pid: currentPID, expectedStart: start))
+                check("PTY process identity rejects a reused PID", !ProcessTreeTermination.isCurrent(pid: currentPID, expectedStart: "not-current"))
+            } else {
+                check("PTY process identity is available", false)
+            }
+            check("provider launch timeout is bounded", AgentTerminalView.providerLaunchTimeout >= 10 && AgentTerminalView.providerLaunchTimeout <= 60)
+        } catch {
+            check("runtime boundary fixtures can be created", false)
+        }
+        try? FileManager.default.removeItem(at: runtimeRoot)
+
         print("\nBoard compatibility:")
-        check("Board stays explicit and independent from peer delivery", BoardProviders.isBoardCapable("qwen") && !ProviderDelivery.supportsPeerMCP("qwen"))
+        check("Board stays explicit and independent from peer delivery", BoardProviders.isBoardCapable("qwen") && ProviderDelivery.supportsPeerMCP("qwen"))
         check("MCP provider matrix contains the supported peer clients", ProviderDelivery.mcpProviderIDs.contains("claude") && ProviderDelivery.mcpProviderIDs.contains("codex"))
         let assignment = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123", taskText: "Quellen prüfen")
         check("Board assignment keeps its explicit result command", assignment.contains("paintade result done t_abc123") && !assignment.contains("\n"))

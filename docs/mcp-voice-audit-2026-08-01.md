@@ -1,7 +1,12 @@
 # PaintADE Audit — MCP Stability & Voice Pipeline
 
 > **Historische Momentaufnahme vom 2026-08-01.** Findings und Testzahlen
-> bleiben unverändert als Audit-Spur. Für den aktuellen Vertrag siehe
+> bleiben unverändert als Audit-Spur (inkl. damals offener Punkte zu
+> `heavyRunsEnabled` / dual-mode MCP). Viele P1-Hardening-Themen (SafetyGate
+> nach Rewrite, Inbox/Wake, Capabilities) sind seither gelandet — siehe
+> [`docs/current-state.md`](./current-state.md) und
+> [`docs/agent-workplan-deep-dive-2026-08-06.md`](./agent-workplan-deep-dive-2026-08-06.md).
+> Für den aktuellen Vertrag siehe
 > [`docs/current-state.md`](./current-state.md); insbesondere ist der Peer-Bus
 > heute rollenneutral und Grok Realtime bereits implementiert.
 

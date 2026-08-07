@@ -1,8 +1,11 @@
 # Gate A Run Log
 
 > **Historischer Run-Log.** Die Testzahlen und der damalige Board-/Lead-Kontext
-> sind eine Momentaufnahme vom 2026-08-01. Für den aktuellen Vertrag und die
-> aktuelle Selftest-Aussage gilt [`docs/current-state.md`](./current-state.md).
+> sind eine Momentaufnahme vom 2026-08-01 (damals u. a. **610** Selftest-Checks
+> mit anderer Testmatrix). Für den aktuellen Vertrag und die aktuelle
+> Selftest-Aussage (**64** Peer-/Workspace-Checks + XCTest) gilt
+> [`docs/current-state.md`](./current-state.md) und
+> [`docs/testing.md`](./testing.md).
 
 | Field | Value |
 | --- | --- |

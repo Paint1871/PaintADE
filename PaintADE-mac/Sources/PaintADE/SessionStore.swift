@@ -51,11 +51,23 @@ struct Project {
     var path: String
 }
 
+enum SessionStoreError: Error, Equatable {
+    case unavailable
+    case migration
+    case transaction
+    case query
+}
+
 /// SQLite-backed persistence for the desktop layout (which agent windows are open
 /// and where they are). Uses the system SQLite (no extra dependency).
 final class SessionStore {
+    private static let currentSchemaVersion: Int32 = 12
     private var db: OpaquePointer?
     private let databaseURL: URL
+    private let busyTimeoutMilliseconds: Int32 = 2_000
+    private(set) var initializationError: SessionStoreError?
+
+    var isOperational: Bool { db != nil && initializationError == nil }
 
     // SQLite makes a copy of bound text with this destructor, so temporary
     // NSString buffers do not need to outlive the bind call.
@@ -64,7 +76,10 @@ final class SessionStore {
     init(databaseURL: URL? = nil) {
         self.databaseURL = databaseURL ?? SessionStore.defaultURL()
         openDatabase()
-        migrate()
+        if db != nil, !migrate() {
+            if let db { sqlite3_close(db) }
+            db = nil
+        }
     }
 
     private static func defaultURL() -> URL {
@@ -87,19 +102,32 @@ final class SessionStore {
         if lstat(path, &pathInfo) == 0,
            (pathInfo.st_mode & S_IFMT) != S_IFREG {
             log("refusing non-regular database path")
+            initializationError = .unavailable
             db = nil
             return
         }
-        if sqlite3_open(path, &db) != SQLITE_OK {
+        var opened: OpaquePointer?
+        guard sqlite3_open(path, &opened) == SQLITE_OK, let opened else {
             log("could not open database at \(path)")
+            if let opened { sqlite3_close(opened) }
+            initializationError = .unavailable
             db = nil
+            return
+        }
+        db = opened
+        guard sqlite3_busy_timeout(opened, busyTimeoutMilliseconds) == SQLITE_OK else {
+            log("could not configure database busy timeout")
+            sqlite3_close(opened)
+            db = nil
+            initializationError = .unavailable
             return
         }
         guard chmod(path, mode_t(BridgeFilePermissions.fileMode)) == 0,
               BridgeFilePermissions.mode(of: databaseURL) == BridgeFilePermissions.fileMode else {
             log("could not restrict database file to 0600")
-            sqlite3_close(db)
+            sqlite3_close(opened)
             db = nil
+            initializationError = .unavailable
             return
         }
     }
@@ -107,9 +135,12 @@ final class SessionStore {
     /// Schema setup + non-destructive layout/peer migration. Existing files
     /// may still contain retired tables, but the active model never creates,
     /// reads, or writes the removed Claim/Heavy-Run stack.
-    private func migrate() {
-        guard let db else { return }
-        sqlite3_exec(db, """
+    private func migrate() -> Bool {
+        guard db != nil else {
+            initializationError = .unavailable
+            return false
+        }
+        guard execute("""
             CREATE TABLE IF NOT EXISTS windows (
                 sort_order INTEGER PRIMARY KEY,
                 provider   TEXT NOT NULL,
@@ -125,22 +156,22 @@ final class SessionStore {
                 world_height REAL,
                 id         TEXT
             );
-            """, nil, nil, nil)
-        sqlite3_exec(db, """
+            """, operation: "create windows") else { return failMigration() }
+        guard execute("""
             CREATE TABLE IF NOT EXISTS projects (
                 id         TEXT PRIMARY KEY,
                 name       TEXT NOT NULL,
                 path       TEXT NOT NULL UNIQUE,
                 sort_order INTEGER NOT NULL
             );
-            """, nil, nil, nil)
-        sqlite3_exec(db, """
+            """, operation: "create projects") else { return failMigration() }
+        guard execute("""
             CREATE TABLE IF NOT EXISTS meta (
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-            """, nil, nil, nil)
-        sqlite3_exec(db, """
+            """, operation: "create metadata") else { return failMigration() }
+        guard execute("""
             CREATE TABLE IF NOT EXISTS browser_cards (
                 id         TEXT PRIMARY KEY,
                 url        TEXT NOT NULL,
@@ -156,16 +187,24 @@ final class SessionStore {
                 world_height REAL,
                 sort_order INTEGER NOT NULL
             );
-            """, nil, nil, nil)
+            """, operation: "create browser cards") else { return failMigration() }
 
         var version: Int32 = 0
         var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK {
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                version = sqlite3_column_int(stmt, 0)
-            }
+        guard let db,
+              sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else {
+            sqlite3_finalize(stmt)
+            log("could not read database schema version")
+            return failMigration()
         }
+        version = sqlite3_column_int(stmt, 0)
         sqlite3_finalize(stmt)
+
+        guard version <= Self.currentSchemaVersion else {
+            log("unsupported database schema version \(version)")
+            return failMigration()
+        }
 
         if version == 0 {
             // Gate the version bump on ALTER success: a failed ALTER leaves
@@ -179,14 +218,15 @@ final class SessionStore {
                 }
             }
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 1;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 1;", operation: "set schema version 1") else { return failMigration() }
                 version = 1
             }
+            if !ok { return failMigration() }
         }
         // Browser cards are a fresh table, so this migration is naturally
         // idempotent and cannot alter or discard the agent-session rows.
         if version < 2 {
-            sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil)
+            guard execute("PRAGMA user_version = 2;", operation: "set schema version 2") else { return failMigration() }
             version = 2
         }
         // Attribution was added after the initial browser-card schema. It is
@@ -200,8 +240,10 @@ final class SessionStore {
                 log("could not add browser source column — will retry on next launch")
             }
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 3;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 3;", operation: "set schema version 3") else { return failMigration() }
                 version = 3
+            } else {
+                return failMigration()
             }
         }
         // Version 4 separates persistent Canvas world coordinates from the
@@ -225,8 +267,10 @@ final class SessionStore {
                 if !ok { break }
             }
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 4;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 4;", operation: "set schema version 4") else { return failMigration() }
                 version = 4
+            } else {
+                return failMigration()
             }
         }
 
@@ -237,10 +281,11 @@ final class SessionStore {
             let ok = columnExists("windows", "id") ||
                 sqlite3_exec(db, "ALTER TABLE windows ADD COLUMN id TEXT;", nil, nil, nil) == SQLITE_OK
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 5;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 5;", operation: "set schema version 5") else { return failMigration() }
                 version = 5
             } else {
                 log("could not add windows.id — will retry on next launch")
+                return failMigration()
             }
         }
 
@@ -249,7 +294,7 @@ final class SessionStore {
             // Peer collaboration is separate from the legacy board. Messages
             // are durable, directly addressed, and have their own lifecycle;
             // no lead/collect relation is encoded here.
-            var ok = sqlite3_exec(db, """
+            var ok = execute("""
                 CREATE TABLE IF NOT EXISTS peer_messages (
                     id TEXT PRIMARY KEY,
                     sender_agent_id TEXT,
@@ -266,16 +311,16 @@ final class SessionStore {
                     completed_at REAL,
                     error TEXT
                 );
-                """, nil, nil, nil) == SQLITE_OK
-            ok = ok && sqlite3_exec(db, """
+                """, operation: "create peer messages")
+            ok = ok && execute("""
                 CREATE INDEX IF NOT EXISTS idx_peer_messages_target_status_created
                 ON peer_messages(target_agent_id, status, created_at);
-                """, nil, nil, nil) == SQLITE_OK
-            ok = ok && sqlite3_exec(db, """
+                """, operation: "create peer message target index")
+            ok = ok && execute("""
                 CREATE INDEX IF NOT EXISTS idx_peer_messages_sender_created
                 ON peer_messages(sender_agent_id, created_at);
-                """, nil, nil, nil) == SQLITE_OK
-            ok = ok && sqlite3_exec(db, """
+                """, operation: "create peer message sender index")
+            ok = ok && execute("""
                 CREATE TABLE IF NOT EXISTS peer_memory (
                     id TEXT PRIMARY KEY,
                     scope TEXT NOT NULL,
@@ -288,16 +333,17 @@ final class SessionStore {
                     updated_at REAL NOT NULL,
                     UNIQUE(scope, scope_id, memory_key)
                 );
-                """, nil, nil, nil) == SQLITE_OK
-            ok = ok && sqlite3_exec(db, """
+                """, operation: "create peer memory")
+            ok = ok && execute("""
                 CREATE INDEX IF NOT EXISTS idx_peer_memory_scope_updated
                 ON peer_memory(scope, scope_id, updated_at);
-                """, nil, nil, nil) == SQLITE_OK
+                """, operation: "create peer memory index")
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 11;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 11;", operation: "set schema version 11") else { return failMigration() }
                 version = 11
             } else {
                 log("could not create peer collaboration tables — will retry on next launch")
+                return failMigration()
             }
         }
 
@@ -309,12 +355,94 @@ final class SessionStore {
             let ok = columnExists("peer_messages", "inbox_read_at") ||
                 sqlite3_exec(db, "ALTER TABLE peer_messages ADD COLUMN inbox_read_at REAL;", nil, nil, nil) == SQLITE_OK
             if ok {
-                sqlite3_exec(db, "PRAGMA user_version = 12;", nil, nil, nil)
+                guard execute("PRAGMA user_version = 12;", operation: "set schema version 12") else { return failMigration() }
                 version = 12
             } else {
                 log("could not add peer_messages.inbox_read_at — will retry on next launch")
+                return failMigration()
             }
         }
+        _ = pruneExpiredData()
+        return true
+    }
+
+    @discardableResult
+    private func execute(_ sql: String, operation: String) -> Bool {
+        guard let db else { return false }
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            log("database operation failed: \(operation)")
+            return false
+        }
+        return true
+    }
+
+    private func failMigration() -> Bool {
+        initializationError = .migration
+        return false
+    }
+
+    /// Remove only data that is explicitly past the documented retention
+    /// boundary. Active/non-terminal peer messages are never pruned.
+    @discardableResult
+    func pruneExpiredData(now: Date = Date()) -> PaintADERetentionReport {
+        guard isOperational, let db else {
+            return PaintADERetentionReport(peerMessagesDeleted: 0, memoryEntriesDeleted: 0)
+        }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin retention transaction")
+            return PaintADERetentionReport(peerMessagesDeleted: 0, memoryEntriesDeleted: 0)
+        }
+
+        let messageCutoff = now.timeIntervalSince1970 - PaintADEStorageRetention.terminalPeerMessageMaxAge
+        let memoryCutoff = now.timeIntervalSince1970 - PaintADEStorageRetention.memoryMaxAge
+        var deletedMessages = 0
+        var deletedMemory = 0
+        var ok = true
+
+        var statement: OpaquePointer?
+        if sqlite3_prepare_v2(
+            db,
+            "DELETE FROM peer_messages WHERE created_at < ? AND status IN ('complete', 'failed');",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK {
+            sqlite3_bind_double(statement, 1, messageCutoff)
+            ok = sqlite3_step(statement) == SQLITE_DONE
+            if ok { deletedMessages = Int(sqlite3_changes(db)) }
+        } else {
+            ok = false
+        }
+        sqlite3_finalize(statement)
+        statement = nil
+
+        if ok, sqlite3_prepare_v2(
+            db,
+            "DELETE FROM peer_memory WHERE updated_at < ?;",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK {
+            sqlite3_bind_double(statement, 1, memoryCutoff)
+            ok = sqlite3_step(statement) == SQLITE_DONE
+            if ok { deletedMemory = Int(sqlite3_changes(db)) }
+        } else if ok {
+            ok = false
+        }
+        sqlite3_finalize(statement)
+
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            if deletedMessages > 0 || deletedMemory > 0 {
+                PaintADELog.event("Store", "retention cleanup", fields: [
+                    "peerMessagesDeleted": String(deletedMessages),
+                    "memoryEntriesDeleted": String(deletedMemory),
+                ])
+            }
+            return PaintADERetentionReport(peerMessagesDeleted: deletedMessages, memoryEntriesDeleted: deletedMemory)
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log("retention cleanup failed — rolled back")
+        return PaintADERetentionReport(peerMessagesDeleted: 0, memoryEntriesDeleted: 0)
     }
 
     private func columnExists(_ table: String, _ column: String) -> Bool {
@@ -360,16 +488,24 @@ final class SessionStore {
     }
 
     func loadWindows() -> [StoredWindow] {
-        guard let db else { return [] }
+        guard isOperational, let db else { return [] }
         var result: [StoredWindow] = []
         var stmt: OpaquePointer?
         let sql = "SELECT provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id FROM windows ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while true {
+                let step = sqlite3_step(stmt)
+                guard step == SQLITE_ROW || step == SQLITE_DONE else {
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("could not step windows load")
+                    return []
+                }
+                if step == SQLITE_DONE { break }
                 guard let providerText = sqlite3_column_text(stmt, 0),
                       let nameText = sqlite3_column_text(stmt, 1) else {
-                    log("skipping malformed row (NULL text column)")
-                    continue
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("malformed windows row")
+                    return []
                 }
                 let workspace: String? = sqlite3_column_type(stmt, 6) == SQLITE_NULL
                     ? nil
@@ -395,71 +531,42 @@ final class SessionStore {
                 )
             }
         } else {
-            log("could not prepare load query")
+            markQueryFailure("could not prepare windows load")
         }
         sqlite3_finalize(stmt)
         return result
     }
 
-    func saveWindows(_ windows: [StoredWindow]) {
-        guard let db else { return }
-        // Wrap DELETE + re-INSERT in a transaction so a crash mid-save cannot
-        // leave an empty table (which would silently reset the layout).
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
-            log("could not begin save transaction")
-            return
-        }
-        var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
-        var stmt: OpaquePointer?
-        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
-        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            for (i, w) in windows.enumerated() {
-                sqlite3_reset(stmt)
-                sqlite3_bind_int(stmt, 1, Int32(i))
-                sqlite3_bind_text(stmt, 2, (w.providerID as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 3, (w.name as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_double(stmt, 4, w.x)
-                sqlite3_bind_double(stmt, 5, w.y)
-                sqlite3_bind_double(stmt, 6, w.width)
-                sqlite3_bind_double(stmt, 7, w.height)
-                if let workspace = w.workspace {
-                    sqlite3_bind_text(stmt, 8, (workspace as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                } else {
-                    sqlite3_bind_null(stmt, 8) // NULL, never empty string
-                }
-                bindOptionalDouble(stmt, index: 9, value: w.worldX)
-                bindOptionalDouble(stmt, index: 10, value: w.worldY)
-                bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
-                bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
-                bindOptionalText(stmt, index: 13, value: w.id)
-                if sqlite3_step(stmt) != SQLITE_DONE {
-                    ok = false
-                    break
-                }
-            }
-        } else {
-            ok = false
-        }
-        sqlite3_finalize(stmt)
-        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
-            return
-        }
-        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
-        log("save failed — rolled back, previous layout preserved")
+    @discardableResult
+    func saveWindows(_ windows: [StoredWindow]) -> Bool {
+        guard isOperational, let db else { return false }
+        guard beginTransaction(db, operation: "save layout") else { return false }
+        return finishTransaction(db, ok: replaceWindows(windows, db: db), failureMessage: "save failed — rolled back, previous layout preserved")
     }
 
     // MARK: Browser research cards
 
     func loadBrowsers() -> [StoredBrowser] {
-        guard let db else { return [] }
+        guard isOperational, let db else { return [] }
         var result: [StoredBrowser] = []
         var stmt: OpaquePointer?
         let sql = "SELECT id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height FROM browser_cards ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while true {
+                let step = sqlite3_step(stmt)
+                guard step == SQLITE_ROW || step == SQLITE_DONE else {
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("could not step browser-card load")
+                    return []
+                }
+                if step == SQLITE_DONE { break }
                 guard let id = sqlite3_column_text(stmt, 0),
                       let url = sqlite3_column_text(stmt, 1),
-                      let title = sqlite3_column_text(stmt, 2) else { continue }
+                      let title = sqlite3_column_text(stmt, 2) else {
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("malformed browser-card row")
+                    return []
+                }
                 result.append(StoredBrowser(
                     id: String(cString: id),
                     url: String(cString: url),
@@ -478,18 +585,80 @@ final class SessionStore {
                 ))
             }
         } else {
-            log("could not prepare browser-card load")
+            markQueryFailure("could not prepare browser-card load")
         }
         sqlite3_finalize(stmt)
         return result
     }
 
-    func saveBrowsers(_ browsers: [StoredBrowser]) {
-        guard let db else { return }
+    @discardableResult
+    func saveBrowsers(_ browsers: [StoredBrowser]) -> Bool {
+        guard isOperational, let db else { return false }
+        guard beginTransaction(db, operation: "browser-card save") else { return false }
+        return finishTransaction(db, ok: replaceBrowsers(browsers, db: db), failureMessage: "browser-card save failed — rolled back")
+    }
+
+    /// Persists the complete canvas snapshot in one SQLite transaction. The
+    /// agent and browser tables must never describe different generations of
+    /// the visible workspace after a partial save or crash.
+    @discardableResult
+    func saveLayout(windows: [StoredWindow], browsers: [StoredBrowser]) -> Bool {
+        guard isOperational, let db else { return false }
+        guard beginTransaction(db, operation: "combined layout save") else { return false }
+        let ok = replaceWindows(windows, db: db) && replaceBrowsers(browsers, db: db)
+        return finishTransaction(db, ok: ok, failureMessage: "combined layout save failed — rolled back")
+    }
+
+    private func beginTransaction(_ db: OpaquePointer, operation: String) -> Bool {
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
-            log("could not begin browser-card save")
-            return
+            log("could not begin \(operation) transaction")
+            return false
         }
+        return true
+    }
+
+    private func finishTransaction(_ db: OpaquePointer, ok: Bool, failureMessage: String) -> Bool {
+        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
+            return true
+        }
+        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+        log(failureMessage)
+        return false
+    }
+
+    private func replaceWindows(_ windows: [StoredWindow], db: OpaquePointer) -> Bool {
+        var ok = sqlite3_exec(db, "DELETE FROM windows;", nil, nil, nil) == SQLITE_OK
+        var stmt: OpaquePointer?
+        let sql = "INSERT INTO windows (sort_order, provider, name, x, y, width, height, workspace, world_x, world_y, world_width, world_height, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
+        if ok, sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            for (i, w) in windows.enumerated() {
+                sqlite3_reset(stmt)
+                sqlite3_bind_int(stmt, 1, Int32(i))
+                sqlite3_bind_text(stmt, 2, (w.providerID as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 3, (w.name as NSString).utf8String, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(stmt, 4, w.x)
+                sqlite3_bind_double(stmt, 5, w.y)
+                sqlite3_bind_double(stmt, 6, w.width)
+                sqlite3_bind_double(stmt, 7, w.height)
+                bindOptionalText(stmt, index: 8, value: w.workspace)
+                bindOptionalDouble(stmt, index: 9, value: w.worldX)
+                bindOptionalDouble(stmt, index: 10, value: w.worldY)
+                bindOptionalDouble(stmt, index: 11, value: w.worldWidth)
+                bindOptionalDouble(stmt, index: 12, value: w.worldHeight)
+                bindOptionalText(stmt, index: 13, value: w.id)
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    ok = false
+                    break
+                }
+            }
+        } else {
+            ok = false
+        }
+        sqlite3_finalize(stmt)
+        return ok
+    }
+
+    private func replaceBrowsers(_ browsers: [StoredBrowser], db: OpaquePointer) -> Bool {
         var ok = sqlite3_exec(db, "DELETE FROM browser_cards;", nil, nil, nil) == SQLITE_OK
         var stmt: OpaquePointer?
         let sql = "INSERT INTO browser_cards (id, url, title, source_name, x, y, width, height, world_x, world_y, world_width, world_height, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"
@@ -499,11 +668,7 @@ final class SessionStore {
                 sqlite3_bind_text(stmt, 1, (browser.id as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 2, (browser.url as NSString).utf8String, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(stmt, 3, (browser.title as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                if let sourceName = browser.sourceName {
-                    sqlite3_bind_text(stmt, 4, (sourceName as NSString).utf8String, -1, SQLITE_TRANSIENT)
-                } else {
-                    sqlite3_bind_null(stmt, 4)
-                }
+                bindOptionalText(stmt, index: 4, value: browser.sourceName)
                 sqlite3_bind_double(stmt, 5, browser.x)
                 sqlite3_bind_double(stmt, 6, browser.y)
                 sqlite3_bind_double(stmt, 7, browser.width)
@@ -522,29 +687,27 @@ final class SessionStore {
             ok = false
         }
         sqlite3_finalize(stmt)
-        if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK { return }
-        sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
-        log("browser-card save failed — rolled back")
+        return ok
     }
 
     // MARK: Peer collaboration
 
     @discardableResult
     func savePeerMessage(_ message: PeerMessage) -> Bool {
-        guard let db else { return false }
+        guard isOperational, let db else { return false }
         var stmt: OpaquePointer?
         let sql = """
-            INSERT OR REPLACE INTO peer_messages
+            INSERT INTO peer_messages
                 (id, sender_agent_id, sender_name, target_agent_id, target_name,
                  body, conversation_id, reply_to_id, status, created_at,
                  delivered_at, inbox_read_at, completed_at, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO NOTHING;
             """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             log("could not prepare peer-message save")
             return false
         }
-        defer { sqlite3_finalize(stmt) }
         bindOptionalText(stmt, index: 1, value: message.id)
         bindOptionalText(stmt, index: 2, value: message.senderAgentID)
         bindOptionalText(stmt, index: 3, value: message.senderName)
@@ -559,15 +722,21 @@ final class SessionStore {
         bindOptionalDouble(stmt, index: 12, value: message.inboxReadAt?.timeIntervalSince1970)
         bindOptionalDouble(stmt, index: 13, value: message.completedAt?.timeIntervalSince1970)
         bindOptionalText(stmt, index: 14, value: message.error)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
+        let result = sqlite3_step(stmt)
+        let changes = sqlite3_changes(db)
+        sqlite3_finalize(stmt)
+        guard result == SQLITE_DONE else {
             log("could not save peer message \(message.id)")
             return false
         }
-        return true
+        // A retry with the same id is idempotent only when it describes the
+        // same durable message. Never overwrite a completed message with a
+        // later INSERT that happens to reuse its id.
+        return changes > 0 || loadPeerMessage(id: message.id) == message
     }
 
     func loadPeerMessage(id: String) -> PeerMessage? {
-        guard let db else { return nil }
+        guard isOperational, let db else { return nil }
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, sender_agent_id, sender_name, target_agent_id, target_name,
@@ -575,11 +744,22 @@ final class SessionStore {
                    delivered_at, inbox_read_at, completed_at, error
             FROM peer_messages WHERE id = ? LIMIT 1;
             """
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            markQueryFailure("could not prepare peer-message load")
+            return nil
+        }
         defer { sqlite3_finalize(stmt) }
         bindOptionalText(stmt, index: 1, value: id)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return decodePeerMessage(stmt)
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_ROW else {
+            if step != SQLITE_DONE { markQueryFailure("could not step peer-message load") }
+            return nil
+        }
+        guard let message = decodePeerMessage(stmt) else {
+            markQueryFailure("malformed peer-message row")
+            return nil
+        }
+        return message
     }
 
     func loadPeerMessages(
@@ -588,9 +768,37 @@ final class SessionStore {
         status: PeerMessageStatus? = nil,
         targetAgentIDs: Set<String>? = nil,
         limit: Int = PeerMessaging.defaultInboxLimit,
-        unreadOnly: Bool = false
+        unreadOnly: Bool = false,
+        nonTerminalOnly: Bool = false
     ) -> [PeerMessage] {
-        guard let db else { return [] }
+        do {
+            return try loadPeerMessagesThrowing(
+                targetAgentID: targetAgentID,
+                senderAgentID: senderAgentID,
+                status: status,
+                targetAgentIDs: targetAgentIDs,
+                limit: limit,
+                unreadOnly: unreadOnly,
+                nonTerminalOnly: nonTerminalOnly
+            )
+        } catch {
+            if let storeError = error as? SessionStoreError, storeError == .query {
+                markQueryFailure("could not load peer messages")
+            }
+            return []
+        }
+    }
+
+    private func loadPeerMessagesThrowing(
+        targetAgentID: String? = nil,
+        senderAgentID: String? = nil,
+        status: PeerMessageStatus? = nil,
+        targetAgentIDs: Set<String>? = nil,
+        limit: Int = PeerMessaging.defaultInboxLimit,
+        unreadOnly: Bool = false,
+        nonTerminalOnly: Bool = false
+    ) throws -> [PeerMessage] {
+        guard isOperational, let db else { throw SessionStoreError.unavailable }
         guard targetAgentID == nil || targetAgentIDs == nil else { return [] }
         var filters: [String] = []
         var values: [String] = []
@@ -607,16 +815,20 @@ final class SessionStore {
         if let senderAgentID { filters.append("sender_agent_id = ?"); values.append(senderAgentID) }
         if let status { filters.append("status = ?"); values.append(status.rawValue) }
         if unreadOnly { filters.append("inbox_read_at IS NULL") }
+        if nonTerminalOnly { filters.append("status NOT IN ('complete', 'failed')") }
         var sql = """
             SELECT id, sender_agent_id, sender_name, target_agent_id, target_name,
                    body, conversation_id, reply_to_id, status, created_at,
                    delivered_at, inbox_read_at, completed_at, error
             FROM peer_messages
-            """
+        """
         if !filters.isEmpty { sql += " WHERE " + filters.joined(separator: " AND ") }
         sql += " ORDER BY created_at ASC, id ASC LIMIT ?;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            markQueryFailure("could not prepare peer-message query")
+            throw SessionStoreError.query
+        }
         defer { sqlite3_finalize(stmt) }
         var bindIndex: Int32 = 1
         for value in values {
@@ -625,10 +837,66 @@ final class SessionStore {
         }
         sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, PeerMessaging.maxInboxLimit))))
         var result: [PeerMessage] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let message = decodePeerMessage(stmt) { result.append(message) }
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW:
+                guard let message = decodePeerMessage(stmt) else {
+                    throw SessionStoreError.query
+                }
+                result.append(message)
+            case SQLITE_DONE:
+                return result
+            default:
+                markQueryFailure("could not step peer-message query")
+                throw SessionStoreError.query
+            }
         }
-        return result
+    }
+
+    /// Pulls and marks an agent's unread peer messages in one SQLite
+    /// transaction. A failed decode/update/commit rolls back every read mark,
+    /// so a retry sees the complete original batch again.
+    func pullPeerInbox(targetAgentID: String, limit: Int) throws -> [PeerMessage] {
+        guard isOperational, let db else { throw SessionStoreError.unavailable }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            throw SessionStoreError.transaction
+        }
+        var committed = false
+        defer {
+            if !committed { sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil) }
+        }
+
+        let messages = try loadPeerMessagesThrowing(
+            targetAgentID: targetAgentID,
+            limit: limit,
+            unreadOnly: true,
+            nonTerminalOnly: true
+        )
+        let readAt = Date()
+        var pulled: [PeerMessage] = []
+        for message in messages {
+            guard let updated = PeerMessageStatusMachine.afterInboxPull(message, at: readAt) else {
+                continue
+            }
+            let deliveredAt = updated.deliveredAt
+            guard updatePeerMessage(
+                id: message.id,
+                status: updated.status,
+                deliveredAt: deliveredAt,
+                inboxReadAt: readAt,
+                error: nil,
+                expectedStatus: message.status,
+                requireUnread: true
+            ) else {
+                throw SessionStoreError.transaction
+            }
+            pulled.append(updated)
+        }
+        guard sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            throw SessionStoreError.transaction
+        }
+        committed = true
+        return pulled
     }
 
     @discardableResult
@@ -638,32 +906,45 @@ final class SessionStore {
         deliveredAt: Date? = nil,
         inboxReadAt: Date? = nil,
         completedAt: Date? = nil,
-        error: String? = nil
+        error: String? = nil,
+        expectedStatus: PeerMessageStatus,
+        requireUnread: Bool = false
     ) -> Bool {
-        guard let db else { return false }
+        guard isOperational, let db else { return false }
+        let isInboxDelivery = requireUnread
+            && expectedStatus == .queued
+            && status == .delivered
+        guard PeerMessageStatusMachine.allowsTransition(from: expectedStatus, to: status) || isInboxDelivery else {
+            return false
+        }
         var stmt: OpaquePointer?
-        let sql = """
+        var sql = """
             UPDATE peer_messages
             SET status = ?, delivered_at = COALESCE(?, delivered_at),
                 inbox_read_at = COALESCE(?, inbox_read_at),
                 completed_at = COALESCE(?, completed_at), error = ?
-            WHERE id = ?;
+            WHERE id = ?
             """
+        sql += " AND status = ?"
+        if requireUnread { sql += " AND inbox_read_at IS NULL" }
+        sql += ";"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
         defer { sqlite3_finalize(stmt) }
-        bindOptionalText(stmt, index: 1, value: status.rawValue)
-        bindOptionalDouble(stmt, index: 2, value: deliveredAt?.timeIntervalSince1970)
-        bindOptionalDouble(stmt, index: 3, value: inboxReadAt?.timeIntervalSince1970)
-        bindOptionalDouble(stmt, index: 4, value: completedAt?.timeIntervalSince1970)
-        bindOptionalText(stmt, index: 5, value: error)
-        bindOptionalText(stmt, index: 6, value: id)
+        var index: Int32 = 1
+        bindOptionalText(stmt, index: index, value: status.rawValue); index += 1
+        bindOptionalDouble(stmt, index: index, value: deliveredAt?.timeIntervalSince1970); index += 1
+        bindOptionalDouble(stmt, index: index, value: inboxReadAt?.timeIntervalSince1970); index += 1
+        bindOptionalDouble(stmt, index: index, value: completedAt?.timeIntervalSince1970); index += 1
+        bindOptionalText(stmt, index: index, value: error); index += 1
+        bindOptionalText(stmt, index: index, value: id); index += 1
+        bindOptionalText(stmt, index: index, value: expectedStatus.rawValue)
         guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
         return sqlite3_changes(db) > 0
     }
 
     @discardableResult
     func savePeerMemory(_ entry: PeerMemoryEntry) -> Bool {
-        guard let db else { return false }
+        guard isOperational, let db else { return false }
         var stmt: OpaquePointer?
         let sql = """
             INSERT INTO peer_memory
@@ -697,7 +978,7 @@ final class SessionStore {
         query: String? = nil,
         limit: Int = 50
     ) -> [PeerMemoryEntry] {
-        guard let db else { return [] }
+        guard isOperational, let db else { return [] }
         var filters: [String] = []
         var values: [String] = []
         if let scope { filters.append("scope = ?"); values.append(scope.rawValue) }
@@ -716,7 +997,10 @@ final class SessionStore {
         if !filters.isEmpty { sql += " WHERE " + filters.joined(separator: " AND ") }
         sql += " ORDER BY updated_at DESC, id DESC LIMIT ?;"
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            markQueryFailure("could not prepare peer-memory query")
+            return []
+        }
         defer { sqlite3_finalize(stmt) }
         var bindIndex: Int32 = 1
         for value in values {
@@ -725,14 +1009,23 @@ final class SessionStore {
         }
         sqlite3_bind_int(stmt, bindIndex, Int32(max(1, min(limit, 200))))
         var result: [PeerMemoryEntry] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(stmt)
+            guard step == SQLITE_ROW || step == SQLITE_DONE else {
+                markQueryFailure("could not step peer-memory query")
+                return []
+            }
+            if step == SQLITE_DONE { break }
             guard let id = optionalText(stmt, index: 0),
                   let scopeRaw = optionalText(stmt, index: 1),
                   let scope = PeerMemoryScope(rawValue: scopeRaw),
                   let scopeID = optionalText(stmt, index: 2),
                   let key = optionalText(stmt, index: 3),
                   let value = optionalText(stmt, index: 4),
-                  let authorName = optionalText(stmt, index: 6) else { continue }
+                  let authorName = optionalText(stmt, index: 6) else {
+                markQueryFailure("malformed peer-memory row")
+                return []
+            }
             result.append(PeerMemoryEntry(
                 id: id,
                 scope: scope,
@@ -774,39 +1067,60 @@ final class SessionStore {
         )
     }
 
+    private func markQueryFailure(_ message: String) {
+        if initializationError == nil {
+            initializationError = .query
+        }
+        log(message)
+    }
+
     private func log(_ message: String) {
-        let detail = db.map { String(cString: sqlite3_errmsg($0)) } ?? "database not open"
-        print("[Store] \(message) (\(detail))")
+        let code = db.map { String(sqlite3_errcode($0)) } ?? "not-open"
+        PaintADELog.event("Store", message, fields: ["sqliteCode": code])
     }
 
     // MARK: Projects
 
     func loadProjects() -> [Project] {
-        guard let db else { return [] }
+        guard isOperational, let db else { return [] }
         var result: [Project] = []
         var stmt: OpaquePointer?
         let sql = "SELECT id, name, path FROM projects ORDER BY sort_order;"
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            while true {
+                let step = sqlite3_step(stmt)
+                guard step == SQLITE_ROW || step == SQLITE_DONE else {
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("could not step project load")
+                    return []
+                }
+                if step == SQLITE_DONE { break }
                 guard let id = sqlite3_column_text(stmt, 0),
                       let name = sqlite3_column_text(stmt, 1),
-                      let path = sqlite3_column_text(stmt, 2) else { continue }
+                      let path = sqlite3_column_text(stmt, 2) else {
+                    sqlite3_finalize(stmt)
+                    markQueryFailure("malformed project row")
+                    return []
+                }
                 result.append(Project(
                     id: String(cString: id),
                     name: String(cString: name),
                     path: String(cString: path)
                 ))
             }
+        } else {
+            markQueryFailure("could not prepare project load")
         }
         sqlite3_finalize(stmt)
         return result
     }
 
-    func addProject(_ project: Project) {
-        guard let db else { return }
+    @discardableResult
+    func addProject(_ project: Project) -> Bool {
+        guard isOperational, let db else { return false }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin add-project transaction")
-            return
+            return false
         }
         var stmt: OpaquePointer?
         let sql = """
@@ -822,16 +1136,17 @@ final class SessionStore {
         }
         sqlite3_finalize(stmt)
         if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
-            return
+            return true
         }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("add project failed")
+        return false
     }
 
     /// Removes the registry entry (and clears the current pointer when it
     /// points at this project) in ONE transaction. Never touches the folder.
     func forgetProject(id: String) {
-        guard let db else { return }
+        guard isOperational, let db else { return }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin forget-project transaction")
             return
@@ -857,20 +1172,25 @@ final class SessionStore {
     }
 
     func currentProjectID() -> String? {
-        guard let db else { return nil }
+        guard isOperational, let db else { return nil }
         var stmt: OpaquePointer?
         var value: String?
         if sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key = 'current_project';", -1, &stmt, nil) == SQLITE_OK {
-            if sqlite3_step(stmt) == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) {
                 value = String(cString: text)
+            } else if step != SQLITE_DONE {
+                markQueryFailure("could not step current-project query")
             }
+        } else {
+            markQueryFailure("could not prepare current-project query")
         }
         sqlite3_finalize(stmt)
         return value
     }
 
     func setCurrentProject(id: String?) {
-        guard let db else { return }
+        guard isOperational, let db else { return }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin set-current transaction")
             return

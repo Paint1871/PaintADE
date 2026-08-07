@@ -58,6 +58,23 @@ enum SafetyGate {
         classify(taskText: [taskText, expectedOutput ?? ""].joined(separator: " "))
     }
 
+    /// The rewrite is part of the command path, not a trusted sanitizer. The
+    /// caller must classify the exact text that would be sent after rewriting.
+    /// Keeping this decision here makes the typed, Fusion and Realtime paths
+    /// share one rule and prevents a harmless source fragment from bypassing a
+    /// dangerous model rewrite.
+    static func requiresConfirmation(
+        originalText: String,
+        finalText: String,
+        confirmationMode: String,
+        bypassesConfirmations: Bool
+    ) -> Bool {
+        guard !bypassesConfirmations else { return false }
+        return confirmationMode == "always"
+            || classify(taskText: originalText) != nil
+            || classify(taskText: finalText) != nil
+    }
+
     // MARK: Confirmation answers
 
     enum Confirmation { case yes, no, unclear }
@@ -79,6 +96,7 @@ enum SafetyGate {
     private static let noPhrases = [
         "lass es", "bloß nicht", "bloss nicht", "lieber nicht", "auf keinen fall",
         "halt stopp", "don't do it", "don't",
+        "nein bitte", "nein bitte nicht", "nein, bitte", "nein, bitte nicht",
         // Typed users type full negations far more than speakers say them —
         // checked BEFORE yesPhrases, so "ja, mach es nicht" classifies .no
         // instead of hitting the "mach es" yes-phrase.

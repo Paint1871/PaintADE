@@ -7,11 +7,12 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 1. `AGENTS.md` – diese Übersicht.
 2. `docs/current-state.md` – aktuelle Produkt- und Betriebswahrheit.
 3. `docs/first-session.md` – aktueller Peer-first-Happy-Path für einen neuen Einstieg.
-4. `HANDOFF.md` – ausführlicher Übergabestand; der Anfang ist aktuell, spätere Abschnitte sind teilweise Historie.
-5. `README.md` – Produktüberblick und Einstieg in Build/Entwicklung.
-6. `docs/architecture.md` – Architektur und Verantwortungsbereiche.
-7. `PaintADE-mac/VOICE-SETUP.md` – nur wenn Voice, Mikrofon oder TTS betroffen sind.
-8. `docs/runs.md` – historische Run-/Isolation-Referenz; aktuelle Regeln stehen in `docs/current-state.md`.
+4. `docs/testing.md` – Build, XCTest, Selftest, CI, Privacy/Retention.
+5. `HANDOFF.md` – ausführlicher Übergabestand; der Anfang ist aktuell, spätere Abschnitte sind teilweise Historie.
+6. `README.md` – Produktüberblick und Einstieg in Build/Entwicklung.
+7. `docs/architecture.md` – Architektur und Verantwortungsbereiche.
+8. `PaintADE-mac/VOICE-SETUP.md` – nur wenn Voice, Mikrofon oder TTS betroffen sind.
+9. `docs/runs.md` – historische Run-/Isolation-Referenz; aktuelle Regeln stehen in `docs/current-state.md`.
 
 ## Grobe Projektstruktur
 
@@ -34,11 +35,15 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - `PaintADE-mac/Sources/PaintADE/ImageArtifacts.swift` – Bildannahme, Thumbnails, Drag-and-drop und feste Bildvorschau.
 - `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift`, `MCPIntegration.swift`, `BridgeServer.swift` und `BridgeAuthority.swift` – Peer-, MCP- und Bridge-Kommunikation.
 - `PaintADE-mac/Sources/PaintADE/IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift` und `VoiceCoordinator.swift` – Voice-Eingabe, Intent-Erkennung und Weiterleitung.
-- `PaintADE-mac/Sources/PaintADE/SessionStore.swift`, `PaintADEPaths.swift`, `WorkspaceActivityOverview.swift` und `AuditLog.swift` – Persistenz, Pfade, Peer-Aktivitäten und Auditdaten.
+- `PaintADE-mac/Sources/PaintADE/SessionStore.swift`, `PaintADEPaths.swift`, `WorkspaceActivityOverview.swift`, `PersistenceCoordinator.swift`, `ProjectPathPolicy.swift`, `StorageRetention.swift` und `AuditLog.swift` – Persistenz, Pfade, Peer-Aktivitäten, Save-Debounce, Retention und Auditdaten.
+- `PaintADE-mac/Sources/PaintADE/SafeLogging.swift` – content-freie Diagnostik (`PAINTADE_DEBUG_DIAGNOSTICS=1` nur lokal).
+- `PaintADE-mac/Sources/PaintADE/ProviderDelivery.swift` und `MCPIntegration.swift` – Provider-Launch, MCP-Capability und Workspace-Leases.
 - `PaintADE-mac/Sources/PaintADE/BoardCenter.swift`, `BoardModel.swift` und `BoardOrchestration.swift` – explizite Board-Kompatibilität; Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt.
+- `PaintADE-mac/Tests/PaintADETests/` – XCTest-Ziel (Safety, Retention, Runtime-Grenzen, PersistenceCoordinator).
 - `PaintADE-mac/Tools/paintade` – CLI-/Bridge-Client.
 - `PaintADE-mac/build_app.sh` – App-Bundle bauen, signieren und Ressourcen kopieren.
 - `PaintADE-mac/Assets/` – Wallpapers, UI-Texturen und Buddy-Sprites.
+- `.github/workflows/macos.yml` – CI (Build, `swift test`, Selftests, Bundle-Lint).
 - `docs/` – Architektur, Audits, Runbooks und historische Design-/Implementierungsnotizen.
 
 ## Aktuelle Produktregeln
@@ -49,6 +54,11 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Die automatische Canvas-Anordnung behandelt Agenten- und Browserkarten gemeinsam. „Nur neue Karten“ vergibt für beide den nächsten Layout-Slot; „Automatisch“ ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an. Der explizite Befehl „Fenster automatisch anordnen“ bleibt immer verfügbar.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden Terminal-Controller und PTYs erhalten, sichtbar und anordnbar sind aber nur Terminalkarten des aktiven Projekts; Browserkarten bleiben als globale Workspace-Researchkarten erhalten. Benutzerseitig neue Terminals gehören zur aktuellen Projektmappe; delegierte Spawns behalten den Workspace ihres Quell-Agenten. Beim Zurückwechseln werden die vorherigen Karten und ihre Positionen wiederhergestellt. Karten ohne Workspace-Zuordnung gehören nur zur projektlosen Standardseite und werden auf ausgewählten Projektseiten ausgeblendet.
 - Aufwecken und Zustellen sind getrennte Vorgänge. Für Nachrichten immer den aktuellen Inbox-/History-Vertrag aus `docs/current-state.md` verwenden.
+- Der Peer-Spawn-Vertrag verlangt nur den Provider: Name und Erstauftrag sind optional (`paintade peer_spawn codex --task "…"`); MCP, CLI und Grok verwenden denselben Vertrag.
+- `peer_inbox` markiert einen Batch transaktional; ein verspäteter Wake-Fehler darf gelesene, laufende oder terminale Nachrichten nicht auf `queued` zurücksetzen. Statusänderungen werden per SQL-CAS gegen den beobachteten Status gesichert.
+- Ein Spawn mit Erstnachricht wird bei einem Persistenzfehler zurückgerollt. Nur wenn auch der Rollback nicht persistiert werden kann, wird ein expliziter Teilzustand mit stabiler Agent-ID und Retry-Hinweis ausgegeben.
+- Projektordner werden als einzelne, validierte Komponenten unter `~/Documents/PaintADE-Projekte` angelegt. `.`, `..`, leere Namen, Separatoren und Control Characters werden abgelehnt; Basis- und Zielpfad-Symlinks werden nicht verfolgt, der real aufgelöste Pfad muss unter der Basis bleiben, und ein leerer neu erzeugter Ordner wird bei einem nachgelagerten Fehler sicher bereinigt.
+- SQLite-Initialisierung sowie relevante Query-Fehler sind fail-closed; `busy_timeout` und ein gemeinsamer transaktionaler Layout-Snapshot für Agenten- und Browserkarten liefern Fehler an das UI zurück. Layout-Fehler werden als content-freies Feedback/Audit-Ereignis sichtbar gemacht.
 - Text aus dem unteren Command-Dock und der Command-Suche läuft durch denselben
   `FeedbackChannel` wie Fusion Voice. Eine kleine, ungerahmte Statuszeile oberhalb
   des Docks zeigt Routing, Bestätigung, Peer-Inbox, Zustellung/Arbeit und
@@ -58,14 +68,18 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
 - „Fokussiere <Agent>“ aktiviert den temporären Spotlight-Fokus: Das ausgewählte echte Terminal wird groß links gezeigt, die übrigen Agenten erscheinen rechts in einer schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter stehen Browserkarten mit dezenter Abschnittstrennung in denselben klickbaren Zeilen; ein Klick wechselt die große Primärkarte zwischen Agent und Browser. `paintade_exit_focus` bzw. „Zeig wieder alle Agenten“ stellt das vorherige Layout wieder her.
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
+- Providerkarten zeigen den expliziten MCP-Zustand `native-mcp`, `cli-fallback` oder `unavailable`; OpenCode wird nur nach einer strukturellen JSON/JSONC-Prüfung als nativ markiert, Details der gemeinsamen Matrix stehen in `docs/current-state.md`.
+- Die Bridge ist pro PaintADE-Prozess single-instance-gesperrt; CLI/MCP-Aufrufe haben endliche Timeouts, Gemini-/Qwen-Leases sind symlink- und crashfest, PTY-Starts prüfen Workspace/Prozessidentität, und Grok Realtime begrenzt Audio sowie Handshake.
 - Keine Secrets in Nachrichten, Logs oder Auditdaten. Zugangsdaten bleiben in lokaler Konfiguration, Keychain oder dem vorgesehenen OAuth-Store.
+- Der SafetyGate klassifiziert nach einem optionalen Voice-Task-Rewrite den tatsächlich versendeten finalen Text; ein Rewrite ist keine Shell-Sandbox. Normale Logs bleiben content-free. Rohdiagnostik ist nur lokal über `PAINTADE_DEBUG_DIAGNOSTICS=1` erlaubt.
+- Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
 - Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten.
 - Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche aber absichtlich verborgen. Buddy und Bild-Tray bleiben sichtbar; der untere Command-Dock zeigt den Grok-Realtime-Zustand separat. Buddy, Dock-Schalter und `⌥⌘V` müssen denselben Start-/Stop-Toggle verwenden.
 - Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — dafür gilt weiterhin der separate Delivery-Receipt.
-- Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
+- Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Bestätigungsaktionen halten stabile IDs, verfallen nach 20 Sekunden und werden bei Realtime-Abbruch gelöscht. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
 - Grok Voice kann Browserkarten über `paintade_list_browsers` als Metadaten auflisten, über `paintade_focus_browser` fokussieren und über `paintade_close_browser` plus `paintade_confirm_close_browser` mit Bestätigung schließen. Seiteninhalt wird dabei nie an Voice übergeben; bei mehreren Karten braucht Voice eine stabile ID oder einen eindeutigen Titel.
-- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Übergabe; Thumbnail-X → gespeichertes Artefakt löschen.
+- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Übergabe; Thumbnail-X → gespeichertes Artefakt löschen. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert.
 - Fullscreen-, Fensteranker- und Resize-Logik nicht nebenbei ändern. Diese Bereiche hängen zusammen und müssen nach Swift-Änderungen mit Build/App-Test geprüft werden.
 
 ## Typische Befehle
@@ -73,7 +87,9 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 ```sh
 cd /Users/lennox/Documents/PaintADE/PaintADE-mac
 swift build
+swift test
 swift run PaintADE --selftest
+swift run PaintADEMCP --selftest
 ./build_app.sh debug
 open PaintADE.app
 ```
@@ -85,16 +101,17 @@ git status -sb
 git diff
 ```
 
-Nach Swift-Änderungen mindestens Build und Selftest ausführen; nach UI- oder Asset-Änderungen zusätzlich das App-Bundle bauen und die Oberfläche starten.
+Nach Swift-Änderungen mindestens Build, `swift test` und beide Selftests ausführen; nach UI- oder Asset-Änderungen zusätzlich das App-Bundle bauen und die Oberfläche starten. Details und manuelle Live-Checks: `docs/testing.md`.
 
 ## Suchkarte nach Aufgabe
 
-- MCP, Peer-Zustellung, Inbox und Bridges: `docs/current-state.md`, der aktuelle Anfang von `HANDOFF.md`, `docs/mcp-voice-audit-2026-08-01.md`, `PeerMessaging.swift`, `MCPIntegration.swift`, `BridgeServer.swift`, `BridgeAuthority.swift`.
+- MCP, Peer-Zustellung, Inbox und Bridges: `docs/current-state.md`, der aktuelle Anfang von `HANDOFF.md`, `PeerMessaging.swift`, `MCPIntegration.swift`, `BridgeServer.swift`, `BridgeAuthority.swift`, `ProviderDelivery.swift` (historisches Audit: `docs/mcp-voice-audit-2026-08-01.md`).
 - Grok Voice, OAuth, STT und TTS: `docs/grok-realtime-voice.md`, `PaintADE-mac/VOICE-SETUP.md`, `GrokRealtimeVoice.swift`, `VoiceCoordinator.swift`, `GrokTTS.swift`; die Grok-App-Tools enthalten außerdem `paintade_preview`.
 - Visuals, Fullscreen und Fenster: `DesktopBackground.swift`, `CanvasViewport.swift`, `Theme.swift`, `AgentWindowController.swift`, `Windows.swift`, `WindowManager.swift` (`FocusLayout`), `FocusAgentRail.swift`, `CanvasOverviewProxy.swift`, `CommandBarController.swift`, `CommandCenterPopup.swift`, `SettingsPanel.swift`, `GrokRealtimeVoice.swift`, `Assets/`.
 - Peer-Kommunikation, Board-Kompatibilität und Handoffs: `docs/current-state.md`, `PeerMessaging.swift`, `BridgeServer.swift`, `BoardCenter.swift`, `BoardModel.swift`, `BoardOrchestration.swift`.
-- Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`.
-- Persistenz und Nachvollziehbarkeit: `SessionStore.swift`, `PaintADEPaths.swift`, `WorkspaceActivityOverview.swift`, `AuditLog.swift`.
+- Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`, `SafeLogging.swift`.
+- Persistenz und Nachvollziehbarkeit: `SessionStore.swift`, `PaintADEPaths.swift`, `ProjectPathPolicy.swift`, `PersistenceCoordinator.swift`, `StorageRetention.swift`, `WorkspaceActivityOverview.swift`, `AuditLog.swift`.
+- Tests und CI: `docs/testing.md`, `SelfTest.swift`, `Tests/PaintADETests/`, `.github/workflows/macos.yml`.
 
 ## Branch- und Arbeitsregeln
 
@@ -107,4 +124,4 @@ Nach Swift-Änderungen mindestens Build und Selftest ausführen; nach UI- oder A
 
 ## Wichtiger Hinweis zur Dokumentation
 
-Bei Änderungen an Kommunikationsvertrag, Voice, Window-Management, Bildfluss oder Branch-Workflow zuerst `docs/current-state.md` und anschließend dieses Dokument aktualisieren. Historische Audits und alte Handoffs dürfen nicht stillschweigend als aktuelle Implementierungsanleitung verwendet werden.
+Bei Änderungen an Kommunikationsvertrag, Voice, Window-Management, Bildfluss, Safety/Retention oder Branch-Workflow zuerst `docs/current-state.md` und anschließend dieses Dokument sowie bei Bedarf `docs/testing.md` aktualisieren. Historische Audits und alte Handoffs dürfen nicht stillschweigend als aktuelle Implementierungsanleitung verwendet werden.

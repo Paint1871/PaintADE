@@ -1,8 +1,12 @@
 # PaintADE Readiness Assessment — Multi-Agent Orchestration
 
-> **Historische Momentaufnahme.** Dieses Readiness-Dokument bewertet einen
-> früheren Orchestrierungsstand. Für den aktuellen Peer-first- und Realtime-
-> Voice-Vertrag zuerst [`docs/current-state.md`](./current-state.md) lesen.
+> **Historische Momentaufnahme (2026-07-31).** Dieses Readiness-Dokument
+> bewertet einen früheren Board-/Orchestrierungsstand inkl. damaliger
+> Selftest-Zahlen und `heavyRunsEnabled`. Für den aktuellen Peer-first- und
+> Realtime-Voice-Vertrag, Capabilities und Tests zuerst
+> [`docs/current-state.md`](./current-state.md) und
+> [`docs/testing.md`](./testing.md) lesen. Scores und MCP-„board-only“-Aussagen
+> unten sind **nicht** die heutige Produktwahrheit.
 
 | Field | Value |
 | --- | --- |

@@ -1,8 +1,10 @@
 # PaintADE Multi-Agent Audit — Peer Bus, MCP, Voice and Inbox
 
 > **Historische Momentaufnahme vom 2026-08-02.** Die Analyse bleibt als
-> Begründung der Peer-first-Entscheidung erhalten. Für die heute gültige
-> Implementierung und Bedienung [`docs/current-state.md`](./current-state.md)
+> Begründung der Peer-first-Entscheidung erhalten. Damalige Selftest-Zahlen
+> (z. B. 629) und offene Follow-ups sind Snapshot, kein Live-Stand. Für die
+> heute gültige Implementierung und Bedienung
+> [`docs/current-state.md`](./current-state.md)
 > lesen.
 
 | Field | Value |

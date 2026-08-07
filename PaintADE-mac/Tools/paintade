@@ -41,13 +41,24 @@ SCOPE_VALUE=""
 SCOPE_ID_VALUE=""
 KEY_VALUE=""
 
+# The app-side sweep keeps late responses bounded.  Tests and local recovery
+# tools may shorten the caller wait, but values outside the safe range fall
+# back to the product default instead of creating a busy loop.
+BRIDGE_TIMEOUT_SECONDS="${PAINTADE_BRIDGE_TIMEOUT_SECONDS:-30}"
+case "$BRIDGE_TIMEOUT_SECONDS" in
+  ''|*[!0-9]*) BRIDGE_TIMEOUT_SECONDS=30 ;;
+esac
+if [ "$BRIDGE_TIMEOUT_SECONDS" -lt 1 ] || [ "$BRIDGE_TIMEOUT_SECONDS" -gt 120 ]; then
+  BRIDGE_TIMEOUT_SECONDS=30
+fi
+
 usage() {
   cat <<'EOF'
 PaintADE control client
 
 Current peer collaboration:
   paintade agents
-  paintade peer_spawn <provider> <name> [--task "<first message>"]
+  paintade peer_spawn <provider> [name] [--task "<first message>"]
   paintade peer_send <agent-id|name> "<message>" [--thread <id>] [--reply-to <id>]
   paintade peer_inbox [--limit <n>]
   paintade peer_get <message-id>
@@ -136,7 +147,12 @@ read_token() {
     esac
     [ -n "$expected_start" ] || return 1
     actual_start=$(LC_ALL=C /bin/ps -p "$pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    [ "$actual_start" = "$expected_start" ]
+    if [ "$actual_start" = "$expected_start" ]; then
+      return 0
+    fi
+    # A well-formed session file whose PID/start identity is no longer live
+    # is a stale crash artifact, not an authentication failure.
+    return 5
   }
 
   # (a) AGENT context: the app injects the per-card token into provider
@@ -163,7 +179,9 @@ read_token() {
   # session file is 0600 and same-user readable by design — this shell IS
   # the user. A stale file (app exited) fails fast via the pid check.
   session="$BRIDGE_DIR/session.json"
-  user_session_is_live || return 1
+  session_status=0
+  user_session_is_live || session_status=$?
+  [ "$session_status" -eq 0 ] || return "$session_status"
   PAINTADE_SESSION_FILE="$session" jxa 'ObjC.import("Foundation");
     const env = $.NSProcessInfo.processInfo.environment;
     const path = ObjC.unwrap(env.objectForKey("PAINTADE_SESSION_FILE"));
@@ -212,6 +230,14 @@ bridge_call() {
   if [ "$rc" -eq 3 ]; then
     exit 1 # agent-without-token: specific message already on stderr
   fi
+  if [ "$rc" -eq 4 ]; then
+    echo "PaintADE-Session des Agenten ist veraltet oder beendet." >&2
+    exit 1
+  fi
+  if [ "$rc" -eq 5 ]; then
+    echo "Verwaiste PaintADE-Session gefunden (App beendet oder abgestürzt)." >&2
+    exit 1
+  fi
   if [ "$rc" -ne 0 ] || [ -z "$token" ]; then
     echo "PaintADE läuft nicht (keine Bridge-Sitzung gefunden)." >&2
     exit 1
@@ -229,15 +255,20 @@ bridge_call() {
   trap - EXIT
 
   waited=0
-  # Keep the shell client timeout aligned with the MCP facade (30 seconds).
-  # These are polling iterations, not a message/command batch size.
-  while [ ! -f "$res" ] && [ "$waited" -lt 300 ]; do
+  # Keep the shell client timeout aligned with the MCP facade (30 seconds by
+  # default). These are polling iterations, not a message/command batch size.
+  timeout_ticks=$((BRIDGE_TIMEOUT_SECONDS * 10))
+  while [ ! -f "$res" ] && [ "$waited" -lt "$timeout_ticks" ]; do
     sleep 0.1
     waited=$((waited + 1))
   done
   [ -f "$res" ] || {
-    echo "Keine Antwort von PaintADE (Timeout). Läuft die App?" >&2
-    exit 1
+    # The app may already have unlinked and be handling the request. Removing
+    # both names makes the normal timeout cheap; the app's bounded outbox
+    # sweep handles a response that wins the race after this cleanup.
+    rm -f "$req" "$res"
+    echo "Keine Antwort von PaintADE (Timeout nach ${BRIDGE_TIMEOUT_SECONDS}s). Läuft die App?" >&2
+    exit 124
   }
   status=0
   PAINTADE_BRIDGE_RES="$res" PAINTADE_BRIDGE_JSON="$JSON_MODE" jxa 'ObjC.import("Foundation");
@@ -371,12 +402,16 @@ case "$command" in
     bridge_call agents "{}"
     ;;
   peer_spawn)
-    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    [ "$#" -ge 1 ] || { usage >&2; exit 2; }
     provider=$1
-    name=$2
-    shift 2
+    shift
+    name=""
+    if [ "$#" -gt 0 ] && [ "${1#--}" = "$1" ]; then
+      name=$1
+      shift
+    fi
+    [ "$#" -eq 0 ] || { usage >&2; exit 2; }
     task=$TASK_VALUE
-    [ "$#" -eq 0 ] || task=$*
     bridge_call peer_spawn "$(args_object "provider=$provider" "name=$name" "task=$task" "conversation_id=$THREAD_VALUE")"
     ;;
   peer_send)

@@ -11,6 +11,7 @@ struct WorkspaceActivityOverview {
         let lastLine: String?
         let isOrchestrator: Bool
         let launchState: AgentLaunchState
+        let capability: ProviderDelivery.Capability
     }
 
     struct Browser {

@@ -1,8 +1,10 @@
 # Board Orchestration — Post-Ship Code Scan
 
-> **Historischer Code-Scan.** Er bewertet den Board-Kompatibilitätspfad und ist
-> kein aktuelles Produkt-Handoff. Der aktuelle Peer-/Voice-Stand steht in
-> [`docs/current-state.md`](./current-state.md).
+> **Historischer Code-Scan (2026-07-31).** Er bewertet den Board-
+> Kompatibilitätspfad und damalige Selftest-Zahlen (~604) und ist kein
+> aktuelles Produkt-Handoff. Der aktuelle Peer-/Voice-Stand, Hardening und die
+> heutigen Tests stehen in [`docs/current-state.md`](./current-state.md) und
+> [`docs/testing.md`](./testing.md).
 
 | Field | Value |
 | --- | --- |

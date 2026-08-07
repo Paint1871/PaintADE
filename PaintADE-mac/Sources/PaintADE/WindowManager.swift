@@ -249,7 +249,7 @@ final class WindowManager {
     func applySpeechConfig(_ config: AppConfig) {
         speech.reconfigure(with: config)
     }
-    private var saveWorkItem: DispatchWorkItem?
+    private let persistenceCoordinator = PersistenceCoordinator()
     /// Feature flag: when false (default) the shared canvas camera is pinned
     /// to identity — pan/pinch gestures become no-ops and world frames project
     /// 1:1 to screen space, so the desktop behaves as a plain arrangement
@@ -367,6 +367,11 @@ final class WindowManager {
     /// New windows open inside the current project's folder.
     private var effectiveWorkspace: String? { currentProject?.path }
 
+    /// A failed SQLite layout save is reported once per failure streak. The
+    /// next successful save clears the streak so a later failure is visible.
+    private var persistenceFailureReported = false
+    private(set) var lastPersistenceFailureMessage: String?
+
     /// All controllers stay alive across project switches. Only cards whose
     /// launch workspace belongs to the selected project participate in the
     /// current page's canvas, layout and normal presentation.
@@ -405,17 +410,29 @@ final class WindowManager {
 
     /// Restore the persisted desktop layout, or open two default agents on first launch.
     func restoreOrCreateDefaults() {
+        guard store.isOperational else {
+            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-unavailable")
+            return
+        }
         let stored = store.loadWindows()
+        guard store.isOperational else {
+            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-query")
+            return
+        }
         if stored.isEmpty {
+            // Read all persisted card tables before creating default agents;
+            // a browser-query failure must never look like a clean first run.
+            restoreBrowsers()
+            guard store.isOperational else { return }
             openWindow(for: providers[0]) // Codex / Chase
             openWindow(for: providers[1]) // Claude / Marshall
             // First launch gets a helpful team layout once. After that, the
             // canvas camera is never changed implicitly by open/close events.
             arrangeWindows()
-            restoreBrowsers()
             saveNow()
             return
         }
+        var removedInvalidRestores = false
         for sw in stored {
             // Provider.resolve so persisted 'terminal' rows restore as plain
             // shells, not silently as the first provider.
@@ -441,10 +458,17 @@ final class WindowManager {
             let world = worldFrame(from: sw, legacyFrame: legacyFrame)
             agentWorldFrames[ObjectIdentifier(controller)] = world
             let belongsToCurrentProject = isInCurrentProject(controller)
-            controller.show(
+            guard controller.show(
                 frame: displayFrame(for: world),
                 activate: belongsToCurrentProject
-            )
+            ) else {
+                windows.removeAll { $0 === controller }
+                agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
+                agentRegistry.removeValue(forKey: controller.agentID)
+                discardUnshownController(controller)
+                removedInvalidRestores = true
+                continue
+            }
             if !belongsToCurrentProject {
                 controller.window.orderOut(nil)
             }
@@ -458,9 +482,11 @@ final class WindowManager {
         // F3: restored crown badge must rebind board lead + wake (session was archived).
         rebindBoardLeadAfterRestore()
         restoreBrowsers()
+        guard store.isOperational else { return }
         // A session can contain cards from several projects. Restore their
         // PTYs all at once, but only present the selected project's cards.
         applyWorldFrames()
+        if removedInvalidRestores { _ = saveNow() }
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = currentProjectWindows.last?.name
@@ -536,7 +562,19 @@ final class WindowManager {
         let belongsToCurrentProject = isInCurrentProject(controller)
         let shouldActivate = belongsToCurrentProject
             && CanvasPresentation.shouldActivate(sourceAgentID: sourceAgentID)
-        controller.show(frame: displayFrame(for: world), activate: shouldActivate)
+        guard controller.show(frame: displayFrame(for: world), activate: shouldActivate) else {
+            windows.removeAll { $0 === controller }
+            agentRegistry.removeValue(forKey: controller.agentID)
+            discardUnshownController(controller)
+            auditEvent?(AuditEvent(
+                action: "agent.failed",
+                source: sourceAgentID.flatMap { agentRegistry[$0]?.name } ?? "user",
+                target: name,
+                outcome: "failed",
+                detail: controller.launchFailureReason == nil ? "launch" : "launch-failed"
+            ))
+            return nil
+        }
         if !belongsToCurrentProject {
             // A delegated agent may be created in a background project's page.
             // Its PTY starts and keeps running, but the card stays off the
@@ -560,7 +598,8 @@ final class WindowManager {
             agentID: controller.agentID,
             name: name,
             providerID: provider.id,
-            state: agentRegistry[controller.agentID]?.state ?? .created
+            state: agentRegistry[controller.agentID]?.state ?? .created,
+            capability: controller.deliveryCapability
         )
         auditEvent?(AuditEvent(
             action: "agent.spawned",
@@ -572,6 +611,71 @@ final class WindowManager {
         return result
     }
 
+    /// Opens a peer card and persists an optional first message as one
+    /// user-visible operation. If message persistence fails, the newly opened
+    /// card is torn down again before the caller receives the failure. The
+    /// `rolledBack` bit makes the rare persistence failure during cleanup
+    /// explicit instead of pretending that the spawn was atomic.
+    @discardableResult
+    func spawnAgentWithInitialPeerMessage(
+        provider: Provider,
+        requestedName: String?,
+        sourceAgentID: String?,
+        spawnDepth: Int,
+        task: String?,
+        conversationID: String?,
+        authority: CallerAuthority
+    ) -> AgentPeerSpawnOutcome? {
+        guard let launch = spawnAgent(
+            provider: provider,
+            requestedName: requestedName,
+            sourceAgentID: sourceAgentID,
+            spawnDepth: spawnDepth
+        ) else {
+            return nil
+        }
+        guard let task else {
+            return AgentPeerSpawnOutcome(
+                launch: launch,
+                message: nil,
+                initialMessageError: nil,
+                rolledBack: false
+            )
+        }
+
+        do {
+            let message = try sendPeerMessage(
+                toIDOrName: launch.agentID,
+                body: task,
+                conversationID: conversationID,
+                replyToID: nil,
+                authority: authority
+            )
+            return AgentPeerSpawnOutcome(
+                launch: launch,
+                message: message,
+                initialMessageError: nil,
+                rolledBack: false
+            )
+        } catch let error as PeerMessagingError {
+            let rolledBack = rollbackSpawn(launch)
+            return AgentPeerSpawnOutcome(
+                launch: launch,
+                message: nil,
+                initialMessageError: error,
+                rolledBack: rolledBack
+            )
+        } catch {
+            let rolledBack = rollbackSpawn(launch)
+            return AgentPeerSpawnOutcome(
+                launch: launch,
+                message: nil,
+                initialMessageError: .persistence,
+                rolledBack: rolledBack
+            )
+        }
+    }
+
     private func registerAgent(_ controller: AgentWindowController, state: AgentLaunchState, depth: Int = 0) {
         agentRegistry[controller.agentID] = AgentRecord(
             id: controller.agentID,
@@ -579,6 +683,7 @@ final class WindowManager {
             providerID: controller.provider.id,
             state: state,
             failureReason: nil,
+            capability: controller.deliveryCapability,
             isOrchestrator: controller.isOrchestrator,
             workspace: controller.workspace,
             createdAt: Date(),
@@ -633,6 +738,35 @@ final class WindowManager {
         controller.onProviderUnavailable = { [weak self] c in
             self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt.")
         }
+        controller.onLaunchFailure = { [weak self] c, reason in
+            self?.auditEvent?(AuditEvent(
+                action: "agent.failed",
+                source: c.name,
+                target: c.name,
+                outcome: "failed",
+                detail: reason.localizedCaseInsensitiveContains("workspace")
+                    ? "workspace-unavailable"
+                    : "launch-failed"
+            ))
+        }
+        controller.onWorkspaceMCPUnavailable = { [weak self] c, reason in
+            self?.auditEvent?(AuditEvent(
+                action: "provider.mcp",
+                source: c.name,
+                target: c.provider.id,
+                outcome: "fallback",
+                detail: "mcp-unavailable"
+            ))
+        }
+        controller.onCapabilityChanged = { [weak self] c, capability in
+            guard let self, var record = self.agentRegistry[c.agentID] else { return }
+            record.capability = capability
+            if capability == .unavailable, record.failureReason == nil {
+                record.failureReason = "PaintADE-MCP/CLI nicht verfügbar"
+            }
+            self.agentRegistry[c.agentID] = record
+            self.onActivityChanged?()
+        }
         controller.onBoardAssignmentTimedOut = { [weak self] controller, assignmentIDs in
             self?.handleBoardAssignmentTimeouts(controller: controller, assignmentIDs: assignmentIDs)
         }
@@ -680,7 +814,12 @@ final class WindowManager {
         guard record.state != .failed else { return }
         record.state = state
         if state == .ready { record.readyAt = Date() }
-        if state == .failed { record.failureReason = "\(controller.provider.label)-CLI fehlt" }
+        if state == .failed {
+            record.failureReason = controller.launchFailureReason ?? "\(controller.provider.label)-CLI fehlt"
+            if controller.isProviderMissing || controller.launchFailureReason != nil {
+                record.capability = .unavailable
+            }
+        }
         agentRegistry[controller.agentID] = record
         if state == .failed {
             auditEvent?(AuditEvent(action: "agent.failed", source: controller.name, target: controller.name, outcome: "failed", detail: controller.provider.id))
@@ -708,6 +847,46 @@ final class WindowManager {
             detail: "tool-confirmed"
         ))
         onActivityChanged?()
+    }
+
+    private func rollbackSpawn(_ launch: AgentLaunchResult) -> Bool {
+        guard let controller = windows.first(where: { $0.agentID == launch.agentID }) else {
+            return true
+        }
+        let wasFocused = focusedTarget == .agent(controller.agentID)
+        if boardCenter.hasActiveSession {
+            boardCenter.markClosed(agentID: controller.agentID)
+        }
+        controller.terminateForAppShutdown()
+        windows.removeAll { $0 === controller }
+        agentOverviewRefreshes.removeValue(forKey: ObjectIdentifier(controller))?.cancel()
+        agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
+        agentOverviewProxies.removeValue(forKey: ObjectIdentifier(controller))?.hide()
+        agentRegistry.removeValue(forKey: controller.agentID)
+        agentCapabilities.revoke(agentID: controller.agentID)
+        if orchestratorName?.caseInsensitiveCompare(controller.name) == .orderedSame {
+            orchestratorName = nil
+            persistOrchestratorName()
+        }
+        if wasFocused {
+            focusedTarget = firstFocusTarget()
+            lastFocused = currentProjectWindows.first?.name
+        }
+        if isFocusModeActive {
+            applyFocusPresentation(animated: true)
+        } else if autoArrangeMode == .automatic {
+            arrangeWindows()
+        }
+        let persisted = saveNow()
+        onActivityChanged?()
+        auditEvent?(AuditEvent(
+            action: "agent.spawn_rollback",
+            source: "app",
+            target: controller.name,
+            outcome: persisted ? "rolled-back" : "partial",
+            detail: "initial-peer-message"
+        ))
+        return persisted
     }
 
     private func remove(_ controller: AgentWindowController) {
@@ -757,8 +936,7 @@ final class WindowManager {
     /// misleading "ended" notification. A normal app quit is recoverable on
     /// next launch; force quit remains inherently best-effort.
     func shutdownForAppTermination() {
-        saveWorkItem?.cancel()
-        saveWorkItem = nil
+        persistenceCoordinator.cancel()
         focusRailRefreshTimer?.invalidate()
         focusRailRefreshTimer = nil
         focusAgentRail?.hide()
@@ -1120,7 +1298,13 @@ final class WindowManager {
     }
 
     private func restoreBrowsers() {
-        for browser in store.loadBrowsers() {
+        guard store.isOperational else { return }
+        let storedBrowsers = store.loadBrowsers()
+        guard store.isOperational else {
+            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "browser-query")
+            return
+        }
+        for browser in storedBrowsers {
             guard let url = URL(string: browser.url), BrowserNavigation.isWebURL(url) else { continue }
             let legacyFrame = NSRect(
                 x: browser.x,
@@ -1453,11 +1637,19 @@ final class WindowManager {
         let provider: Provider
         let workspace: String?
         let isOrchestrator: Bool
+        let capability: ProviderDelivery.Capability
     }
 
     func agents() -> [AgentInfo] {
         windows.map {
-            AgentInfo(id: $0.agentID, name: $0.name, provider: $0.provider, workspace: $0.workspace, isOrchestrator: $0.isOrchestrator)
+            AgentInfo(
+                id: $0.agentID,
+                name: $0.name,
+                provider: $0.provider,
+                workspace: $0.workspace,
+                isOrchestrator: $0.isOrchestrator,
+                capability: agentRegistry[$0.agentID]?.capability ?? $0.deliveryCapability
+            )
         }
     }
 
@@ -1672,6 +1864,9 @@ final class WindowManager {
         case .none:
             throw PeerMessagingError.unauthorized
         }
+        guard let targetController = controller(named: targetRecord.name) else {
+            throw PeerMessagingError.notFound
+        }
         let now = Date()
         let message = PeerMessage(
             id: "msg_\(UUID().uuidString)",
@@ -1690,17 +1885,9 @@ final class WindowManager {
             error: nil
         )
         guard store.savePeerMessage(message) else { throw PeerMessagingError.persistence }
-        guard let targetController = controller(named: targetRecord.name) else {
-            _ = store.updatePeerMessage(
-                id: message.id,
-                status: .failed,
-                completedAt: now,
-                error: "Ziel-Agent ist nicht mehr geöffnet."
-            )
-            throw PeerMessagingError.notFound
-        }
         _ = targetController.wakeForPeerMessage(messageID: message.id)
         let stored = store.loadPeerMessage(id: message.id) ?? message
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         onPeerMessageChanged?(stored)
         if authority == .user {
             onUserPeerMessageDispatched?(stored)
@@ -1745,56 +1932,66 @@ final class WindowManager {
 
     private func handlePeerDeliveryReceipt(messageID: String, delivered: Bool) {
         guard let message = store.loadPeerMessage(id: messageID), !message.status.isTerminal else { return }
+        let acceptedReceipt = delivered
         if delivered {
             // The PTY/control write only delivered the wake-up. The message
             // becomes delivered when the agent actually reads its inbox.
             // Keeping it unread prevents a fast wake-up from consuming the
             // durable message before MCP/CLI can pull it.
         } else {
-            // A failed wake-up is retryable: keep the message queued instead
-            // of turning a transport hiccup into a terminal message failure.
+            // A failed wake-up is retryable only while the message is still
+            // queued and unread. A late callback must not move a delivered,
+            // processing, or terminal message backwards.
+            guard PeerMessageStatusMachine.canApplyWakeFailure(to: message) else {
+                if let current = store.loadPeerMessage(id: messageID) {
+                    onPeerMessageChanged?(current)
+                    if current.senderAgentID == nil {
+                        let wasRead = current.inboxReadAt != nil || current.deliveredAt != nil
+                        onUserPeerMessageDeliveryChanged?(current, wasRead)
+                    }
+                }
+                onActivityChanged?()
+                return
+            }
             _ = store.updatePeerMessage(
                 id: messageID,
                 status: .queued,
-                error: "Peer-Wakeup konnte nicht zugestellt werden."
+                error: PeerMessageStatusMachine.wakeFailureMessage,
+                expectedStatus: .queued,
+                requireUnread: true
             )
         }
         if let current = store.loadPeerMessage(id: messageID) {
             onPeerMessageChanged?(current)
             if current.senderAgentID == nil {
-                onUserPeerMessageDeliveryChanged?(current, delivered)
+                let wasRead = current.inboxReadAt != nil || current.deliveredAt != nil
+                onUserPeerMessageDeliveryChanged?(current, acceptedReceipt || wasRead)
             }
         }
         onActivityChanged?()
     }
 
     func peerInbox(for authority: CallerAuthority, limit: Int) throws -> [PeerMessage] {
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         switch authority {
         case .user:
-            return store.loadPeerMessages(limit: limit)
-        case .agent(let identity):
-            var messages = store.loadPeerMessages(
-                targetAgentID: identity.agentID,
-                limit: max(1, min(limit, PeerMessaging.maxInboxLimit)),
-                unreadOnly: true
-            )
-            let readAt = Date()
-            for index in messages.indices {
-                let message = messages[index]
-                guard store.updatePeerMessage(
-                    id: message.id,
-                    status: .delivered,
-                    deliveredAt: message.deliveredAt ?? readAt,
-                    inboxReadAt: readAt,
-                    error: nil
-                ) else { throw PeerMessagingError.persistence }
-                messages[index].status = .delivered
-                messages[index].deliveredAt = message.deliveredAt ?? readAt
-                messages[index].inboxReadAt = readAt
-                messages[index].error = nil
-                onPeerMessageChanged?(messages[index])
-            }
+            let messages = store.loadPeerMessages(limit: limit)
+            guard store.isOperational else { throw PeerMessagingError.persistence }
             return messages
+        case .agent(let identity):
+            do {
+                let messages = try store.pullPeerInbox(
+                    targetAgentID: identity.agentID,
+                    limit: max(1, min(limit, PeerMessaging.maxInboxLimit))
+                )
+                for message in messages {
+                    onPeerMessageChanged?(message)
+                }
+                if !messages.isEmpty { onActivityChanged?() }
+                return messages
+            } catch {
+                throw PeerMessagingError.persistence
+            }
         case .none:
             throw PeerMessagingError.unauthorized
         }
@@ -1806,6 +2003,7 @@ final class WindowManager {
     /// messages addressed to currently open stable agent ids; old task rows
     /// and messages for closed/replaced cards never enter this surface.
     func currentPeerInboxForVoice(limit: Int) -> [PeerMessage] {
+        guard store.isOperational else { return [] }
         let activeAgentIDs = Set(windows.map(\.agentID))
         guard !activeAgentIDs.isEmpty else { return [] }
         let candidates = store.loadPeerMessages(
@@ -1813,6 +2011,7 @@ final class WindowManager {
             limit: PeerMessaging.maxInboxLimit,
             unreadOnly: true
         )
+        guard store.isOperational else { return [] }
         return PeerMessaging.currentVoiceInbox(
             from: candidates,
             activeAgentIDs: activeAgentIDs,
@@ -1820,8 +2019,14 @@ final class WindowManager {
         )
     }
 
+    var isPersistenceOperational: Bool {
+        store.isOperational
+    }
+
     func peerMessage(id: String, for authority: CallerAuthority) throws -> PeerMessage {
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         guard let message = store.loadPeerMessage(id: id) else { throw PeerMessagingError.notFound }
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         switch authority {
         case .user:
             return message
@@ -1863,7 +2068,8 @@ final class WindowManager {
             id: id,
             status: status,
             completedAt: completedAt,
-            error: cleanError
+            error: cleanError,
+            expectedStatus: message.status
         ) else { throw PeerMessagingError.persistence }
         let updated = store.loadPeerMessage(id: id) ?? message
         onPeerMessageChanged?(updated)
@@ -1879,6 +2085,7 @@ final class WindowManager {
         authority: CallerAuthority
     ) throws -> PeerMemoryEntry {
         guard authority != .none else { throw PeerMessagingError.unauthorized }
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         guard let key = PeerMessaging.clean(rawKey, max: PeerMessaging.maxKeyLength),
               let value = PeerMessaging.clean(rawValue, max: PeerMessaging.maxMemoryValueLength) else {
             throw PeerMessagingError.invalidArgs("Memory-Key oder Wert fehlt bzw. ist zu lang.")
@@ -1934,7 +2141,9 @@ final class WindowManager {
         )
         guard store.savePeerMemory(entry) else { throw PeerMessagingError.persistence }
         onActivityChanged?()
-        return store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, limit: 1).first ?? entry
+        let saved = store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, limit: 1)
+        guard store.isOperational else { throw PeerMessagingError.persistence }
+        return saved.first ?? entry
     }
 
     func readPeerMemory(
@@ -1946,7 +2155,9 @@ final class WindowManager {
         authority: CallerAuthority
     ) throws -> [PeerMemoryEntry] {
         guard authority != .none else { throw PeerMessagingError.unauthorized }
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         let entries = store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, query: query, limit: 200)
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         switch authority {
         case .user:
             return Array(entries.prefix(limit))
@@ -1988,7 +2199,9 @@ final class WindowManager {
                     activity: controller.recorder.activity(now: Date()),
                     lastLine: controller.recorder.lastLine,
                     isOrchestrator: controller.isOrchestrator,
-                    launchState: agentRegistry[controller.agentID]?.state ?? .created
+                    launchState: agentRegistry[controller.agentID]?.state ?? .created,
+                    capability: agentRegistry[controller.agentID]?.capability
+                        ?? ProviderDelivery.capability(providerID: controller.provider.id, workspace: controller.workspace)
                 )
             },
             messages: store.loadPeerMessages(limit: 6),
@@ -2005,7 +2218,12 @@ final class WindowManager {
 
     @discardableResult
     func closeAgent(named name: String) -> Bool {
-        guard let controller = controller(named: name) else { return false }
+        closeAgent(idOrName: name)
+    }
+
+    @discardableResult
+    func closeAgent(idOrName value: String) -> Bool {
+        guard let controller = controller(named: value) else { return false }
         controller.close()
         return true
     }
@@ -2022,15 +2240,13 @@ final class WindowManager {
 
     /// Debounce saves while a window is being dragged or resized.
     private func scheduleSave() {
-        saveWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
+        persistenceCoordinator.schedule { [weak self] in
             self?.saveNow()
         }
-        saveWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
     }
 
-    private func saveNow() {
+    @discardableResult
+    private func saveNow() -> Bool {
         let stored = windows.map { controller in
             let world = agentWorldFrames[ObjectIdentifier(controller)] ?? worldFrame(for: controller.window)
             let frame = isFocusModeActive ? displayFrame(for: world) : controller.window.frame
@@ -2049,7 +2265,6 @@ final class WindowManager {
                 id: controller.agentID
             )
         }
-        store.saveWindows(stored)
         let storedBrowsers = browserWindows.filter { !$0.isLocalPreview }.map { browser in
             let world = browserWorldFrames[ObjectIdentifier(browser)] ?? worldFrame(for: browser.window)
             let frame = isFocusModeActive ? displayFrame(for: world) : browser.window.frame
@@ -2068,7 +2283,27 @@ final class WindowManager {
                 worldHeight: world.height
             )
         }
-        store.saveBrowsers(storedBrowsers)
+        guard store.saveLayout(windows: stored, browsers: storedBrowsers) else {
+            reportPersistenceFailure(message: "Layout konnte nicht gespeichert werden.", detail: "sqlite")
+            return false
+        }
+        lastPersistenceFailureMessage = nil
+        persistenceFailureReported = false
+        return true
+    }
+
+    private func reportPersistenceFailure(message: String, detail: String) {
+        lastPersistenceFailureMessage = message
+        guard !persistenceFailureReported else { return }
+        persistenceFailureReported = true
+        speech.respond(message)
+        auditEvent?(AuditEvent(
+            action: "persistence.layout_save_failed",
+            source: "app",
+            target: "workspace",
+            outcome: "error",
+            detail: detail
+        ))
     }
 
     private func saveCanvasViewport() {
@@ -2093,8 +2328,26 @@ final class WindowManager {
     // MARK: Projects
 
     private func loadProjectsState() {
+        guard store.isOperational else {
+            projects = []
+            currentProject = nil
+            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "store-unavailable")
+            return
+        }
         projects = store.loadProjects()
+        guard store.isOperational else {
+            projects = []
+            currentProject = nil
+            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "project-query")
+            return
+        }
         let currentID = store.currentProjectID()
+        guard store.isOperational else {
+            projects = []
+            currentProject = nil
+            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "project-query")
+            return
+        }
         currentProject = projects.first { $0.id == currentID }
     }
 
@@ -2104,27 +2357,63 @@ final class WindowManager {
     func createProject(name: String) {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             .appendingPathComponent("PaintADE-Projekte", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
 
-        var sanitized = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            .precomposedStringWithCanonicalMapping
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        if sanitized.isEmpty { sanitized = "Projekt" }
-
-        var folderName = sanitized
-        var folderURL = base.appendingPathComponent(folderName, isDirectory: true)
-        var n = 2
-        while FileManager.default.fileExists(atPath: folderURL.path) { // case-insensitive on APFS
-            folderName = "\(sanitized) \(n)"
-            folderURL = base.appendingPathComponent(folderName, isDirectory: true)
-            n += 1
-        }
+        let fileManager = FileManager.default
+        let folderURL: URL
+        let folderName: String
+        var newlyCreatedFolder: URL?
         do {
-            try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: base, withIntermediateDirectories: true)
+            guard let resolvedBase = ProjectPathPolicy.resolvedDirectoryURL(base, fileManager: fileManager) else {
+                throw ProjectPathError.baseUnavailable
+            }
+            let normalized = try ProjectPathPolicy.normalizedFolderName(name)
+            var candidateName = normalized
+            var candidateURL = try ProjectPathPolicy.candidateURL(
+                forFolderName: candidateName,
+                in: resolvedBase,
+                fileManager: fileManager
+            )
+            var suffix = 2
+            var attempts = 0
+            while fileManager.fileExists(atPath: candidateURL.path) {
+                attempts += 1
+                guard attempts < ProjectPathPolicy.maxConflictAttempts else {
+                    throw ProjectPathError.tooManyConflicts
+                }
+                candidateName = "\(normalized) \(suffix)"
+                suffix += 1
+                candidateURL = try ProjectPathPolicy.candidateURL(
+                    forFolderName: candidateName,
+                    in: resolvedBase,
+                    fileManager: fileManager
+                )
+            }
+
+            // Do not use withIntermediateDirectories here: the base was
+            // checked above and a missing intermediate component would make a
+            // path-boundary regression harder to spot.
+            try fileManager.createDirectory(at: candidateURL, withIntermediateDirectories: false)
+            newlyCreatedFolder = candidateURL
+            let resolvedCandidate = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+            guard ProjectPathPolicy.isStrictDescendant(resolvedCandidate, of: resolvedBase) else {
+                throw ProjectPathError.outsideBase
+            }
+            folderURL = candidateURL
+            folderName = candidateName
         } catch {
-            NSLog("[Project] could not create folder: \(error)")
-            speech.speak("Projektordner konnte nicht angelegt werden.")
+            if let newlyCreatedFolder {
+                removeNewlyCreatedProjectFolder(newlyCreatedFolder)
+            }
+            let projectError = (error as? ProjectPathError) ?? .createFailed
+            speech.respond(projectError.feedbackMessage)
+            auditEvent?(AuditEvent(
+                action: "project.create_failed",
+                source: "user",
+                target: "",
+                outcome: "rejected",
+                detail: projectError.auditDetail
+            ))
             return
         }
         let path = folderURL.resolvingSymlinksInPath().path
@@ -2133,9 +2422,35 @@ final class WindowManager {
             return
         }
         let project = Project(id: UUID().uuidString, name: folderName, path: path)
-        store.addProject(project)
+        guard store.addProject(project) else {
+            removeNewlyCreatedProjectFolder(folderURL)
+            speech.respond("Projekt konnte nicht gespeichert werden.")
+            auditEvent?(AuditEvent(
+                action: "project.create_failed",
+                source: "user",
+                target: "",
+                outcome: "persistence",
+                detail: "project-registry"
+            ))
+            return
+        }
         loadProjectsState()
         switchProject(to: project.id)
+    }
+
+    /// Only removes a real, empty directory that this invocation created. A
+    /// symlink or a directory containing anything is left untouched so a
+    /// concurrent filesystem change cannot turn error cleanup into deletion of
+    /// user/attacker-owned data.
+    private func removeNewlyCreatedProjectFolder(_ url: URL) {
+        let fileManager = FileManager.default
+        guard !ProjectPathPolicy.isSymbolicLink(url, fileManager: fileManager) else { return }
+        var isDirectory = ObjCBool(false)
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let contents = try? fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil),
+              contents.isEmpty else { return }
+        try? fileManager.removeItem(at: url)
     }
 
     func presentOpenProjectPanel() {

@@ -3,14 +3,16 @@
 > **Historischer Kompatibilitäts-Audit.** Die Run-Analyse bleibt als technische
 > Referenz erhalten; der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist im
 > aktuellen Main-Stand entfernt und nicht per Konfiguration reaktivierbar.
-> Siehe [`docs/current-state.md`](./current-state.md).
+> Damalige Selftest-Zahlen (307) und Run-Schicht-Vorschläge beschreiben keinen
+> gültigen Pfad. Siehe [`docs/current-state.md`](./current-state.md).
 
-Audit of the proposed ORCHESTRATOR RUNS feature (Goals A–G) against the current
-PaintADE codebase. Baseline verified on this tree: `swift build` clean,
-`PaintADE --selftest` → **307 passed, 0 failed**.
+Audit of the proposed ORCHESTRATOR RUNS feature (Goals A–G) against a historical
+codebase snapshot. Baseline at audit time: `swift build` clean,
+`PaintADE --selftest` → **307 passed, 0 failed** (obsolete count).
 
-Every constraint below is anchored to a real file/type/test. The run system is
-additive and safe **iff** it obeys them.
+Every constraint below is anchored to a real file/type/test from that era. The
+run system was planned as additive; it is **not** present in the current
+product contract.
 
 ---
 
