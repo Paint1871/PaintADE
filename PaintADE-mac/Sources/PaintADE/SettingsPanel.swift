@@ -21,23 +21,28 @@ private final class SettingsRow: NSButton {
     var onPick: (() -> Void)?
     private var tracking: NSTrackingArea?
     private let isSelected: Bool
+    private let isDestructive: Bool
 
-    init(isSelected: Bool) {
+    init(isSelected: Bool, isDestructive: Bool = false) {
         self.isSelected = isSelected
+        self.isDestructive = isDestructive
         super.init(frame: .zero)
         isBordered = false
         bezelStyle = .regularSquare
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.backgroundColor = isSelected
-            ? Theme.cursor.withAlphaComponent(0.14).cgColor
-            : NSColor.white.withAlphaComponent(0.04).cgColor
+            ? (isDestructive ? Accent.amber.color : Theme.cursor).withAlphaComponent(0.14).cgColor
+            : SettingsSurface.fill.cgColor
         layer?.borderWidth = isSelected ? 1 : 0
-        layer?.borderColor = Theme.cursor.withAlphaComponent(0.35).cgColor
+        layer?.borderColor = (isDestructive ? Accent.amber.color : Theme.cursor)
+            .withAlphaComponent(0.42).cgColor
         contentTintColor = .clear
         target = self
         action = #selector(handlePick)
         translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -59,14 +64,14 @@ private final class SettingsRow: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         if !isSelected {
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            layer?.backgroundColor = SettingsSurface.hoverFill.cgColor
         }
     }
 
     override func mouseExited(with event: NSEvent) {
         layer?.backgroundColor = isSelected
-            ? Theme.cursor.withAlphaComponent(0.14).cgColor
-            : NSColor.white.withAlphaComponent(0.04).cgColor
+            ? (isDestructive ? Accent.amber.color : Theme.cursor).withAlphaComponent(0.14).cgColor
+            : SettingsSurface.fill.cgColor
     }
 }
 
@@ -91,6 +96,11 @@ private final class SidebarItemButton: NSButton {
         action = #selector(fire)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: 36).isActive = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(title)
+        setAccessibilityValue(active ? "Selected" : "Not selected")
+        setAccessibilityHelp("Open \(title) settings")
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
@@ -155,20 +165,20 @@ private enum SettingsCategory: Int, CaseIterable {
     case connections
     case voice
     case agents
-    case canvas
+    case workspace
     case shortcuts
-    case security
-    case more
+    case safety
+    case activity
 
     var title: String {
         switch self {
-        case .connections: return "Verbindungen"
+        case .connections: return "Connections"
         case .voice: return "Voice"
-        case .agents: return "Agenten"
-        case .canvas: return "Canvas"
-        case .shortcuts: return "Kurzbefehle"
-        case .security: return "Sicherheit"
-        case .more: return "Mehr"
+        case .agents: return "Agent rights"
+        case .workspace: return "Workspace"
+        case .shortcuts: return "Shortcuts"
+        case .safety: return "App safety"
+        case .activity: return "Activity"
         }
     }
 
@@ -176,36 +186,58 @@ private enum SettingsCategory: Int, CaseIterable {
         switch self {
         case .connections: return "point.3.connected.trianglepath.dotted"
         case .voice: return "waveform"
-        case .agents: return "person.3.fill"
-        case .canvas: return "rectangle.3.group"
-        case .shortcuts: return "command"
-        case .security: return "shield.lefthalf.filled"
-        case .more: return "ellipsis.circle"
+        case .agents: return "person.badge.key"
+        case .workspace: return "rectangle.3.group"
+        case .shortcuts: return "keyboard"
+        case .safety: return "shield.checkered"
+        case .activity: return "list.bullet.rectangle"
         }
     }
 
     var pageTitle: String {
         switch self {
-        case .connections: return "Verbindungen"
+        case .connections: return "Connections"
         case .voice: return "Voice"
-        case .agents: return "Agenten"
-        case .canvas: return "Canvas"
-        case .shortcuts: return "Kurzbefehle"
-        case .security: return "Sicherheit"
-        case .more: return "Mehr"
+        case .agents: return "Agent rights"
+        case .workspace: return "Workspace"
+        case .shortcuts: return "Shortcuts"
+        case .safety: return "App safety"
+        case .activity: return "Activity"
         }
     }
 
     var pageSubtitle: String {
         switch self {
-        case .connections: return "Provider, OAuth und lokale Zugangsdaten an einem Ort."
-        case .voice: return "Realtime Voice, TTS und dein Pixel-Buddy."
-        case .agents: return "Agenten-Fenster, Rechte und Zusammenarbeit."
-        case .canvas: return "Wallpaper, Lesbarkeit und Karten-Anordnung."
-        case .shortcuts: return "Schnelle Wege durch dein PaintADE-Command-Center."
-        case .security: return "Bestätigungen und Berechtigungen für riskante Aktionen."
-        case .more: return "Übersichten und Hinweise."
+        case .connections: return "Provider access, OAuth, and local credentials."
+        case .voice: return "Realtime Voice, speech output, and your pixel Buddy."
+        case .agents: return "Permissions for new provider windows and peer work."
+        case .workspace: return "Wallpaper, readability, and card arrangement."
+        case .shortcuts: return "Keyboard shortcuts and command-center access."
+        case .safety: return "PaintADE confirmations for risky actions."
+        case .activity: return "A read-only view of workspace activity."
         }
+    }
+
+    var groupTitle: String {
+        switch self {
+        case .connections, .voice: return "SETUP"
+        case .agents, .workspace: return "WORKSPACE"
+        case .shortcuts, .safety, .activity: return "APP"
+        }
+    }
+}
+
+private enum SettingsSurface {
+    static var fill: NSColor {
+        Theme.appearance == .light
+            ? NSColor.black.withAlphaComponent(0.045)
+            : NSColor.white.withAlphaComponent(0.045)
+    }
+
+    static var hoverFill: NSColor {
+        Theme.appearance == .light
+            ? NSColor.black.withAlphaComponent(0.075)
+            : NSColor.white.withAlphaComponent(0.085)
     }
 }
 
@@ -280,6 +312,8 @@ final class SettingsPanel {
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.becomesKeyOnlyIfNeeded = false
+        panel.setAccessibilityElement(true)
+        panel.setAccessibilityLabel("PaintADE settings")
 
         glass = Theme.makeGlass(cornerRadius: 18, tintAlpha: max(Theme.glassAlphaPopup, 0.58))
         panel.contentView = glass
@@ -355,7 +389,8 @@ final class SettingsPanel {
         let fallbackScreen = NSScreen.main?.visibleFrame
         guard let screen = resolvedScreen ?? fallbackScreen else { return false }
 
-        let targetH = min(Self.height, screen.height - 60)
+        let availableH = max(320, screen.height - 60)
+        let targetH = min(Self.height, availableH)
         let targetW = min(Self.width, screen.width - 40)
 
         // Root: sidebar | divider | detail
@@ -364,7 +399,7 @@ final class SettingsPanel {
             texture.image = NSImage(contentsOf: textureURL)
         }
         texture.imageScaling = .scaleAxesIndependently
-        texture.alphaValue = 0.16
+        texture.alphaValue = 0.08
         texture.isEditable = false
         texture.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(texture)
@@ -442,9 +477,9 @@ final class SettingsPanel {
         header.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(header)
 
-        let headerDetail = NSTextField(labelWithString: "COMMAND CENTER  //  SETTINGS")
+        let headerDetail = NSTextField(labelWithString: "SETTINGS")
         headerDetail.font = NSFont.monospacedSystemFont(ofSize: 8, weight: .medium)
-        headerDetail.textColor = Theme.text.withAlphaComponent(0.34)
+        headerDetail.textColor = Theme.text.withAlphaComponent(0.46)
         headerDetail.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(headerDetail)
 
@@ -453,7 +488,24 @@ final class SettingsPanel {
         spacer.heightAnchor.constraint(equalToConstant: 16).isActive = true
         stack.addArrangedSubview(spacer)
 
+        var lastGroup: String?
         for cat in SettingsCategory.allCases {
+            if lastGroup != cat.groupTitle {
+                if lastGroup != nil {
+                    let groupSpacer = NSView(frame: .zero)
+                    groupSpacer.translatesAutoresizingMaskIntoConstraints = false
+                    groupSpacer.heightAnchor.constraint(equalToConstant: 8).isActive = true
+                    stack.addArrangedSubview(groupSpacer)
+                }
+                let group = NSTextField(labelWithString: cat.groupTitle)
+                group.font = NSFont.systemFont(ofSize: 9, weight: .semibold)
+                group.textColor = Theme.text.withAlphaComponent(0.38)
+                group.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(group)
+                group.widthAnchor.constraint(equalToConstant: Self.sidebarW - 4).isActive = true
+                group.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 12).isActive = true
+                lastGroup = cat.groupTitle
+            }
             let item = SidebarItemButton(
                 title: cat.title,
                 symbol: cat.symbol,
@@ -500,7 +552,7 @@ final class SettingsPanel {
 
         let subtitle = NSTextField(wrappingLabelWithString: cat.pageSubtitle)
         subtitle.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        subtitle.textColor = Theme.text.withAlphaComponent(0.48)
+        subtitle.textColor = Theme.text.withAlphaComponent(0.58)
         subtitle.preferredMaxLayoutWidth = width - 40
         subtitle.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(subtitle)
@@ -509,11 +561,17 @@ final class SettingsPanel {
         close.isBordered = false
         close.bezelStyle = .regularSquare
         close.contentTintColor = Theme.text.withAlphaComponent(0.5)
-        close.toolTip = "Schließen"
-        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Schließen")?
+        close.toolTip = "Close"
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        close.setAccessibilityLabel("Close settings")
+        close.setAccessibilityHelp("Close the settings panel")
         close.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(close)
+
+        let summary = statusSummaryView(for: cat, width: width)
+        summary.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(summary)
 
         let content = contentStack(for: cat, width: width)
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -522,7 +580,7 @@ final class SettingsPanel {
         content.setFrameSize(NSSize(width: width, height: 10_000))
         content.layoutSubtreeIfNeeded()
         let contentH = max(1, content.fittingSize.height)
-        let headerBlock: CGFloat = 56
+        let headerBlock: CGFloat = 108
         let scrollH = max(80, height - headerBlock - 8)
         let needsScroll = contentH > scrollH + 1
 
@@ -558,7 +616,12 @@ final class SettingsPanel {
             subtitle.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             subtitle.trailingAnchor.constraint(equalTo: box.trailingAnchor),
 
-            scroll.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 16),
+            summary.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 10),
+            summary.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+            summary.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+            summary.heightAnchor.constraint(equalToConstant: 38),
+
+            scroll.topAnchor.constraint(equalTo: summary.bottomAnchor, constant: 12),
             scroll.leadingAnchor.constraint(equalTo: box.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: box.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: box.bottomAnchor),
@@ -567,6 +630,164 @@ final class SettingsPanel {
         document.setFrameSize(NSSize(width: width, height: contentH))
         document.scroll(NSPoint(x: 0, y: 0))
         return box
+    }
+
+    private typealias SummarySpec = (symbol: String, title: String, detail: String, color: NSColor)
+
+    private func statusSummaryView(for category: SettingsCategory, width: CGFloat) -> NSView {
+        let spec = statusSummary(for: category)
+        let strip = NSView(frame: .zero)
+        strip.wantsLayer = true
+        strip.layer?.cornerRadius = 9
+        strip.layer?.backgroundColor = spec.color.withAlphaComponent(0.10).cgColor
+        strip.layer?.borderWidth = 1
+        strip.layer?.borderColor = spec.color.withAlphaComponent(0.28).cgColor
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: spec.symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        icon.contentTintColor = spec.color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        strip.addSubview(icon)
+
+        let title = NSTextField(labelWithString: spec.title)
+        title.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = Theme.text.withAlphaComponent(0.92)
+        title.lineBreakMode = .byTruncatingTail
+        title.translatesAutoresizingMaskIntoConstraints = false
+        strip.addSubview(title)
+
+        let detail = NSTextField(labelWithString: spec.detail)
+        detail.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        detail.textColor = Theme.text.withAlphaComponent(0.58)
+        detail.lineBreakMode = .byTruncatingTail
+        detail.translatesAutoresizingMaskIntoConstraints = false
+        strip.addSubview(detail)
+
+        strip.setAccessibilityElement(true)
+        strip.setAccessibilityRole(.group)
+        strip.setAccessibilityLabel("\(spec.title). \(spec.detail)")
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 12),
+            icon.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            title.topAnchor.constraint(equalTo: strip.topAnchor, constant: 6),
+            title.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -12),
+            detail.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            detail.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 1),
+            detail.trailingAnchor.constraint(equalTo: title.trailingAnchor),
+        ])
+        return strip
+    }
+
+    private func statusSummary(for category: SettingsCategory) -> SummarySpec {
+        let cfg = configProvider?() ?? AppConfig.load()
+        switch category {
+        case .connections:
+            let keyCount = [cfg.usesGroq, cfg.usesDashScope].filter { $0 }.count
+            let oauth = compactStatus(grokOAuthStatusProvider?(), fallback: "Not connected")
+            let oauthLower = oauth.lowercased()
+            let oauthNeedsAttention = oauthLower.contains("refresh")
+                || oauthLower.contains("expired")
+                || oauthLower.contains("error")
+            let connected = keyCount == 2 && !oauthNeedsAttention
+            let summaryTitle = oauthNeedsAttention
+                ? "OAuth needs attention"
+                : (connected ? "Connections ready" : "Provider access incomplete")
+            return (
+                "checkmark.shield",
+                summaryTitle,
+                "Grok OAuth: \(oauth) · provider keys \(keyCount)/2",
+                connected ? Accent.mint.color : Accent.amber.color
+            )
+        case .voice:
+            let tts = ttsTitle(cfg.ttsEngine)
+            let realtime = compactStatus(grokRealtimeStatusProvider?(), fallback: "Ready")
+            let buddy = (grokBuddyEnabledProvider?() ?? true) ? "Buddy on" : "Buddy off"
+            return (
+                "waveform",
+                "Voice status",
+                "TTS: \(tts) · Realtime: \(realtime) · \(buddy)",
+                Accent.cyan.color
+            )
+        case .agents:
+            let mode = agentPermissionModeProvider?() ?? .defaultMode
+            let title = agentPermissionTitle(mode)
+            let detail = mode == .yolo
+                ? "Session-scoped · provider confirmations skipped for new windows"
+                : "Session-scoped · applies to new provider windows only"
+            return ("person.badge.key", "Agent rights: \(title)", detail, mode == .yolo ? Accent.amber.color : Accent.cyan.color)
+        case .workspace:
+            let wallpaper = wallpaperTitle()
+            let scrim = scrimTitle(backgroundScrimProvider?() ?? 0.14)
+            let arrangement = (autoArrangeModeProvider?() ?? .defaultMode).title
+            return (
+                "rectangle.3.group",
+                "Workspace status",
+                "Wallpaper: \(wallpaper) · Dimming: \(scrim) · Layout: \(arrangement)",
+                Accent.cyan.color
+            )
+        case .shortcuts:
+            return ("keyboard", "3 global shortcuts", "⌥⌘V Voice · ⌘K Command Center · ⌘, Settings", Accent.blue.color)
+        case .safety:
+            let mode = confirmationModeProvider?() ?? "dangerous"
+            let title = confirmationTitle(mode)
+            let color = mode == "yolo" ? Accent.amber.color : Accent.mint.color
+            return ("shield.checkered", "App confirmations: \(title)", "PaintADE only · agent rights are configured separately", color)
+        case .activity:
+            return ("list.bullet.rectangle", "Read-only workspace view", "Recent agents, peer messages, and audit events", Accent.cyan.color)
+        }
+    }
+
+    private func compactStatus(_ raw: String?, fallback: String) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return fallback
+        }
+        return raw.split(separator: "·", maxSplits: 1, omittingEmptySubsequences: true)
+            .first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? fallback
+    }
+
+    private func ttsTitle(_ engine: String) -> String {
+        switch engine {
+        case "grok": return "Grok Voice"
+        case "qwen": return "Qwen"
+        case "piper": return "Piper"
+        default: return "System"
+        }
+    }
+
+    private func agentPermissionTitle(_ mode: AgentPermissionMode) -> String {
+        switch mode {
+        case .normal: return "Normal"
+        case .automatic: return "Auto"
+        case .yolo: return "CLI YOLO"
+        }
+    }
+
+    private func confirmationTitle(_ mode: String) -> String {
+        switch mode {
+        case "always": return "Strict"
+        case "yolo": return "YOLO"
+        default: return "Standard"
+        }
+    }
+
+    private func scrimTitle(_ value: Double) -> String {
+        switch value {
+        case ..<0.11: return "Light"
+        case ..<0.19: return "Balanced"
+        case ..<0.29: return "Dim"
+        default: return "Dark"
+        }
+    }
+
+    private func wallpaperTitle() -> String {
+        guard let currentName = wallpaperProvider?(), !currentName.isEmpty else {
+            return "Default"
+        }
+        return PaintADEWallpaperCatalog.all.first { $0.persistedName == currentName }?.title ?? "Custom"
     }
 
     private func contentStack(for cat: SettingsCategory, width: CGFloat) -> NSStackView {
@@ -581,8 +802,8 @@ final class SettingsPanel {
             stack.addArrangedSubview(keysContent(width: width))
         case .voice:
             stack.addArrangedSubview(sectionCard(
-                title: "LOKALES TTS",
-                subtitle: "Fallback und Sprachprobe",
+                title: "Local TTS",
+                subtitle: "Fallback and voice test",
                 width: width,
                 rows: ttsRows()
             ))
@@ -590,38 +811,49 @@ final class SettingsPanel {
             stack.addArrangedSubview(grokRealtimeCard(width: width))
             stack.addArrangedSubview(grokBuddyCard(width: width))
         case .agents:
+            stack.addArrangedSubview(scopeCallout(
+                title: "New windows only",
+                detail: "This setting is captured when a provider window opens. Existing windows keep their current permission mode.",
+                color: Accent.cyan.color,
+                width: width
+            ))
             stack.addArrangedSubview(sectionCard(
-                title: "AGENTEN-FENSTER",
-                subtitle: "Rechte nur für neu geöffnete Provider-Fenster",
+                title: "Agent rights",
+                subtitle: "Provider permissions for new windows",
                 width: width,
                 rows: agentRows()
             ))
-        case .canvas:
+        case .workspace:
             stack.addArrangedSubview(sectionCard(
-                title: "ARBEITSFLÄCHE",
-                subtitle: "Lesbarkeit über dem Pixel-Wallpaper",
+                title: "Wallpaper dimming",
+                subtitle: "Adjust how much the wallpaper recedes behind the UI",
                 width: width,
                 rows: desktopRows()
             ))
             stack.addArrangedSubview(wallpaperCard(width: width))
             stack.addArrangedSubview(sectionCard(
-                title: "KARTEN-ANORDNUNG",
-                subtitle: "Wie neue und bestehende Agenten platziert werden",
+                title: "Card arrangement",
+                subtitle: "How new and existing agents are placed",
                 width: width,
                 rows: layoutRows()
             ))
         case .shortcuts:
             stack.addArrangedSubview(shortcutsCard(width: width))
-        case .security:
+        case .safety:
+            stack.addArrangedSubview(scopeCallout(
+                title: "PaintADE confirmations only",
+                detail: "These confirmations are separate from provider permissions. Configure new-agent rights under Agent rights.",
+                color: Accent.amber.color,
+                width: width
+            ))
             stack.addArrangedSubview(sectionCard(
-                title: "APP-BESTÄTIGUNGEN",
-                subtitle: "vor riskanten Tasks und Schließen",
+                title: "App confirmations",
+                subtitle: "For risky tasks and closing windows",
                 width: width,
                 rows: securityRows()
             ))
-        case .more:
-            stack.addArrangedSubview(linksCard(width: width))
-            stack.addArrangedSubview(footerNote(width: width))
+        case .activity:
+            stack.addArrangedSubview(activityCard(width: width))
         }
 
         for v in stack.arrangedSubviews {
@@ -638,16 +870,16 @@ final class SettingsPanel {
         let cfg = configProvider?() ?? AppConfig.load()
         let current = cfg.ttsEngine
         return [
-            ("Grok Voice", "OAuth · gleiche Stimme wie Realtime (\(cfg.grokRealtimeVoice))", current == "grok", false, { [weak self] in
+            ("Grok Voice", "OAuth · same voice as Realtime (\(cfg.grokRealtimeVoice))", current == "grok", false, { [weak self] in
                 self?.onSelectTTSEngine?("grok"); self?.refreshIfVisible()
             }),
-            ("System", "Immer verfügbar (Mac)", current == "system" || !AppConfig.ttsEngines.contains(current), false, { [weak self] in
+            ("System", "Always available (Mac)", current == "system" || !AppConfig.ttsEngines.contains(current), false, { [weak self] in
                 self?.onSelectTTSEngine?("system"); self?.refreshIfVisible()
             }),
-            ("Qwen", cfg.usesDashScope ? "DashScope-Zugang gesetzt" : "Braucht DashScope-Zugang unter Verbindungen", current == "qwen", false, { [weak self] in
+            ("Qwen", cfg.usesDashScope ? "DashScope access configured" : "Needs DashScope access under Connections", current == "qwen", false, { [weak self] in
                 self?.onSelectTTSEngine?("qwen"); self?.refreshIfVisible()
             }),
-            ("Piper", cfg.piperConfigured ? "Lokal konfiguriert" : "Binary/Model in config.json", current == "piper", false, { [weak self] in
+            ("Piper", cfg.piperConfigured ? "Configured locally" : "Binary/model in config.json", current == "piper", false, { [weak self] in
                 self?.onSelectTTSEngine?("piper"); self?.refreshIfVisible()
             }),
         ]
@@ -656,13 +888,13 @@ final class SettingsPanel {
     private func securityRows() -> [RowSpec] {
         let current = confirmationModeProvider?() ?? "dangerous"
         return [
-            ("Standard", "Nur Risiken bestätigen", current == "dangerous", false, { [weak self] in
+            ("Standard", "Confirm risks only", current == "dangerous", false, { [weak self] in
                 self?.onSelectConfirmationMode?("dangerous"); self?.refreshIfVisible()
             }),
-            ("Strikt", "Alles bestätigen", current == "always", false, { [weak self] in
+            ("Strict", "Confirm everything", current == "always", false, { [weak self] in
                 self?.onSelectConfirmationMode?("always"); self?.refreshIfVisible()
             }),
-            ("YOLO", "App-Bestätigungen aus (bewusst)", current == "yolo", true, { [weak self] in
+            ("YOLO", "App confirmations off (intentional)", current == "yolo", true, { [weak self] in
                 self?.onSelectConfirmationMode?("yolo"); self?.refreshIfVisible()
             }),
         ]
@@ -673,9 +905,9 @@ final class SettingsPanel {
         return AgentPermissionMode.allCases.map { mode in
             let (title, detail): (String, String) = {
                 switch mode {
-                case .normal: return ("Normal", "CLI fragt selbst")
-                case .automatic: return ("Auto", "Soweit unterstützt")
-                case .yolo: return ("CLI-YOLO", "Provider-Bestätigungen überspringen")
+                case .normal: return ("Normal", "CLI asks when needed")
+                case .automatic: return ("Auto", "When supported")
+                case .yolo: return ("CLI YOLO", "Skip provider confirmations")
                 }
             }()
             return (title, detail, current == mode, mode == .yolo, { [weak self] in
@@ -687,12 +919,12 @@ final class SettingsPanel {
     private func desktopRows() -> [RowSpec] {
         let current = backgroundScrimProvider?() ?? 0.14
         return [
-            (0.08, "Hell"),
-            (0.14, "Ausgewogen"),
-            (0.24, "Gedämpft"),
-            (0.34, "Dunkel"),
-        ].map { value, title in
-            (title, "", abs(current - value) < 0.035, false, { [weak self] in
+            (0.08, "Light", "More wallpaper visible"),
+            (0.14, "Balanced", "A readable middle ground"),
+            (0.24, "Dim", "More contrast behind cards"),
+            (0.34, "Dark", "Maximum focus on the UI"),
+        ].map { value, title, detail in
+            (title, detail, abs(current - value) < 0.035, false, { [weak self] in
                 self?.onSelectBackgroundScrim?(value); self?.refreshIfVisible()
             })
         }
@@ -710,8 +942,8 @@ final class SettingsPanel {
 
         let innerW = width - 24
         stack.addArrangedSubview(sectionLabel(
-            "Pixel-Wallpaper",
-            subtitle: "Motive passend zum Buddy auswählen",
+            "Pixel wallpaper",
+            subtitle: "Choose a motif for Buddy",
             width: innerW
         ))
 
@@ -752,6 +984,11 @@ final class SettingsPanel {
                 : NSColor.white.withAlphaComponent(0.08)).cgColor
             button.translatesAutoresizingMaskIntoConstraints = false
             button.heightAnchor.constraint(equalToConstant: 94).isActive = true
+            button.setAccessibilityElement(true)
+            button.setAccessibilityRole(.radioButton)
+            button.setAccessibilityLabel(wallpaper.title)
+            button.setAccessibilityValue(selected ? "Selected" : "Not selected")
+            button.setAccessibilityHelp("Use \(wallpaper.title) as the workspace wallpaper")
 
             let callback = CallbackBox { [weak self] in
                 self?.onSelectWallpaper?(wallpaper.filename)
@@ -768,10 +1005,10 @@ final class SettingsPanel {
         actions.orientation = .horizontal
         actions.spacing = 10
         actions.translatesAutoresizingMaskIntoConstraints = false
-        actions.addArrangedSubview(makePillButton(title: "Eigenes Bild wählen", emphasis: true) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Choose custom image", emphasis: true) { [weak self] in
             self?.onChooseCustomWallpaper?()
         })
-        actions.addArrangedSubview(makePillButton(title: "Wallpaper entfernen", emphasis: false) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Remove wallpaper", emphasis: false) { [weak self] in
             self?.onRemoveWallpaper?()
             self?.refreshIfVisible()
         })
@@ -793,9 +1030,9 @@ final class SettingsPanel {
         return AutoArrangeMode.allCases.map { mode in
             let detail: String = {
                 switch mode {
-                case .manual: return "Positionen behalten"
-                case .newCards: return "Nur neue platzieren"
-                case .automatic: return "Bei Open/Close"
+                case .manual: return "Keep positions"
+                case .newCards: return "Place new cards only"
+                case .automatic: return "On open/close"
                 }
             }()
             return (mode.title, detail, current == mode, false, { [weak self] in
@@ -805,6 +1042,91 @@ final class SettingsPanel {
     }
 
     // MARK: Cards / content builders
+
+    private func scopeCallout(title: String, detail: String, color: NSColor, width: CGFloat) -> NSView {
+        let callout = NSView(frame: .zero)
+        callout.wantsLayer = true
+        callout.layer?.cornerRadius = 9
+        callout.layer?.backgroundColor = color.withAlphaComponent(0.09).cgColor
+        callout.layer?.borderWidth = 1
+        callout.layer?.borderColor = color.withAlphaComponent(0.24).cgColor
+        callout.translatesAutoresizingMaskIntoConstraints = false
+        callout.heightAnchor.constraint(equalToConstant: 62).isActive = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        icon.contentTintColor = color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        callout.addSubview(icon)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = Theme.text.withAlphaComponent(0.92)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        callout.addSubview(titleLabel)
+
+        let detailLabel = NSTextField(wrappingLabelWithString: detail)
+        detailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        detailLabel.textColor = Theme.text.withAlphaComponent(0.58)
+        detailLabel.preferredMaxLayoutWidth = width - 58
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        callout.addSubview(detailLabel)
+
+        callout.setAccessibilityElement(true)
+        callout.setAccessibilityRole(.group)
+        callout.setAccessibilityLabel("\(title). \(detail)")
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: callout.leadingAnchor, constant: 12),
+            icon.topAnchor.constraint(equalTo: callout.topAnchor, constant: 13),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            titleLabel.topAnchor.constraint(equalTo: callout.topAnchor, constant: 9),
+            titleLabel.trailingAnchor.constraint(equalTo: callout.trailingAnchor, constant: -12),
+            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+        ])
+        return callout
+    }
+
+    private func activityCard(width: CGFloat) -> NSView {
+        let card = makeCardChrome()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: Self.cardInset, left: 10, bottom: Self.cardInset, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        let innerW = width - 20
+        stack.addArrangedSubview(sectionLabel(
+            "Workspace activity",
+            subtitle: "Inspect agents, recent peer messages, and the latest audit events.",
+            width: innerW
+        ))
+
+        let row = linkRow(title: "Open activity overview", symbol: "list.bullet.rectangle") { [weak self] in
+            self?.hide()
+            self?.onOpenActivityOverview?()
+        }
+        row.setAccessibilityLabel("Open activity overview")
+        row.setAccessibilityHelp("Open the read-only workspace activity overview")
+        stack.addArrangedSubview(row)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        ])
+        for view in stack.arrangedSubviews {
+            view.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+        }
+        return card
+    }
 
     private func sectionCard(title: String, subtitle: String?, width: CGFloat, rows: [RowSpec]) -> NSView {
         let card = makeCardChrome()
@@ -847,9 +1169,9 @@ final class SettingsPanel {
         let row = NSView(frame: .zero)
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let title = NSTextField(labelWithString: text.uppercased())
-        title.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-        title.textColor = Theme.text.withAlphaComponent(0.42)
+        let title = NSTextField(labelWithString: text)
+        title.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = Theme.text.withAlphaComponent(0.68)
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
 
@@ -857,7 +1179,7 @@ final class SettingsPanel {
             row.heightAnchor.constraint(equalToConstant: 36).isActive = true
             let sub = NSTextField(labelWithString: subtitle)
             sub.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            sub.textColor = Theme.text.withAlphaComponent(0.38)
+            sub.textColor = Theme.text.withAlphaComponent(0.52)
             sub.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview(sub)
             NSLayoutConstraint.activate([
@@ -884,9 +1206,16 @@ final class SettingsPanel {
         width: CGFloat,
         action: @escaping () -> Void
     ) -> SettingsRow {
-        let row = SettingsRow(isSelected: isSelected)
+        let row = SettingsRow(isSelected: isSelected, isDestructive: isDestructive)
         row.onPick = action
-        row.heightAnchor.constraint(equalToConstant: detail.isEmpty ? 40 : 48).isActive = true
+        row.heightAnchor.constraint(equalToConstant: detail.isEmpty ? 44 : 52).isActive = true
+
+        row.setAccessibilityRole(.radioButton)
+        row.setAccessibilityLabel("\(title)\(isSelected ? ", selected" : "")")
+        row.setAccessibilityValue(isSelected ? "Selected" : "Not selected")
+        if !detail.isEmpty {
+            row.setAccessibilityHelp(detail)
+        }
 
         let titleColor: NSColor = {
             if isDestructive {
@@ -902,27 +1231,25 @@ final class SettingsPanel {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(titleLabel)
 
-        var trailing = row.trailingAnchor
-        if isSelected {
-            let check = NSImageView()
-            check.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .bold))
-            check.contentTintColor = Theme.cursor
-            check.translatesAutoresizingMaskIntoConstraints = false
-            row.addSubview(check)
-            NSLayoutConstraint.activate([
-                check.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
-                check.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                check.widthAnchor.constraint(equalToConstant: 14),
-            ])
-            trailing = check.leadingAnchor
-        }
+        let marker = NSImageView()
+        marker.image = NSImage(
+            systemSymbolName: isSelected ? "checkmark.circle.fill" : "circle",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        marker.contentTintColor = isDestructive
+            ? Accent.amber.color.withAlphaComponent(isSelected ? 0.95 : 0.58)
+            : (isSelected ? Theme.cursor : Theme.text.withAlphaComponent(0.30))
+        marker.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(marker)
 
         if detail.isEmpty {
             NSLayoutConstraint.activate([
-                titleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+                marker.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                marker.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                marker.widthAnchor.constraint(equalToConstant: 18),
+                titleLabel.leadingAnchor.constraint(equalTo: marker.trailingAnchor, constant: 10),
                 titleLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -10),
+                titleLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
             ])
         } else {
             let detailLabel = NSTextField(labelWithString: detail)
@@ -932,12 +1259,15 @@ final class SettingsPanel {
             detailLabel.translatesAutoresizingMaskIntoConstraints = false
             row.addSubview(detailLabel)
             NSLayoutConstraint.activate([
-                titleLabel.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+                marker.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                marker.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                marker.widthAnchor.constraint(equalToConstant: 18),
+                titleLabel.leadingAnchor.constraint(equalTo: marker.trailingAnchor, constant: 10),
                 titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 8),
-                titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -10),
+                titleLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
                 detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
                 detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-                detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailing, constant: -10),
+                detailLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
             ])
         }
         return row
@@ -956,15 +1286,15 @@ final class SettingsPanel {
 
         let innerW = width - 24
 
-        let statusTitle = NSTextField(labelWithString: "PROVIDER STATUS")
-        statusTitle.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-        statusTitle.textColor = Theme.cursor.withAlphaComponent(0.72)
+        let statusTitle = NSTextField(labelWithString: "Provider credentials")
+        statusTitle.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        statusTitle.textColor = Theme.text.withAlphaComponent(0.68)
         statusTitle.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(statusTitle)
 
         let status = NSTextField(labelWithString: keysStatusLine(cfg))
         status.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        status.textColor = Theme.text.withAlphaComponent(0.55)
+        status.textColor = Theme.text.withAlphaComponent(0.68)
         status.lineBreakMode = .byTruncatingTail
         status.translatesAutoresizingMaskIntoConstraints = false
         keysStatusLabel = status
@@ -992,17 +1322,17 @@ final class SettingsPanel {
         actions.orientation = .horizontal
         actions.spacing = 10
         actions.translatesAutoresizingMaskIntoConstraints = false
-        actions.addArrangedSubview(makePillButton(title: "Zugangsdaten speichern", emphasis: true) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Save credentials", emphasis: true) { [weak self] in
             self?.saveKeysClicked()
         })
-        actions.addArrangedSubview(makePillButton(title: "Alle löschen", emphasis: false) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Clear all", emphasis: false, destructive: true) { [weak self] in
             self?.clearKeysClicked()
         })
         stack.addArrangedSubview(actions)
 
-        let hint = NSTextField(wrappingLabelWithString: "Leeres Feld = unverändert. Speicherung bleibt lokal in config.json (0600); Zugangsdaten werden nie in Agent-Chats eingefügt.")
+        let hint = NSTextField(wrappingLabelWithString: "Empty field = unchanged. Stored locally in config.json (0600); credentials are never inserted into agent chats.")
         hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        hint.textColor = Theme.text.withAlphaComponent(0.38)
+        hint.textColor = Theme.text.withAlphaComponent(0.50)
         hint.preferredMaxLayoutWidth = innerW
         hint.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(hint)
@@ -1023,8 +1353,8 @@ final class SettingsPanel {
     }
 
     private func keysStatusLine(_ cfg: AppConfig) -> String {
-        let g = cfg.usesGroq ? "Groq ✓\(maskedTail(cfg.groqApiKey))" : "Groq fehlt"
-        let d = cfg.usesDashScope ? "DashScope ✓\(maskedTail(cfg.dashscopeApiKey))" : "DashScope fehlt"
+        let g = cfg.usesGroq ? "Groq ✓\(maskedTail(cfg.groqApiKey))" : "Groq missing"
+        let d = cfg.usesDashScope ? "DashScope ✓\(maskedTail(cfg.dashscopeApiKey))" : "DashScope missing"
         return "\(g)  ·  \(d)"
     }
 
@@ -1043,7 +1373,7 @@ final class SettingsPanel {
         titleL.translatesAutoresizingMaskIntoConstraints = false
         block.addSubview(titleL)
 
-        let badge = NSTextField(labelWithString: hasKey ? "gesetzt" : "fehlt")
+        let badge = NSTextField(labelWithString: hasKey ? "configured" : "missing")
         badge.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         badge.textColor = hasKey
             ? Accent.mint.color.withAlphaComponent(0.9)
@@ -1053,12 +1383,12 @@ final class SettingsPanel {
 
         let detailL = NSTextField(labelWithString: detail)
         detailL.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        detailL.textColor = Theme.text.withAlphaComponent(0.42)
+        detailL.textColor = Theme.text.withAlphaComponent(0.52)
         detailL.translatesAutoresizingMaskIntoConstraints = false
         block.addSubview(detailL)
 
         let field = NSSecureTextField(string: "")
-        field.placeholderString = hasKey ? "••••  neu eintippen zum Ersetzen" : "API-Key einfügen"
+        field.placeholderString = hasKey ? "••••  type again to replace" : "Paste API key"
         field.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         field.isBezeled = true
         field.bezelStyle = .roundedBezel
@@ -1096,15 +1426,15 @@ final class SettingsPanel {
 
         let cfg = configProvider?() ?? AppConfig.load()
         let stt = cfg.usesGroq
-            ? "STT: Groq Whisper (Zugang unter Verbindungen)"
-            : "STT: On-Device / ohne Cloud-Zugang"
+            ? "STT: Groq Whisper (access under Connections)"
+            : "STT: On-device / no cloud access"
         let note = NSTextField(labelWithString: stt)
         note.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        note.textColor = Theme.text.withAlphaComponent(0.5)
+        note.textColor = Theme.text.withAlphaComponent(0.66)
         note.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(note)
 
-        stack.addArrangedSubview(makePillButton(title: "Probe abspielen", emphasis: true) { [weak self] in
+        stack.addArrangedSubview(makePillButton(title: "Play test", emphasis: true) { [weak self] in
             self?.onTestVoice?()
         })
 
@@ -1134,23 +1464,27 @@ final class SettingsPanel {
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Realtime Voice und eigenständige Sprachrückmeldungen mit deiner bestehenden Grok-/SuperGrok-OAuth-Sitzung. Beide Pfade nutzen dieselbe Stimme; kein xAI-Token wird in PaintADEs config.json kopiert.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Realtime Voice and standalone spoken feedback using your existing Grok/SuperGrok OAuth session. Both paths use the same voice; no xAI token is copied into PaintADE's config.json.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        subtitle.textColor = Theme.text.withAlphaComponent(0.48)
+        subtitle.textColor = Theme.text.withAlphaComponent(0.58)
         subtitle.preferredMaxLayoutWidth = width - 24
         subtitle.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(subtitle)
 
-        let oauth = NSTextField(labelWithString: "OAuth: \(grokOAuthStatusProvider?() ?? "Status unbekannt")")
+        let oauth = NSTextField(labelWithString: "OAuth: \(grokOAuthStatusProvider?() ?? "Status unknown")")
         oauth.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         oauth.textColor = Theme.text.withAlphaComponent(0.58)
         oauth.lineBreakMode = .byTruncatingTail
         oauth.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(oauth)
 
-        let realtime = NSTextField(labelWithString: "Realtime: \(grokRealtimeStatusProvider?() ?? "Bereit")")
+        let realtimeStatus = grokRealtimeStatusProvider?() ?? "Ready"
+        let realtime = NSTextField(labelWithString: "Realtime: \(realtimeStatus)")
         realtime.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        realtime.textColor = Accent.mint.color.withAlphaComponent(0.82)
+        let realtimeLower = realtimeStatus.lowercased()
+        realtime.textColor = realtimeLower.contains("error") || realtimeLower.contains("failed")
+            ? Accent.red.color.withAlphaComponent(0.92)
+            : (realtimeLower.contains("active") ? Accent.mint.color.withAlphaComponent(0.88) : Accent.cyan.color.withAlphaComponent(0.84))
         realtime.lineBreakMode = .byTruncatingTail
         realtime.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(realtime)
@@ -1173,26 +1507,26 @@ final class SettingsPanel {
         actions.orientation = .horizontal
         actions.spacing = 8
         actions.translatesAutoresizingMaskIntoConstraints = false
-        actions.addArrangedSubview(makePillButton(title: "Voice starten", emphasis: true) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Start Voice", emphasis: true) { [weak self] in
             self?.onStartGrokRealtime?()
         })
-        actions.addArrangedSubview(makePillButton(title: "Stoppen", emphasis: false) { [weak self] in
+        actions.addArrangedSubview(makePillButton(title: "Stop", emphasis: false) { [weak self] in
             self?.onStopGrokRealtime?()
             self?.refreshIfVisible()
         })
         stack.addArrangedSubview(actions)
 
         let idleSeconds = (configProvider?() ?? AppConfig.load()).grokRealtimeIdleTimeoutSec
-        let idleLabel = idleSeconds > 0 ? "\(Int(idleSeconds / 60)) Min. Stille" : "deaktiviert"
-        let hint = NSTextField(wrappingLabelWithString: "Der Pixel-Voice-Agent erscheint unten rechts und zeigt seine Antworten in einer Sprechblase. Bei \(idleLabel) ohne Sprache wird die Realtime-Verbindung automatisch beendet. Agenten-, Memory- und Peer-Tools nutzen weiterhin PaintADEs Berechtigungen und Sicherheitsabfragen.")
+        let idleLabel = idleSeconds > 0 ? "\(Int(idleSeconds / 60)) min of silence" : "disabled"
+        let hint = NSTextField(wrappingLabelWithString: "The pixel Voice agent appears at the bottom right and shows responses in a speech bubble. After \(idleLabel) without speech, the Realtime connection ends automatically. Agent, Memory, and peer tools continue to use PaintADE permissions and safety confirmations.")
         hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        hint.textColor = Theme.text.withAlphaComponent(0.38)
+        hint.textColor = Theme.text.withAlphaComponent(0.50)
         hint.preferredMaxLayoutWidth = width - 24
         hint.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(hint)
 
         NSLayoutConstraint.activate([
-            card.heightAnchor.constraint(equalToConstant: 246),
+            card.heightAnchor.constraint(greaterThanOrEqualToConstant: 246),
             stack.topAnchor.constraint(equalTo: card.topAnchor),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
@@ -1218,20 +1552,20 @@ final class SettingsPanel {
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
 
-        let title = NSTextField(labelWithString: "GROK / OAUTH")
-        title.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-        title.textColor = Theme.cursor.withAlphaComponent(0.78)
+        let title = NSTextField(labelWithString: "Grok OAuth")
+        title.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        title.textColor = Theme.text.withAlphaComponent(0.72)
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Verbindet deine bestehende Grok-/SuperGrok-Sitzung für Realtime Voice und TTS. PaintADE speichert dabei keinen xAI-Token in config.json.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Connect your existing Grok/SuperGrok session for Realtime Voice and TTS. PaintADE does not store an xAI token in config.json.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        subtitle.textColor = Theme.text.withAlphaComponent(0.48)
+        subtitle.textColor = Theme.text.withAlphaComponent(0.58)
         subtitle.preferredMaxLayoutWidth = width - 24
         subtitle.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(subtitle)
 
-        let oauthStatus = grokOAuthStatusProvider?() ?? "unbekannt"
+        let oauthStatus = grokOAuthStatusProvider?() ?? "unknown"
         let status = NSTextField(labelWithString: "Status: \(oauthStatus)")
         status.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         status.textColor = Theme.text.withAlphaComponent(0.64)
@@ -1239,7 +1573,7 @@ final class SettingsPanel {
         status.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(status)
 
-        stack.addArrangedSubview(makePillButton(title: "Grok-OAuth verbinden", emphasis: true) { [weak self] in
+        stack.addArrangedSubview(makePillButton(title: "Connect Grok OAuth", emphasis: true) { [weak self] in
             self?.onConnectGrokOAuth?()
         })
 
@@ -1258,15 +1592,15 @@ final class SettingsPanel {
     private func grokBuddyCard(width: CGFloat) -> NSView {
         let enabled = grokBuddyEnabledProvider?() ?? true
         return sectionCard(
-            title: "Voice-Buddy",
-            subtitle: "Figur dauerhaft im PaintADE-Workspace anzeigen",
+            title: "Voice Buddy",
+            subtitle: "Keep the character visible in the PaintADE workspace",
             width: width,
             rows: [
-                ("An", "Figur und Sprechblase sind sichtbar", enabled, false, { [weak self] in
+                ("On", "Character and speech bubble are visible", enabled, false, { [weak self] in
                     self?.onSelectGrokBuddyEnabled?(true)
                     self?.refreshIfVisible()
                 }),
-                ("Aus", "Buddy komplett ausblenden; ⌥⌘V kann ihn manuell zeigen", !enabled, false, { [weak self] in
+                ("Off", "Hide Buddy completely; ⌥⌘V can show it manually", !enabled, false, { [weak self] in
                     self?.onSelectGrokBuddyEnabled?(false)
                     self?.refreshIfVisible()
                 }),
@@ -1286,15 +1620,15 @@ final class SettingsPanel {
 
         let innerW = width - 20
         stack.addArrangedSubview(sectionLabel(
-            "GLOBAL SHORTCUTS",
-            subtitle: "Funktioniert auch dann, wenn ein Agentenfenster aktiv ist",
+            "Keyboard shortcuts",
+            subtitle: "Works even when an agent window is active",
             width: innerW
         ))
 
         let rows: [(String, String, String)] = [
-            ("⌥⌘V", "Voice", "Realtime Voice starten / stoppen"),
-            ("⌘K", "Command Center", "Agenten und Aktionen suchen"),
-            ("⌘,", "Einstellungen", "Dieses Panel öffnen"),
+            ("⌥⌘V", "Voice", "Start / stop Realtime Voice"),
+            ("⌘K", "Command Center", "Search agents and actions"),
+            ("⌘,", "Settings", "Open this panel"),
         ]
         for (key, title, detail) in rows {
             let row = shortcutRow(key: key, title: title, detail: detail, width: innerW)
@@ -1302,9 +1636,9 @@ final class SettingsPanel {
             row.widthAnchor.constraint(equalToConstant: innerW).isActive = true
         }
 
-        let note = NSTextField(wrappingLabelWithString: "Shortcuts sind bewusst zentral gesammelt. Die Voice-Taste und der Buddy verwenden denselben Voice-Zustand.")
+        let note = NSTextField(wrappingLabelWithString: "Shortcuts are collected here intentionally. The Voice key and Buddy use the same Voice state.")
         note.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        note.textColor = Theme.text.withAlphaComponent(0.38)
+        note.textColor = Theme.text.withAlphaComponent(0.50)
         note.preferredMaxLayoutWidth = innerW
         note.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(note)
@@ -1345,7 +1679,7 @@ final class SettingsPanel {
 
         let detailLabel = NSTextField(labelWithString: detail)
         detailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        detailLabel.textColor = Theme.text.withAlphaComponent(0.42)
+        detailLabel.textColor = Theme.text.withAlphaComponent(0.52)
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(detailLabel)
@@ -1375,7 +1709,7 @@ final class SettingsPanel {
         card.addSubview(stack)
 
         let innerW = width - 20
-        stack.addArrangedSubview(linkRow(title: "Arbeitsübersicht", symbol: "list.bullet.rectangle") { [weak self] in
+        stack.addArrangedSubview(linkRow(title: "Activity overview", symbol: "list.bullet.rectangle") { [weak self] in
             self?.hide()
             self?.onOpenActivityOverview?()
         })
@@ -1395,6 +1729,9 @@ final class SettingsPanel {
         let row = SettingsRow(isSelected: false)
         row.onPick = action
         row.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        row.setAccessibilityRole(.button)
+        row.setAccessibilityLabel(title)
+        row.setAccessibilityHelp("Open \(title)")
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -1429,9 +1766,9 @@ final class SettingsPanel {
     }
 
     private func footerNote(width: CGFloat) -> NSView {
-        let label = NSTextField(wrappingLabelWithString: "Zugänge: ~/Library/Application Support/PaintADE/config.json (0600). Kein PaintADE-Abo — BYOK.")
+        let label = NSTextField(wrappingLabelWithString: "Credentials: ~/Library/Application Support/PaintADE/config.json (0600). No PaintADE subscription — BYOK.")
         label.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        label.textColor = Theme.text.withAlphaComponent(0.34)
+        label.textColor = Theme.text.withAlphaComponent(0.48)
         label.preferredMaxLayoutWidth = width
         label.translatesAutoresizingMaskIntoConstraints = false
         let wrap = NSView(frame: .zero)
@@ -1450,22 +1787,30 @@ final class SettingsPanel {
         let card = NSView(frame: .zero)
         card.wantsLayer = true
         card.layer?.cornerRadius = 9
-        card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.035).cgColor
+        card.layer?.backgroundColor = SettingsSurface.fill.cgColor
         card.layer?.borderWidth = 1
-        card.layer?.borderColor = Theme.cursor.withAlphaComponent(0.11).cgColor
+        card.layer?.borderColor = Theme.border.cgColor
         card.translatesAutoresizingMaskIntoConstraints = false
         return card
     }
 
-    private func makePillButton(title: String, emphasis: Bool, action: @escaping () -> Void) -> NSButton {
+    private func makePillButton(title: String, emphasis: Bool, destructive: Bool = false, action: @escaping () -> Void) -> NSButton {
         let b = NSButton(title: title, target: nil, action: nil)
         b.bezelStyle = .rounded
         b.isBordered = true
         b.font = NSFont.monospacedSystemFont(ofSize: 11, weight: emphasis ? .semibold : .medium)
-        b.contentTintColor = emphasis ? Theme.cursor : Theme.text.withAlphaComponent(0.75)
+        b.contentTintColor = destructive
+            ? Accent.amber.color
+            : (emphasis ? Theme.cursor : Theme.text.withAlphaComponent(0.78))
         b.translatesAutoresizingMaskIntoConstraints = false
         b.heightAnchor.constraint(equalToConstant: 30).isActive = true
         b.setButtonType(.momentaryPushIn)
+        b.setAccessibilityElement(true)
+        b.setAccessibilityRole(.button)
+        b.setAccessibilityLabel(title)
+        if destructive {
+            b.setAccessibilityHelp("Destructive action")
+        }
         let box = CallbackBox(action)
         b.target = box
         b.action = #selector(CallbackBox.invoke)
@@ -1483,7 +1828,7 @@ final class SettingsPanel {
         let groq: String? = (groqRaw?.isEmpty == false) ? groqRaw : nil
         let dash: String? = (dashRaw?.isEmpty == false) ? dashRaw : nil
         if groq == nil && dash == nil {
-            keysStatusLabel?.stringValue = "Nichts geändert — Key eintippen, dann speichern."
+            keysStatusLabel?.stringValue = "Nothing changed — enter a key, then save."
             keysStatusLabel?.textColor = Accent.amber.color.withAlphaComponent(0.9)
             return
         }
@@ -1495,11 +1840,11 @@ final class SettingsPanel {
 
     private func clearKeysClicked() {
         let alert = NSAlert()
-        alert.messageText = "API-Keys löschen?"
-        alert.informativeText = "Groq und DashScope werden aus der lokalen config.json entfernt."
+        alert.messageText = "Clear API keys?"
+        alert.informativeText = "Groq and DashScope will be removed from the local config.json."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Löschen")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: "Clear")
+        alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         onSaveAPIKeys?("", "")
         groqField?.stringValue = ""

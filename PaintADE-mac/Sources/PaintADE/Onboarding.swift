@@ -35,13 +35,13 @@ enum OnboardingStep: String, Codable, CaseIterable {
 
     var title: String {
         switch self {
-        case .welcome: return "Orientierung"
+        case .welcome: return "Orientation"
         case .provider: return "Provider"
         case .workspace: return "Workspace"
-        case .permissions: return "Berechtigungen"
+        case .permissions: return "Permissions"
         case .voice: return "Voice"
-        case .firstTask: return "Erste Aufgabe"
-        case .finish: return "Bereit"
+        case .firstTask: return "First task"
+        case .finish: return "Ready"
         }
     }
 }
@@ -226,8 +226,8 @@ enum OnboardingProviderAvailability: Equatable {
 
     var label: String {
         switch self {
-        case .installed: return "CLI gefunden"
-        case .missing: return "CLI nicht im PATH"
+        case .installed: return "CLI found"
+        case .missing: return "CLI not on PATH"
         }
     }
 }
@@ -287,7 +287,7 @@ struct OnboardingProviderOption {
         switch capability {
         case .nativeMCP: return "native-mcp"
         case .cliFallback: return "CLI-Fallback"
-        case .unavailable: return "Peer-Kanal nicht verfügbar"
+        case .unavailable: return "Peer channel unavailable"
         }
     }
 }
@@ -337,7 +337,7 @@ struct OnboardingPanelModel {
 /// Coordinates the small first-session flow while leaving agent launch and
 /// peer delivery in WindowManager's existing contracts.
 final class OnboardingCoordinator {
-    static let sampleTask = "Prüfe den aktuellen PaintADE-Workspace und nenne mir drei wichtige Dateien."
+    static let sampleTask = "Inspect the current PaintADE workspace and name three important files."
 
     private let windowManager: WindowManager
     private let panel: OnboardingPanelController
@@ -431,7 +431,7 @@ final class OnboardingCoordinator {
             refresh()
         case .provider:
             guard selectedOption()?.isInstalled == true else {
-                transientError = "Bitte installiere zuerst eine Provider-CLI oder öffne später ein Terminal."
+                transientError = "Install a provider CLI first, or open a terminal later."
                 refresh()
                 return
             }
@@ -445,7 +445,7 @@ final class OnboardingCoordinator {
             refresh()
         case .voice:
             guard store.state.voiceChoice != .undecided else {
-                transientError = "Wähle, ob du Grok Voice jetzt verbinden oder später einrichten möchtest."
+                transientError = "Choose whether to connect Grok Voice now or set it up later."
                 refresh()
                 return
             }
@@ -495,7 +495,7 @@ final class OnboardingCoordinator {
 
     private func selectPermissionMode(_ mode: AgentPermissionMode) {
         guard onSelectPermissionMode?(mode) ?? true else {
-            transientError = "Berechtigungsmodus wurde nicht geändert."
+            transientError = "Permission mode was not changed."
             refresh()
             return
         }
@@ -522,12 +522,12 @@ final class OnboardingCoordinator {
 
     private func startSelectedAgent() {
         guard windowManager.isPersistenceOperational else {
-            transientError = "Die lokale Persistenz ist nicht verfügbar; der Agent wurde nicht gestartet."
+            transientError = "Local persistence is unavailable; the agent was not started."
             refresh()
             return
         }
         guard let option = selectedOption(), option.isInstalled else {
-            transientError = "Die ausgewählte CLI wurde nicht gefunden."
+            transientError = "The selected CLI was not found."
             refresh()
             return
         }
@@ -545,7 +545,7 @@ final class OnboardingCoordinator {
             sourceAgentID: nil,
             spawnDepth: 0
         ) else {
-            transientError = "Der Agent konnte nicht sicher gestartet werden."
+            transientError = "The agent could not be started safely."
             refresh()
             return
         }
@@ -557,17 +557,17 @@ final class OnboardingCoordinator {
 
     private func sendExampleTask() {
         guard let record = selectedAgentRecord() else {
-            transientError = "Der Agent ist nicht mehr geöffnet."
+            transientError = "The agent is no longer open."
             refresh()
             return
         }
         guard record.state == .ready else {
-            transientError = "Der Provider startet noch. Warte kurz, bis der Agent bereit ist."
+            transientError = "The provider is still starting. Wait until the agent is ready."
             refresh()
             return
         }
         guard let message = onSendExample?(record.name) else {
-            transientError = "Die Beispiel-Nachricht konnte nicht in den Peer-Posteingang gelegt werden."
+            transientError = "The example message could not be added to the peer inbox."
             refresh()
             return
         }

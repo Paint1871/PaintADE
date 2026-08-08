@@ -34,7 +34,7 @@ extension FeedbackChannel {
         targetName: String? = nil
     ) {}
 
-    func commandRouting(_ detail: String = "Wird verarbeitet") {
+    func commandRouting(_ detail: String = "Processing") {
         commandState(.routing, detail: detail, targetName: nil)
     }
 
@@ -71,16 +71,16 @@ enum CommandFeedbackState: String, Equatable {
 
     var label: String {
         switch self {
-        case .routing: return "PRÜFE"
-        case .awaitingConfirmation: return "BESTÄTIGUNG"
-        case .queued: return "EINGEREIHT"
-        case .delivering: return "ZUSTELLUNG"
-        case .delivered: return "ANGEKOMMEN"
-        case .working: return "ARBEITET"
-        case .completed: return "FERTIG"
-        case .failed: return "FEHLER"
-        case .cancelled: return "ABGEBROCHEN"
-        case .expired: return "ABGELAUFEN"
+        case .routing: return "CHECKING"
+        case .awaitingConfirmation: return "CONFIRMATION"
+        case .queued: return "QUEUED"
+        case .delivering: return "DELIVERING"
+        case .delivered: return "DELIVERED"
+        case .working: return "WORKING"
+        case .completed: return "COMPLETE"
+        case .failed: return "FAILED"
+        case .cancelled: return "CANCELLED"
+        case .expired: return "EXPIRED"
         }
     }
 }
@@ -115,7 +115,7 @@ final class CommandFeedbackCenter {
             sourceLabel: displaySource,
             targetName: nil,
             state: .routing,
-            detail: "Wird verarbeitet",
+            detail: "Processing",
             createdAt: Date(),
             peerMessageID: nil
         )
@@ -184,11 +184,11 @@ final class CommandFeedbackCenter {
 
     private static func detail(for message: PeerMessage) -> String {
         switch message.status {
-        case .queued: return "Nachricht liegt im Peer-Posteingang"
-        case .delivered: return "Agent hat die Nachricht abgeholt"
-        case .processing: return "Agent verarbeitet die Nachricht"
-        case .complete: return "Agent hat die Nachricht abgeschlossen"
-        case .failed: return message.error ?? "Agent konnte die Nachricht nicht abschließen"
+        case .queued: return "Message is queued in the peer inbox"
+        case .delivered: return "Agent picked up the message"
+        case .processing: return "Agent is processing the message"
+        case .complete: return "Agent completed the message"
+        case .failed: return message.error ?? "Agent could not complete the message"
         }
     }
 }

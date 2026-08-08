@@ -313,10 +313,10 @@ final class PaintADEImageArtifactThumbnailView: NSView, NSDraggingSource {
         setAccessibilityLabel(artifact.displayName)
 
         deleteButton.isBordered = false
-        deleteButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Bild löschen")?
+        deleteButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Delete image")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
         deleteButton.contentTintColor = Theme.text.withAlphaComponent(0.78)
-        deleteButton.toolTip = "Bild löschen"
+        deleteButton.toolTip = "Delete image"
         deleteButton.target = self
         deleteButton.action = #selector(deleteClicked)
         deleteButton.translatesAutoresizingMaskIntoConstraints = false
@@ -436,10 +436,10 @@ final class PaintADEImageArtifactTrayView: NSView {
         addSubview(scrollView)
 
         closeButton.isBordered = false
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Bildablage schließen")?
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close image tray")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .bold))
         closeButton.contentTintColor = Theme.text.withAlphaComponent(0.68)
-        closeButton.toolTip = "Bildablage schließen"
+        closeButton.toolTip = "Close image tray"
         closeButton.target = self
         closeButton.action = #selector(closeClicked)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
@@ -655,7 +655,7 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         root.addSubview(dragHandle)
 
         closeButton.isBordered = false
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Vorschau schließen")?
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close preview")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         closeButton.contentTintColor = Theme.text.withAlphaComponent(0.62)
         closeButton.target = self
@@ -664,8 +664,8 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         root.addSubview(closeButton)
 
         configureZoomButton(zoomOutButton, title: "−", accessibilityLabel: "Zoom verkleinern", action: #selector(zoomOutClicked))
-        configureZoomButton(zoomResetButton, title: "100%", accessibilityLabel: "Zoom zurücksetzen", action: #selector(zoomResetClicked))
-        configureZoomButton(zoomInButton, title: "+", accessibilityLabel: "Zoom vergrößern", action: #selector(zoomInClicked))
+        configureZoomButton(zoomResetButton, title: "100%", accessibilityLabel: "Reset zoom", action: #selector(zoomResetClicked))
+        configureZoomButton(zoomInButton, title: "+", accessibilityLabel: "Zoom in", action: #selector(zoomInClicked))
         root.addSubview(zoomOutButton)
         root.addSubview(zoomResetButton)
         root.addSubview(zoomInButton)
@@ -679,8 +679,8 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         imageScrollView.minMagnification = 1
         imageScrollView.maxMagnification = 8
         imageScrollView.magnification = 1
-        imageScrollView.toolTip = "Trackpad-Pinch oder ⌘/Ctrl-Mausrad zum Zoomen"
-        imageScrollView.setAccessibilityLabel("Bildzoom")
+        imageScrollView.toolTip = "Trackpad pinch or ⌘/Control scroll to zoom"
+        imageScrollView.setAccessibilityLabel("Image zoom")
         imageScrollView.onMagnificationChanged = { [weak self] in
             self?.updateZoomDisplay()
         }

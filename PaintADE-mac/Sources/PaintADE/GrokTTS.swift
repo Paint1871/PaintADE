@@ -71,7 +71,7 @@ final class GrokTTS: NSObject, AVAudioPlayerDelegate {
         var errorDescription: String? {
             switch self {
             case .httpStatus(let code): return "Grok TTS HTTP \(code)"
-            case .invalidAudio: return "Grok TTS lieferte kein abspielbares Audio"
+            case .invalidAudio: return "Grok TTS returned no playable audio"
             }
         }
     }
@@ -85,7 +85,7 @@ final class GrokTTS: NSObject, AVAudioPlayerDelegate {
         let payload: [String: Any] = [
             "text": capped,
             "voice_id": voice,
-            "language": "de",
+            "language": AppLanguage.speechLanguageCode,
             "output_format": [
                 "codec": "mp3",
                 "sample_rate": 24_000,

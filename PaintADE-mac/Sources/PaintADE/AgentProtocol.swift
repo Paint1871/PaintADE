@@ -15,9 +15,9 @@ enum AgentLaunchState: String, CaseIterable, Equatable {
 
     var title: String {
         switch self {
-        case .created: return "Erstellt"
-        case .ready: return "Bereit"
-        case .failed: return "Fehlgeschlagen"
+        case .created: return "Starting"
+        case .ready: return "Ready"
+        case .failed: return "Failed"
         }
     }
 }

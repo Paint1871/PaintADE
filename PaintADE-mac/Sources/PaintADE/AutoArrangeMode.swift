@@ -24,17 +24,17 @@ enum AutoArrangeMode: String, CaseIterable, Equatable {
 
     var title: String {
         switch self {
-        case .manual: "Manuell"
-        case .newCards: "Nur neue Karten"
-        case .automatic: "Automatisch"
+        case .manual: "Manual"
+        case .newCards: "New cards only"
+        case .automatic: "Automatic"
         }
     }
 
     var menuTitle: String {
         switch self {
-        case .manual: "Manuell — Kartenpositionen bewahren"
-        case .newCards: "Bei neuen Karten — freie Layout-Position nutzen"
-        case .automatic: "Automatisch — beim Öffnen und Schließen anordnen"
+        case .manual: "Manual — preserve card positions"
+        case .newCards: "New cards — use the next free layout slot"
+        case .automatic: "Automatic — arrange on open and close"
         }
     }
 }

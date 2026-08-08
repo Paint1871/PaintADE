@@ -5,15 +5,15 @@ final class SafetyGateTests: XCTestCase {
     func testRewriteEscalationRequiresConfirmation() {
         XCTAssertFalse(
             SafetyGate.requiresConfirmation(
-                originalText: "Prüfe die Dateien",
-                finalText: "Prüfe die Dateien",
+                originalText: "Check the files",
+                finalText: "Check the files",
                 confirmationMode: "dangerous",
                 bypassesConfirmations: false
             )
         )
         XCTAssertTrue(
             SafetyGate.requiresConfirmation(
-                originalText: "Prüfe die Dateien",
+                originalText: "Check the files",
                 finalText: "rm -rf build",
                 confirmationMode: "dangerous",
                 bypassesConfirmations: false
@@ -25,7 +25,7 @@ final class SafetyGateTests: XCTestCase {
         XCTAssertTrue(
             SafetyGate.requiresConfirmation(
                 originalText: "git push --force origin main",
-                finalText: "Führe git push --force origin main aus",
+                finalText: "Run git push --force origin main",
                 confirmationMode: "dangerous",
                 bypassesConfirmations: false
             )
@@ -49,8 +49,8 @@ final class SafetyGateTests: XCTestCase {
     }
 
     func testConfirmationMatchingRejectsAmbiguousText() {
-        XCTAssertEqual(SafetyGate.classifyConfirmation("ja, mach es"), .yes)
-        XCTAssertEqual(SafetyGate.classifyConfirmation("nein, bitte nicht"), .no)
-        XCTAssertEqual(SafetyGate.classifyConfirmation("James Bond suchen"), .unclear)
+        XCTAssertEqual(SafetyGate.classifyConfirmation("yes, do it"), .yes)
+        XCTAssertEqual(SafetyGate.classifyConfirmation("no, please don't"), .no)
+        XCTAssertEqual(SafetyGate.classifyConfirmation("search for James Bond"), .unclear)
     }
 }

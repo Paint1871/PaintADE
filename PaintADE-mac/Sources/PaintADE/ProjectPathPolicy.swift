@@ -14,15 +14,15 @@ enum ProjectPathError: Error, Equatable {
     var feedbackMessage: String {
         switch self {
         case .emptyName:
-            return "Bitte gib einen Projektnamen ein."
+            return "Enter a project name."
         case .invalidName:
-            return "Der Projektname enthält ungültige Zeichen oder Pfadsegmente."
+            return "The project name contains invalid characters or path segments."
         case .baseUnavailable, .outsideBase:
-            return "Der Projektordner liegt nicht sicher im PaintADE-Projektverzeichnis."
+            return "The project folder is not safely inside the PaintADE project directory."
         case .tooManyConflicts:
-            return "Für diesen Projektnamen konnten keine freien Ordner gefunden werden."
+            return "No available folder could be found for this project name."
         case .createFailed:
-            return "Der Projektordner konnte nicht angelegt werden."
+            return "The project folder could not be created."
         }
     }
 

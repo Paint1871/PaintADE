@@ -64,7 +64,7 @@ enum BridgeProtocol {
         let requestID: String
         let ok: Bool
         let errorCode: ErrorCode?
-        /// Human-readable German message — the thin CLI prints this.
+        /// Human-readable English message — the thin CLI prints this.
         let message: String?
         /// Machine-readable payload, already serialized JSON text
         /// (object or array). Printed verbatim with --json.
@@ -481,11 +481,11 @@ final class BridgeServer {
         let inbox = directory.appendingPathComponent("inbox", isDirectory: true)
         let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
         guard BridgeFilePermissions.ensureRestrictedDirectory(directory) else {
-            onStartFailure?("Bridge-Verzeichnis konnte nicht owner-only angelegt werden.")
+            onStartFailure?("The bridge directory could not be created with owner-only permissions.")
             return false
         }
         guard instanceLock.acquire() else {
-            onStartFailure?("PaintADE läuft bereits; die zweite Bridge-Instanz wurde sicher beendet.")
+            onStartFailure?("PaintADE is already running; the second bridge instance was stopped safely.")
             return false
         }
         // Owner-only directories: the token and request traffic are nobody
@@ -503,14 +503,14 @@ final class BridgeServer {
             _ = writeSessionFile()
         } else {
             removeSessionFile()
-            onPermissionsFailure?("Bridge-Verzeichnisse nicht owner-only — session.json nicht veröffentlicht")
+            onPermissionsFailure?("Bridge directories are not owner-only — session.json was not published")
         }
 
         // Vnode events for promptness + a slow timer as a belt-and-braces
         // sweep (directory event sources can coalesce or miss edge cases).
         directoryFD = open(inbox.path, O_EVTONLY)
         guard directoryFD >= 0 else {
-            onStartFailure?("Bridge-Inbox konnte nicht überwacht werden.")
+            onStartFailure?("The bridge inbox could not be monitored.")
             stop()
             return false
         }
@@ -579,7 +579,7 @@ final class BridgeServer {
                     requestID: requestID,
                     ok: false,
                     errorCode: .malformed,
-                    message: "Anfrage war nicht lesbar.",
+                    message: "The request could not be read.",
                     dataJSON: nil
                 ))
             }
@@ -598,7 +598,7 @@ final class BridgeServer {
                     requestID: requestID,
                     ok: false,
                     errorCode: .malformed,
-                    message: "Anfrage war nicht lesbar.",
+                    message: "The request could not be read.",
                     dataJSON: nil
                 )
             }
@@ -619,7 +619,7 @@ final class BridgeServer {
             onRejected?(request, .unauthorized)
             return BridgeProtocol.Response(
                 requestID: request.id, ok: false, errorCode: .unauthorized,
-                message: "Zugriff verweigert: kein gültiges Token — ohne Berechtigung keine Benutzerrechte.",
+                message: "Access denied: no valid token — without authorization there are no user rights.",
                 dataJSON: nil
             )
         }
@@ -627,7 +627,7 @@ final class BridgeServer {
             onRejected?(request, .unknownCommand)
             return BridgeProtocol.Response(
                 requestID: request.id, ok: false, errorCode: .unknownCommand,
-                message: "Unbekannter Befehl.", dataJSON: nil
+                message: "Unknown command.", dataJSON: nil
             )
         }
         return handler(request, authority)
@@ -642,7 +642,7 @@ final class BridgeServer {
     private func writeSessionFile() -> Bool {
         guard let liveness = BridgeSession.processLiveness else {
             NSLog("[Bridge] SECURITY: session.json not published — process liveness unavailable")
-            onPermissionsFailure?("session.json nicht veröffentlicht — Prozessidentität nicht prüfbar")
+            onPermissionsFailure?("session.json was not published — process identity cannot be verified")
             return false
         }
         let session: [String: Any] = [
@@ -666,7 +666,7 @@ final class BridgeServer {
         guard BridgeFilePermissions.atomicWriteRestricted(data, to: url) else {
             NSLog("[Bridge] SECURITY: session.json not published — capability token stays process-internal")
             try? FileManager.default.removeItem(at: url)
-            onPermissionsFailure?("session.json nicht auf 0600 verifiziert — nicht veröffentlicht")
+            onPermissionsFailure?("session.json was not verified as 0600 — not published")
             return false
         }
         return true
@@ -677,7 +677,7 @@ final class BridgeServer {
     /// loose-mode artifact exists, even transiently.
     private func atomicWrite(_ data: Data, to destination: URL) {
         if !BridgeFilePermissions.atomicWriteRestricted(data, to: destination) {
-            onPermissionsFailure?("Bridge-Antwort konnte nicht sicher geschrieben werden: \(destination.lastPathComponent)")
+            onPermissionsFailure?("The bridge response could not be written safely: \(destination.lastPathComponent)")
         }
     }
 

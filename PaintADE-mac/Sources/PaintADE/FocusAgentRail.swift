@@ -117,10 +117,10 @@ final class FocusAgentRail: NSObject {
             case .agent:
                 let status = entry.cardStatus?.primary
                 setAccessibilityLabel("Agent \(entry.title), \(status?.title ?? entry.detail), \(status?.detail ?? entry.detail)")
-                setAccessibilityHelp("Agentenfokus öffnen")
+        setAccessibilityHelp("Open agent focus")
             case .browser:
                 setAccessibilityLabel("Browser \(entry.title), \(entry.detail)")
-                setAccessibilityHelp("Browserfokus öffnen")
+        setAccessibilityHelp("Open browser focus")
             }
 
             NSLayoutConstraint.activate([
@@ -210,7 +210,7 @@ final class FocusAgentRail: NSObject {
     private let window: FloatingWindow
     private weak var attachedParent: NSWindow?
     private let surface: GlassSurface
-    private let titleLabel = NSTextField(labelWithString: "AGENTEN")
+    private let titleLabel = NSTextField(labelWithString: "AGENTS")
     private let countLabel = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let stack = NSStackView()
@@ -240,7 +240,7 @@ final class FocusAgentRail: NSObject {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenAuxiliary]
         window.level = .normal
-        window.setAccessibilityLabel("Agentenleiste im Fokusmodus")
+        window.setAccessibilityLabel("Agent rail in focus mode")
 
         guard let content = window.contentView else { return }
         let shadow = Theme.makeCardShadow(cornerRadius: 15)

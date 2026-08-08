@@ -6,18 +6,18 @@ enum VoiceIntent: Equatable {
     case openBrowser
     case focus(name: String)
     case sendTask(name: String, text: String)
-    /// "Sag ihm, er soll …" — address the most recently focused/open agent.
+    /// "Tell them to …" — address the most recently focused/open agent.
     case sendTaskToFocused(text: String)
     case close(name: String)
     case status(name: String?)
     case showAll
     /// Legacy compatibility intent; VoiceCoordinator refuses it in peer mode.
     case setLead(name: String)
-    /// „Was hat Rocky gemeldet?“ / collect
+    /// "What did Rocky report?" / collect
     case boardCollect(name: String)
-    /// „Board-Status“ / „Wer arbeitet?“
+    /// "Board status" / "Who is working?"
     case boardStatus
-    /// „Rocky ist fertig: …“ user-origin board result
+    /// "Rocky is done: …" user-origin board result
     case boardUserResult(name: String, status: BoardResultStatus, text: String)
 }
 
@@ -39,12 +39,12 @@ enum ParseResult: Equatable {
     case none
 }
 
-/// A keyword/heuristic parser for natural German (and some English) agent
-/// commands: polite wrappers ("Kannst du mal …"), inflected verb forms
-/// ("sagt", "geben", "reintippen"), recipients anywhere in the sentence
-/// ("bei Marshall mal reintippen"), and fuzzy name matching including Kölner
-/// phonetics ("Ski" → Skye). It is deliberately not full NLU — anything it
-/// cannot resolve deterministically falls through to the LLM router.
+/// An English-first keyword/heuristic parser for agent commands, with German
+/// aliases retained for backward-compatible speech recognition. It handles
+/// polite wrappers ("Could you ask …"), recipients anywhere in the sentence,
+/// and fuzzy name matching including Kölner phonetics ("Ski" → Skye). It is
+/// deliberately not full NLU — anything it cannot resolve deterministically
+/// falls through to the LLM router.
 ///
 /// `knownNames` are the names of the currently open windows; they are matched
 /// in addition to the built-in `namePool`, so custom-named agents understand
@@ -81,10 +81,11 @@ enum IntentParser {
     // MARK: - Cut-off sentences
 
     /// Trailing function words mean the recording (or the user) stopped mid
-    /// sentence: "Kannst du einmal Chase die …" Prepositions that double as
+    /// sentence: "Could you ask Chase to …" Prepositions that double as
     /// separable verb prefixes (zu, an, auf, …) are deliberately NOT included.
     private static let incompleteEndings: Set<String> = [
         "die", "der", "das", "den", "dem", "des", "eine", "einen", "einer", "eines", "ein",
+        "the", "a", "an", "that", "and", "or", "because", "if", "he", "she", "it",
         "dass", "daß", "und", "oder", "sowie", "weil", "wenn", "er", "sie", "es",
     ]
 
@@ -101,7 +102,7 @@ enum IntentParser {
                 && ["die", "eine", "den", "einen"].contains(words[words.count - 2]))) {
             let hasBodyMarker = words.contains(where: {
                 $0 == "dass" || $0 == "daß" || $0 == "soll" || $0 == "sollte"
-                    || $0 == "sollen" || $0 == "to"
+                    || $0 == "sollen" || $0 == "should" || $0 == "could" || $0 == "would" || $0 == "to"
             })
             // "zu recherchieren" counts as body
             let hasZuInfinitive: Bool = {
@@ -115,17 +116,17 @@ enum IntentParser {
 
     // MARK: - Small talk
 
-    private static let greetingWords: Set<String> = ["hallo", "hi", "hey", "moin", "servus", "hallöchen"]
-    private static let greetingPhrases = ["guten morgen", "guten tag", "guten abend", "tag auch", "grüß dich", "grüß gott"]
+    private static let greetingWords: Set<String> = ["hello", "hallo", "hi", "hey", "moin", "servus", "hallöchen"]
+    private static let greetingPhrases = ["good morning", "good afternoon", "good evening", "guten morgen", "guten tag", "guten abend", "tag auch", "grüß dich", "grüß gott"]
     private static let thanksWords: Set<String> = ["danke", "dankeschön", "dankeeschön", "merci", "thanks", "thank", "thx"]
-    private static let thanksPhrases = ["vielen dank", "danke dir", "besten dank"]
-    private static let praiseWords: Set<String> = ["super", "klasse", "toll", "perfekt", "top", "cool", "stark", "brav", "gut"]
-    private static let praisePhrases = ["gut gemacht", "sehr gut", "gut so", "gut gemacht"]
-    private static let farewellWords: Set<String> = ["tschüss", "tschau", "ciao", "bye", "tschö"]
-    private static let farewellPhrases = ["auf wiedersehen", "bis gleich", "bis später", "bis dann", "gute nacht"]
-    private static let identityPhrases = ["wer bist du", "was bist du", "wie heißt du", "wer ist da"]
+    private static let thanksPhrases = ["thank you", "thanks a lot", "vielen dank", "danke dir", "besten dank"]
+    private static let praiseWords: Set<String> = ["great", "awesome", "super", "klasse", "toll", "perfekt", "top", "cool", "stark", "brav", "gut"]
+    private static let praisePhrases = ["well done", "nice work", "great job", "gut gemacht", "sehr gut", "gut so"]
+    private static let farewellWords: Set<String> = ["goodbye", "bye", "tschüss", "tschau", "ciao", "tschö"]
+    private static let farewellPhrases = ["see you", "see you later", "good night", "auf wiedersehen", "bis gleich", "bis später", "bis dann", "gute nacht"]
+    private static let identityPhrases = ["who are you", "what are you", "what is your name", "who am i talking to", "wer bist du", "was bist du", "wie heißt du", "wer ist da"]
     private static let helpWords: Set<String> = ["hilfe", "help"]
-    private static let helpPhrases = ["was kannst du", "wie funktionierst du", "wie funktioniert das", "was kann ich sagen", "wie geht das"]
+    private static let helpPhrases = ["what can you do", "how do you work", "what can i say", "how does this work", "was kannst du", "wie funktionierst du", "wie funktioniert das", "was kann ich sagen", "wie geht das"]
 
     private static func parseSmallTalk(text: String, words: [String], knownNames: [String]) -> SmallTalkKind? {
         // A command trigger beats small talk ("Sag Chase danke" sends a task).
@@ -260,9 +261,9 @@ enum IntentParser {
         return Phonetics.resolve(token, in: knownNames)
     }
 
-    /// Send-task triggers as German verb families (imperative + common spoken
-    /// forms). Deliberately EXCLUDES declarative forms like "gibt"/"gab"
-    /// ("Gibt es einen Fehler bei Chase?" is a question, not a task).
+    /// Send-task triggers include common English commands plus German verb
+    /// families retained as speech aliases. Deliberately EXCLUDES declarative
+    /// forms like "gibt"/"gab" (a status question is not a task).
     private static let sendTriggers: Set<String> = [
         // sagen
         "sag", "sage", "sagt", "sagen", "sagst", "sagte", "sagten", "gesagt",
@@ -274,11 +275,11 @@ enum IntentParser {
         "tipp", "tippe", "tippst", "tippt", "tippen", "tippte", "getippt",
         "reintippen", "eintippen", "lostippen",
         // English
-        "tell", "send",
+        "ask", "tell", "send",
     ]
 
     private static let openTriggers: Set<String> = [
-        "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+        "öffne", "offne", "open", "launch", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
     ]
     /// Exact spoken/typed variants only. The browser is an app-level canvas
     /// card, not a Provider, so it must never fall through to the Codex
@@ -288,12 +289,12 @@ enum IntentParser {
         "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
     ]
     private static let focusTriggers: Set<String> = [
-        "fokussiere", "fokus", "focus", "vorne", "front", "bring", "bringe",
+        "fokussiere", "fokus", "focus", "select", "vorne", "front", "bring", "bringe",
         "wechsle", "wechsel", "switch", "zeig", "show", "vordergrund",
         "hol", "hole", "holen", "ran", "her", "herholen",
     ]
     private static let statusTriggers: Set<String> = [
-        "status", "macht", "doing", "fertig", "finished",
+        "status", "macht", "doing", "working", "done", "complete", "completed", "fertig", "finished",
         "tut", "tun", "arbeitet", "woran", "beschäftigt", "fortschritt",
     ]
 
@@ -690,9 +691,10 @@ enum IntentParser {
 
     private static func parseShowAll(text: String, words: [String], knownNames: [String]) -> VoiceIntent? {
         let phrases = [
-            "alle agenten", "all agents", "wer läuft", "wer laeuft", "who is running",
+            "all agents", "which agents are open", "what agents are open", "what agents are running",
+            "who is here", "who is open", "alle agenten", "wer läuft", "wer laeuft", "who is running",
             "show all", "zeig alle", "alle laufenden", "agents laufen", "agenten laufen",
-            "welche agents", "welche agenten", "wer ist da", "überblick",
+            "which agents", "welche agents", "welche agenten", "wer ist da", "überblick",
         ]
         if phrases.contains(where: { text.contains($0) }) { return .showAll }
         let hasShow = words.contains(where: { ["zeig", "zeige", "show"].contains($0) })
@@ -716,6 +718,11 @@ enum IntentParser {
             || text.contains("was macht")
             || text.contains("wie ist")
             || text.contains("wie weit")
+            || text.contains("what is")
+            || text.contains("what's")
+            || text.contains("what does")
+            || text.contains("how is")
+            || text.contains("how far")
         guard matches else { return nil }
         return .status(name: findName(in: words, knownNames: knownNames))
     }
@@ -747,35 +754,35 @@ enum IntentParser {
     private static let stopWords: Set<String> = [
         // focus/window
         "fokussiere", "fokus", "focus", "bring", "bringe", "vorne", "front", "wechsle", "wechsel",
-        "switch", "vordergrund", "hintergrund", "hol", "hole", "holen", "ran", "her", "herholen",
+        "switch", "select", "vordergrund", "hintergrund", "hol", "hole", "holen", "ran", "her", "herholen",
         // close
         "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
         // open
-        "öffne", "offne", "open", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+        "öffne", "offne", "open", "launch", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
         // send — all trigger forms
         "sag", "sage", "sagt", "sagen", "sagst", "sagte", "sagten", "gesagt",
         "schick", "schicke", "schickst", "schickt", "schicken", "schickte", "geschickt",
         "gib", "gebe", "gebt", "geben",
         "tipp", "tippe", "tippst", "tippt", "tippen", "tippte", "getippt",
         "reintippen", "eintippen", "lostippen", "rein", "ein", "los",
-        "tell", "send",
+        "ask", "tell", "send",
         // status / showAll
         "zeig", "zeige", "show", "alle", "all", "agenten", "agents", "agent", "status",
-        "macht", "doing", "fertig", "was", "wer", "ist", "wie", "soll", "sollte", "sollten",
+        "working", "done", "complete", "completed", "macht", "doing", "fertig", "what", "which", "who", "are", "is", "does", "how", "was", "wer", "ist", "wie", "soll", "sollte", "sollten",
         "tut", "tun", "arbeitet", "woran", "beschäftigt", "fortschritt",
         // articles, prepositions, conjunctions
-        "er", "to", "dass", "daß", "nach", "in", "on", "von", "of", "bei", "über", "für",
+        "er", "to", "that", "should", "could", "would", "dass", "daß", "nach", "in", "on", "from", "with", "for", "von", "of", "bei", "über", "für",
         "den", "die", "das", "dem", "der", "des", "the", "ein", "einen", "eine", "a", "an",
         "auf", "zu", "und", "oder", "im", "am", "vorm",
         // name keys
         "namens", "named", "genannt", "called", "als", "as",
         // politeness / wrappers
-        "bitte", "please", "running", "läuft", "laeuft", "gerade", "mal", "mir", "me", "my",
+        "bitte", "please", "running", "open", "here", "you", "your", "can", "do", "it", "they", "läuft", "laeuft", "gerade", "mal", "mir", "me", "my",
         "zum", "zur", "kannst", "kann", "könntest", "könnte", "würde", "würden", "würdest",
         "du", "dich", "dir", "uns", "einmal", "eben", "halt", "einfach", "doch", "ruhig",
         "zwar", "nämlich", "schnell", "kurz",
         // pronouns
-        "ihm", "ihn", "ihr", "sie", "him", "her", "them",
+        "ihm", "ihn", "ihr", "sie", "him", "her", "them", "it", "they",
         // fillers
         "hey", "ok", "okay",
     ]
@@ -787,7 +794,7 @@ enum IntentParser {
 
     /// Pronouns that refer to the focused agent instead of naming one.
     private static let pronouns: Set<String> = [
-        "er", "ihm", "ihn", "ihr", "sie", "him", "her", "them",
+        "er", "ihm", "ihn", "ihr", "sie", "him", "her", "them", "it", "they",
     ]
 
     /// Find the first word that names an agent. An exact hit on an open

@@ -1,7 +1,8 @@
 import Foundation
 
 /// Transcribes an audio file using Groq's OpenAI-compatible Whisper endpoint.
-/// Fast, accurate, supports German. Requires an API key (see AppConfig).
+/// Fast, accurate English transcription for the current product language.
+/// Requires an API key (see AppConfig).
 enum GroqTranscriber {
     enum TranscriptionError: Error, LocalizedError {
         case httpStatus(Int)
@@ -10,7 +11,7 @@ enum GroqTranscriber {
         var errorDescription: String? {
             switch self {
             case .httpStatus(let code): return "Groq HTTP \(code)"
-            case .noText: return "Keine Transkription erhalten"
+            case .noText: return "No transcription received"
             }
         }
     }
@@ -19,7 +20,7 @@ enum GroqTranscriber {
         fileURL: URL,
         apiKey: String,
         model: String = "whisper-large-v3-turbo",
-        language: String = "de",
+        language: String = AppLanguage.speechLanguageCode,
         prompt: String? = nil,
         temperature: Double = 0
     ) async throws -> String {

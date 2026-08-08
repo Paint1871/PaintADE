@@ -27,13 +27,13 @@ struct AppConfig {
     var qwenTtsVoice: String
     /// `intl` (Singapore) or `cn` (Beijing). Keys are region-specific.
     var qwenTtsRegion: String
-    /// Language hint for synthesis quality (`German`, `English`, `Auto`, …).
+    /// Language hint for synthesis quality. The current product surface is English-only.
     var qwenTtsLanguage: String
-    /// Optional Instruct text for clearer German (Token Plan). Empty string
-    /// disables instruction; omit/null uses the built-in German butler style.
+    /// Optional Instruct text for clearer speech (Token Plan). Empty string
+    /// disables instruction; omit/null uses the provider default.
     var qwenTtsInstruction: String?
-    /// "dangerous" (ask before dangerous tasks / closing agents — the spec's
-    /// Sicherheitsmodell), "always" (ask before every task), "never"
+    /// "dangerous" (ask before dangerous tasks / closing agents — the safety
+    /// model), "always" (ask before every task), "never"
     /// (legacy power-user valve), or "yolo" (explicitly labelled full
     /// automatic confirmation mode).
     var confirmMode: String
@@ -48,12 +48,12 @@ struct AppConfig {
     /// Send short terminal output excerpts to the router so it can phrase
     /// status answers naturally. Off by default (terminal content is private).
     var awarenessRouting: Bool
-    /// Volunteer ONE spoken line when an agent finishes its voice-given task
-    /// ("Chase ist fertig"). Off by default; never repeats.
+    /// Volunteer ONE spoken line when an agent finishes its voice-given task.
+    /// Off by default; never repeats.
     var proactiveNotify: Bool
     /// Reformulate task fragments into clean imperative sentences before they
-    /// are typed into the agent's terminal ("über Italien recherchieren" →
-    /// "Recherchiere über Italien."). On any failure the original text is sent.
+    /// are typed into the agent's terminal (for example, a research request).
+    /// On any failure the original text is sent.
     var taskRewrite: Bool
     /// Small/fast model for the task rewrite (preview-tier Qwen as requested
     /// by the owner), with a production-tier fallback on 404/429.
@@ -145,8 +145,8 @@ struct AppConfig {
             qwenTtsModel: "qwen-audio-3.0-tts-plus",
             qwenTtsVoice: "longanlingxin",
             qwenTtsRegion: "token-plan",
-            qwenTtsLanguage: "German",
-            qwenTtsInstruction: nil, // → QwenTTS.defaultGermanInstruction
+            qwenTtsLanguage: AppLanguage.ttsLanguage,
+            qwenTtsInstruction: nil, // → QwenTTS.defaultInstruction
             confirmMode: "dangerous",
             llmRouting: true,
             intentModel: "openai/gpt-oss-120b",
@@ -207,7 +207,10 @@ struct AppConfig {
                 }
             }
             if let lang = json["qwenTtsLanguage"] as? String, !lang.isEmpty {
-                config.qwenTtsLanguage = lang
+                // Older builds used German as their implicit voice language.
+                // Keep the config key compatible, but migrate the product
+                // default to the current English-only surface.
+                config.qwenTtsLanguage = AppLanguage.ttsLanguage
             }
             // Present key (even empty) is intentional: "" disables instruction.
             if json.keys.contains("qwenTtsInstruction") {

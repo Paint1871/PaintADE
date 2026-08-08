@@ -81,7 +81,7 @@ final class WindowCloseButton: NSView {
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityLabel() -> String? { "Fenster schließen" }
+    override func accessibilityLabel() -> String? { "Close window" }
     override func accessibilityPerformPress() -> Bool {
         onClose?()
         return true

@@ -512,8 +512,8 @@ enum AgentPermissionMode: String, CaseIterable {
     var menuTitle: String {
         switch self {
         case .normal: return "Normal — CLI fragt selbst nach"
-        case .automatic: return "Auto — soweit der Anbieter es unterstützt"
-        case .yolo: return "YOLO — Anbieter-Bestätigungen überspringen"
+        case .automatic: return "Auto — when supported by the provider"
+        case .yolo: return "YOLO — skip provider confirmations"
         }
     }
 }
@@ -535,19 +535,19 @@ struct ProviderCapabilities: Equatable {
     static func capabilities(for providerID: String) -> ProviderCapabilities {
         switch providerID {
         case "codex":
-            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-bypass-approvals-and-sandbox", notes: "Kein verifizierter Auto-Modus. YOLO deaktiviert zusätzlich die Sandbox (UNSANDBOXED).")
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-bypass-approvals-and-sandbox", notes: "No verified auto mode. YOLO also disables the sandbox (UNSANDBOXED).")
         case "claude":
             return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--dangerously-skip-permissions", notes: "")
         case "gemini":
-            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-skip-permissions", notes: "Kein verifizierter Auto-Modus.")
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--dangerously-skip-permissions", notes: "No verified auto mode.")
         case "grok":
             return ProviderCapabilities(autoFlag: "--permission-mode auto", yoloFlag: "--always-approve", notes: "")
         case "qwen":
-            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--approval-mode=yolo", notes: "Kein verifizierter Auto-Modus.")
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: "--approval-mode=yolo", notes: "No verified auto mode.")
         case "opencode":
-            return ProviderCapabilities(autoFlag: "--auto", yoloFlag: "--auto", notes: "YOLO nutzt --auto als nächstliegende Entsprechung; explizite Deny-Regeln bleiben aktiv.")
+            return ProviderCapabilities(autoFlag: "--auto", yoloFlag: "--auto", notes: "YOLO uses --auto as the closest equivalent; explicit deny rules remain active.")
         default:
-            return ProviderCapabilities(autoFlag: nil, yoloFlag: nil, notes: "Plain shell ohne Provider-CLI — keine Berechtigungsflags.")
+            return ProviderCapabilities(autoFlag: nil, yoloFlag: nil, notes: "Plain shell without a provider CLI — no permission flags.")
         }
     }
 }

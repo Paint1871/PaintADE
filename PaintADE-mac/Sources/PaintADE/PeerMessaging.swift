@@ -29,7 +29,7 @@ enum PeerMessageStatus: String, CaseIterable, Equatable {
 /// callbacks. Keeping the wake/inbox ordering here makes late-callback
 /// regressions testable without constructing a WindowManager.
 enum PeerMessageStatusMachine {
-    static let wakeFailureMessage = "Peer-Wakeup konnte nicht zugestellt werden."
+    static let wakeFailureMessage = "Peer wake-up could not be delivered."
 
     static func allowsTransition(from: PeerMessageStatus, to: PeerMessageStatus) -> Bool {
         guard from != to else { return true }
@@ -123,7 +123,7 @@ enum PeerMessaging {
 
     /// The only automatic terminal text used by peer delivery. It points the
     /// agent at its inbox and carries neither mission text nor role guidance.
-    static let inboxWakeup = "PaintADE: Neue Peer-Nachricht im Posteingang. Nutze paintade_inbox oder paintade peer_inbox und antworte direkt."
+    static let inboxWakeup = "PaintADE: New peer message in the inbox. Use paintade_inbox or paintade peer_inbox and reply directly."
 
     /// Select the non-consuming, user-facing Realtime snapshot. The voice
     /// surface is not an agent inbox and must not replay history or surface a

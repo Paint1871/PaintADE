@@ -157,7 +157,7 @@ extension WindowManager {
         // Preferred must stick — otherwise PTY text and SoT diverge.
         if assignment.id != provisionalId {
             controller.dropPendingBoardAssignment(provisionalId)
-            try? boardCenter.failDelivery(assignmentId: assignment.id, reason: "Assignment-ID-Kollision — erneut assign.")
+            try? boardCenter.failDelivery(assignmentId: assignment.id, reason: "Assignment ID collision — assign again.")
             throw BoardError.undelivered
         }
         auditBoard(action: "board.assign", target: controller.name, outcome: channel, detail: assignment.id)
@@ -168,7 +168,7 @@ extension WindowManager {
         // recognized idle prompt before the envelope is typed.
         if !written {
             speech.respond(
-                "Aufgabe an \(controller.name) wartet auf die CLI (noch kein freies Eingabefeld). Sobald \(controller.provider.label) bereit ist, tippe ich sie rein — oder klick in die Karte und Enter."
+                "Task for \(controller.name) is waiting for the CLI (no free input field yet). Once \(controller.provider.label) is ready, I will type it — or click the card and press Enter."
             )
         }
         return BoardAssignOutcome(
@@ -215,7 +215,7 @@ extension WindowManager {
         if (boardCenter.meta?.leadWakeAttempts ?? 0) >= 3 {
             boardCenter.setLeadWakeState(.failed)
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "capped", detail: "attempts=3")
-            speech.respond("Lead-Briefing: 3 Versuche — bitte Krone nochmal umschalten.")
+            speech.respond("Lead briefing: 3 attempts used — toggle the crown again.")
             return
         }
         boardCenter.incrementLeadWakeAttempts()
@@ -227,11 +227,11 @@ extension WindowManager {
         if written {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: nil)
-            speech.respond("Lead-Briefing an \(controller.name) zugestellt.")
+            speech.respond("Lead briefing delivered to \(controller.name).")
         } else {
             boardCenter.setLeadWakeState(.queued)
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "queued", detail: nil)
-            speech.respond("Lead-Briefing noch in der Warteschlange.")
+            speech.respond("Lead briefing is still queued.")
         }
     }
 
@@ -272,7 +272,7 @@ extension WindowManager {
             refreshBoardChrome(for: controller)
             onActivityChanged?()
             let who = Array(Set(failedNames)).joined(separator: ", ")
-            speech.respond("Board-Zustellung an \(who) fehlgeschlagen — Aufgabe idle. Nochmal assign oder Karte prüfen.")
+            speech.respond("Board delivery to \(who) failed — task is idle. Try assign again or check the card.")
         } else if !assignmentIDs.isEmpty {
             // Pending lines dropped but board already idle (e.g. user hit Fertig) — chrome only.
             refreshBoardChrome(for: controller)
@@ -283,7 +283,7 @@ extension WindowManager {
     func handleBoardLeadWakeTimeout(controller: AgentWindowController) {
         boardCenter.setLeadWakeState(.failed)
         auditBoard(action: "board.lead-wake", target: controller.name, outcome: "failed", detail: "timeout")
-        speech.respond("Lead-Briefing fehlgeschlagen — Krone nochmal umschalten.")
+        speech.respond("Lead briefing failed — toggle the crown again.")
     }
 
     /// Flush success: upgrade pty-queued → pty / lead wake → written.
@@ -295,7 +295,7 @@ extension WindowManager {
         if leadWake {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: "flush")
-            speech.respond("Lead-Briefing an \(controller.name) zugestellt.")
+            speech.respond("Lead briefing delivered to \(controller.name).")
         }
     }
 
@@ -373,25 +373,25 @@ extension WindowManager {
         ensureBoardSession()
         guard let worker = boardCenter.worker(agentID: controller.agentID),
               let assignmentId = worker.assignment?.id else {
-            speech.respond("Keine offene Board-Aufgabe.")
+            speech.respond("No open Board task.")
             controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Board-Ergebnis: \(BoardFormatting.statusGerman(status))"
-        alert.informativeText = "Kurze Zusammenfassung für \(controller.name) (User-Override → collect sieht das)."
+        alert.messageText = "Board result: \(BoardFormatting.statusLabel(status))"
+        alert.informativeText = "Short summary for \(controller.name) (the user override is visible to collect)."
         alert.alertStyle = .informational
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = status == .done
-            ? "Manuell als erledigt markiert."
-            : (status == .blocked ? "Manuell als blockiert markiert." : "Manuell als fehlgeschlagen markiert.")
+            ? "Marked complete manually."
+            : (status == .blocked ? "Marked blocked manually." : "Marked failed manually.")
         alert.accessoryView = field
-        alert.addButton(withTitle: "Speichern")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            speech.respond("Text fehlt.")
+            speech.respond("Text is missing.")
             return
         }
         do {
@@ -409,11 +409,11 @@ extension WindowManager {
             controller.setBoardAssignmentChrome(assignmentId: nil, shortLabel: nil)
             auditBoard(action: "board.result", target: controller.name, outcome: status.rawValue, detail: "user-ui")
             notifyBoardActivityChanged()
-            speech.respond("\(controller.name) als \(BoardFormatting.statusGerman(status)) markiert.")
+            speech.respond("Marked \(controller.name) as \(BoardFormatting.statusLabel(status)).")
         } catch let error as BoardError {
-            speech.respond(error.germanMessage)
+            speech.respond(error.message)
         } catch {
-            speech.respond("Ergebnis konnte nicht gespeichert werden.")
+            speech.respond("Result could not be stored.")
         }
     }
 
@@ -423,23 +423,23 @@ extension WindowManager {
         do {
             let w = try boardCenter.collect(agentIDOrName: nameOrID)
             if let r = w.lastResult {
-                let who = r.origin == .user ? "du hast markiert" : (r.origin == .worker ? "Worker" : "App")
-                let statusDE = BoardFormatting.statusGerman(r.status)
-                let message = "\(w.name): \(statusDE) (\(who)) — \(String(r.text.prefix(180)))"
+                let who = r.origin == .user ? "user" : (r.origin == .worker ? "worker" : "app")
+                let statusLabel = BoardFormatting.statusLabel(r.status)
+                let message = "\(w.name): \(statusLabel) (\(who)) — \(String(r.text.prefix(180)))"
                 feedback.commandComplete(message, targetName: w.name)
                 feedback.respond(message)
             } else if w.state == .working {
-                let message = "\(w.name) arbeitet noch — kein Ergebnis auf dem Board. Karte: Fertig, oder Voice: „\(w.name) ist fertig: …“."
+                let message = "\(w.name) is still working — no result on the Board. Card: Done, or Voice: \"\(w.name) is done: …\"."
                 feedback.commandComplete(message, targetName: w.name)
                 feedback.respond(message)
             } else {
-                let message = "\(w.name) ist bereit, kein Ergebnis auf dem Board."
+                let message = "\(w.name) is ready; no result on the Board."
                 feedback.commandComplete(message, targetName: w.name)
                 feedback.respond(message)
             }
         } catch {
-            feedback.commandFailed("Collect fehlgeschlagen — Worker nicht auf dem Board.")
-            feedback.respond("Collect fehlgeschlagen — Worker nicht auf dem Board.")
+            feedback.commandFailed("Collect failed — worker is not on the Board.")
+            feedback.respond("Collect failed — worker is not on the Board.")
         }
     }
 
@@ -447,20 +447,20 @@ extension WindowManager {
     func speakBoardStatus(feedback: FeedbackChannel) {
         ensureBoardSession()
         guard let snap = try? boardCenter.snapshot(for: .user) else {
-            feedback.commandFailed("Kein aktives Board.")
-            feedback.respond("Kein aktives Board.")
+            feedback.commandFailed("No active Board.")
+            feedback.respond("No active Board.")
             return
         }
         let working = snap.workers.filter { $0.state == .working && !$0.closed }
         let stale = working.filter(\.isStale)
         let idle = snap.workers.filter { $0.state == .idle && !$0.closed }
-        let lead = snap.leadName ?? "keiner"
-        var parts = ["Lead \(lead), \(working.count) arbeiten, \(idle.count) bereit"]
+        let lead = snap.leadName ?? "none"
+        var parts = ["Lead \(lead), \(working.count) working, \(idle.count) ready"]
         if !stale.isEmpty {
-            parts.append("\(stale.count) hängend")
+            parts.append("\(stale.count) stalled")
         }
         if working.isEmpty && idle.isEmpty {
-            let message = "Board leer — Lead \(lead)."
+            let message = "Board empty — lead \(lead)."
             feedback.commandComplete(message)
             feedback.respond(message)
         } else {
@@ -480,14 +480,14 @@ extension WindowManager {
         ensureBoardSession()
         guard let agentID = boardCenter.resolveAgentID(nameOrID: nameOrID)
                 ?? boardController(agentIDOrName: nameOrID)?.agentID else {
-            feedback.commandFailed("Worker nicht auf dem Board.")
-            feedback.respond("Worker nicht auf dem Board.")
+            feedback.commandFailed("Worker is not on the Board.")
+            feedback.respond("Worker is not on the Board.")
             return
         }
         guard let worker = boardCenter.worker(agentID: agentID),
               let assignmentId = worker.assignment?.id else {
-            feedback.commandFailed("Keine offene Board-Aufgabe — nichts zu melden.", targetName: nameOrID)
-            feedback.respond("Keine offene Board-Aufgabe — nichts zu melden.")
+            feedback.commandFailed("No open Board task — nothing to report.", targetName: nameOrID)
+            feedback.respond("No open Board task — nothing to report.")
             return
         }
         do {
@@ -506,15 +506,15 @@ extension WindowManager {
             }
             auditBoard(action: "board.result", target: worker.name, outcome: status.rawValue, detail: "user")
             notifyBoardActivityChanged()
-            let message = "\(worker.name) als \(BoardFormatting.statusGerman(status)) markiert (du)."
+            let message = "Marked \(worker.name) as \(BoardFormatting.statusLabel(status)) (user override)."
             feedback.commandComplete(message, targetName: worker.name)
             feedback.respond(message)
         } catch let error as BoardError {
-            feedback.commandFailed(error.germanMessage)
-            feedback.respond(error.germanMessage)
+            feedback.commandFailed(error.message)
+            feedback.respond(error.message)
         } catch {
-            feedback.commandFailed("Ergebnis konnte nicht geschrieben werden.")
-            feedback.respond("Ergebnis konnte nicht geschrieben werden.")
+            feedback.commandFailed("Result could not be written.")
+            feedback.respond("Result could not be written.")
         }
     }
 }

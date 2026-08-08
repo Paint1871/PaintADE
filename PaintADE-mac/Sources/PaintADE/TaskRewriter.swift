@@ -1,20 +1,20 @@
 import Foundation
 
-/// Reformulates extracted task fragments into clean imperative sentences
-/// before they are typed into an agent's terminal — "über Italien
-/// recherchieren" becomes "Recherchiere über Italien." The agent CLIs behave
+/// Reformulates extracted task fragments into clean English imperative
+/// sentences before they are typed into an agent's terminal — "research Italy"
+/// becomes "Research Italy." The agent CLIs behave
 /// noticeably better with a real instruction than with a spoken fragment.
 ///
 /// Fidelity rule: on ANY failure (network, model gone, empty output) the
 /// ORIGINAL text is sent — a task is never blocked or silently dropped.
 enum TaskRewriter {
     private static let systemPrompt = """
-    Du formst sprachgesteuerte Aufgaben für KI-Coding-Agenten um.
-    Mache aus dem Stichpunkt einen klaren deutschen Imperativ (1–2 Sätze).
-    Strikte Regeln: inhaltlich NICHTS hinzufügen, weglassen oder umdeuten. \
-    Fachbegriffe, Namen und Code-Begriffe exakt übernehmen. \
-    Gib NUR den umgeformten Befehl in einer einzigen Zeile aus — keine Einleitung, \
-    keine Anführungszeichen, keine Erklärungen, kein Markdown.
+    Rewrite spoken task fragments for AI coding agents.
+    Turn the fragment into a clear English imperative (1–2 sentences).
+    Strict rules: do not add, omit, or reinterpret any content. \
+    Preserve technical terms, names, and code exactly. \
+    Output ONLY the rewritten command on one line — no introduction, \
+    quotation marks, explanation, or Markdown.
     """
 
     static func rewrite(_ task: String, config: AppConfig) async -> String {

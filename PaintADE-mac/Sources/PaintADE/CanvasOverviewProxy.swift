@@ -69,7 +69,7 @@ final class CanvasOverviewProxy {
         imageView.imageScaling = .scaleAxesIndependently
         imageView.imageAlignment = .alignCenter
         imageView.setAccessibilityRole(.button)
-        imageView.setAccessibilityLabel("Agentenkarte im Überblick – zum Fokussieren klicken")
+        imageView.setAccessibilityLabel("Agent card overview — click to focus")
         imageView.onActivate = onActivate
         imageView.translatesAutoresizingMaskIntoConstraints = false
         window.contentView?.addSubview(imageView)
@@ -79,7 +79,7 @@ final class CanvasOverviewProxy {
         titleOverlay.layer?.masksToBounds = true
         titleOverlay.layer?.backgroundColor = Theme.card.withAlphaComponent(0.78).cgColor
         titleOverlay.setAccessibilityRole(.button)
-        titleOverlay.setAccessibilityLabel("Agentenkarte im Überblick – zum Fokussieren klicken")
+        titleOverlay.setAccessibilityLabel("Agent card overview — click to focus")
         titleOverlay.onActivate = onActivate
         titleOverlay.isHidden = true
         titleOverlay.translatesAutoresizingMaskIntoConstraints = false
@@ -127,8 +127,8 @@ final class CanvasOverviewProxy {
         titleLabel.stringValue = value
         titleOverlay.isHidden = value.isEmpty
         let accessibility = value.isEmpty
-            ? "Agentenkarte im Überblick – zum Fokussieren klicken"
-            : "\(value) – Agentenkarte im Überblick – zum Fokussieren klicken"
+            ? "Agent card overview — click to focus"
+            : "\(value) — agent card overview — click to focus"
         imageView.setAccessibilityLabel(accessibility)
         titleOverlay.setAccessibilityLabel(accessibility)
     }

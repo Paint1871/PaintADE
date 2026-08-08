@@ -64,8 +64,8 @@ Systemrechte und werden manuell als Bundle geprüft:
 3. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
 4. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im
-   Kartenkopf von `ERSTELLT` über `ZUGESTELLT` und `IN ARBEIT` bis `FERTIG`
-   oder `FEHLER` prüfen. Bei
+   Kartenkopf von `CREATED` über `DELIVERED` und `IN PROGRESS` bis `COMPLETE`
+   oder `ERROR` prüfen. Bei
    Bedarf den Kopfbereich überfahren, um die vollständige Ursache bzw. den
    letzten Auftragstext als Tooltip zu prüfen. Im Zielagenten
    `paintade peer_inbox` ziehen und anschließend `paintade peer_complete`
@@ -74,23 +74,29 @@ Systemrechte und werden manuell als Bundle geprüft:
 6. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und
    leere Bestätigungszustände nach Abbruch prüfen. Einen absichtlichen Voice-
-   Verbindungsfehler muss der Command-Verlauf als rote `FEHLER`-Zeile mit
+   Verbindungsfehler muss der Command-Verlauf als rote `ERROR`-Zeile mit
    Ursache zeigen.
 7. Für denselben ungefährlichen Befehl einmal im Text-Dock und einmal über
-   Fusion Voice auslösen. Die Statuszeile muss jeweils mit `PRÜFE` beginnen;
-   bei einer Peer-Nachricht folgen `ZUSTELLUNG`/`EINGEREIHT`, später
-   `ANGEKOMMEN`, `ARBEITET` und erst nach einem nachweisbaren Peer-Abschluss
-   `FERTIG`. Provider- und Voice-Entscheidungen dürfen die Vordergrundkarte
+   Fusion Voice auslösen. Die Statuszeile muss jeweils mit `CHECKING` beginnen;
+   bei einer Peer-Nachricht folgen `DELIVERING`/`QUEUED`, später
+   `DELIVERED`, `WORKING` und erst nach einem nachweisbaren Peer-Abschluss
+   `COMPLETE`. Provider- und Voice-Entscheidungen dürfen die Vordergrundkarte
    nicht hinter Terminalfenster verlieren; bei einer Fullscreen-Transition
    darf keine leere Ghost-Fläche am Rand erscheinen. Die Antwort auf eine
    Sicherheitsfrage darf keine zweite
    Verlaufzeile erzeugen.
-8. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
+8. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
+   fokussieren dasselbe Dock-Feld; beim Tippen muss die Vorschlagsfläche direkt
+   darüber wachsen. Mit Pfeilen bzw. Hover selektieren, mit `Tab` ergänzen,
+   mit `Return` den Treffer ausführen, mit `⌘Return` denselben Text als freien
+   Command senden und mit `Esc` schließen. Danach muss das Dock sichtbar und
+   der Command-Feedback-Eintrag erhalten bleiben.
+9. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
    Close-Aktion prüfen. Die ursprüngliche `GROK VOICE`-Zeile muss sich von
-   `BESTÄTIGUNG` zu `ABGEBROCHEN`/`FERTIG` bzw. zur Peer-Zustellung bewegen;
-   nach 20 Sekunden muss sie `ABGELAUFEN` zeigen. Der Buddy-Effekt ist nur der
+   `CONFIRMATION` zu `CANCELLED`/`COMPLETE` bzw. zur Peer-Zustellung bewegen;
+   nach 20 Sekunden muss sie `EXPIRED` zeigen. Der Buddy-Effekt ist nur der
    App-seitige Hand-off und kein Zustellbeleg.
-9. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
+10. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
    Buddy in ein Agent-Terminal ziehen und kontrollieren, dass nur eine nicht
    absendende `Bildreferenz` im Composer erscheint, keine neue PeerMessage bzw.
    kein Peer-Wakeup entsteht und der Nutzer den Prompt selbst mit Return senden

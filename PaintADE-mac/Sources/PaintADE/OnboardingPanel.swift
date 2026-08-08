@@ -336,9 +336,9 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     private func makeHeader() -> NSView {
         let box = NSView()
-        let title = label("PAINTADE  //  ERSTER START", size: 12, weight: .bold, color: Theme.cursor)
+        let title = label("PAINTADE  //  FIRST START", size: 12, weight: .bold, color: Theme.cursor)
         title.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
-        let subtitle = label("Gemeinsame Arbeitsfläche für deine Agenten", size: 11, weight: .regular, color: Theme.textDim)
+        let subtitle = label("Shared workspace for your agents", size: 11, weight: .regular, color: Theme.textDim)
         let textStack = NSStackView(views: [title, subtitle])
         textStack.orientation = .vertical
         textStack.alignment = .leading
@@ -346,11 +346,11 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(textStack)
 
-        let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Später") ?? NSImage(), target: self, action: #selector(skipPressed(_:)))
+        let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Later") ?? NSImage(), target: self, action: #selector(skipPressed(_:)))
         close.isBordered = false
         close.bezelStyle = .regularSquare
         close.contentTintColor = Theme.textDim
-        close.toolTip = "Onboarding später fortsetzen"
+        close.toolTip = "Continue onboarding later"
         close.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(close)
 
@@ -424,48 +424,48 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
         switch model.step {
         case .welcome:
-            add(label("Willkommen in PaintADE", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("PaintADE verbindet deine lokalen Agenten auf einer gemeinsamen Arbeitsfläche. Wir richten in wenigen Schritten einen ersten Agenten ein und schicken eine harmlose Beispiel-Nachricht durch den normalen Peer-Kanal."), to: stack)
+            add(label("Welcome to PaintADE", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("PaintADE connects your local agents on one shared workspace. We will set up a first agent in a few steps and send a harmless example message through the normal peer channel."), to: stack)
             add(infoCard(
-                title: "Was dich erwartet",
-                detail: "Provider prüfen  ·  Workspace auswählen  ·  Agent starten  ·  erste Peer-Nachricht nachverfolgen"
+                title: "What to expect",
+                detail: "Check provider  ·  choose workspace  ·  start agent  ·  track first peer message"
             ), to: stack)
-            add(paragraph("Mikrofon und Grok Voice bleiben optional und werden hier nicht automatisch angefragt."), to: stack)
+            add(paragraph("Microphone access and Grok Voice are optional and are not requested automatically here."), to: stack)
             if !model.persistenceAvailable {
-                add(warningCard("Die lokale Persistenz ist aktuell nicht verfügbar. Bitte behebe das zuerst in den Logs bzw. Einstellungen."), to: stack)
+                add(warningCard("Local persistence is currently unavailable. Resolve this in the logs or Settings first."), to: stack)
             }
 
         case .provider:
-            add(label("Welcher Agent soll starten?", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("PaintADE prüft nur, ob die lokale Provider-CLI im aktuellen PATH liegt. Es werden dabei keine Provider-Konfigurationen verändert."), to: stack)
+            add(label("Which agent should start?", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("PaintADE only checks whether the local provider CLI is on the current PATH. It does not change provider configuration."), to: stack)
             for (index, option) in model.providers.enumerated() {
                 add(providerRow(option, index: index, selected: option.provider.id == model.selectedProviderID), to: stack)
             }
-            let refresh = makeButton("Provider erneut prüfen", action: #selector(refreshProvidersPressed(_:)), primary: false, small: true)
+            let refresh = makeButton("Check providers again", action: #selector(refreshProvidersPressed(_:)), primary: false, small: true)
             add(refresh, to: stack)
             if !model.providers.contains(where: \.isInstalled) {
-                add(warningCard("Keine Provider-CLI gefunden. Du kannst trotzdem weitergehen und später ein Terminal öffnen."), to: stack)
+                add(warningCard("No provider CLI found. You can continue and open a terminal later."), to: stack)
             }
 
         case .workspace:
-            add(label("Dein Workspace", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("Neue Agenten starten im aktiven Projektordner. Für den ersten Test reicht die Standardseite; Projekte kannst du jederzeit danach anlegen oder öffnen."), to: stack)
+            add(label("Your workspace", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("New agents start in the active project folder. The default page is enough for a first test; you can create or open projects later."), to: stack)
             let projectPath = model.projectPath.map { URL(fileURLWithPath: $0).lastPathComponent }
-                ?? "Kein Projektordner ausgewählt"
-            add(infoCard(title: "Aktiv", detail: "\(model.projectName)  ·  \(projectPath)"), to: stack)
+                ?? "No project folder selected"
+            add(infoCard(title: "Active", detail: "\(model.projectName)  ·  \(projectPath)"), to: stack)
             let actions = NSStackView(views: [
-                makeButton("Neues Projekt…", action: #selector(newProjectPressed(_:)), primary: false),
-                makeButton("Projekt öffnen…", action: #selector(openProjectPressed(_:)), primary: false),
+                makeButton("New project…", action: #selector(newProjectPressed(_:)), primary: false),
+                makeButton("Open project…", action: #selector(openProjectPressed(_:)), primary: false),
             ])
             actions.orientation = .horizontal
             actions.spacing = 8
             actions.alignment = .centerY
             add(actions, to: stack)
-            add(paragraph("Der gewählte Ordner ist nur der Arbeitskontext. Zugangsdaten bleiben in der lokalen Konfiguration bzw. im vorgesehenen OAuth-Store."), to: stack)
+            add(paragraph("The selected folder is only the working context. Credentials stay in local configuration or the designated OAuth store."), to: stack)
 
         case .permissions:
-            add(label("Wie viel darf der Agent selbst entscheiden?", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("Diese Einstellung gilt nur für neu gestartete Agenten. PaintADE verändert keine Provider-Konfiguration; die Auswahl wird als Startargument an die jeweilige CLI übergeben."), to: stack)
+            add(label("How much may the agent decide on its own?", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("This setting applies only to newly started agents. PaintADE does not change provider configuration; the choice is passed as a startup argument to the CLI."), to: stack)
             let modes = NSStackView()
             modes.orientation = .horizontal
             modes.spacing = 8
@@ -489,63 +489,63 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
             add(modes, to: stack)
             let permissionDetail: String
             switch model.permissionMode {
-            case .normal: permissionDetail = "Normal: Die Provider fragen bei eigenen Aktionen selbst nach."
-            case .automatic: permissionDetail = "Auto: PaintADE nutzt den dokumentierten Auto-Modus, soweit der Provider ihn unterstützt."
-            case .yolo: permissionDetail = "YOLO: Anbieter-Bestätigungen werden übersprungen. Das ist bewusst riskanter und lässt sich später jederzeit ändern."
+            case .normal: permissionDetail = "Normal: Providers ask for their own actions."
+            case .automatic: permissionDetail = "Auto: PaintADE uses the documented automatic mode when supported by the provider."
+            case .yolo: permissionDetail = "YOLO: Provider confirmations are skipped. This is intentionally riskier and can be changed later."
             }
-            add(infoCard(title: "Aktuell: \(model.permissionMode.menuTitle)", detail: permissionDetail), to: stack)
-            add(paragraph("Für den ersten Start empfehlen wir Normal."), to: stack)
+            add(infoCard(title: "Current: \(model.permissionMode.menuTitle)", detail: permissionDetail), to: stack)
+            add(paragraph("We recommend Normal for the first start."), to: stack)
 
         case .voice:
-            add(label("Möchtest du den Voice-Agent verbinden?", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("Grok Realtime Voice ist optional. PaintADE übernimmt nur die bestehende Grok-/SuperGrok-OAuth-Sitzung und speichert keinen xAI-Token in der PaintADE-Konfiguration. Die Mikrofonberechtigung wird in diesem Schritt noch nicht angefragt."), to: stack)
+            add(label("Would you like to connect the Voice Agent?", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("Grok Realtime Voice is optional. PaintADE uses the existing Grok/SuperGrok OAuth session and stores no xAI token in its configuration. Microphone access is not requested at this step."), to: stack)
             let oauthTone: CardTone = model.voice.isConnected ? .normal : .warning
             add(statusCard(title: "GROK OAUTH", detail: model.voice.connectionLabel, tone: oauthTone), to: stack)
             let choices = NSStackView()
             choices.orientation = .horizontal
             choices.spacing = 8
             choices.alignment = .centerY
-            let connect = makeButton("Ja, Voice verbinden", action: #selector(connectVoicePressed(_:)), primary: model.voice.choice == .connect)
+            let connect = makeButton("Connect Voice", action: #selector(connectVoicePressed(_:)), primary: model.voice.choice == .connect)
             connect.tag = 1
-            let later = makeButton("Später", action: #selector(laterVoicePressed(_:)), primary: model.voice.choice == .later)
+            let later = makeButton("Later", action: #selector(laterVoicePressed(_:)), primary: model.voice.choice == .later)
             later.tag = 0
             choices.addArrangedSubview(connect)
             choices.addArrangedSubview(later)
             add(choices, to: stack)
             if model.voice.choice == .connect {
                 if model.voice.isConnected {
-                    add(infoCard(title: "Voice vorbereitet", detail: "Der Buddy bleibt im Workspace verfügbar. Die Realtime-Session startest du später per ⌥⌘V oder über das Voice-Dock."), to: stack)
+                    add(infoCard(title: "Voice prepared", detail: "The Buddy stays available in the workspace. Start the Realtime session later with ⌥⌘V or the Voice dock."), to: stack)
                 } else {
-                    add(makeButton("Grok-OAuth verbinden…", action: #selector(connectOAuthPressed(_:)), primary: false), to: stack)
-                    add(paragraph("Nach der Anmeldung hierher zurückkehren und mit Weiter fortfahren. Wenn du Voice später einrichten möchtest, wähle einfach Später."), to: stack)
+                    add(makeButton("Connect Grok OAuth…", action: #selector(connectOAuthPressed(_:)), primary: false), to: stack)
+                    add(paragraph("Return here after signing in and continue with Next. To set up Voice later, choose Later."), to: stack)
                 }
             } else if model.voice.choice == .later {
-                add(paragraph("Voice bleibt ausgeschaltet. Du kannst die Verbindung später unter Einstellungen → Verbindungen nachholen."), to: stack)
+                add(paragraph("Voice stays off. You can connect it later under Settings → Connections."), to: stack)
             }
 
         case .firstTask:
-            add(label("Die erste Peer-Aufgabe", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(label("The first peer task", size: 27, weight: .bold, color: Theme.text), to: stack)
             if let agent = model.agent {
-                add(paragraph("Dein Agent \(agent.name) ist jetzt als echte PaintADE-Karte geöffnet. Der Status unten trennt Startbereitschaft und Zustellung der Nachricht."), to: stack)
+                add(paragraph("Your agent \(agent.name) is now open as a real PaintADE card. The status below separates startup readiness from message delivery."), to: stack)
                 let detail = agent.failureReason ?? "Provider: \(agent.readiness)"
-                add(statusCard(title: agent.state == .ready ? "Agent bereit" : agent.state.title, detail: detail, tone: agent.state == .failed ? .warning : .normal), to: stack)
+                add(statusCard(title: agent.state == .ready ? "Agent ready" : agent.state.title, detail: detail, tone: agent.state == .failed ? .warning : .normal), to: stack)
                 if let sample = model.sampleMessage {
                     add(statusCard(title: sampleStatusTitle(sample.status), detail: sampleStatusDetail(sample), tone: sample.status == .failed ? .warning : .normal), to: stack)
-                    add(paragraph("Die Nachricht bleibt eine normale, adressierbare PeerMessage. Der Verlauf im Command-Dock bleibt dagegen session-only."), to: stack)
+                    add(paragraph("The message remains a normal, addressable PeerMessage. The Command dock history stays session-only."), to: stack)
                 } else {
-                    add(paragraph("Sende eine kleine Beispielaufgabe. PaintADE zeigt danach separat, ob sie eingereiht, zugestellt, bearbeitet oder abgeschlossen wurde."), to: stack)
+                    add(paragraph("Send a small example task. PaintADE then shows separately whether it was queued, delivered, processed, or completed."), to: stack)
                 }
             } else {
-                add(warningCard("Der Agent ist nicht mehr geöffnet. Gehe einen Schritt zurück und starte ihn erneut."), to: stack)
+                add(warningCard("The agent is no longer open. Go back one step and start it again."), to: stack)
             }
             if let error = model.transientError {
                 add(warningCard(error), to: stack)
             }
 
         case .finish:
-            add(label("Deine Arbeitsfläche ist bereit", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("Du kannst jetzt weitere Agenten und Browserkarten öffnen, Projekte wechseln oder die erste Peer-Kommunikation im Command-Dock verfolgen."), to: stack)
-            add(infoCard(title: "Tipp", detail: "⌥Space öffnet die Suche · unten im Dock kannst du direkt an einen Agenten schreiben"), to: stack)
+            add(label("Your workspace is ready", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("You can now open more agents and browser cards, switch projects, or follow the first peer exchange in the Command dock."), to: stack)
+            add(infoCard(title: "Tip", detail: "⌥Space opens search · use the dock below to write directly to an agent"), to: stack)
         }
 
         if let error = model.transientError, model.step != .firstTask {
@@ -556,21 +556,21 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     private func makeFooter(model: OnboardingPanelModel) -> NSView {
         let footer = NSView()
-        let later = makeButton("Später", action: #selector(skipPressed(_:)), primary: false)
-        let back = makeButton("Zurück", action: #selector(backPressed(_:)), primary: false)
+        let later = makeButton("Later", action: #selector(skipPressed(_:)), primary: false)
+        let back = makeButton("Back", action: #selector(backPressed(_:)), primary: false)
         back.isHidden = model.step == .welcome
         let primaryTitle: String
         switch model.step {
-        case .welcome: primaryTitle = "Los geht’s"
-        case .provider: primaryTitle = "Weiter"
-        case .workspace: primaryTitle = "Weiter"
-        case .permissions: primaryTitle = "Weiter"
-        case .voice: primaryTitle = "Agent starten"
+        case .welcome: primaryTitle = "Get started"
+        case .provider: primaryTitle = "Next"
+        case .workspace: primaryTitle = "Next"
+        case .permissions: primaryTitle = "Next"
+        case .voice: primaryTitle = "Start agent"
         case .firstTask:
-            if model.sampleMessage != nil { primaryTitle = "Zur Arbeitsfläche" }
-            else if model.agent?.state == .failed { primaryTitle = "Agent erneut starten" }
-            else { primaryTitle = "Beispielaufgabe senden" }
-        case .finish: primaryTitle = "PaintADE öffnen"
+            if model.sampleMessage != nil { primaryTitle = "Go to workspace" }
+            else if model.agent?.state == .failed { primaryTitle = "Restart agent" }
+            else { primaryTitle = "Send example task" }
+        case .finish: primaryTitle = "Open PaintADE"
         }
         let primary = makeButton(primaryTitle, action: #selector(primaryPressed(_:)), primary: true)
         switch model.step {
@@ -622,7 +622,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
         button.image = NSImage(systemSymbolName: option.provider.symbol, accessibilityDescription: option.provider.label)
         button.imagePosition = .imageLeading
         button.imageScaling = .scaleProportionallyDown
-        button.toolTip = "\(option.provider.label) auswählen"
+        button.toolTip = "Select \(option.provider.label)"
         button.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(button)
 
@@ -668,7 +668,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func warningCard(_ detail: String) -> NSView {
-        statusCard(title: "Hinweis", detail: detail, tone: .warning)
+        statusCard(title: "Note", detail: detail, tone: .warning)
     }
 
     private enum CardTone { case normal, warning }
@@ -746,21 +746,21 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     private func sampleStatusTitle(_ status: PeerMessageStatus) -> String {
         switch status {
-        case .queued: return "Nachricht eingereiht"
-        case .delivered: return "Nachricht zugestellt"
-        case .processing: return "Agent arbeitet"
-        case .complete: return "Beispielaufgabe abgeschlossen"
-        case .failed: return "Zustellung fehlgeschlagen"
+        case .queued: return "Message queued"
+        case .delivered: return "Message delivered"
+        case .processing: return "Agent working"
+        case .complete: return "Example task complete"
+        case .failed: return "Delivery failed"
         }
     }
 
     private func sampleStatusDetail(_ message: PeerMessage) -> String {
         switch message.status {
-        case .queued: return "Die PeerMessage wartet auf den Posteingang von \(message.targetName)."
-        case .delivered: return "\(message.targetName) hat die Nachricht abgeholt."
-        case .processing: return "\(message.targetName) verarbeitet die Beispielaufgabe."
-        case .complete: return "Der Agent meldet einen abgeschlossenen ersten Durchlauf."
-        case .failed: return message.error ?? "Die Nachricht konnte nicht abgeschlossen werden."
+        case .queued: return "The PeerMessage is waiting in \(message.targetName)’s inbox."
+        case .delivered: return "\(message.targetName) picked up the message."
+        case .processing: return "\(message.targetName) is processing the example task."
+        case .complete: return "The agent reports a completed first run."
+        case .failed: return message.error ?? "The message could not be completed."
         }
     }
 

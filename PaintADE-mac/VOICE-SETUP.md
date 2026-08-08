@@ -1,4 +1,8 @@
-# Voice-Setup (Fusion + Grok Realtime Voice)
+# Voice Setup (Fusion + Grok Realtime Voice)
+
+The current PaintADE voice and UI surface is English-only. German speech
+aliases may still be recognized for backward compatibility, but new prompts,
+confirmations, TTS defaults and documentation use English.
 
 PaintADE hat zwei getrennte Voice-Pfade:
 
@@ -12,9 +16,9 @@ PaintADE hat zwei getrennte Voice-Pfade:
 
 | Lane | Bedeutung | Beispiel |
 |------|-----------|----------|
-| **command** | Steuerbefehl | „Fokussiere Rumi“ |
-| **dictate** | Rohtext in Agent-Terminal | „Schreib Rumi: refactor auth“ |
-| **converse** | Frage / Smalltalk / Status | „Was macht Keno?“ |
+| **command** | Steuerbefehl | “Focus Rumi” |
+| **dictate** | Rohtext in Agent-Terminal | “Tell Rumi: refactor auth” |
+| **converse** | Frage / Smalltalk / Status | “What is Keno doing?” |
 | **clarify** | Unklar → Rückfrage | abgebrochene Sätze |
 
 Grok Realtime ersetzt nicht die Sicherheitslogik der Fusion-Pipeline. Seine
@@ -32,22 +36,22 @@ Inbox-Abholung, Arbeit und erst danach Abschluss. „Ja“ und „Nein“ führe
 ursprüngliche Zeile weiter; sie erzeugen keinen zweiten Verlaufseintrag.
 
 Grok-Realtime-Tools verwenden denselben Feedback-Kanal. Der Buddy-/Neon-
-Hand-off zeigt nur, dass PaintADE die Aktion angenommen hat. `ANGEKOMMEN`,
-`ARBEITET` und `FERTIG` werden erst aus dem dauerhaften Peer-Status abgeleitet;
-ein Bestätigungs-Timeout erscheint als `ABGELAUFEN`.
+Hand-off zeigt nur, dass PaintADE die Aktion angenommen hat. `DELIVERED`,
+`WORKING` und `COMPLETE` werden erst aus dem dauerhaften Peer-Status abgeleitet;
+ein Bestätigungs-Timeout erscheint als `EXPIRED`.
 
 ## Grok Realtime Voice
 
 1. Installiere die Grok Build CLI und melde dich einmal mit der vorhandenen
    OAuth-Sitzung an. PaintADE liest dafür `~/.grok/auth.json`; Tokens werden
    nicht in PaintADEs `config.json` kopiert.
-2. Öffne PaintADE → Einstellungen → Verbindungen und prüfe **Grok-OAuth**.
-3. Öffne Einstellungen → Voice und wähle Stimme/Buddy. Standard ist Modellalias
+2. Öffne PaintADE → Settings → Connections und prüfe **Grok-OAuth**.
+3. Öffne Settings → Voice und wähle Stimme/Buddy. Standard ist Modellalias
    `grok-voice-latest` und Stimme `eve`.
 4. Starte/stoppe Realtime Voice mit `⌥⌘V`, durch Klick auf den Pixel-Buddy
    oder über den Waveform-Schalter im unteren Command-Dock. Der Buddy bleibt
    im PaintADE-Fullscreen-Space; der Dock-Schalter zeigt grau, amber, mint oder
-   rot für aus, startet, aktiv oder Fehler. Die Infoblase bleibt verborgen.
+   rot für off, starting, active oder error. Die Infoblase bleibt verborgen.
 
 Der Realtime-Agent kann Agenten auflisten und als gleichberechtigte Peers
 spawnen, Peer-Nachrichten senden, HTML-Ergebnisse präsentieren, Browserkarten
@@ -94,7 +98,7 @@ open -e "$HOME/Library/Application Support/PaintADE/config.json"
   "qwenTtsModel": "qwen-audio-3.0-tts-plus",
   "qwenTtsVoice": "longanlingxin",
   "qwenTtsRegion": "token-plan",
-  "qwenTtsLanguage": "German",
+  "qwenTtsLanguage": "English",
   "confirmMode": "dangerous",
   "llmRouting": true
 }
@@ -139,7 +143,7 @@ Env-Fallbacks (nützlich beim Bundle-Start aus dem Terminal):
 Nur diese beiden Plus-Stimmen sind auf dem Token Plan freigeschaltet.  
 `Cherry` / `Lenn` gehören zur payg-`qwen3-tts-flash`-Familie (anderer Key/Endpoint).
 
-**Deutscher Akzent:** Token-Plan-Stimmen sind chinesisch/englisch trainiert.  
+**English voice:** Token-Plan voices are trained for Chinese/English output.
 **Instruct ist standardmäßig AUS** — freie Instruct-Texte liefern oft  
 `Instruction is invalid!` und würden still auf Mac-TTS fallen.  
 Wenn du eine *getestete* Instruct-Zeile hast:
@@ -149,7 +153,7 @@ Wenn du eine *getestete* Instruct-Zeile hast:
 ```
 
 Bei Ablehnung retried die App einmal **ohne** Instruct.  
-Für nativ deutsches Timbre: **Piper** (`de_DE-thorsten`).
+For a local English voice, use an English Piper model.
 
 **STT „Qwen“:** Whisper verhört den Namen oft (Quen/Kwen/Gwen/Quinn).  
 Die App korrigiert das nach dem Transkript und coach Whisper per Prompt.
@@ -180,7 +184,7 @@ So bleibt eine Safety-Bestätigung nie stumm, wenn Qwen kurz offline ist.
   "groqApiKey": "gsk_DEIN_KEY",
   "ttsEngine": "piper",
   "piperBinary": "/opt/homebrew/bin/piper",
-  "piperModel": "/Users/lennox/piper-voices/de_DE-thorsten-medium.onnx"
+  "piperModel": "/Users/lennox/piper-voices/en_US-lessac-medium.onnx"
 }
 ```
 
@@ -189,8 +193,8 @@ Piper-Installation (falls gewünscht):
 ```bash
 pip install piper-tts
 mkdir -p ~/piper-voices && cd ~/piper-voices
-curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx
-curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/thorsten/medium/de_DE-thorsten-medium.onnx.json
+curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
+curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
 ```
 
 ## 2. Bestätigungen (Sicherheitsmodell)
@@ -201,7 +205,7 @@ curl -L -O https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_TH/tho
 - `"always"`: vor jeder Aufgabe  
 - `"yolo"` / `"never"`: keine Nachfragen (Power-User)
 
-Antwort per Stimme: „Ja, mach.“ / „Nein.“ (20 s TTL).
+Antwort per Stimme: “Yes, do it.” / “No.” (20 s TTL).
 
 ## 3. Intent-Router (Fusion Conversation)
 

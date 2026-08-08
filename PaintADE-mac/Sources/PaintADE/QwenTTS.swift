@@ -29,7 +29,7 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
     private let model: String
     private let voice: String
     private let languageType: String
-    /// Style instruction for clearer German (Token Plan Instruct voices).
+    /// Style instruction for clearer speech (Token Plan Instruct voices).
     private let instruction: String?
     private let channel: Channel
     private let baseURL: String
@@ -44,13 +44,13 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
     /// (`Instruction is invalid!`) — default is **off** so speech never falls
     /// back to Mac TTS. Set `qwenTtsInstruction` only after verifying the
     /// string against the API.
-    static let defaultGermanInstruction: String? = nil
+    static let defaultInstruction: String? = nil
 
     init(
         apiKey: String,
         model: String? = nil,
         voice: String? = nil,
-        languageType: String = "German",
+        languageType: String = AppLanguage.ttsLanguage,
         region: String = "token-plan",
         instruction: String? = nil
     ) {
@@ -71,7 +71,7 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
         case .intl:
             self.baseURL = "https://dashscope-intl.aliyuncs.com/api/v1"
             self.model = (model?.isEmpty == false ? model! : "qwen3-tts-flash")
-            // Lenn is documented as the German-leaning voice on qwen3-tts-flash.
+            // Lenn is a documented voice on qwen3-tts-flash.
             self.voice = (voice?.isEmpty == false ? voice! : "Lenn")
         case .cn:
             self.baseURL = "https://dashscope.aliyuncs.com/api/v1"
@@ -210,7 +210,7 @@ final class QwenTTS: NSObject, AVAudioPlayerDelegate {
                 "format": "wav",
                 "sample_rate": 24000,
             ]
-            // language_hints improves German numbers/abbreviations when set.
+            // language_hints improves numbers and abbreviations when set.
             let hint = languageHintCode(languageType)
             if let hint {
                 input["language_hints"] = [hint]

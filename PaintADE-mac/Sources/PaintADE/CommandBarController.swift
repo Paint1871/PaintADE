@@ -129,7 +129,7 @@ final class MicStatusView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 6
 
-        icon.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Diktat")?
+        icon.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Dictation")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
         icon.imageScaling = .scaleNone
         icon.imageAlignment = .alignCenter
@@ -240,19 +240,19 @@ enum GrokVoiceDockState: Equatable {
 
     var toolTip: String {
         switch self {
-        case .off: return "Grok Voice aus · Klick zum Starten"
-        case .starting: return "Grok Voice startet … · Klick zum Stoppen"
-        case .active: return "Grok Voice aktiv · Klick zum Stoppen"
-        case .error(let reason): return "Grok Voice Fehler: \(reason) · Klick zum Neustart"
+        case .off: return "Grok Voice off · click to start"
+        case .starting: return "Grok Voice starting … · click to stop"
+        case .active: return "Grok Voice active · click to stop"
+        case .error(let reason): return "Grok Voice error: \(reason) · click to restart"
         }
     }
 
     var accessibilityLabel: String {
         switch self {
-        case .off: return "Grok Voice aus"
-        case .starting: return "Grok Voice startet"
-        case .active: return "Grok Voice aktiv"
-        case .error(let reason): return "Grok Voice Fehler: \(reason)"
+        case .off: return "Grok Voice off"
+        case .starting: return "Grok Voice starting"
+        case .active: return "Grok Voice active"
+        case .error(let reason): return "Grok Voice error: \(reason)"
         }
     }
 }
@@ -418,8 +418,14 @@ private final class CenteredCommandFieldCell: NSTextFieldCell {
 
 final class CommandField: NSTextField {
     var onCommit: ((String) -> Void)?
+    var onCommandCommit: ((String) -> Void)?
     var onEmptyCommit: (() -> Void)?
     var onEscape: (() -> Void)?
+    var onTextChanged: (() -> Void)?
+    var onBeginEditing: (() -> Void)?
+    var onEndEditing: (() -> Void)?
+    var onNavigate: ((Int) -> Bool)?
+    var onTab: (() -> Bool)?
 
     private var history: [String] = []
     private var historyIndex: Int?
@@ -444,7 +450,7 @@ final class CommandField: NSTextField {
         delegate = self
         target = self
         action = #selector(enterPressed)
-        setPlaceholder("Befehl eingeben")
+        setPlaceholder("Enter a command")
 
         appearanceObserver = NotificationCenter.default.addObserver(
             forName: Theme.Appearance.changed, object: nil, queue: .main
@@ -494,6 +500,20 @@ final class CommandField: NSTextField {
         needsDisplay = true
     }
 
+    override func doCommand(by selector: Selector) {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            enterPressed()
+        case #selector(NSResponder.cancelOperation(_:)):
+            cancelOperation(nil)
+        case #selector(NSResponder.insertTab(_:)):
+            if onTab?() == true { return }
+            super.doCommand(by: selector)
+        default:
+            super.doCommand(by: selector)
+        }
+    }
+
     @objc private func enterPressed() {
         let text = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
@@ -503,9 +523,13 @@ final class CommandField: NSTextField {
         history.append(text)
         if history.count > 20 { history.removeFirst() }
         historyIndex = nil
+        if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+            onCommandCommit?(text)
+        } else {
+            onCommit?(text)
+        }
         stringValue = ""
         setPlaceholder(text) // the bar remembers what you last typed
-        onCommit?(text)
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -518,6 +542,7 @@ final class CommandField: NSTextField {
     }
 
     override func moveUp(_ sender: Any?) {
+        if onNavigate?(-1) == true { return }
         guard !history.isEmpty else { return }
         let index = (historyIndex ?? history.count) - 1
         guard index >= 0 else { return }
@@ -527,6 +552,7 @@ final class CommandField: NSTextField {
     }
 
     override func moveDown(_ sender: Any?) {
+        if onNavigate?(1) == true { return }
         guard let index = historyIndex else { return }
         let next = index + 1
         if next >= history.count {
@@ -541,6 +567,25 @@ final class CommandField: NSTextField {
 }
 
 extension CommandField: NSTextFieldDelegate {
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)):
+            enterPressed()
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            cancelOperation(nil)
+            return true
+        case #selector(NSResponder.insertTab(_:)):
+            return onTab?() == true
+        case #selector(NSResponder.moveUp(_:)):
+            return onNavigate?(-1) == true
+        case #selector(NSResponder.moveDown(_:)):
+            return onNavigate?(1) == true
+        default:
+            return false
+        }
+    }
+
     func controlTextDidBeginEditing(_ notification: Notification) {
         (cell as? CenteredCommandFieldCell)?.isEditing = true
         needsDisplay = true
@@ -553,12 +598,18 @@ extension CommandField: NSTextFieldDelegate {
             let topInset = max(0, floor((bounds.height - lineHeight) / 2))
             editor.textContainerInset = NSSize(width: 0, height: topInset)
         }
+        onBeginEditing?()
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
         (cell as? CenteredCommandFieldCell)?.isEditing = false
         needsDisplay = true
         layer?.borderColor = NSColor.clear.cgColor
+        onEndEditing?()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        onTextChanged?()
     }
 }
 
@@ -695,11 +746,17 @@ final class CommandBarController {
     // Closures wired by AppDelegate
     var onOpenProvider: ((Provider) -> Void)?
     var onOpenBrowser: (() -> Void)?
-    var onTypedCommand: ((String) -> Void)?
+    var onTypedCommand: ((String) -> Bool)?
+    var onCommandCommit: ((String) -> Void)?
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
     var onRequestKeyReturn: (() -> Void)?
     var onEmptyCommit: (() -> Void)?
+    var onCommandTextChanged: ((String) -> Void)?
+    var onCommandFocusChanged: ((Bool) -> Void)?
+    var onCommandEscape: (() -> Void)?
+    var onCommandNavigate: ((Int) -> Bool)?
+    var onCommandTab: (() -> Bool)?
     var onMicClick: (() -> Void)?
     var onGrokVoiceClick: (() -> Void)?
     var onOpenCommandCenter: (() -> Void)?
@@ -784,7 +841,7 @@ final class CommandBarController {
         container.addSubview(field)
         panel.commandField = field
 
-        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 350, y: 4, width: 112, height: 32), cornerRadius: 4, accessibilityLabel: "Projekt wechseln")
+        projectTrigger = BarButton(content: projectTriggerContent, frame: NSRect(x: 350, y: 4, width: 112, height: 32), cornerRadius: 4, accessibilityLabel: "Switch project")
         capsule.addSubview(projectTrigger)
 
         let actionDivider = NSView()
@@ -797,45 +854,45 @@ final class CommandBarController {
         let iconTint = Theme.text.withAlphaComponent(0.72)
 
         let search = NSImageView()
-        search.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Spotlight-Suche")?
+        search.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Command search")?
             .withSymbolConfiguration(iconCfg)
         search.contentTintColor = iconTint
         search.imageScaling = .scaleNone
         search.imageAlignment = .alignCenter
-        searchButton = BarButton(content: search, frame: NSRect(x: 476, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Spotlight-Suche")
-        searchButton.toolTip = "Spotlight-Suche (⌥ Leertaste)"
+        searchButton = BarButton(content: search, frame: NSRect(x: 476, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Command search")
+        searchButton.toolTip = "Command search (⌥ Space)"
         capsule.addSubview(searchButton)
         searchIcon = search
 
         let arrange = NSImageView()
-        arrange.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Fenster anordnen")?
+        arrange.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: "Arrange windows")?
             .withSymbolConfiguration(iconCfg)
         arrange.contentTintColor = iconTint
         arrange.imageScaling = .scaleNone
         arrange.imageAlignment = .alignCenter
-        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 504, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Fenster anordnen")
-        arrangeButton.toolTip = "Fenster anordnen"
+        arrangeButton = BarButton(content: arrange, frame: NSRect(x: 504, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Arrange windows")
+        arrangeButton.toolTip = "Arrange windows"
         capsule.addSubview(arrangeButton)
         arrangeIcon = arrange
 
         let plus = NSImageView()
-        plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "Neues Fenster")?
+        plus.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "New window")?
             .withSymbolConfiguration(iconCfg)
         plus.contentTintColor = iconTint
         plus.imageScaling = .scaleNone
         plus.imageAlignment = .alignCenter
-        plusButton = BarButton(content: plus, frame: NSRect(x: 532, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Neues Fenster")
+        plusButton = BarButton(content: plus, frame: NSRect(x: 532, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "New window")
         capsule.addSubview(plusButton)
         plusIcon = plus
 
         let settings = NSImageView()
-        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Einstellungen")?
+        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?
             .withSymbolConfiguration(iconCfg)
         settings.contentTintColor = iconTint
         settings.imageScaling = .scaleNone
         settings.imageAlignment = .alignCenter
-        settingsButton = BarButton(content: settings, frame: NSRect(x: 560, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Einstellungen")
-        settingsButton.toolTip = "Einstellungen"
+        settingsButton = BarButton(content: settings, frame: NSRect(x: 560, y: 4, width: 26, height: 32), cornerRadius: 4, accessibilityLabel: "Settings")
+        settingsButton.toolTip = "Settings"
         capsule.addSubview(settingsButton)
         settingsIcon = settings
 
@@ -847,11 +904,31 @@ final class CommandBarController {
         grokVoice.onClick = { [weak self] in self?.onGrokVoiceClick?() }
         field.onCommit = { [weak self] text in
             guard let self else { return }
-            self.onTypedCommand?(text)
+            let handledByCommandSearch = self.onTypedCommand?(text) ?? false
+            if handledByCommandSearch {
+                self.blurFieldOnly()
+            } else {
+                self.blurField()
+            }
+        }
+        field.onCommandCommit = { [weak self] text in
+            guard let self else { return }
+            self.onCommandCommit?(text)
             self.blurField()
         }
         field.onEmptyCommit = { [weak self] in self?.onEmptyCommit?() }
-        field.onEscape = { [weak self] in self?.onRequestKeyReturn?() }
+        field.onEscape = { [weak self] in
+            self?.onCommandEscape?()
+            self?.onRequestKeyReturn?()
+        }
+        field.onTextChanged = { [weak self] in
+            guard let self else { return }
+            self.onCommandTextChanged?(self.field.stringValue)
+        }
+        field.onBeginEditing = { [weak self] in self?.onCommandFocusChanged?(true) }
+        field.onEndEditing = { [weak self] in self?.onCommandFocusChanged?(false) }
+        field.onNavigate = { [weak self] delta in self?.onCommandNavigate?(delta) ?? false }
+        field.onTab = { [weak self] in self?.onCommandTab?() ?? false }
         projectTrigger.onClick = { [weak self] in self?.popProjectMenu() }
         searchButton.onClick = { [weak self] in self?.onOpenCommandCenter?() }
         arrangeButton.onClick = { [weak self] in self?.onArrangeWindows?() }
@@ -910,7 +987,7 @@ final class CommandBarController {
     func setListening(_ listening: Bool) {
         mic.setListening(listening)
         if listening {
-            field.setPlaceholder("Hört zu …")
+            field.setPlaceholder("Listening …")
         }
     }
 
@@ -921,6 +998,36 @@ final class CommandBarController {
     func setLastTranscript(_ text: String) {
         guard !text.isEmpty else { return }
         field.setPlaceholder(text)
+    }
+
+    var commandText: String { field.stringValue }
+
+    func focusCommandField() {
+        if panel.firstResponder === field || panel.firstResponder === field.currentEditor() {
+            return
+        }
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(field)
+    }
+
+    /// AppKit may briefly replace the field editor while an attached child
+    /// window is relaid out. Restore the editor without selecting its text so
+    /// the next physical key appends instead of replacing the query.
+    func ensureCommandFieldFocus() {
+        focusCommandField()
+    }
+
+    func setCommandText(_ text: String) {
+        field.stringValue = text
+        field.currentEditor()?.selectedRange = NSRange(location: text.count, length: 0)
+    }
+
+    func clearCommandField() {
+        let previousText = field.stringValue
+        field.stringValue = ""
+        if !previousText.isEmpty {
+            field.setPlaceholder(previousText)
+        }
     }
 
     func setProjectLabel(_ text: String) {
@@ -941,8 +1048,8 @@ final class CommandBarController {
         // YOLO remains explicit in the menu; the gear itself is a selected
         // control, not a destructive action, so its ring stays cool.
         settingsButton.setPersistentAccent(isYoloMode ? Theme.controlFocus : nil)
-        let yolo = isYoloMode ? " · YOLO aktiv" : ""
-        settingsButton.toolTip = "Einstellungen · Anordnung: \(currentAutoArrangeMode.title)\(yolo)"
+        let yolo = isYoloMode ? " · YOLO active" : ""
+        settingsButton.toolTip = "Settings · Arrangement: \(currentAutoArrangeMode.title)\(yolo)"
     }
 
     /// Release the bar's field editor only — used when the popup takes over
@@ -966,7 +1073,7 @@ final class CommandBarController {
     // MARK: Menus (pop UPWARD — bar sits at the screen bottom)
 
     private func popProjectMenu() {
-        let items = projectMenuModel?() ?? [.project(id: "", name: "(Standard)", isCurrent: true), .separator, .new, .open]
+        let items = projectMenuModel?() ?? [.project(id: "", name: "(Default)", isCurrent: true), .separator, .new, .open]
         let menu = NSMenu()
         for item in items {
             switch item {
@@ -980,11 +1087,11 @@ final class CommandBarController {
             case .separator:
                 menu.addItem(NSMenuItem.separator())
             case .new:
-                let mi = NSMenuItem(title: "Neues Projekt…", action: #selector(projectMenuNew), keyEquivalent: "")
+                let mi = NSMenuItem(title: "New project…", action: #selector(projectMenuNew), keyEquivalent: "")
                 mi.target = self
                 menu.addItem(mi)
             case .open:
-                let mi = NSMenuItem(title: "Projekt öffnen…", action: #selector(projectMenuOpen), keyEquivalent: "")
+                let mi = NSMenuItem(title: "Open project…", action: #selector(projectMenuOpen), keyEquivalent: "")
                 mi.target = self
                 menu.addItem(mi)
             }
@@ -1019,7 +1126,7 @@ final class CommandBarController {
         terminal.representedObject = Provider.plainTerminal.id
         menu.addItem(terminal)
         menu.addItem(NSMenuItem.separator())
-        let browser = NSMenuItem(title: "Browser öffnen", action: #selector(openBrowserFromMenu), keyEquivalent: "")
+        let browser = NSMenuItem(title: "Open browser", action: #selector(openBrowserFromMenu), keyEquivalent: "")
         browser.target = self
         browser.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
         menu.addItem(browser)
@@ -1128,7 +1235,7 @@ final class CommandFeedbackPanelController {
         summaryButton.font = Theme.mono(9)
         summaryButton.contentTintColor = Theme.textDim
         summaryButton.lineBreakMode = .byTruncatingTail
-        summaryButton.setAccessibilityLabel("Command-Feedback anzeigen")
+        summaryButton.setAccessibilityLabel("Show command feedback")
         surface.addSubview(summaryButton)
 
         historyStack = NSStackView()
@@ -1197,14 +1304,14 @@ final class CommandFeedbackPanelController {
             summaryButton.toolTip = latest.input
             wantsPresentation = true
         } else {
-            summaryButton.title = "COMMAND FEEDBACK  ·  bereit"
+            summaryButton.title = "COMMAND FEEDBACK  ·  ready"
             summaryButton.contentTintColor = Theme.textDim
             summaryButton.toolTip = nil
         }
         historyStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for entry in entries.prefix(8) { historyStack.addArrangedSubview(makeRow(entry)) }
         if entries.count > 8 {
-            let more = NSTextField(labelWithString: "+ \(entries.count - 8) weitere Einträge")
+            let more = NSTextField(labelWithString: "+ \(entries.count - 8) more entries")
             more.font = Theme.mono(9)
             more.textColor = Theme.textDim
             more.alignment = .right

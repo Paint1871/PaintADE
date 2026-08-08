@@ -2,7 +2,7 @@ import Foundation
 
 /// Whisper conditioning glossary + post-transcript repairs for PaintADE.
 /// Proper nouns (agent names, provider CLIs) are Whisper's weakest spot in
-/// German — especially "Qwen" which is routinely heard as Quen/Kwen/Gwen/Quinn.
+/// speech recognition — especially "Qwen", which is often heard as a phonetic variant.
 enum SpeechVocabulary {
     /// Stable provider labels Whisper should prefer (canonical spelling).
     static let providerLabels: [String] = providers.map(\.label)
@@ -21,13 +21,13 @@ enum SpeechVocabulary {
             names.append(n)
         }
         let glossary = names.joined(separator: ", ")
-        // Phonetic coaching for Qwen — Whisper often Germanizes it.
+        // Phonetic coaching for Qwen — Whisper often produces a variant.
         return """
         \(glossary). \
-        Qwen wird Qwen geschrieben und klingt wie Kwen. \
-        Codex, Claude, Gemini, Grok und OpenCode sind Agenten-CLIs. \
-        Piko plant die Architektur. Keno recherchiert. Tavi wartet. \
-        Ein neuer Qwen-Agent startet. Codex und Claude sind geöffnet.
+        Qwen is spelled Qwen and sounds like Kwen. \
+        Codex, Claude, Gemini, Grok, and OpenCode are agent CLIs. \
+        Piko plans the architecture. Keno researches. Tavi waits. \
+        A new Qwen agent starts. Codex and Claude are open.
         """
     }
 

@@ -202,24 +202,24 @@ enum ProviderReadinessDetail: String, Equatable, CaseIterable {
 
     var label: String {
         switch self {
-        case .starting: return "startet"
-        case .cliMissing: return "CLI fehlt"
-        case .loginNeeded: return "Login nötig"
-        case .awaitingInput: return "wartet auf Eingabe"
-        case .ready: return "bereit"
+        case .starting: return "starting"
+        case .cliMissing: return "CLI missing"
+        case .loginNeeded: return "login required"
+        case .awaitingInput: return "waiting for input"
+        case .ready: return "ready"
         }
     }
 }
 
 /// Pure classifier — no I/O, testable headlessly. Conservative login
-/// markers: substrings only, lowercased; a false "login nötig" is cheaper
+/// markers: substrings only, lowercased; a false login marker is cheaper
 /// than a missed one, and the label is advisory display, never a gate.
 enum ProviderReadiness {
     static let loginMarkers = [
         "not logged in", "please log in", "please login", "login required",
         "log in to", "authenticate", "authentication required",
         "run `codex login", "run `claude", "codex login", "claude login",
-        "gemini auth", "nicht angemeldet", "bitte anmelden", "anmelden, um",
+        "gemini auth", "not logged in", "please log in", "log in to",
     ]
 
     static func classify(

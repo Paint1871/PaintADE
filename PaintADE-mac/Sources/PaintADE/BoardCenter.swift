@@ -26,9 +26,9 @@ final class BoardCenter {
     var hasActiveSession: Bool { meta != nil && meta?.archived != true }
 
     /// Fixed app text for delivery timeout / abandon (non-empty).
-    static let deliveryFailText = "Eingabe nicht rechtzeitig zugestellt."
-    static let cancelText = "Abgebrochen."
-    static let closedFailText = "Karte geschlossen — offene Aufgabe beendet."
+    static let deliveryFailText = "Input was not delivered in time."
+    static let cancelText = "Cancelled."
+    static let closedFailText = "Card closed — open task ended."
     static let maxResultTextLength = 12_000
     static let defaultStaleAfter: TimeInterval = 15 * 60
 

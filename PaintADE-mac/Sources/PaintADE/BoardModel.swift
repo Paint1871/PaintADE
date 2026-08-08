@@ -17,22 +17,22 @@ enum BoardError: Error, Equatable {
     /// Agent lead tried to supersede while worker still working.
     case workingMustCancel
 
-    /// German product messages pinned by SelfTest / design.
-    var germanMessage: String {
+    /// Human-readable product messages for the compatibility board path.
+    var message: String {
         switch self {
-        case .notFound: return "Worker nicht auf dem Board."
-        case .unauthorized: return "Keine Berechtigung."
-        case .conflictIdle: return "Keine offene Board-Aufgabe — nichts zu melden."
-        case .conflictAssignment: return "Assignment veraltet oder unbekannt — `paintade board` prüfen."
-        case .closed: return "Karte ist geschlossen — Ergebnis nicht mehr annehmbar."
-        case .invalidArgs: return "Ungültige Argumente."
-        case .undelivered: return "Aufgabe konnte nicht zugestellt werden."
+        case .notFound: return "Worker is not on the board."
+        case .unauthorized: return "Permission denied."
+        case .conflictIdle: return "No open board task — nothing to report."
+        case .conflictAssignment: return "Assignment is stale or unknown — check `paintade board`."
+        case .closed: return "Card is closed — result can no longer be accepted."
+        case .invalidArgs: return "Invalid arguments."
+        case .undelivered: return "Task could not be delivered."
         case .cliMissing(let label):
-            return "Die \(label)-CLI fehlt. Aufgabe nicht gesendet."
-        case .gatePending: return "Sicherheitsbestätigung steht noch aus."
-        case .noSession: return "Kein aktives Board — zuerst spawn oder Lead wählen."
+            return "The \(label) CLI is missing. Task not sent."
+        case .gatePending: return "Security confirmation is still pending."
+        case .noSession: return "No active board — spawn a worker or choose a lead first."
         case .workingMustCancel:
-            return "Worker arbeitet noch — erst collect, dann assign, oder assign --cancel."
+            return "Worker is still working — collect first, then assign, or use assign --cancel."
         }
     }
 }
@@ -293,12 +293,12 @@ enum BoardFormatting {
         return id
     }
 
-    /// German product labels for board result status (voice / UI speech).
-    static func statusGerman(_ status: BoardResultStatus) -> String {
+    /// Product labels for board result status (voice / UI speech).
+    static func statusLabel(_ status: BoardResultStatus) -> String {
         switch status {
-        case .done: return "erledigt"
-        case .blocked: return "blockiert"
-        case .failed: return "fehlgeschlagen"
+        case .done: return "complete"
+        case .blocked: return "blocked"
+        case .failed: return "failed"
         }
     }
 
@@ -311,7 +311,7 @@ enum BoardFormatting {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return """
-        [PaintADE \(assignmentId)] TASK: \(task) — REPORT exact: paintade result done \(assignmentId) "<summary>" (or blocked/failed). Card: Fertig / voice „Name ist fertig: …“. Freitext ohne result ist invisible to collect.
+        [PaintADE \(assignmentId)] TASK: \(task) — REPORT exactly: paintade result done \(assignmentId) "<summary>" (or blocked/failed). Card: Done / Voice "Name is done: …". Free text without a result command is invisible to collect.
         """
     }
 
@@ -327,9 +327,9 @@ enum BoardFormatting {
     /// Short Board-lead contract for interactive TUIs (one submit). Long
     /// manuals clutter the composer and are not part of Peer messaging.
     static let leadWakePrompt =
-        "[PaintADE Lead] Du bist Board-Lead. Nur echte Worker-Ergebnisse — nie erfinden. " +
+        "[PaintADE Lead] You are the Board lead. Use only real worker results — never invent them. " +
         "Loop: paintade spawn <provider> <name> → paintade assign <name> \"<task>\" → " +
-        "paintade collect <name> (vor erneutem assign) → paintade board. " +
+        "paintade collect <name> (before assigning again) → paintade board. " +
         "Cancel: paintade assign <name> --cancel. " +
         "Worker: paintade result done|blocked|failed <assignmentId> \"<text>\". " +
         "Providers: claude, codex, gemini, opencode, qwen, grok."

@@ -11,10 +11,10 @@ struct PaintADEWallpaper {
 
 enum PaintADEWallpaperCatalog {
     static let all: [PaintADEWallpaper] = [
-        PaintADEWallpaper(filename: "paintade-pixel-observatory", title: "Neon-Observatorium"),
-        PaintADEWallpaper(filename: "paintade-circuit-garden", title: "Circuit-Garten"),
-        PaintADEWallpaper(filename: "paintade-terminal-forest", title: "Terminal-Wald"),
-        PaintADEWallpaper(filename: "paintade-arcade-city", title: "Arcade-City"),
+        PaintADEWallpaper(filename: "paintade-pixel-observatory", title: "Neon Observatory"),
+        PaintADEWallpaper(filename: "paintade-circuit-garden", title: "Circuit Garden"),
+        PaintADEWallpaper(filename: "paintade-terminal-forest", title: "Terminal Forest"),
+        PaintADEWallpaper(filename: "paintade-arcade-city", title: "Arcade City"),
     ]
 
     static func wallpaper(filename: String) -> PaintADEWallpaper? {
@@ -312,7 +312,7 @@ final class DesktopBackgroundView: NSView {
             compositeAndInstall(url: dest, persistName: destinationName, scrimAlpha: AppConfig.load().backgroundScrim)
         } catch {
             NSLog("[Background] could not adopt wallpaper: \(error)")
-            showNote("Bild konnte nicht übernommen werden.")
+                showNote("Image could not be adopted.")
         }
     }
 
@@ -358,7 +358,7 @@ final class DesktopBackgroundView: NSView {
                     try? FileManager.default.removeItem(at: url)
                 }
                 NSLog("[Background] failed to composite wallpaper (keeping source file)")
-                self.showNote("Bild konnte nicht geladen werden — Gradient bleibt aktiv.")
+                self.showNote("Image could not be loaded — keeping the gradient active.")
             }
 
             if let pending = self.pendingBake {

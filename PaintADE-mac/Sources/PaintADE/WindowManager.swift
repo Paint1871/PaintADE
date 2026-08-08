@@ -402,7 +402,7 @@ final class WindowManager {
     /// commands like "sag ihm, er soll …".
     private(set) var lastFocused: String?
     /// Browser-specific focus memory for Realtime Voice references such as
-    /// "schließ den Browser". Kept separate so agent target semantics stay
+    /// "close the browser". Kept separate so agent target semantics stay
     /// unchanged.
     private(set) var lastFocusedBrowserID: String?
     var currentAutoArrangeMode: AutoArrangeMode { autoArrangeMode }
@@ -412,7 +412,7 @@ final class WindowManager {
     /// only for cards opened after the setting is changed.
     func setAgentPermissionMode(_ mode: AgentPermissionMode) {
         agentPermissionMode = mode
-        auditEvent?(AuditEvent(action: "yolo.provider", source: "user", target: "", outcome: mode.rawValue, detail: "CLI-Berechtigungen neue Fenster"))
+        auditEvent?(AuditEvent(action: "yolo.provider", source: "user", target: "", outcome: mode.rawValue, detail: "CLI permissions for new windows"))
     }
 
     /// Restore the persisted desktop layout. Default cards remain available
@@ -421,12 +421,12 @@ final class WindowManager {
     @discardableResult
     func restoreOrCreateDefaults(createDefaults: Bool = true) -> WorkspaceRestoreResult {
         guard store.isOperational else {
-            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-unavailable")
+            reportPersistenceFailure(message: "Persistence could not be loaded.", detail: "store-unavailable")
             return .unavailable
         }
         let stored = store.loadWindows()
         guard store.isOperational else {
-            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "store-query")
+            reportPersistenceFailure(message: "Persistence could not be loaded.", detail: "store-query")
             return .unavailable
         }
         if stored.isEmpty {
@@ -513,7 +513,7 @@ final class WindowManager {
         ensureBoardSession()
         boardCenter.setLead(agentID: lead.agentID, name: lead.name)
         deliverBoardLeadWake(to: lead)
-        speech.respond("\(lead.name) ist Lead — Board-Briefing wird zugestellt.")
+        speech.respond("\(lead.name) is the lead — Board briefing is being delivered.")
     }
 
     @discardableResult
@@ -607,7 +607,7 @@ final class WindowManager {
         // such as "sag ihm …" or influence automatic lead selection.
         if CanvasPresentation.shouldReplaceFocus(sourceAgentID: sourceAgentID) { lastFocused = name }
         onActivityChanged?()
-        speech.speak("\(name) gestartet")
+        speech.speak("\(name) started")
 
         let result = AgentLaunchResult(
             agentID: controller.agentID,
@@ -822,7 +822,7 @@ final class WindowManager {
             self?.agentBecame(controller, state: state)
         }
         controller.onProviderUnavailable = { [weak self] c in
-            self?.speech.respond("\(c.name): Die \(c.provider.label)-CLI fehlt.")
+            self?.speech.respond("\(c.name): The \(c.provider.label) CLI is missing.")
         }
         controller.onLaunchFailure = { [weak self] c, reason in
             self?.auditEvent?(AuditEvent(
@@ -905,7 +905,7 @@ final class WindowManager {
         if state == .ready { record.readyAt = Date() }
         if state == .failed {
             record.failureKind = controller.launchFailureKind ?? .unknown
-            record.failureReason = controller.launchFailureReason ?? "\(controller.provider.label)-CLI fehlt"
+            record.failureReason = controller.launchFailureReason ?? "The \(controller.provider.label) CLI is missing"
             if controller.isProviderMissing || controller.launchFailureReason != nil {
                 record.capability = .unavailable
             }
@@ -1027,7 +1027,7 @@ final class WindowManager {
         saveNow()
         onActivityChanged?()
         auditEvent?(AuditEvent(action: "agent.closed", source: "user", target: name, outcome: "ok"))
-        speech.speak("\(name) beendet")
+        speech.speak("\(name) closed")
     }
 
     /// NSApplication termination must tear down child processes without
@@ -1402,7 +1402,7 @@ final class WindowManager {
         guard store.isOperational else { return false }
         let storedBrowsers = store.loadBrowsers()
         guard store.isOperational else {
-            reportPersistenceFailure(message: "Persistenz konnte nicht geladen werden.", detail: "browser-query")
+            reportPersistenceFailure(message: "Persistence could not be loaded.", detail: "browser-query")
             return false
         }
         for browser in storedBrowsers {
@@ -1674,7 +1674,7 @@ final class WindowManager {
         guard autoArrangeMode != mode else { return }
         autoArrangeMode = mode
         AppConfig.write { $0["autoArrangeMode"] = mode.rawValue }
-        speech.respond("Automatische Anordnung: \(mode.title).")
+        speech.respond("Automatic arrangement: \(mode.title).")
     }
 
     /// A conscious workspace-card reflow into the CURRENT visible canvas. The
@@ -1831,7 +1831,7 @@ final class WindowManager {
             boardCenter.setLead(agentID: nil, name: nil)
         }
         onActivityChanged?()
-        speech.respond(enabling ? "\(target.name) ist jetzt Board-Lead." : "Board-Lead deaktiviert.")
+        speech.respond(enabling ? "\(target.name) is now the Board lead." : "Board lead disabled.")
         return enabling
     }
 
@@ -1945,18 +1945,18 @@ final class WindowManager {
         guard authority != .none else { throw PeerMessagingError.unauthorized }
         guard let targetRecord = agentRecord(idOrName: target) else { throw PeerMessagingError.notFound }
         guard !(Provider.resolve(id: targetRecord.providerID)?.isPlainShell ?? false) else {
-            throw PeerMessagingError.invalidArgs("Peer-Ziel muss eine Agentenkarte sein, kein Plain-Terminal.")
+            throw PeerMessagingError.invalidArgs("The peer target must be an agent card, not a plain terminal.")
         }
         guard let body = PeerMessaging.clean(body, max: PeerMessaging.maxMessageLength) else {
-            throw PeerMessagingError.invalidArgs("Nachricht fehlt oder ist zu lang.")
+            throw PeerMessagingError.invalidArgs("Message is missing or too long.")
         }
         let conversation = conversationID.flatMap { PeerMessaging.clean($0, max: PeerMessaging.maxConversationIDLength) }
         if conversationID != nil, conversation == nil {
-            throw PeerMessagingError.invalidArgs("conversation_id ist leer oder zu lang.")
+            throw PeerMessagingError.invalidArgs("conversation_id is empty or too long.")
         }
         let replyTo = replyToID.flatMap { PeerMessaging.clean($0, max: 160) }
         if replyToID != nil, replyTo == nil {
-            throw PeerMessagingError.invalidArgs("reply_to ist leer oder zu lang.")
+            throw PeerMessagingError.invalidArgs("reply_to is empty or too long.")
         }
 
         let senderAgentID: String?
@@ -2025,14 +2025,14 @@ final class WindowManager {
         } catch let error as PeerMessagingError {
             switch error {
             case .invalidArgs(let message): lastPeerMessageFailureMessage = message
-            case .notFound: lastPeerMessageFailureMessage = "Agent ist nicht geöffnet."
-            case .unauthorized: lastPeerMessageFailureMessage = "Peer-Nachricht ist nicht autorisiert."
+            case .notFound: lastPeerMessageFailureMessage = "Agent is not open."
+            case .unauthorized: lastPeerMessageFailureMessage = "Peer message is not authorized."
             case .conflict(let message): lastPeerMessageFailureMessage = message
-            case .persistence: lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gespeichert werden."
+            case .persistence: lastPeerMessageFailureMessage = "Peer message could not be stored."
             }
             return nil
         } catch {
-            lastPeerMessageFailureMessage = "Peer-Nachricht konnte nicht gespeichert werden."
+            lastPeerMessageFailureMessage = "Peer message could not be stored."
             return nil
         }
     }
@@ -2151,18 +2151,18 @@ final class WindowManager {
         authority: CallerAuthority
     ) throws -> PeerMessage {
         guard status == .processing || status == .complete || status == .failed else {
-            throw PeerMessagingError.invalidArgs("status muss processing, complete oder failed sein.")
+            throw PeerMessagingError.invalidArgs("status must be processing, complete, or failed.")
         }
         let message = try peerMessage(id: id, for: authority)
         if case .agent(let identity) = authority, message.targetAgentID != identity.agentID {
             throw PeerMessagingError.unauthorized
         }
         if case .agent = authority, message.inboxReadAt == nil {
-            throw PeerMessagingError.conflict("Zuerst paintade_inbox lesen — erst der Inbox-Pull übernimmt die Nachricht.")
+            throw PeerMessagingError.conflict("Read paintade_inbox first — only the inbox pull accepts the message.")
         }
         guard PeerMessageStatus.allowsTransition(from: message.status, to: status) else {
             throw PeerMessagingError.conflict(
-                "Ungültiger Peer-Statuswechsel: \(message.status.rawValue) → \(status.rawValue)."
+                "Invalid peer status transition: \(message.status.rawValue) → \(status.rawValue)."
             )
         }
         let now = Date()
@@ -2192,7 +2192,7 @@ final class WindowManager {
         guard store.isOperational else { throw PeerMessagingError.persistence }
         guard let key = PeerMessaging.clean(rawKey, max: PeerMessaging.maxKeyLength),
               let value = PeerMessaging.clean(rawValue, max: PeerMessaging.maxMemoryValueLength) else {
-            throw PeerMessagingError.invalidArgs("Memory-Key oder Wert fehlt bzw. ist zu lang.")
+            throw PeerMessagingError.invalidArgs("Memory key or value is missing or too long.")
         }
         let scopeID: String
         switch scope {
@@ -2389,7 +2389,7 @@ final class WindowManager {
             )
         }
         guard store.saveLayout(windows: stored, browsers: storedBrowsers) else {
-            reportPersistenceFailure(message: "Layout konnte nicht gespeichert werden.", detail: "sqlite")
+            reportPersistenceFailure(message: "Layout could not be stored.", detail: "sqlite")
             return false
         }
         lastPersistenceFailureMessage = nil
@@ -2436,21 +2436,21 @@ final class WindowManager {
         guard store.isOperational else {
             projects = []
             currentProject = nil
-            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "store-unavailable")
+            reportPersistenceFailure(message: "Projects could not be loaded.", detail: "store-unavailable")
             return
         }
         projects = store.loadProjects()
         guard store.isOperational else {
             projects = []
             currentProject = nil
-            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "project-query")
+            reportPersistenceFailure(message: "Projects could not be loaded.", detail: "project-query")
             return
         }
         let currentID = store.currentProjectID()
         guard store.isOperational else {
             projects = []
             currentProject = nil
-            reportPersistenceFailure(message: "Projekte konnten nicht geladen werden.", detail: "project-query")
+            reportPersistenceFailure(message: "Projects could not be loaded.", detail: "project-query")
             return
         }
         currentProject = projects.first { $0.id == currentID }
@@ -2529,7 +2529,7 @@ final class WindowManager {
         let project = Project(id: UUID().uuidString, name: folderName, path: path)
         guard store.addProject(project) else {
             removeNewlyCreatedProjectFolder(folderURL)
-            speech.respond("Projekt konnte nicht gespeichert werden.")
+            speech.respond("Project could not be stored.")
             auditEvent?(AuditEvent(
                 action: "project.create_failed",
                 source: "user",
@@ -2563,7 +2563,7 @@ final class WindowManager {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.message = "Projektordner wählen — neue Agenten starten dort."
+        panel.message = "Choose a project folder — new agents start there."
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             self?.adoptProjectFolder(url)
@@ -2602,7 +2602,7 @@ final class WindowManager {
         onProjectsChanged?()
         onActivityChanged?()
         if let currentProject {
-            speech.speak("Projekt \(currentProject.name) aktiv. Die Terminals dieses Projekts sind geöffnet.")
+            speech.speak("Project \(currentProject.name) active. This project's terminals are open.")
         }
     }
 

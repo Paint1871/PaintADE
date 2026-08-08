@@ -143,13 +143,13 @@ final class VoiceCoordinator {
     func dispatchBridgedBoardAssign(targetName: String, text: String) {
         let feedback = windowManager.speech
         guard !hasPendingConfirmation else {
-            feedback.commandFailed("Es wird bereits eine sicherheitsrelevante Aktion verarbeitet oder bestätigt.")
-            feedback.respond("Es wird bereits eine sicherheitsrelevante Aktion verarbeitet oder bestätigt.")
+            feedback.commandFailed("A security-sensitive action is already being processed or confirmed.")
+            feedback.respond("A security-sensitive action is already being processed or confirmed.")
             return
         }
         guard let target = windowManager.agentRecord(idOrName: targetName) else {
-            feedback.commandFailed("Der Ziel-Agent ist nicht mehr geöffnet.")
-            feedback.respond("Der Ziel-Agent ist nicht mehr geöffnet.")
+            feedback.commandFailed("The target agent is no longer open.")
+            feedback.respond("The target agent is no longer open.")
             return
         }
         guard !config.bypassesConfirmations else {
@@ -160,18 +160,18 @@ final class VoiceCoordinator {
                     assignedBy: "user",
                     authority: .user
                 )
-                feedback.commandComplete("Aufgabe an \(target.name) gesendet", targetName: target.name)
-                feedback.respond("Aufgabe an \(target.name) gesendet")
+                feedback.commandComplete("Sent task to \(target.name)", targetName: target.name)
+                feedback.respond("Sent task to \(target.name)")
             } catch {
-                feedback.commandFailed("Aufgabe an \(target.name) konnte nicht zugestellt werden.", targetName: target.name)
-                feedback.respond("Aufgabe an \(target.name) konnte nicht zugestellt werden.")
+                feedback.commandFailed("Could not deliver task to \(target.name).", targetName: target.name)
+                feedback.respond("Could not deliver task to \(target.name).")
             }
             return
         }
         let quoted = "«\(text)»"
         ask(
             PendingAction(kind: .boardAssign(id: target.id, name: target.name, text: text), source: .typed),
-            question: "Das würde \(quoted) als Board-Aufgabe an \(target.name) senden. Soll ich das wirklich senden?",
+            question: "This would send \(quoted) as a board task to \(target.name). Should I send it?",
             feedback: feedback
         )
     }
@@ -206,15 +206,15 @@ final class VoiceCoordinator {
     private func message(for failure: SpeechController.SpeechFailure) -> String {
         switch failure {
         case .micDenied:
-            return "Das Mikrofon ist nicht freigegeben. Bitte in den Systemeinstellungen erlauben."
+            return "Microphone access is not enabled. Allow it in System Settings."
         case .speechAuthDenied:
-            return "Die Spracherkennung ist nicht freigegeben. Bitte in den Systemeinstellungen erlauben."
+            return "Speech recognition access is not enabled. Allow it in System Settings."
         case .recognizerUnavailable:
-            return "Die Spracherkennung ist gerade nicht verfügbar."
+            return "Speech recognition is currently unavailable."
         case .noSpeech:
-            return "Ich habe dich nicht verstanden. Bitte nochmal."
+            return "I didn’t understand that. Please try again."
         case .network:
-            return "Netzwerkfehler bei der Erkennung. Bitte nochmal."
+            return "Network error during transcription. Please try again."
         }
     }
 
@@ -244,9 +244,9 @@ final class VoiceCoordinator {
             case .no:
                 let action = pendingAction
                 clearPending()
-                action?.feedback.commandCancelled("Bestätigung abgelehnt")
-                action?.feedback.respond("Okay, mache ich nicht.")
-                if let action, action.source != source { feedback.respond("Okay, mache ich nicht.") }
+                action?.feedback.commandCancelled("Confirmation declined")
+                action?.feedback.respond("Okay, I won’t do that.")
+                if let action, action.source != source { feedback.respond("Okay, I won’t do that.") }
                 return
             case .unclear:
                 // Ambiguous is not consent: clear the gate, do NOT let the
@@ -254,8 +254,8 @@ final class VoiceCoordinator {
                 // fallback (it could end up typed into a live PTY).
                 let action = pendingAction
                 clearPending()
-                let message = "Das war kein klares Ja oder Nein — sicherheitshalber nicht ausgeführt. Sag einfach nochmal, was du willst."
-                action?.feedback.commandCancelled("Keine eindeutige Bestätigung")
+                let message = "That was not a clear yes or no — nothing was executed for safety. Please say what you want again."
+                action?.feedback.commandCancelled("No clear confirmation")
                 action?.feedback.respond(message)
                 if let action, action.source != source { feedback.respond(message) }
                 return
@@ -263,8 +263,8 @@ final class VoiceCoordinator {
         }
 
         if confirmationPreparationInFlight {
-            feedback.commandFailed("Eine sicherheitsrelevante Aktion wird noch vorbereitet.")
-            feedback.respond("Eine sicherheitsrelevante Aktion wird noch vorbereitet. Bitte warte auf die Bestätigungsfrage.")
+            feedback.commandFailed("A security-sensitive action is still being prepared.")
+            feedback.respond("A security-sensitive action is still being prepared. Please wait for the confirmation question.")
             return
         }
 
@@ -299,8 +299,8 @@ final class VoiceCoordinator {
         // the shortcut only sees bare tokens the parser rejected.
         if source == .typed, let provider = ProviderShortcut.resolve(trimmed) {
             let name = windowManager.openWindow(for: provider)
-            feedback.commandComplete("\(name) gestartet", targetName: name)
-            feedback.respond("\(name) gestartet")
+            feedback.commandComplete("\(name) started", targetName: name)
+            feedback.respond("\(name) started")
             return
         }
 
@@ -322,8 +322,8 @@ final class VoiceCoordinator {
     private func typedFallback(_ text: String, feedback: FeedbackChannel) {
         // A bare confirmation word with nothing pending must never be sent.
         if SafetyGate.classifyConfirmation(text) != .unclear {
-            feedback.commandFailed("Es steht keine Bestätigung aus.")
-            feedback.respond("Es steht keine Bestätigung aus.")
+            feedback.commandFailed("No confirmation is pending.")
+            feedback.respond("No confirmation is pending.")
             return
         }
         let agents = windowManager.agents()
@@ -335,8 +335,8 @@ final class VoiceCoordinator {
             target = agents[0].name
         }
         guard let target else {
-            feedback.commandFailed("Das passte zu keinem Befehl — und kein Agent hat den Fokus.")
-            feedback.respond("Das passte zu keinem Befehl — und kein Agent hat den Fokus.")
+            feedback.commandFailed("That did not match a command, and no agent is focused.")
+            feedback.respond("That did not match a command, and no agent is focused.")
             return
         }
         sendWithGate(target: target, text: text, source: .typed, feedback: feedback)
@@ -355,10 +355,10 @@ final class VoiceCoordinator {
     private func missingAgentMessage(_ name: String) -> String {
         let open = windowManager.agents().map(\.name)
         if open.isEmpty {
-            return "\(name) ist nicht geöffnet — gerade läuft gar kein Agent. Sage zum Beispiel: Öffne Codex als \(name)."
+            return "\(name) is not open — no agents are running. Try: Open Codex as \(name)."
         }
         let list = open.joined(separator: ", ")
-        return "\(name) ist nicht geöffnet. Offen sind: \(list)."
+        return "\(name) is not open. Open agents: \(list)."
     }
 
     private func execute(_ intent: VoiceIntent, transcript: String, source: InputSource, feedback: FeedbackChannel) {
@@ -367,21 +367,21 @@ final class VoiceCoordinator {
             let provider = (providerID.flatMap { Provider.resolve(id: $0) }) ?? providers[0]
             // openWindow speaks "{name} gestartet" (duplicates get a suffix).
             let openedName = windowManager.openWindow(for: provider, requestedName: name)
-            feedback.commandComplete("\(openedName) gestartet", targetName: openedName)
-            if source == .typed { feedback.respond("\(openedName) gestartet") }
+            feedback.commandComplete("\(openedName) started", targetName: openedName)
+            if source == .typed { feedback.respond("\(openedName) started") }
 
         case .openBrowser:
             windowManager.openBrowser()
-            feedback.commandComplete("Browser geöffnet")
-            feedback.respond("Browser geöffnet")
+            feedback.commandComplete("Browser opened")
+            feedback.respond("Browser opened")
 
         case .focus(let name):
             if isNegated(transcript) {
-                feedback.commandCancelled("Fokus nicht geändert")
-                feedback.respond("Okay, mache ich nicht.")
+                feedback.commandCancelled("Focus unchanged")
+                feedback.respond("Okay, I won’t do that.")
             } else if let target = resolve(name), windowManager.focus(name: target) {
-                feedback.commandComplete("\(target) ist groß im Fokus", targetName: target)
-                feedback.respond("\(target) ist groß im Fokus")
+                feedback.commandComplete("\(target) is the primary focus card", targetName: target)
+                feedback.respond("\(target) is the primary focus card")
             } else {
                 feedback.commandFailed(missingAgentMessage(name))
                 feedback.respond(missingAgentMessage(name))
@@ -389,8 +389,8 @@ final class VoiceCoordinator {
 
         case .sendTask(let name, let text):
             if isNegated(transcript) {
-                feedback.commandCancelled("Aufgabe nicht gesendet")
-                feedback.respond("Okay, mache ich nicht.")
+                feedback.commandCancelled("Task not sent")
+                feedback.respond("Okay, I won’t do that.")
             } else if let target = resolve(name) {
                 sendWithGate(target: target, text: text, source: source, feedback: feedback)
             } else {
@@ -408,38 +408,38 @@ final class VoiceCoordinator {
                 target = agents[0].name
             }
             if isNegated(transcript) {
-                feedback.commandCancelled("Aufgabe nicht gesendet")
-                feedback.respond("Okay, mache ich nicht.")
+                feedback.commandCancelled("Task not sent")
+                feedback.respond("Okay, I won’t do that.")
             } else if let target {
                 sendWithGate(target: target, text: text, source: source, feedback: feedback)
             } else {
-                feedback.commandFailed("Wem soll ich die Aufgabe geben?")
-                feedback.respond("Wem soll ich die Aufgabe geben?")
+                feedback.commandFailed("Which agent should receive the task?")
+                feedback.respond("Which agent should receive the task?")
             }
 
         case .close(let name):
             if isNegated(transcript) {
-                feedback.commandCancelled("Agent nicht beendet")
-                feedback.respond("Okay, mache ich nicht.")
+                feedback.commandCancelled("Agent not closed")
+                feedback.respond("Okay, I won’t do that.")
             } else if let target = resolve(name) {
                 if config.bypassesConfirmations {
                     let closed = windowManager.closeAgent(named: target)
                     feedback.commandState(
                         closed ? .completed : .failed,
-                        detail: closed ? "\(target) beendet" : "\(target) konnte nicht beendet werden",
+                        detail: closed ? "\(target) closed" : "\(target) could not be closed",
                         targetName: target
                     )
                     if source == .typed {
-                        feedback.respond(closed ? "\(target) beendet" : "\(target) konnte nicht beendet werden")
+                        feedback.respond(closed ? "\(target) closed" : "\(target) could not be closed")
                     }
                 } else {
                     guard let record = windowManager.agentRecord(idOrName: target) else {
-                        feedback.commandFailed("Der Agent ist nicht mehr geöffnet.")
-                        feedback.respond("Der Agent ist nicht mehr geöffnet.")
+                        feedback.commandFailed("The agent is no longer open.")
+                        feedback.respond("The agent is no longer open.")
                         return
                     }
                     ask(PendingAction(kind: .close(id: record.id, name: record.name), source: source),
-                        question: "\(target) beenden? Damit stoppe ich den Prozess.",
+                        question: "Close \(target)? This will stop its process.",
                         feedback: feedback)
                 }
             } else {
@@ -456,8 +456,8 @@ final class VoiceCoordinator {
 
         case .setLead(let name):
             _ = name
-            feedback.commandComplete("Peer-Modus: Agenten arbeiten gleichberechtigt; eine Lead-Auswahl ist deaktiviert.")
-            feedback.respond("Peer-Modus: Agenten arbeiten gleichberechtigt; eine Lead-Auswahl ist deaktiviert.")
+            feedback.commandComplete("Peer mode: agents are equal peers; lead selection is disabled.")
+            feedback.respond("Peer mode: agents are equal peers; lead selection is disabled.")
 
         case .boardCollect(let name):
             if let target = resolve(name) {
@@ -503,7 +503,7 @@ final class VoiceCoordinator {
         let targetName = targetRecord.name
         feedback.commandState(
             .delivering,
-            detail: "Peer-Nachricht wird an \(targetName) zugestellt",
+            detail: "Delivering peer message to \(targetName)",
             targetName: targetName
         )
         let reservesConfirmationSlot = !safetyAlreadyConfirmed
@@ -521,11 +521,11 @@ final class VoiceCoordinator {
             }
             _ = await previous?.value
             guard !Task.isCancelled else {
-                feedback.commandCancelled("Zustellung abgebrochen")
+                feedback.commandCancelled("Delivery cancelled")
                 return
             }
             guard !reservesConfirmationSlot || self.confirmationPreparationToken == preparationToken else {
-                feedback.commandCancelled("Zustellung abgebrochen")
+                feedback.commandCancelled("Delivery cancelled")
                 return
             }
             // Rewrite only VOICE — typed text is deliberate prose; rewriting
@@ -551,15 +551,15 @@ final class VoiceCoordinator {
                ) {
                 let quoted = "«\(finalText)»"
                 let wording = finalText == text
-                    ? "Das würde \(quoted) als Peer-Nachricht an \(targetName) senden."
-                    : "Der finale Text nach der Sprach-Umformung lautet \(quoted) und würde als Peer-Nachricht an \(targetName) gesendet."
+                    ? "This would send \(quoted) as a peer message to \(targetName)."
+                    : "The final rewritten text is \(quoted) and would be sent as a peer message to \(targetName)."
                 self.confirmationPreparationInFlight = false
                 self.ask(
                     PendingAction(
                         kind: .sendPeer(id: targetID, name: targetName, text: finalText, alreadyRewritten: true),
                         source: source
                     ),
-                    question: "\(wording) Soll ich das wirklich senden?",
+                    question: "\(wording) Should I send it?",
                     feedback: feedback
                 )
                 return
@@ -567,13 +567,13 @@ final class VoiceCoordinator {
 
             if let message = self.windowManager.sendPeerMessageFromUser(toName: targetID, text: finalText) {
                 feedback.peerMessageCreated(message)
-                feedback.respond("Peer-Nachricht an \(targetName) eingereiht")
+                feedback.respond("Peer message to \(targetName) queued")
             } else if let specific = self.windowManager.lastPeerMessageFailureMessage {
                 feedback.commandFailed(specific, targetName: targetName)
                 feedback.respond(specific)
             } else if self.windowManager.agentRecord(idOrName: targetID) != nil {
-                feedback.commandFailed("Peer-Nachricht an \(targetName) konnte nicht gespeichert werden.", targetName: targetName)
-                feedback.respond("Peer-Nachricht an \(targetName) konnte nicht gespeichert werden.")
+                feedback.commandFailed("Could not save peer message to \(targetName).", targetName: targetName)
+                feedback.respond("Could not save peer message to \(targetName).")
             } else {
                 feedback.commandFailed(self.missingAgentMessage(targetName), targetName: targetName)
                 feedback.respond(self.missingAgentMessage(targetName))
@@ -584,8 +584,8 @@ final class VoiceCoordinator {
 
     private func ask(_ action: PendingAction, question: String, feedback: FeedbackChannel) {
         guard pendingAction == nil else {
-            feedback.commandFailed("Es wartet bereits eine andere Bestätigung.")
-            feedback.respond("Es wartet bereits eine andere Bestätigung.")
+            feedback.commandFailed("Another confirmation is already pending.")
+            feedback.respond("Another confirmation is already pending.")
             return
         }
         pendingExpiry?.cancel()
@@ -594,8 +594,8 @@ final class VoiceCoordinator {
         let expiry = DispatchWorkItem { [weak self] in
             guard let self, let pending = self.pendingAction else { return }
             self.pendingAction = nil
-            pending.feedback.commandState(.expired, detail: "Bestätigung abgelaufen", targetName: nil)
-            pending.feedback.respond("Die Bestätigung ist abgelaufen. Ich habe nichts ausgeführt.")
+            pending.feedback.commandState(.expired, detail: "Confirmation expired", targetName: nil)
+            pending.feedback.respond("The confirmation expired. Nothing was executed.")
             PaintADELog.event("Voice", "pending confirmation expired")
         }
         pendingExpiry = expiry
@@ -636,18 +636,18 @@ final class VoiceCoordinator {
                     assignedBy: "user",
                     authority: .user
                 )
-                feedback.commandComplete("Aufgabe an \(name) gesendet", targetName: name)
-                feedback.respond("Aufgabe an \(name) gesendet")
+                feedback.commandComplete("Sent task to \(name)", targetName: name)
+                feedback.respond("Sent task to \(name)")
             } catch {
-                feedback.commandFailed("Aufgabe an \(name) konnte nicht zugestellt werden.", targetName: name)
-                feedback.respond("Aufgabe an \(name) konnte nicht zugestellt werden.")
+                feedback.commandFailed("Could not deliver task to \(name).", targetName: name)
+                feedback.respond("Could not deliver task to \(name).")
             }
         case .close(let id, let name):
-            // closeAgent speaks "{name} beendet" on success.
+            // closeAgent speaks "{name} closed" on success.
             let closed = windowManager.closeAgent(idOrName: id)
             feedback.commandState(
                 closed ? .completed : .failed,
-                detail: closed ? "\(name) beendet" : "\(name) konnte nicht beendet werden",
+                detail: closed ? "\(name) closed" : "\(name) could not be closed",
                 targetName: name
             )
         }
@@ -655,7 +655,7 @@ final class VoiceCoordinator {
 
     /// A negation BEFORE the task content cancels the action ("Beende nicht
     /// Chase"), while a negation after the connector stays task content
-    /// ("Sag Chase, er soll nicht pushen" tells Chase not to push).
+    /// ("Tell Chase not to push" keeps the negation in the task body).
     private func isNegated(_ transcript: String) -> Bool {
         let lower = transcript.lowercased()
         let negations = ["nicht", "kein", "keine", "keinen", "niemals", "never", "don't", "dont"]
@@ -681,46 +681,46 @@ final class VoiceCoordinator {
                 var suffix = ""
                 if let projectName = info?.project {
                     let shown = projectName.count > 24 ? String(projectName.prefix(24)) + "…" : projectName
-                    suffix = " in Projekt \(shown)"
+                    suffix = " in project \(shown)"
                 }
                 switch info?.activity {
                 case .busy:
                     if let line = info?.lastLine, !line.isEmpty {
-                        feedback.commandComplete("\(resolved) arbeitet noch\(suffix) — zuletzt: \(line)", targetName: resolved)
-                        feedback.respond("\(resolved) arbeitet noch\(suffix) — zuletzt: \(line)")
+                        feedback.commandComplete("\(resolved) is still working\(suffix) — last: \(line)", targetName: resolved)
+                        feedback.respond("\(resolved) is still working\(suffix) — last: \(line)")
                     } else {
-                        feedback.commandComplete("\(resolved) arbeitet noch\(suffix).", targetName: resolved)
-                        feedback.respond("\(resolved) arbeitet noch\(suffix).")
+                        feedback.commandComplete("\(resolved) is still working\(suffix).", targetName: resolved)
+                        feedback.respond("\(resolved) is still working\(suffix).")
                     }
                 case .waiting:
-                    feedback.commandComplete("\(resolved) ist fertig und wartet auf deine Antwort\(suffix).", targetName: resolved)
-                    feedback.respond("\(resolved) ist fertig und wartet auf deine Antwort\(suffix).")
+                    feedback.commandComplete("\(resolved) is complete and waiting for your reply\(suffix).", targetName: resolved)
+                    feedback.respond("\(resolved) is complete and waiting for your reply\(suffix).")
                 case .idle, nil:
-                    feedback.commandComplete("\(resolved) ist aktiv\(suffix).", targetName: resolved)
-                    feedback.respond("\(resolved) ist aktiv\(suffix).")
+                    feedback.commandComplete("\(resolved) is active\(suffix).", targetName: resolved)
+                    feedback.respond("\(resolved) is active\(suffix).")
                 }
             } else {
-                feedback.commandFailed("Kein Agent namens \(name) gefunden")
-                feedback.respond("Kein Agent namens \(name) gefunden")
+                feedback.commandFailed("No agent named \(name) found")
+                feedback.respond("No agent named \(name) found")
             }
         } else if agents.isEmpty {
-            feedback.commandComplete("Keine Agenten geöffnet")
-            feedback.respond("Keine Agenten geöffnet")
+            feedback.commandComplete("No agents are open")
+            feedback.respond("No agents are open")
         } else if agents.count <= 4 {
             let parts = agents.map { agent -> String in
                 guard let info = windowManager.statusInfo(name: agent.name) else { return agent.name }
                 switch info.activity {
-                case .busy: return "\(agent.name) arbeitet"
-                case .waiting: return "\(agent.name) wartet"
-                case .idle: return "\(agent.name) aktiv"
+                case .busy: return "\(agent.name) working"
+                case .waiting: return "\(agent.name) waiting"
+                case .idle: return "\(agent.name) active"
                 }
             }
-            let message = "Aktiv sind: " + parts.joined(separator: ", ") + "."
+            let message = "Active: " + parts.joined(separator: ", ") + "."
             feedback.commandComplete(message)
             feedback.respond(message)
         } else {
             let names = agents.map { $0.name }.joined(separator: ", ")
-            let message = "Aktiv sind: \(names)"
+            let message = "Active: \(names)"
             feedback.commandComplete(message)
             feedback.respond(message)
         }
@@ -730,9 +730,9 @@ final class VoiceCoordinator {
         let heard = transcript.count > 60
             ? String(transcript.prefix(60)) + " …"
             : transcript
-        lastExchange = (transcript, "Das passte zu keinem Befehl.")
-        feedback.commandComplete("Ich habe '\(heard)' gehört. Das passte zu keinem Befehl.")
-        feedback.respond("Ich habe '\(heard)' gehört. Das passte zu keinem Befehl.")
+        lastExchange = (transcript, "That did not match a command.")
+        feedback.commandComplete("I heard '\(heard)'. That did not match a command.")
+        feedback.respond("I heard '\(heard)'. That did not match a command.")
     }
 
     private func routeAsync(_ transcript: String, source: InputSource, feedback: FeedbackChannel) {
@@ -763,7 +763,7 @@ final class VoiceCoordinator {
             let decision = await IntentRouter.route(transcript: transcript, context: context, config: self.config)
             guard generation == self.routeGeneration else {
                 PaintADELog.event("Router", "dropping stale route decision")
-                feedback.commandCancelled("Durch einen neueren Befehl ersetzt")
+                feedback.commandCancelled("Replaced by a newer command")
                 return
             }
             PaintADELog.event("Fusion", "lane=\(decision.lane.rawValue) source=router")
@@ -771,7 +771,7 @@ final class VoiceCoordinator {
             case .intent(let intent):
                 // Conversation tools (status/show_all) and commands share execute().
                 self.lastIncomplete = nil
-                self.lastExchange = (transcript, "Befehl ausgeführt")
+                self.lastExchange = (transcript, "Command executed")
                 self.execute(intent, transcript: transcript, source: source, feedback: feedback)
             case .dictate(let target, let text):
                 self.lastIncomplete = nil
@@ -807,8 +807,8 @@ final class VoiceCoordinator {
             resolved = focus
         }
         guard let resolved else {
-            feedback.commandFailed("Wem soll ich das diktieren? Nenn einen Agenten.")
-            feedback.respond("Wem soll ich das diktieren? Nenn einen Agenten.")
+            feedback.commandFailed("Which agent should receive the dictation? Name an agent.")
+            feedback.respond("Which agent should receive the dictation? Name an agent.")
             return
         }
         lastExchange = (text, "Diktat an \(resolved)")

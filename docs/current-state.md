@@ -12,6 +12,15 @@ PaintADE ist eine native macOS-App für mehrere CLI-Agenten. Die App verwaltet
 Fenster, PTYs, Agent-Identitäten, Projekte, Voice, Persistenz und den lokalen
 Bridge-/MCP-Zugang. Die Agenten bleiben eigenständige Peers.
 
+## Product language
+
+The current product surface is English-only: menus, onboarding, cards, command
+feedback, confirmations, voice prompts, TTS defaults and bundle permission
+descriptions use English. Stable protocol values and filesystem names remain
+unchanged. German parser aliases and speech vocabulary may remain internally as
+backward-compatible input recognition, but they are not presented as product
+copy.
+
 Wichtig: Für den Peer-Pfad braucht niemand eine Lead- oder Orchestrator-Rolle.
 Ein Agent kann bei Bedarf selbst `paintade_spawn` beziehungsweise
 `paintade peer_spawn` benutzen. Der frühere Claim-/Heavy-Run-/Orchestrator-
@@ -38,9 +47,9 @@ Es führt durch:
 4. die session-lokale Provider-Berechtigung für neue Agenten (`Normal`, `Auto`
    oder `CLI-YOLO`; der riskantere `YOLO`-Pfad verlangt weiterhin eine
    ausdrückliche Bestätigung);
-5. die optionale Grok-Voice-Entscheidung. `Ja, Voice verbinden` verwendet die
+5. die optionale Grok-Voice-Entscheidung. `Yes, connect Voice` verwendet die
    bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber noch keine
-   Mikrofon-Session; `Später` lässt den Voice-Pfad ausgeschaltet;
+   Mikrofon-Session; `Later` lässt den Voice-Pfad ausgeschaltet;
 6. den Start eines ausgewählten Agents und eine feste, harmlose
    Beispielaufgabe als normale `PeerMessage`;
 7. einen echten Abschlussbildschirm, bevor die Fläche wieder freigegeben wird.
@@ -51,10 +60,10 @@ durable PeerMessage (`queued` → `delivered` → `processing` → `complete|fai
 nicht der PTY-Wakeup. Der Onboarding-Zustand speichert nur Navigation,
 Provider-ID, Setup-Auswahl und stabile Session-Referenzen; Eingabetext und
 Verlauf werden nicht darin abgelegt. Ein unterbrochener Ablauf wird beim nächsten App-Start nicht
-automatisch erneut eingeblendet; **View → Onboarding erneut öffnen…** ist der
+automatisch erneut eingeblendet; **View → Open onboarding again…** ist der
 bewusste Reopen-Pfad. Bei einem vorhandenen gespeicherten Workspace wird die Karte
 restauriert und das Onboarding nicht störend eingeblendet. Über **View →
-Onboarding erneut öffnen…** kann es jederzeit wieder gestartet werden.
+Open onboarding again…** kann es jederzeit wieder gestartet werden.
 
 ## Entfernt: Claim-/Heavy-Run-/Orchestrator-Stack
 
@@ -157,16 +166,17 @@ und Typografie wie die Nachbarwerte; Fehler werden zurückhaltend rot markiert.
 Die vollständige Detail- bzw. Fehlerursache bleibt über Tooltip und
 Accessibility-Text erreichbar. Die gemeinsame Projektion verwendet:
 
-- `AGENT · STARTET` und `AGENT · BEREIT` für den Karten-Lifecycle;
-- `AUFTRAG · ERSTELLT`, `ZUGESTELLT`, `IN ARBEIT`, `FERTIG` und `FEHLER` für
+- `AGENT · STARTING` und `AGENT · READY` für den Karten-Lifecycle;
+- `TASK · CREATED`, `DELIVERED`, `IN PROGRESS`, `COMPLETE` und `ERROR` für
   den Peer-Auftrag;
-- konkrete Fehlerarten wie `CLI fehlt`, `Workspace nicht verfügbar`,
-  Start-Timeout, `Peer-Kanal nicht verfügbar` und Persistenzfehler.
+- konkrete Fehlerarten wie `CLI missing`, `Workspace unavailable`,
+  `Provider startup not confirmed`, `Peer channel unavailable` und
+  `Persistence error`.
 
-`queued` wird für Menschen als `ERSTELLT` angezeigt. `ZUGESTELLT` erscheint
+`queued` wird für Menschen als `CREATED` angezeigt. `DELIVERED` erscheint
 erst, wenn der Agent seine Inbox tatsächlich abholt; ein PTY-Wecksignal ist
 kein Zustellbeleg. Auch ein queued-Auftrag mit fehlgeschlagenem Wake-up wird
-rot als `AUFTRAG · FEHLER` erklärt, statt den Nutzer auf Terminal-Output zu
+rot als `TASK · ERROR` erklärt, statt den Nutzer auf Terminal-Output zu
 verweisen. Dieselbe Statusprojektion wird in Agentenkarte, Aktivitätsübersicht,
 Fokusleiste und Command-Suche verwendet; Icon, Text und Farbe ergänzen sich
 und die Erklärung ist als Tooltip/Accessibility-Text verfügbar.
@@ -223,8 +233,8 @@ markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
    Modellalias `grok-voice-latest`, Stimme `eve`, Idle-Abschaltung nach 120 s.
    Der Pixel-Buddy sitzt im PaintADE-Workspace; die Infoblase bleibt in der
    aktuellen Oberfläche verborgen. Im persistenten unteren Command-Dock zeigt
-   ein eigener Waveform-Schalter den Zustand: grau = aus, amber = startet,
-   mint = aktiv, rot = Fehler. Dock-Klick, Buddy-Klick und `⌥⌘V` verwenden
+   ein eigener Waveform-Schalter den Zustand: grau = off, amber = starting,
+   mint = active, rot = error. Dock-Klick, Buddy-Klick und `⌥⌘V` verwenden
    denselben Start-/Stop-Toggle.
 2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste
    (Groq Whisper, lokaler macOS-Fallback, Parser/LLM-Router, SafetyGate).
@@ -243,7 +253,7 @@ sichtbare Agentenzeile im Rail. Die Sternschnuppe ist eine Präsentations-
 Bestätigung des App-seitigen Hand-offs; der tatsächliche Zustellstatus bleibt
 separat und wird erst durch den durable Inbox-Pull zu `delivered` bestätigt.
 
-Fehler der Grok-Realtime-Verbindung erscheinen zusätzlich als rote `FEHLER`-
+Fehler der Grok-Realtime-Verbindung erscheinen zusätzlich als rote `ERROR`-
 Zeile im flüchtigen Command-Verlauf und mit der konkreten Ursache im Dock-
 Tooltip/Accessibility-Text. Die absichtlich verborgene Buddy-Blase ist damit
 nicht mehr die einzige sichtbare Fehlerquelle.
@@ -301,6 +311,12 @@ Agent-Spawn versehentlich als unabhängiger Main-Screen-Spawn behandelt wird.
 UI-Orientierung:
 
 - Fullscreen-PaintADE mit wählbarem Pixel-Wallpaper.
+- The Settings panel uses grouped navigation for `Setup`, `Workspace`, and
+  `App`: `Connections`, `Voice`, `Agent rights`, `Workspace`, `Shortcuts`,
+  `App safety`, and `Activity`. Each page shows a compact live status summary;
+  `App safety` and `Agent rights` explicitly describe their separate scopes.
+  Choice rows expose their selected state as radio-style controls, destructive
+  actions are marked separately, and the panel remains accessible to VoiceOver.
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
   sichtbarem Grok-Realtime-Statusschalter.
@@ -309,7 +325,7 @@ UI-Orientierung:
   Statuszeile oberhalb des Docks zeigt dieselbe Zustandsfolge für Text und
   Sprache: `routing` → optional `awaitingConfirmation` → `delivering`/
   `queued` → `delivered` → `working` → `completed` bzw. `failed`.
-  Bestätigungsantworten („Ja“/„Nein“) erzeugen keine zweite Zeile, sondern
+  Bestätigungsantworten (“Yes”/“No”) erzeugen keine zweite Zeile, sondern
   aktualisieren den ursprünglichen Befehl; ein Ablauf wird als `expired`, eine
   Ablehnung als `cancelled` sichtbar. Grok-Realtime-Tools hängen sich an
   denselben Feedback-Kanal, einschließlich Peer-Zustellung und Bestätigungen.
@@ -319,7 +335,14 @@ UI-Orientierung:
 - Agentenkarten zeigen ihren aktuellen Agenten-, Auftrag- und Fehlerstatus in
   einem persistenten, einzeiligen Metadatenlauf im Kartenkopf; dieselben Werte
   erscheinen in Übersicht, Fokus-Rail und Command-Suche.
-- Spotlight-Launcher über `⌥Space`, nur innerhalb des PaintADE-Workspace.
+- The bottom command field is the canonical input for both typed commands and
+  command search. The dock search button and `⌥Space` focus that same field;
+  fuzzy suggestions grow upward from the dock, retain the current query, and
+  keep the command bar as the keyboard owner. `Return` executes the selected
+  result, `Tab` autocompletes it, `⌘Return` sends the raw text through the
+  normal command ingress, and `Esc` closes the suggestions. The suggestion
+  panel is attached to the command bar and uses the active workspace frame,
+  so hiding it cannot hide or strand the dock.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden
   Terminal-Controller und PTYs erhalten, aber nur Terminalkarten aus dem
   aktiven Projekt werden angezeigt und angeordnet; Browserkarten bleiben als

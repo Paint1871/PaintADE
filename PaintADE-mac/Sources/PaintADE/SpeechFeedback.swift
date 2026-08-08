@@ -1,23 +1,23 @@
 import AVFoundation
 
 /// Keeps the native voice pleasant without introducing a cloud dependency.
-/// The system may only have a basic German voice installed; in that case the
+/// The system may only have a basic English voice installed; in that case the
 /// ranking deliberately falls back rather than failing to speak at all.
 enum SystemSpeechProfile {
-    static func preferredGermanVoice(language: String = "de-DE") -> AVSpeechSynthesisVoice? {
-        let germanVoices = AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.lowercased().hasPrefix("de") }
-        guard !germanVoices.isEmpty else {
+    static func preferredVoice(language: String = AppLanguage.localeIdentifier) -> AVSpeechSynthesisVoice? {
+        let matchingVoices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.caseInsensitiveCompare(language) == .orderedSame || $0.language.lowercased().hasPrefix("en") }
+        guard !matchingVoices.isEmpty else {
             return AVSpeechSynthesisVoice(language: language) ?? AVSpeechSynthesisVoice()
         }
-        return germanVoices.max { lhs, rhs in
+        return matchingVoices.max { lhs, rhs in
             rank(lhs, preferredLanguage: language) < rank(rhs, preferredLanguage: language)
         }
     }
 
     /// Speak initialisms as letters, while leaving agent and project names
     /// intact. This is intentionally small: aggressive text rewriting tends
-    /// to make German confirmations sound less trustworthy.
+    /// to make confirmations sound less trustworthy.
     static func speakable(_ text: String) -> String {
         text
             .replacingOccurrences(of: "CLI", with: "C L I")
@@ -41,7 +41,7 @@ enum SystemSpeechProfile {
 ///
 /// Engine preference (Fusion voice out):
 /// 1. **Grok TTS** (xAI OAuth) — the same voice id as Realtime Voice
-/// 2. **Qwen TTS** (DashScope cloud) — natural German butler voice
+/// 2. **Qwen TTS** (DashScope cloud) — natural English voice
 /// 3. **Piper** (local) — offline natural voice when configured
 /// 4. **System AVSpeech** — always-available last resort
 ///
@@ -61,8 +61,8 @@ final class SpeechFeedback {
     private(set) var lastUtterance: String?
     private(set) var lastSpokeAt: Date?
 
-    init(config: AppConfig, language: String = "de-DE") {
-        systemVoice = SystemSpeechProfile.preferredGermanVoice(language: language)
+    init(config: AppConfig, language: String = AppLanguage.localeIdentifier) {
+        systemVoice = SystemSpeechProfile.preferredVoice(language: language)
         primaryEngine = config.ttsEngine
         applyEngines(from: config)
     }
@@ -120,7 +120,7 @@ final class SpeechFeedback {
         case "piper" where piper != nil:
             print("[TTS] primary=Piper (\(config.piperModel ?? "?"))")
         default:
-            let selected = systemVoice.map { "\($0.name) [\($0.quality)]" } ?? "Systemstandard"
+            let selected = systemVoice.map { "\($0.name) [\($0.quality)]" } ?? "System default"
             print("[TTS] primary=system voice: \(selected)")
         }
         if config.ttsEngine != "grok" {

@@ -38,7 +38,7 @@ enum SelfTest {
             senderName: "Lead",
             targetAgentID: "worker-id",
             targetName: "Worker",
-            body: "Bitte die Quellen prüfen",
+            body: "Please check the sources",
             conversationID: "conversation-1",
             replyToID: nil,
             status: .queued,
@@ -65,7 +65,7 @@ enum SelfTest {
         check(
             "post-rewrite dangerous text still requires confirmation",
             SafetyGate.requiresConfirmation(
-                originalText: "Prüfe die Dateien",
+                originalText: "Check the files",
                 finalText: "rm -rf build",
                 confirmationMode: "dangerous",
                 bypassesConfirmations: false
@@ -87,7 +87,7 @@ enum SelfTest {
             check("project path rejects traversal and control names", rejectedProjectNames.allSatisfy {
                 (try? ProjectPathPolicy.normalizedFolderName($0)) == nil
             })
-            let safeNames = ["PaintADE Demo", "Äußere Ideen", "release-candidate"]
+            let safeNames = ["PaintADE Demo", "Outer Ideas", "release-candidate"]
             check("project path keeps normal names", safeNames.allSatisfy {
                 (try? ProjectPathPolicy.normalizedFolderName($0)) != nil
             })
@@ -235,31 +235,31 @@ enum SelfTest {
         print("\nBoard compatibility:")
         check("Board stays explicit and independent from peer delivery", BoardProviders.isBoardCapable("qwen") && ProviderDelivery.supportsPeerMCP("qwen"))
         check("MCP provider matrix contains the supported peer clients", ProviderDelivery.mcpProviderIDs.contains("claude") && ProviderDelivery.mcpProviderIDs.contains("codex"))
-        let assignment = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123", taskText: "Quellen prüfen")
+        let assignment = BoardFormatting.assignmentEnvelope(assignmentId: "t_abc123", taskText: "Check the sources")
         check("Board assignment keeps its explicit result command", assignment.contains("paintade result done t_abc123") && !assignment.contains("\n"))
-        check("Board status labels remain German", BoardFormatting.statusGerman(.done) == "erledigt" && BoardFormatting.statusGerman(.failed) == "fehlgeschlagen")
+        check("Board status labels are English", BoardFormatting.statusLabel(.done) == "complete" && BoardFormatting.statusLabel(.failed) == "failed")
 
         print("\nInput and layout:")
         check("terminal input submits with carriage return", TerminalInput.submitting("fertig") == "fertig\r" && TerminalInput.submitting("fertig\r") == "fertig\r")
         let feedbackCenter = CommandFeedbackCenter()
-        let feedbackChannel = feedbackCenter.begin(input: "Sende an Worker", source: .typed)
-        feedbackChannel.commandComplete("Peer-Nachricht an Worker eingereiht")
-        feedbackChannel.respond("Peer-Nachricht an Worker eingereiht")
+        let feedbackChannel = feedbackCenter.begin(input: "Send to Worker", source: .typed)
+        feedbackChannel.commandComplete("Peer message to Worker queued")
+        feedbackChannel.respond("Peer message to Worker queued")
         check("command feedback completes ordinary typed replies", feedbackCenter.entries.first?.state == .completed)
-        let confirmationChannel = feedbackCenter.begin(input: "Sende an Worker", source: .voice, displaySource: "FUSION VOICE")
-        confirmationChannel.commandAwaitingConfirmation("Soll ich das senden?", targetName: "Worker")
-        confirmationChannel.respond("Soll ich das senden?")
+        let confirmationChannel = feedbackCenter.begin(input: "Send to Worker", source: .voice, displaySource: "FUSION VOICE")
+        confirmationChannel.commandAwaitingConfirmation("Should I send it?", targetName: "Worker")
+        confirmationChannel.respond("Should I send it?")
         check("command feedback keeps confirmation visible", feedbackCenter.entries.first?.state == .awaitingConfirmation && feedbackCenter.entries.first?.targetName == "Worker")
-        confirmationChannel.commandState(.expired, detail: "Bestätigung abgelaufen", targetName: nil)
+        confirmationChannel.commandState(.expired, detail: "Confirmation expired", targetName: nil)
         check("command feedback exposes expired confirmations", feedbackCenter.entries.first?.state == .expired)
-        let feedbackPeerChannel = feedbackCenter.begin(input: "Bitte prüfen", source: .typed)
+        let feedbackPeerChannel = feedbackCenter.begin(input: "Please check", source: .typed)
         let feedbackPeer = PeerMessage(
             id: "feedback-peer",
             senderAgentID: nil,
-            senderName: "Du",
+            senderName: "User",
             targetAgentID: "worker-id",
             targetName: "Worker",
-            body: "Bitte prüfen",
+            body: "Please check",
             conversationID: nil,
             replyToID: nil,
             status: .queued,
@@ -271,7 +271,7 @@ enum SelfTest {
         )
         feedbackPeerChannel.peerMessageCreated(feedbackPeer)
         check("command feedback tracks peer queue state", feedbackCenter.entries.first?.state == .queued && feedbackCenter.entries.first?.peerMessageID == "feedback-peer")
-        check("command feedback keeps command text session-only", feedbackCenter.entries.first?.input == "Bitte prüfen")
+        check("command feedback keeps command text session-only", feedbackCenter.entries.first?.input == "Please check")
         check("process-tree traversal is child-first data independent", ProcessTreeTermination.descendantPIDs(of: 1, processes: [(pid: 2, parentPID: 1), (pid: 3, parentPID: 2), (pid: 4, parentPID: 9)]) == [2, 3])
         let canvas = NSRect(x: 0, y: 0, width: 1200, height: 800)
         let frames = WindowLayout.frames(agentCount: 2, browserCount: 1, canvas: canvas)

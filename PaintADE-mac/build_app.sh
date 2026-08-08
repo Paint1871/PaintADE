@@ -90,9 +90,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
         </dict>
     </array>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>PaintADE nutzt Spracherkennung, um Agenten per Stimme zu steuern.</string>
+    <string>PaintADE uses speech recognition to control agents by voice.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PaintADE nutzt das Mikrofon für Sprachbefehle.</string>
+    <string>PaintADE uses the microphone for voice commands.</string>
     <!-- Qwen TTS sometimes returns temporary http:// OSS URLs; we upgrade to
          https in code, but allow local-network/media fallbacks safely. -->
     <key>NSAppTransportSecurity</key>

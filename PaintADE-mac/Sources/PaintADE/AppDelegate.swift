@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else {
                 return BridgeProtocol.Response(
                     requestID: request.id, ok: false, errorCode: .unavailable,
-                    message: "Die App beendet sich gerade.", dataJSON: nil
+                    message: "The app is shutting down.", dataJSON: nil
                 )
             }
             let response = self.handleBridgeRequest(request, authority: authority)
@@ -112,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 action: "security.permissions",
                 source: "app", target: "",
                 outcome: "error:sandbox",
-                detail: "App-Sandbox inkompatibel mit der CLI-Bridge"
+                detail: "App Sandbox is incompatible with the CLI bridge"
             ))
         }
         bridgeStartFailureReason = nil
@@ -125,12 +125,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard startBridgeBeforeWorkspace() else {
             DispatchQueue.main.async {
                 let reason = self.bridgeStartFailureReason
-                    ?? "Die Bridge konnte nicht sicher gestartet werden."
+                    ?? "The bridge could not be started safely."
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = reason.contains("läuft bereits")
-                    ? "PaintADE läuft bereits"
-                    : "PaintADE-Bridge konnte nicht starten"
+                alert.messageText = reason.contains("already running")
+                    ? "PaintADE is already running"
+                    : "PaintADE bridge could not start"
                 alert.informativeText = reason
                 alert.addButton(withTitle: "OK")
                 alert.runModal()
@@ -164,7 +164,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.screenProvider = workspaceScreen
         commandFeedbackPanel.screenProvider = workspaceScreen
         popup.screenProvider = workspaceScreen
-        popup.attach(to: backgroundWindow)
+        popup.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
+        popup.attach(to: commandBar.panel)
         activityOverview.screenProvider = workspaceScreen
         settingsPanel.screenProvider = workspaceScreen
         onboardingPanel.screenProvider = workspaceScreen
@@ -177,14 +178,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         onboarding.onSendExample = { [weak self] agentName in
             guard let self else { return nil }
-            let input = "Sag \(agentName): \(OnboardingCoordinator.sampleTask)"
+            let input = "Tell \(agentName): \(OnboardingCoordinator.sampleTask)"
             let feedback = self.commandFeedback.begin(input: input, source: .typed, displaySource: "Onboarding")
             self.commandFeedbackPanel.show()
             guard let message = self.windowManager.sendPeerMessageFromUser(
                 toName: agentName,
                 text: OnboardingCoordinator.sampleTask
             ) else {
-                let detail = self.windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."
+                let detail = self.windowManager.lastPeerMessageFailureMessage ?? "Peer message could not be sent."
                 feedback.commandFailed(detail, targetName: agentName)
                 feedback.respond(detail)
                 return nil
@@ -286,7 +287,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.windowManager.openBrowser()
         }
         commandBar.onTypedCommand = { [weak self] text in
+            guard let self else { return false }
+            if self.popup.commitFromCommandBar(text) { return true }
+            self.submitCommand(text, source: .typed)
+            return false
+        }
+        commandBar.onCommandCommit = { [weak self] text in
+            self?.popup.hide()
             self?.submitCommand(text, source: .typed)
+        }
+        commandBar.onCommandTextChanged = { [weak self] text in
+            guard let self else { return }
+            self.popup.updateQuery(text)
+            self.commandBar.ensureCommandFieldFocus()
+        }
+        commandBar.onCommandFocusChanged = { [weak self] focused in
+            if focused {
+                self?.popup.show()
+            } else {
+                self?.popup.hide()
+            }
+        }
+        commandBar.onCommandEscape = { [weak self] in
+            self?.popup.hide()
+        }
+        commandBar.onCommandNavigate = { [weak self] delta in
+            self?.popup.navigate(delta) ?? false
+        }
+        commandBar.onCommandTab = { [weak self] in
+            self?.popup.autocomplete() ?? false
         }
         commandBar.onMicClick = { [weak self] in
             self?.voice?.toggleDictation()
@@ -356,15 +385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.selectTTSEngine(engine)
         }
         settingsPanel.onTestVoice = { [weak self] in
-            self?.windowManager.speech.speak("PaintADE. Die Stimme ist bereit.")
+            self?.windowManager.speech.speak("PaintADE. The voice is ready.")
         }
         settingsPanel.grokOAuthStatusProvider = {
             GrokOAuthStore.shared.statusLabel()
         }
         settingsPanel.grokRealtimeStatusProvider = { [weak self] in
-            if self?.grokRealtimeVoice?.isRunning == true { return "Läuft · native macOS Voice" }
-            if self?.grokRealtimeVoice?.isActive == true { return "Startet · native macOS Voice" }
-            return "Bereit"
+            if self?.grokRealtimeVoice?.isRunning == true { return "Running · native macOS Voice" }
+            if self?.grokRealtimeVoice?.isActive == true { return "Starting · native macOS Voice" }
+            return "Ready"
         }
         settingsPanel.grokVoiceProvider = { [weak self] in
             self?.config.grokRealtimeVoice ?? "eve"
@@ -439,26 +468,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Spotlight-style launcher + global hotkey (⌥Space).
         popup.agentsProvider = { [weak self] in self?.windowManager.agents() ?? [] }
         popup.onFocusAgent = { [weak self] name in
-            _ = self?.windowManager.focus(name: name)
+            guard let self else { return }
+            self.completeCommandAction("Focus \(name)") { feedback in
+                if self.windowManager.focus(name: name) {
+                    feedback.commandComplete("\(name) is in focus", targetName: name)
+                } else {
+                    feedback.commandFailed("\(name) could not be focused", targetName: name)
+                }
+            }
         }
         popup.onOpenProvider = { [weak self] provider in
-            self?.windowManager.openWindow(for: provider)
+            guard let self else { return }
+            self.completeCommandAction("Open \(provider.label)") { feedback in
+                let name = self.windowManager.openWindow(for: provider)
+                feedback.commandComplete("\(name) started", targetName: name)
+            }
         }
         popup.onOpenBrowser = { [weak self] in
-            self?.windowManager.openBrowser()
+            guard let self else { return }
+            self.completeCommandAction("Open browser") { feedback in
+                _ = self.windowManager.openBrowser()
+                feedback.commandComplete("Browser opened")
+            }
         }
         popup.onDispatchTyped = { [weak self] text in
             self?.submitCommand(text, source: .typed)
         }
-        popup.onNewProject = { [weak self] in self?.showNewProjectDialog() }
-        popup.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
-        popup.onOpenSettings = { [weak self] in self?.settingsPanel.show() }
-        popup.onSwitchProject = { [weak self] id in self?.windowManager.switchProject(to: id) }
+        popup.onNewProject = { [weak self] in
+            guard let self else { return }
+            self.completeCommandAction("New project") { feedback in
+                self.showNewProjectDialog()
+                feedback.commandComplete("New project dialog opened")
+            }
+        }
+        popup.onOpenProject = { [weak self] in
+            guard let self else { return }
+            self.completeCommandAction("Open project") { feedback in
+                self.windowManager.presentOpenProjectPanel()
+                feedback.commandComplete("Project picker opened")
+            }
+        }
+        popup.onOpenSettings = { [weak self] in
+            guard let self else { return }
+            self.completeCommandAction("Open settings") { feedback in
+                self.settingsPanel.show()
+                feedback.commandComplete("Settings opened")
+            }
+        }
+        popup.onSwitchProject = { [weak self] id in
+            guard let self else { return }
+            let project = self.windowManager.projects.first(where: { $0.id == id })
+            self.completeCommandAction("Switch project") { feedback in
+                guard let project else {
+                    feedback.commandFailed("Project is no longer available")
+                    return
+                }
+                if project.id == self.windowManager.currentProject?.id {
+                    feedback.commandComplete("Already in \(project.name)")
+                } else {
+                    self.windowManager.switchProject(to: project.id)
+                    feedback.commandComplete("Switched to \(project.name)")
+                }
+            }
+        }
         popup.projectsProvider = { [weak self] in
             guard let self else { return [] }
             return self.windowManager.projects.map { p in
                 (id: p.id, name: p.name, isCurrent: p.id == self.windowManager.currentProject?.id)
             }
+        }
+        popup.commandTextProvider = { [weak self] in self?.commandBar.commandText ?? "" }
+        popup.onRequestCommandFocus = { [weak self] in self?.commandBar.focusCommandField() }
+        popup.onReplaceCommandText = { [weak self] text in self?.commandBar.setCommandText(text) }
+        popup.onCommandSelection = { [weak self] in
+            self?.commandBar.clearCommandField()
+            self?.commandBar.blurFieldOnly()
         }
         activityOverview.overviewProvider = { [weak self] in
             self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
@@ -475,9 +559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             _ = self?.windowManager.focus(name: name)
         }
 
-        commandBar.onEmptyCommit = { [weak self] in
-            self?.popup.toggle()
-        }
+        commandBar.onEmptyCommit = { [weak self] in self?.popup.show() }
 
         let hotKey = HotKeyController()
         hotKey.onFire = { [weak self] in
@@ -531,6 +613,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ? CompositeFeedbackChannel([visual, windowManager.speech])
             : visual
         voice.dispatch(text, source: source, feedback: feedback)
+    }
+
+    /// Result selections from the integrated command surface use the same
+    /// ephemeral visual feedback as free-form typed commands. The action is
+    /// deliberately supplied by the caller because not every palette action
+    /// is a VoiceIntent (for example, opening the settings panel).
+    private func completeCommandAction(
+        _ input: String,
+        perform: (CommandFeedbackChannel) -> Void
+    ) {
+        let feedback = commandFeedback.begin(
+            input: input,
+            source: .typed,
+            displaySource: "COMMAND SEARCH"
+        )
+        commandFeedbackPanel.show()
+        perform(feedback)
     }
 
     // PaintADE owns workspace persistence through SessionStore/WindowManager.
@@ -602,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         startupFullscreenAttempts = 0
         // Create (or re-show) the workspace now that we are on the full-screen Space,
         // so the windows are born on the same Space as the background.
-        popup.attach(to: self.backgroundWindow)
+        popup.attach(to: commandBar.panel)
         ensureWorkspace()
         // AppKit can deliver the notification just before the new Space is
         // active. One deferred pass makes the auxiliary cards follow the
@@ -687,7 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // Garbage / unknown hosts are audited distinctly (detail
             // "unparseable", target = host only — never the query string).
             audit.record(URLBridgePolicy.garbageRefusalEvent(url: url))
-            speakURLRefusal("Diesen PaintADE-Befehl konnte ich nicht ausführen.")
+            speakURLRefusal("I could not execute this PaintADE command.")
             return
         }
 
@@ -702,7 +801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch URLBridgePolicy.disposition(for: command) {
         case .rejected:
             audit.record(URLBridgePolicy.refusalEvent(for: command))
-            speakURLRefusal("URL-Befehle sind deaktiviert — bitte nutze den paintade-Befehl im Terminal.")
+            speakURLRefusal("URL commands are disabled — use the paintade command in Terminal.")
         }
     }
 
@@ -739,7 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         guard let command = BridgeProtocol.Command(rawValue: request.cmd) else {
-            return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Befehl.", data: nil)
+            return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unknown command.", data: nil)
         }
 
         switch command {
@@ -747,7 +846,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let records = windowManager.agentRecords()
             return bridgeResponse(
                 request,
-                message: "\(records.count) Agenten offen.",
+                message: "\(records.count) agent(s) open.",
                 data: records.map(agentRecordData)
             )
 
@@ -759,7 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let target: URL
             if let rawURL = cleanArg(request.args["url"], max: 12_000) {
                 guard let parsed = URL(string: rawURL), BrowserNavigation.isWebURL(parsed) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Nur http/https-Adressen sind erlaubt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Only http/https addresses are allowed.", data: nil)
                 }
                 target = parsed
             } else {
@@ -768,21 +867,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let sourceName: String?
             if case .agent(let identity) = authority { sourceName = identity.name } else { sourceName = nil }
             guard let browserID = windowManager.openBrowser(url: target, sourceName: sourceName) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Browser-Karte konnte nicht geöffnet werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "The browser card could not be opened.", data: nil)
             }
-            return bridgeResponse(request, message: "Browser-Karte geöffnet.", data: ["browserID": browserID, "url": target.absoluteString])
+            return bridgeResponse(request, message: "Browser card opened.", data: ["browserID": browserID, "url": target.absoluteString])
 
         case .focus:
             guard didCreateWorkspace else { return workspaceStarting(request) }
             guard let reference = cleanArg(request.args["name"], max: 80)
                     ?? cleanArg(request.args["id"], max: 80) else {
-                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name oder ID fehlt.", data: nil)
+                return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name or ID is missing.", data: nil)
             }
             let resolved = windowManager.agentRecord(idOrName: reference)?.name ?? reference
             guard windowManager.focus(name: resolved) else {
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Kein Agent \(reference) gefunden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .notFound, message: "No agent named \(reference) was found.", data: nil)
             }
-            return bridgeResponse(request, message: "\(resolved) ist im Fokus.", data: nil)
+            return bridgeResponse(request, message: "\(resolved) is focused.", data: nil)
 
         case .spawn, .assign, .result, .collect, .board:
             return handleBoardRequest(request, authority: authority, command: command)
@@ -807,16 +906,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let providerID = cleanArg(request.args["provider"], max: 40),
                       let provider = Provider.resolve(id: providerID),
                       !provider.isPlainShell else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder ist unbekannt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider is missing or unknown.", data: nil)
                 }
                 if case .agent(let identity) = authority {
                     let spawned = windowManager.agentRecords().filter { $0.depth > 0 }.count
                     guard spawned < AppDelegate.globalSpawnCeiling else {
-                        return bridgeResponse(request, ok: false, error: .conflict, message: "Globales Spawn-Limit erreicht.", data: nil)
+                        return bridgeResponse(request, ok: false, error: .conflict, message: "The global spawn limit has been reached.", data: nil)
                     }
                     let depth = (windowManager.agentRecord(idOrName: identity.agentID)?.depth ?? 0) + 1
                     guard depth <= AppDelegate.peerSpawnDepthCeiling else {
-                        return bridgeResponse(request, ok: false, error: .conflict, message: "Peer-Spawn-Tiefe überschritten.", data: nil)
+                        return bridgeResponse(request, ok: false, error: .conflict, message: "The peer spawn depth limit has been exceeded.", data: nil)
                     }
                 }
                 let spawnDepth = authority.agentID == nil
@@ -834,7 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     authority: authority
                 )
                 guard let outcome else {
-                    return bridgeResponse(request, ok: false, error: .unavailable, message: "Agent konnte nicht gestartet werden.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .unavailable, message: "The agent could not be started.", data: nil)
                 }
                 var data = agentLaunchData(outcome.launch)
                 if let error = outcome.initialMessageError {
@@ -849,21 +948,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         ok: false,
                         error: error == .notFound ? .notFound : .unavailable,
                         message: outcome.rolledBack
-                            ? "Der Spawn wurde zurückgenommen, weil die initiale Peer-Nachricht nicht gespeichert werden konnte."
-                            : "Der Agent ist teilweise eingerichtet; sende die Nachricht erneut an seine Agent-ID, statt erneut zu spawnen.",
+                            ? "The spawn was rolled back because the initial peer message could not be stored."
+                            : "The agent is partially set up; send the message to its agent ID instead of spawning again.",
                         data: data
                     )
                 }
                 if let message = outcome.message {
                     data["message"] = PeerMessaging.messageData(message)
                 }
-                return bridgeResponse(request, message: "\(outcome.launch.name) gestartet — Peer-Nachrichten sind bereit.", data: data)
+                return bridgeResponse(request, message: "\(outcome.launch.name) started — peer messages are ready.", data: data)
 
             case .peerSend:
                 guard let target = cleanArg(request.args["to"], max: 80)
                         ?? cleanArg(request.args["target"], max: 80),
                       let text = cleanArg(request.args["text"], max: PeerMessaging.maxMessageLength) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel und Nachricht fehlen.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Target and message are required.", data: nil)
                 }
                 let message = try windowManager.sendPeerMessage(
                     toIDOrName: target,
@@ -872,7 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     replyToID: cleanArg(request.args["reply_to"], max: 160),
                     authority: authority
                 )
-                return bridgeResponse(request, message: "Nachricht \(message.id) gespeichert.", data: PeerMessaging.messageData(message))
+                return bridgeResponse(request, message: "Message \(message.id) stored.", data: PeerMessaging.messageData(message))
 
             case .peerInbox:
                 let limit = max(
@@ -885,13 +984,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let messages = try windowManager.peerInbox(for: authority, limit: limit)
                 return bridgeResponse(
                     request,
-                    message: messages.isEmpty ? "Posteingang ist leer." : "\(messages.count) Peer-Nachricht(en).",
+                    message: messages.isEmpty ? "Inbox is empty." : "\(messages.count) peer message(s).",
                     data: messages.map { PeerMessaging.messageData($0) }
                 )
 
             case .peerGet:
                 guard let id = cleanArg(request.args["id"], max: 160) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id fehlt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id is missing.", data: nil)
                 }
                 let message = try windowManager.peerMessage(id: id, for: authority)
                 return bridgeResponse(request, message: nil, data: PeerMessaging.messageData(message))
@@ -900,7 +999,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let id = cleanArg(request.args["id"], max: 160),
                       let statusRaw = cleanArg(request.args["status"], max: 20),
                       let status = PeerMessageStatus(rawValue: statusRaw) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id und status fehlen.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "message_id and status are required.", data: nil)
                 }
                 let message = try windowManager.completePeerMessage(
                     id: id,
@@ -908,14 +1007,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     error: cleanArg(request.args["error"], max: 2_000),
                     authority: authority
                 )
-                return bridgeResponse(request, message: "Nachricht \(status.rawValue).", data: PeerMessaging.messageData(message))
+                return bridgeResponse(request, message: "Message is \(status.rawValue).", data: PeerMessaging.messageData(message))
 
             case .memoryWrite:
                 guard let scopeRaw = cleanArg(request.args["scope"], max: 20),
                       let scope = PeerMemoryScope(rawValue: scopeRaw),
                       let key = cleanArg(request.args["key"], max: PeerMessaging.maxKeyLength),
                       let value = cleanArg(request.args["value"], max: PeerMessaging.maxMemoryValueLength) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope, key und value sind erforderlich.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope, key, and value are required.", data: nil)
                 }
                 let entry = try windowManager.writePeerMemory(
                     scope: scope,
@@ -924,7 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     value: value,
                     authority: authority
                 )
-                return bridgeResponse(request, message: "Memory gespeichert.", data: PeerMessaging.memoryData(entry))
+                return bridgeResponse(request, message: "Memory stored.", data: PeerMessaging.memoryData(entry))
 
             case .memoryRead, .memorySearch:
                 let scope = cleanArg(request.args["scope"], max: 20).flatMap(PeerMemoryScope.init(rawValue:))
@@ -939,23 +1038,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, message: nil, data: entries.map { PeerMessaging.memoryData($0) })
 
             default:
-                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Peer-Befehl.", data: nil)
+                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unknown peer command.", data: nil)
             }
         } catch let error as PeerMessagingError {
             switch error {
             case .unauthorized:
-                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Keine Berechtigung.", data: nil)
+                return bridgeResponse(request, ok: false, error: .unauthorized, message: "Permission denied.", data: nil)
             case .invalidArgs(let message):
                 return bridgeResponse(request, ok: false, error: .invalidArgs, message: message, data: nil)
             case .notFound:
-                return bridgeResponse(request, ok: false, error: .notFound, message: "Agent oder Nachricht nicht gefunden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .notFound, message: "Agent or message not found.", data: nil)
             case .conflict(let message):
                 return bridgeResponse(request, ok: false, error: .conflict, message: message, data: nil)
             case .persistence:
-                return bridgeResponse(request, ok: false, error: .unavailable, message: "Peer-Zustand konnte nicht gespeichert werden.", data: nil)
+                return bridgeResponse(request, ok: false, error: .unavailable, message: "Peer state could not be stored.", data: nil)
             }
         } catch {
-            return bridgeResponse(request, ok: false, error: .unavailable, message: "Die Peer-Anfrage konnte nicht verarbeitet werden.", data: nil)
+            return bridgeResponse(request, ok: false, error: .unavailable, message: "The peer request could not be processed.", data: nil)
         }
     }
 
@@ -971,7 +1070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             switch command {
             case .spawn:
                 guard mayBoardLead(authority) else {
-                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.message, data: nil)
                 }
                 // Global spawn ceiling for agent-initiated board spawns (design B4).
                 if case .agent = authority {
@@ -981,7 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .conflict,
-                            message: "Globales Spawn-Limit erreicht (\(AppDelegate.globalSpawnCeiling) aktive Agent-Karten).",
+                            message: "The global spawn limit has been reached (\(AppDelegate.globalSpawnCeiling) active agent cards).",
                             data: nil
                         )
                     }
@@ -989,7 +1088,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let providerID = cleanArg(request.args["provider"], max: 40),
                       let provider = Provider.resolve(id: providerID),
                       BoardProviders.isBoardCapable(provider.id) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider fehlt oder nicht board-fähig (claude, codex, gemini, opencode, qwen, grok).", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Provider is missing or not Board-capable (claude, codex, gemini, opencode, qwen, grok).", data: nil)
                 }
                 let name = cleanArg(request.args["name"], max: 80)
                 let task = cleanArg(request.args["task"], max: 12_000)
@@ -1009,7 +1108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .conflict,
-                            message: "\(launched.name) gestartet (idle). Gefährliche Aufgabe — Lead braucht App-YOLO oder User-Assign.",
+                            message: "\(launched.name) started (idle). Dangerous task — the lead needs App YOLO or a user assignment.",
                             data: [
                                 "name": launched.name,
                                 "agentID": launched.agentID,
@@ -1023,7 +1122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .conflict,
-                            message: "\(launched.name) gestartet — eine andere Sicherheitsabfrage wartet noch; Aufgabe nicht gesendet.",
+                            message: "\(launched.name) started — another safety confirmation is pending; the task was not sent.",
                             data: [
                                 "name": launched.name,
                                 "agentID": launched.agentID,
@@ -1035,7 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     voice?.dispatchBridgedBoardAssign(targetName: launched.name, text: task)
                     return bridgeResponse(
                         request,
-                        message: "\(launched.name) gestartet — Sicherheitsabfrage für die Aufgabe gestellt; sie entsteht erst bei Bestätigung.",
+                        message: "\(launched.name) started — safety confirmation requested; the task is created only after approval.",
                         data: [
                             "name": launched.name,
                             "agentID": launched.agentID,
@@ -1062,15 +1161,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } else {
                     data["state"] = "idle"
                 }
-                return bridgeResponse(request, message: "\(launched.name) gestartet.", data: data)
+                return bridgeResponse(request, message: "\(launched.name) started.", data: data)
 
             case .assign:
                 guard mayBoardLead(authority) else {
-                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.message, data: nil)
                 }
                 guard let target = cleanArg(request.args["to"], max: 80)
                         ?? cleanArg(request.args["name"], max: 80) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Ziel (to/name) fehlt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Target (to/name) is missing.", data: nil)
                 }
                 if request.args["cancel"] == "1" || request.args["cancel"] == "true" {
                     try windowManager.cancelBoardAssignment(nameOrID: target, authority: authority)
@@ -1078,7 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     let worker = windowManager.boardCenter.worker(agentID: agentID)
                     return bridgeResponse(
                         request,
-                        message: "Board-Aufgabe abgebrochen — Worker ist idle.",
+                        message: "Board task cancelled — worker is idle.",
                         data: [
                             "name": worker?.name ?? target,
                             "agentID": worker?.agentID ?? agentID,
@@ -1087,7 +1186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                 }
                 guard let text = cleanArg(request.args["text"], max: 12_000) ?? cleanArg(request.args["task"], max: 12_000) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Aufgabentext fehlt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Task text is missing.", data: nil)
                 }
                 windowManager.maybeDeliverBoardLeadWake(for: authority)
                 // SafetyGate parity (design B1): no deliver/commit until confirm or YOLO.
@@ -1097,7 +1196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .conflict,
-                            message: "Gefährliche Aufgabe — Lead braucht App-YOLO oder User-Assign.",
+                            message: "Dangerous task — the lead needs App YOLO or a user assignment.",
                             data: nil
                         )
                     }
@@ -1106,14 +1205,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .conflict,
-                            message: "Eine andere Sicherheitsabfrage wartet noch — es wurde nichts gesendet. Bitte kurz erneut versuchen.",
+                            message: "Another safety confirmation is pending — nothing was sent. Try again shortly.",
                             data: nil
                         )
                     }
                     voice?.dispatchBridgedBoardAssign(targetName: target, text: text)
                     return bridgeResponse(
                         request,
-                        message: "Sicherheitsabfrage für Aufgabe an \(target) gestellt — die Aufgabe entsteht erst bei Bestätigung.",
+                        message: "Safety confirmation requested for the task to \(target) — the task is created only after approval.",
                         data: nil
                     )
                 }
@@ -1123,9 +1222,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     assignedBy: authority.auditName,
                     authority: authority
                 )
-                var message = "Aufgabe an \(outcome.name) gesendet (\(outcome.channel))."
+                var message = "Task sent to \(outcome.name) (\(outcome.channel))."
                 if outcome.unreadResultWarning {
-                    message += " Hinweis: vorheriges Ergebnis war ungelesen — collect empfohlen."
+                    message += " Note: the previous result was unread — collect is recommended."
                 }
                 return bridgeResponse(
                     request,
@@ -1153,7 +1252,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Usage: result <done|blocked|failed> <assignmentId> \"<text>\"", data: nil)
                 }
                 guard let worker = windowManager.boardCenter.findWorker(assignmentId: assignmentId) else {
-                    return bridgeResponse(request, ok: false, error: .conflict, message: BoardError.conflictAssignment.germanMessage, data: nil)
+                    return bridgeResponse(request, ok: false, error: .conflict, message: BoardError.conflictAssignment.message, data: nil)
                 }
                 let origin = try windowManager.boardCenter.authorizeResult(
                     authority: authority,
@@ -1176,7 +1275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let updated = windowManager.boardCenter.worker(agentID: worker.agentID) ?? worker
                 return bridgeResponse(
                     request,
-                    message: "Ergebnis gemeldet (\(status.rawValue)).",
+                    message: "Result reported (\(status.rawValue)).",
                     data: BoardFormatting.workerDataDict(updated)
                 )
 
@@ -1185,16 +1284,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     if case .agent = authority { return true }
                     return false
                 }() else {
-                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                    return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.message, data: nil)
                 }
                 guard let target = cleanArg(request.args["name"], max: 80) ?? cleanArg(request.args["to"], max: 80) else {
-                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name fehlt.", data: nil)
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Name is missing.", data: nil)
                 }
                 // Workers may only collect own row
                 if case .agent(let id) = authority, !id.isOrchestrator {
                     guard let own = windowManager.boardCenter.resolveAgentID(nameOrID: target),
                           own == id.agentID else {
-                        return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.germanMessage, data: nil)
+                        return bridgeResponse(request, ok: false, error: .unauthorized, message: BoardError.unauthorized.message, data: nil)
                     }
                 }
                 let w = try windowManager.boardCenter.collect(agentIDOrName: target)
@@ -1218,7 +1317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
 
             default:
-                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unbekannter Board-Befehl.", data: nil)
+                return bridgeResponse(request, ok: false, error: .unknownCommand, message: "Unknown Board command.", data: nil)
             }
         } catch let error as BoardError {
             let code: BridgeProtocol.ErrorCode
@@ -1229,9 +1328,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .invalidArgs, .noSession: code = .invalidArgs
             case .undelivered, .cliMissing: code = .unavailable
             }
-            return bridgeResponse(request, ok: false, error: code, message: error.germanMessage, data: nil)
+            return bridgeResponse(request, ok: false, error: code, message: error.message, data: nil)
         } catch {
-            return bridgeResponse(request, ok: false, error: .unavailable, message: "Die Board-Anfrage konnte nicht verarbeitet werden.", data: nil)
+            return bridgeResponse(request, ok: false, error: .unavailable, message: "The Board request could not be processed.", data: nil)
         }
     }
 
@@ -1255,7 +1354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func workspaceStarting(_ request: BridgeProtocol.Request) -> BridgeProtocol.Response {
-        bridgeResponse(request, ok: false, error: .unavailable, message: "Die Arbeitsfläche startet gerade — bitte kurz warten und erneut versuchen.", data: nil)
+        bridgeResponse(request, ok: false, error: .unavailable, message: "The workspace is starting — wait a moment and try again.", data: nil)
     }
 
     private func cleanArg(_ value: String?, max: Int) -> String? {
@@ -1317,7 +1416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             var data: [String: Any] = ["researchID": launch.researchID, "kind": launch.kind]
             if let url = launch.url { data["url"] = url.absoluteString }
             if let path = launch.path { data["path"] = path }
-            return bridgeResponse(request, message: "Preview geöffnet.", data: data)
+            return bridgeResponse(request, message: "Preview opened.", data: data)
         }
     }
 
@@ -1329,15 +1428,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sourceAgentID: String?
     ) -> PreviewOutcome {
         guard (rawURL != nil) != (relativePath != nil) else {
-            return .invalid("Preview braucht genau eine http/https-URL oder einen relativen HTML-Pfad.")
+            return .invalid("Preview requires exactly one http/https URL or a relative HTML path.")
         }
 
         if let rawURL {
             guard let url = URL(string: rawURL), BrowserNavigation.isWebURL(url) else {
-                return .invalid("Preview erlaubt nur http/https-Adressen.")
+                return .invalid("Preview accepts only http/https addresses.")
             }
             guard let researchID = windowManager.openBrowser(url: url, title: title, sourceName: sourceName) else {
-                return .unavailable("Preview konnte nicht geöffnet werden.")
+                return .unavailable("Preview could not be opened.")
             }
             return .opened(PreviewLaunch(researchID: researchID, kind: "url", url: url, path: nil))
         }
@@ -1351,7 +1450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let relativePath,
               let workspace,
               let local = BrowserNavigation.resolveLocalPreview(relativePath: relativePath, workspace: workspace) else {
-            return .invalid("HTML-Preview muss auf eine vorhandene .html/.htm-Datei im Workspace zeigen.")
+            return .invalid("The HTML preview must point to an existing .html/.htm file in the workspace.")
         }
         guard let researchID = windowManager.openBrowser(
             url: local.fileURL,
@@ -1359,7 +1458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sourceName: sourceName,
             localReadAccessURL: local.readAccessURL
         ) else {
-            return .unavailable("HTML-Preview konnte nicht geöffnet werden.")
+            return .unavailable("The HTML preview could not be opened.")
         }
         return .opened(PreviewLaunch(researchID: researchID, kind: "file", url: nil, path: relativePath))
     }
@@ -1456,7 +1555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.reanchorFocusPresentation()
         _ = commandBar.reanchorWorkspace()
         commandFeedbackPanel.reanchorWorkspace()
-        popup.attach(to: backgroundWindow)
+        popup.attach(to: commandBar.panel)
         popup.reanchorWorkspace()
         activityOverview.reanchorWorkspace()
         settingsPanel.reanchorWorkspace()
@@ -1526,11 +1625,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let alert = NSAlert()
-        alert.messageText = "«\(name)» beenden?"
-        alert.informativeText = "Damit stoppe ich den Prozess."
+        alert.messageText = "Close «\(name)»?"
+        alert.informativeText = "This will stop the process."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Beenden")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
         if alert.runModal() == .alertFirstButtonReturn {
             _ = windowManager.closeAgent(named: name)
         }
@@ -1540,19 +1639,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard AppConfig.confirmationModes.contains(mode), mode != config.confirmMode else { return }
         if mode == "yolo" {
             let alert = NSAlert()
-            alert.messageText = "YOLO-Modus aktivieren?"
-            alert.informativeText = "PaintADE bestätigt Aufgaben und das Schließen von Agenten automatisch. Nutze ihn nur für vertrauenswürdige Projekte."
+            alert.messageText = "Enable YOLO mode?"
+            alert.informativeText = "PaintADE will automatically confirm tasks and agent closures. Use it only for trusted projects."
             alert.alertStyle = .warning
-            alert.addButton(withTitle: "YOLO aktivieren")
-            alert.addButton(withTitle: "Abbrechen")
+            alert.addButton(withTitle: "Enable YOLO")
+            alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
         config.confirmMode = mode
         AppConfig.write { $0["confirmMode"] = mode }
         voice?.setConfirmationMode(mode)
         commandBar.setYoloMode(mode == "yolo")
-        audit.record(AuditEvent(action: "yolo.app", source: "user", target: "", outcome: mode, detail: "App-Bestätigungen"))
-        windowManager.speech.respond(mode == "yolo" ? "YOLO-Modus aktiv." : "Sicherheitsmodus aktualisiert.")
+        audit.record(AuditEvent(action: "yolo.app", source: "user", target: "", outcome: mode, detail: "App confirmations"))
+        windowManager.speech.respond(mode == "yolo" ? "YOLO mode active." : "Safety mode updated.")
     }
 
     /// BYOK: `nil` = leave key unchanged, `""` = remove, non-empty = set.
@@ -1595,9 +1694,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 .compactMap { $0 }.joined(separator: ",")
         ))
         if cleared && !setGroq && !setDash {
-            windowManager.speech.respond("API-Keys gelöscht.")
+            windowManager.speech.respond("API keys cleared.")
         } else {
-            windowManager.speech.respond("Keys gespeichert. Stimme und Erkennung nutzen die neuen Werte.")
+            windowManager.speech.respond("Keys saved. Voice and transcription now use the new values.")
         }
         settingsPanel.refreshIfVisible()
     }
@@ -1606,7 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateGrokRealtimeDockState(_ stateText: String? = nil) {
         if let stateText,
-           stateText.localizedCaseInsensitiveContains("fehler") {
+           stateText.localizedCaseInsensitiveContains("error") {
             grokRealtimeError = stateText
         }
         let state: GrokVoiceDockState
@@ -1652,8 +1751,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if grokOAuthLogin?.isRunning == true { return }
         guard let executable = grokExecutableURL() else {
             showGrokAlert(
-                title: "Grok CLI nicht gefunden",
-                message: "PaintADE erwartet den installierten Grok-Build-CLI unter ~/.grok/bin/grok. Installiere oder starte den CLI einmal, dann verbinde OAuth erneut."
+                title: "Grok CLI not found",
+                message: "PaintADE expects the installed Grok build CLI at ~/.grok/bin/grok. Install or run the CLI once, then connect OAuth again."
             )
             return
         }
@@ -1667,15 +1766,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.grokOAuthLogin = nil
                 self?.settingsPanel.refreshIfVisible()
                 self?.onboardingCoordinator?.refresh()
-                self?.windowManager.speech.respond("Grok-OAuth wurde aktualisiert.")
+                self?.windowManager.speech.respond("Grok OAuth was updated.")
             }
         }
         do {
             try process.run()
             grokOAuthLogin = process
-            windowManager.speech.respond("Grok-OAuth-Anmeldung im Browser geöffnet.")
+            windowManager.speech.respond("Grok OAuth login opened in the browser.")
         } catch {
-            showGrokAlert(title: "Grok-OAuth konnte nicht starten", message: error.localizedDescription)
+            showGrokAlert(title: "Grok OAuth could not start", message: error.localizedDescription)
         }
     }
 
@@ -1687,8 +1786,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.pendingGrokConfirmation = nil
             self.pendingGrokConfirmationExpiry = nil
             let feedback = self.grokFeedback(for: pending)
-            feedback.commandState(.expired, detail: "Bestätigung abgelaufen", targetName: nil)
-            feedback.respond("Die Bestätigung ist abgelaufen. Ich habe nichts ausgeführt.")
+            feedback.commandState(.expired, detail: "Confirmation expired", targetName: nil)
+            feedback.respond("The confirmation expired. Nothing was executed.")
             PaintADELog.event("GrokVoice", "confirmation expired")
         }
         pendingGrokConfirmationExpiry = expiry
@@ -1721,8 +1820,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch GrokOAuthStore.shared.state() {
         case .missing, .invalid:
             showGrokAlert(
-                title: "Grok-OAuth fehlt",
-                message: "Verbinde zuerst Grok-OAuth. PaintADE übernimmt dabei die bestehende Grok-CLI-Sitzung und speichert keinen eigenen Token."
+                title: "Grok OAuth is missing",
+                message: "Connect Grok OAuth first. PaintADE uses the existing Grok CLI session and stores no separate token."
             )
             return
         case .connected, .expired:
@@ -1737,7 +1836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             voice: config.grokRealtimeVoice,
             idleTimeout: config.grokRealtimeIdleTimeoutSec
         ) { [weak self] name, arguments in
-            guard let self else { return ["ok": false, "error": "PaintADE ist nicht verfügbar."] }
+            guard let self else { return ["ok": false, "error": "PaintADE is unavailable."] }
             // The native WebSocket callback runs off the main queue;
             // WindowManager and AppKit state are main-thread-owned. Keep the
             // bridge synchronous so each function call gets one result.
@@ -1762,7 +1861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let hadPendingGrokConfirmation = self?.pendingGrokConfirmation != nil
             self?.clearGrokConfirmation(
                 state: .failed,
-                detail: "Grok-Realtime-Verbindung fehlgeschlagen: \(message)"
+                detail: "Grok Realtime connection failed: \(message)"
             )
             self?.windowManager.speech.setSuppressed(false)
             panel?.updateError(message)
@@ -1813,11 +1912,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.speech.setSuppressed(false)
         clearGrokConfirmation(
             state: .cancelled,
-            detail: "Grok Voice wurde beendet; die offene Bestätigung ist verworfen."
+            detail: "Grok Voice stopped; the pending confirmation was discarded."
         )
         grokRealtimePanel?.setSpeaking(false)
-        grokRealtimePanel?.updateState("Bereit")
-        grokRealtimePanel?.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
+        grokRealtimePanel?.updateState("Ready")
+        grokRealtimePanel?.updateTranscript("Click me or press \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
         if showPanel {
             grokRealtimePanel?.show()
         }
@@ -1848,8 +1947,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.imageArtifacts.remove(artifact)
         }
         panel.updateImageArtifacts(imageArtifacts.artifacts)
-        panel.updateState("Bereit")
-        panel.updateTranscript("Klick mich oder nutze \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
+        panel.updateState("Ready")
+        panel.updateTranscript("Click me or press \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
         grokRealtimePanel = panel
         if forceShow || config.grokRealtimeBuddyEnabled {
             panel.show()
@@ -1989,13 +2088,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func finalizeGrokFeedback(_ feedback: FeedbackChannel, result: [String: Any]) {
         if result["confirmationRequired"] as? Bool == true {
-            let detail = (result["message"] as? String) ?? "Bestätigung erforderlich."
+            let detail = (result["message"] as? String) ?? "Confirmation required."
             feedback.commandAwaitingConfirmation(detail)
             feedback.respond(detail)
             return
         }
         if result["cancelled"] as? Bool == true {
-            let detail = (result["message"] as? String) ?? "Aktion abgebrochen."
+            let detail = (result["message"] as? String) ?? "Action cancelled."
             feedback.commandCancelled(detail)
             feedback.respond(detail)
             return
@@ -2007,7 +2106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let ok = result["ok"] as? Bool == true
         let detail = (result[ok ? "message" : "error"] as? String)
-            ?? (ok ? (result["summary"] as? String) ?? "Grok-Aktion abgeschlossen." : "Grok-Aktion fehlgeschlagen.")
+            ?? (ok ? (result["summary"] as? String) ?? "Grok action complete." : "Grok action failed.")
         if ok {
             feedback.commandComplete(detail)
         } else {
@@ -2075,7 +2174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .opened(let launch):
                 var result: [String: Any] = [
                     "ok": true,
-                    "message": "Preview geöffnet.",
+                    "message": "Preview opened.",
                     "researchID": launch.researchID,
                     "kind": launch.kind,
                 ]
@@ -2099,18 +2198,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let referenceProvided = arguments.keys.contains("reference")
             let rawReference = cleanGrokArgument(arguments["reference"], max: 240)
             guard !referenceProvided || rawReference != nil else {
-                return ["ok": false, "error": "Die Browser-Referenz ist ungültig."]
+                return ["ok": false, "error": "The browser reference is invalid."]
             }
             let cards = windowManager.browserCards()
             guard let targetID = resolveGrokBrowserID(reference: rawReference, cards: cards),
                   let target = cards.first(where: { $0.id == targetID }) else {
                 let contextual = GrokVoiceBrowserCloseTarget.isContextualReference(rawReference)
-                let referenceLabel = rawReference ?? "diesem Titel"
+                let referenceLabel = rawReference ?? "this title"
                 let error = contextual
                     ? (cards.count > 1
-                        ? "Welche Browserkarte soll ich fokussieren?"
-                        : "Keine geöffnete Browserkarte zum Fokussieren.")
-                    : "Keine geöffnete Browserkarte namens \(referenceLabel) gefunden."
+                        ? "Which browser card should I focus?"
+                        : "No open browser card is available to focus.")
+                    : "No open browser card named \(referenceLabel) was found."
                 return [
                     "ok": false,
                     "error": error,
@@ -2118,7 +2217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ]
             }
             guard windowManager.focusBrowser(id: target.id) else {
-                return ["ok": false, "error": "\(target.title) konnte nicht fokussiert werden."]
+                return ["ok": false, "error": "\(target.title) could not be focused."]
             }
             return [
                 "ok": true,
@@ -2128,25 +2227,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "title": target.title,
                     "url": target.url.absoluteString,
                 ],
-                "message": "\(target.title) ist groß im Fokus.",
+                "message": "\(target.title) is the primary focus card.",
             ]
 
         case "paintade_close_browser":
             let referenceProvided = arguments.keys.contains("reference")
             let rawReference = cleanGrokArgument(arguments["reference"], max: 240)
             guard !referenceProvided || rawReference != nil else {
-                return ["ok": false, "error": "Die Browser-Referenz ist ungültig."]
+                return ["ok": false, "error": "The browser reference is invalid."]
             }
             let cards = windowManager.browserCards()
             guard let targetID = resolveGrokBrowserID(reference: rawReference, cards: cards),
                   let target = cards.first(where: { $0.id == targetID }) else {
                 let contextual = GrokVoiceBrowserCloseTarget.isContextualReference(rawReference)
-                let referenceLabel = rawReference ?? "diesem Titel"
+                let referenceLabel = rawReference ?? "this title"
                 let error = contextual
                     ? (cards.count > 1
-                        ? "Welche Browserkarte soll ich schließen?"
-                        : "Keine eindeutige Browserkarte zum Schließen ist geöffnet.")
-                    : "Keine geöffnete Browserkarte namens \(referenceLabel) gefunden."
+                        ? "Which browser card should I close?"
+                        : "No unambiguous open browser card is available to close.")
+                    : "No open browser card named \(referenceLabel) was found."
                 return [
                     "ok": false,
                     "error": error,
@@ -2154,7 +2253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ]
             }
             guard pendingGrokConfirmation == nil else {
-                return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Schließen einer Browserkarte."]
+                return ["ok": false, "error": "A browser-card close confirmation is already pending."]
             }
             if !config.bypassesConfirmations {
                 armGrokConfirmation(.closeBrowser(id: target.id, feedback: feedback))
@@ -2167,15 +2266,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         "title": target.title,
                         "url": target.url.absoluteString,
                     ],
-                    "message": "Soll ich die Browserkarte \(target.title) wirklich schließen? Frage den Nutzer nach Ja oder Nein.",
+                    "message": "Should I really close the browser card \(target.title)? Ask the user for yes or no.",
                 ]
             }
             guard windowManager.closeBrowser(id: target.id) else {
-                return ["ok": false, "error": "\(target.title) konnte nicht geschlossen werden."]
+                return ["ok": false, "error": "\(target.title) could not be closed."]
             }
             return [
                 "ok": true,
-                "message": "\(target.title) wurde geschlossen.",
+                "message": "\(target.title) was closed.",
                 "browserID": target.id,
             ]
 
@@ -2185,7 +2284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   !provider.isPlainShell else {
                 return [
                     "ok": false,
-                    "error": "Unbekannter oder nicht unterstützter Agent-Provider.",
+                    "error": "Unknown or unsupported agent provider.",
                     "availableProviders": providers.map(\.id),
                 ]
             }
@@ -2193,7 +2292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let task = cleanGrokArgument(arguments["task"], max: 12_000)
             let conversationID = cleanGrokArgument(arguments["conversation_id"], max: PeerMessaging.maxConversationIDLength)
             guard !arguments.keys.contains("conversation_id") || conversationID != nil else {
-                return ["ok": false, "error": "conversation_id ist ungültig."]
+                return ["ok": false, "error": "conversation_id is invalid."]
             }
 
             // Match the current MCP peer_spawn contract while keeping the
@@ -2210,7 +2309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ) else {
                 return [
                     "ok": false,
-                    "error": "\(provider.label) konnte nicht gestartet werden. Prüfe, ob die Provider-CLI installiert und angemeldet ist.",
+                    "error": "\(provider.label) could not be started. Check that the provider CLI is installed and logged in.",
                 ]
             }
             let agent: [String: Any] = [
@@ -2231,22 +2330,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ]
                 if !outcome.rolledBack { failure["retryAgentID"] = outcome.launch.agentID }
                 failure["message"] = outcome.rolledBack
-                    ? "Der Spawn wurde zurückgenommen, weil die initiale Peer-Nachricht nicht gespeichert werden konnte."
-                    : "Der Agent ist teilweise eingerichtet; sende die Nachricht an seine Agent-ID, statt erneut zu spawnen."
+                    ? "The spawn was rolled back because the initial peer message could not be stored."
+                    : "The agent is partially set up; send the message to its agent ID instead of spawning again."
                 return failure
             }
             if let message = outcome.message {
                 feedback.peerMessageCreated(message)
                 return [
                     "ok": true,
-                    "message": "\(outcome.launch.name) wurde geöffnet; der Erstauftrag liegt als Peer-Nachricht in seiner Inbox.",
+                    "message": "\(outcome.launch.name) was opened; the initial task is in its inbox as a peer message.",
                     "agent": agent,
                     "peerMessage": PeerMessaging.messageData(message, fullBody: false),
                 ]
             }
             return [
                 "ok": true,
-                "message": "\(outcome.launch.name) wurde geöffnet.",
+                "message": "\(outcome.launch.name) was opened.",
                 "agent": agent,
             ]
 
@@ -2255,18 +2354,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                   let target = windowManager.resolveAgentName(rawName) else {
                 return [
                     "ok": false,
-                    "error": "Kein geöffneter PaintADE-Agent namens \(cleanGrokArgument(arguments["name"], max: 120) ?? "diesem Namen").",
+                    "error": "No open PaintADE agent named \(cleanGrokArgument(arguments["name"], max: 120) ?? "this name") was found.",
                     "availableAgents": windowManager.agents().map(\.name),
                 ]
             }
             guard windowManager.focus(name: target) else {
-                return ["ok": false, "error": "\(target) konnte nicht fokussiert werden."]
+                return ["ok": false, "error": "\(target) could not be focused."]
             }
             return [
                 "ok": true,
                 "mode": "focus",
                 "agent": target,
-                "message": "\(target) ist groß im Fokus; Agenten stehen rechts als Zeilen, Browserkarten darunter.",
+                "message": "\(target) is the primary focus card; agents appear as rows on the right and browser cards below.",
             ]
 
         case "paintade_exit_focus":
@@ -2276,8 +2375,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "mode": "normal",
                 "restored": restored,
                 "message": restored
-                    ? "Das normale Workspace-Layout ist wiederhergestellt."
-                    : "Der Fokusmodus war nicht aktiv.",
+                    ? "The normal workspace layout was restored."
+                    : "Focus mode was not active.",
             ]
 
         case "paintade_close_agent":
@@ -2286,7 +2385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard !nameArgumentProvided || rawName != nil else {
                 return [
                     "ok": false,
-                    "error": "Der optionale Agentenname ist ungültig.",
+                    "error": "The optional agent name is invalid.",
                 ]
             }
             let openNames = windowManager.agents().map(\.name)
@@ -2299,10 +2398,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let error: String
                 if contextual {
                     error = openNames.count > 1
-                        ? "Welchen Agenten soll ich beenden? Offen sind: \(openNames.joined(separator: ", "))."
-                        : "Kein eindeutiger Agent zum Beenden ist geöffnet."
+                        ? "Which agent should I close? Open agents: \(openNames.joined(separator: ", "))."
+                        : "No unambiguous agent is open to close."
                 } else {
-                    error = "Kein geöffneter PaintADE-Agent namens \(rawName ?? "diesem Namen")."
+                    error = "No open PaintADE agent named \(rawName ?? "this name") was found."
                 }
                 var result: [String: Any] = [
                     "ok": false,
@@ -2313,11 +2412,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return result
             }
             guard pendingGrokConfirmation == nil else {
-                return ["ok": false, "error": "Es wartet bereits eine Bestätigung zum Beenden eines Agents."]
+                return ["ok": false, "error": "An agent-close confirmation is already pending."]
             }
             if !config.bypassesConfirmations {
                 guard let record = windowManager.agentRecord(idOrName: target) else {
-                    return ["ok": false, "error": "Der Agent ist nicht mehr geöffnet."]
+                    return ["ok": false, "error": "The agent is no longer open."]
                 }
                 armGrokConfirmation(.closeAgent(id: record.id, name: record.name, feedback: feedback))
                 return [
@@ -2325,52 +2424,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "confirmationRequired": true,
                     "action": "close_agent",
                     "agent": target,
-                    "message": "Soll ich \(target) wirklich beenden? Frage den Nutzer nach Ja oder Nein.",
+                    "message": "Should I really close \(target)? Ask the user for yes or no.",
                 ]
             }
             guard windowManager.closeAgent(named: target) else {
-                return ["ok": false, "error": "\(target) konnte nicht beendet werden."]
+                return ["ok": false, "error": "\(target) could not be closed."]
             }
-            return ["ok": true, "message": "\(target) wurde beendet.", "agent": target]
+            return ["ok": true, "message": "\(target) was closed.", "agent": target]
 
         case "paintade_confirm_close":
             guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "Es wartet keine Bestätigung zum Beenden eines Agents."]
+                return ["ok": false, "error": "No agent-close confirmation is pending."]
             }
             guard case let .closeAgent(targetID, targetName, _) = pending else {
-                return ["ok": false, "error": "Es wartet keine Bestätigung zum Beenden eines Agents."]
+                return ["ok": false, "error": "No agent-close confirmation is pending."]
             }
             clearGrokConfirmation()
             let approved = arguments["approved"] as? Bool ?? false
             guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Das Beenden von \(targetName) wurde verworfen."]
+                return ["ok": true, "cancelled": true, "message": "Closing \(targetName) was cancelled."]
             }
             guard windowManager.closeAgent(idOrName: targetID) else {
-                return ["ok": false, "error": "\(targetName) konnte nicht beendet werden."]
+                return ["ok": false, "error": "\(targetName) could not be closed."]
             }
-            return ["ok": true, "message": "\(targetName) wurde beendet.", "agent": targetName]
+            return ["ok": true, "message": "\(targetName) was closed.", "agent": targetName]
 
         case "paintade_confirm_close_browser":
             guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "Es wartet keine Bestätigung zum Schließen einer Browserkarte."]
+                return ["ok": false, "error": "No browser-card close confirmation is pending."]
             }
             guard case let .closeBrowser(targetID, _) = pending else {
-                return ["ok": false, "error": "Es wartet keine Bestätigung zum Schließen einer Browserkarte."]
+                return ["ok": false, "error": "No browser-card close confirmation is pending."]
             }
             clearGrokConfirmation()
             let approved = arguments["approved"] as? Bool ?? false
             guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Das Schließen der Browserkarte wurde verworfen."]
+                return ["ok": true, "cancelled": true, "message": "Closing the browser card was cancelled."]
             }
             guard let target = windowManager.browserCards().first(where: { $0.id == targetID }) else {
-                return ["ok": false, "error": "Die angefragte Browserkarte ist nicht mehr geöffnet."]
+                return ["ok": false, "error": "The requested browser card is no longer open."]
             }
             guard windowManager.closeBrowser(id: target.id) else {
-                return ["ok": false, "error": "\(target.title) konnte nicht geschlossen werden."]
+                return ["ok": false, "error": "\(target.title) could not be closed."]
             }
             return [
                 "ok": true,
-                "message": "\(target.title) wurde geschlossen.",
+                "message": "\(target.title) was closed.",
                 "browserID": target.id,
             ]
 
@@ -2378,16 +2477,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard windowManager.isPersistenceOperational else {
                 return [
                     "ok": false,
-                    "error": "Peer-Inbox ist wegen eines Persistenzfehlers vorübergehend nicht verfügbar.",
+                    "error": "The peer inbox is temporarily unavailable because of a persistence error.",
                 ]
             }
             let requestedLimit = (arguments["limit"] as? Int) ?? PeerMessaging.defaultInboxLimit
             let limit = max(1, min(requestedLimit, PeerMessaging.maxInboxLimit))
             let messages = windowManager.currentPeerInboxForVoice(limit: limit)
             let summary = messages.isEmpty
-                ? "Keine neuen Peer-Nachrichten für aktuell geöffnete Agenten."
+                ? "No new peer messages for currently open agents."
                 : String(messages.map {
-                    "Neue Peer-Nachricht an \($0.targetName) von \($0.senderName): \($0.body)"
+                    "New peer message to \($0.targetName) from \($0.senderName): \($0.body)"
                 }.joined(separator: "\n").prefix(8_000))
 
             return [
@@ -2411,13 +2510,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
                 return ["ok": true, "memory": entries.map { PeerMessaging.memoryData($0) }]
             } catch {
-                return ["ok": false, "error": "Shared Memory konnte nicht gelesen werden."]
+                return ["ok": false, "error": "Shared Memory could not be read."]
             }
 
         case "paintade_memory_write":
             guard let key = cleanGrokArgument(arguments["key"], max: PeerMessaging.maxKeyLength),
                   let value = cleanGrokArgument(arguments["value"], max: PeerMessaging.maxMemoryValueLength) else {
-                return ["ok": false, "error": "Memory-Key oder Wert fehlt bzw. ist zu lang."]
+                return ["ok": false, "error": "Memory key or value is missing or too long."]
             }
             do {
                 let entry = try windowManager.writePeerMemory(
@@ -2427,36 +2526,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     value: value,
                     authority: .user
                 )
-                return ["ok": true, "message": "Shared Memory gespeichert.", "memory": PeerMessaging.memoryData(entry)]
+                return ["ok": true, "message": "Shared Memory stored.", "memory": PeerMessaging.memoryData(entry)]
             } catch {
-                return ["ok": false, "error": "Shared Memory konnte nicht gespeichert werden."]
+                return ["ok": false, "error": "Shared Memory could not be stored."]
             }
 
         case "paintade_send":
             guard let to = cleanGrokArgument(arguments["to"], max: 120),
                   let text = cleanGrokArgument(arguments["text"], max: PeerMessaging.maxMessageLength) else {
-                return ["ok": false, "error": "Ziel oder Nachricht fehlt bzw. ist zu lang."]
+                return ["ok": false, "error": "Target or message is missing or too long."]
             }
             let imageID = cleanGrokArgument(arguments["image_id"], max: 160)
             guard !arguments.keys.contains("image_id") || imageID != nil else {
-                return ["ok": false, "error": "image_id ist ungültig."]
+                return ["ok": false, "error": "image_id is invalid."]
             }
             if let imageID, imageArtifacts.artifact(id: imageID) == nil {
-                return ["ok": false, "error": "Kein gespeichertes Bild mit dieser image_id gefunden."]
+                return ["ok": false, "error": "No saved image with this image_id was found."]
             }
             let conversationID = cleanGrokArgument(arguments["conversation_id"], max: PeerMessaging.maxConversationIDLength)
             let replyToID = cleanGrokArgument(arguments["reply_to"], max: 160)
             guard !arguments.keys.contains("conversation_id") || conversationID != nil,
                   !arguments.keys.contains("reply_to") || replyToID != nil else {
-                return ["ok": false, "error": "conversation_id oder reply_to ist ungültig."]
+                return ["ok": false, "error": "conversation_id or reply_to is invalid."]
             }
             guard let targetRecord = windowManager.agentRecord(idOrName: to) else {
-                return ["ok": false, "error": "Kein geöffneter PaintADE-Agent namens \(to).", "availableAgents": windowManager.agents().map(\.name)]
+                return ["ok": false, "error": "No open PaintADE agent named \(to) was found.", "availableAgents": windowManager.agents().map(\.name)]
             }
             let needsConfirmation = config.confirmMode == "always" || SafetyGate.classify(taskText: text) != nil
             if needsConfirmation && !config.bypassesConfirmations {
                 guard pendingGrokConfirmation == nil else {
-                    return ["ok": false, "error": "Es wartet bereits eine andere sicherheitsrelevante Bestätigung."]
+                    return ["ok": false, "error": "Another safety confirmation is already pending."]
                 }
                 armGrokConfirmation(.peerSend(
                     toID: targetRecord.id,
@@ -2470,7 +2569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return [
                     "ok": false,
                     "confirmationRequired": true,
-                    "message": "Die Peer-Nachricht an \(targetRecord.name) braucht deine explizite Bestätigung. Frage den Nutzer nach Ja oder Nein.",
+                    "message": "The peer message to \(targetRecord.name) needs explicit confirmation. Ask the user for yes or no.",
                 ]
             }
             return deliverGrokPeerMessage(
@@ -2484,15 +2583,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         case "paintade_confirm_send":
             guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
+                return ["ok": false, "error": "No peer message is awaiting confirmation."]
             }
             guard case let .peerSend(toID, _, text, conversationID, replyToID, imageID, pendingFeedback) = pending else {
-                return ["ok": false, "error": "Es wartet keine Peer-Nachricht auf Bestätigung."]
+                return ["ok": false, "error": "No peer message is awaiting confirmation."]
             }
             let approved = arguments["approved"] as? Bool ?? false
             clearGrokConfirmation()
             guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Peer-Nachricht verworfen."]
+                return ["ok": true, "cancelled": true, "message": "Peer message cancelled."]
             }
             return deliverGrokPeerMessage(
                 to: toID,
@@ -2504,7 +2603,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
 
         default:
-            return ["ok": false, "error": "Unbekanntes PaintADE-Tool."]
+            return ["ok": false, "error": "Unknown PaintADE tool."]
         }
     }
 
@@ -2517,29 +2616,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         feedback: FeedbackChannel? = nil
     ) -> [String: Any] {
         guard let targetRecord = windowManager.agentRecord(idOrName: to) else {
-            return ["ok": false, "error": "Kein geöffneter PaintADE-Agent namens \(to)."]
+            return ["ok": false, "error": "No open PaintADE agent named \(to) was found."]
         }
         let targetName = targetRecord.name
         var finalText = text
         var imageName: String?
         if let imageID {
             guard let artifact = imageArtifacts.artifact(id: imageID) else {
-                return ["ok": false, "error": "Das gespeicherte Bild ist nicht mehr verfügbar."]
+                return ["ok": false, "error": "The saved image is no longer available."]
             }
             do {
                 let materializedURL = try imageArtifacts.materializedURL(
                     for: artifact,
                     workspace: targetRecord.workspace
                 )
-                finalText += "\n\nBildreferenz aus PaintADE:\nDatei: \(materializedURL.path)\nAnzeigename: \(artifact.displayName)\n\nBitte verwende diese Bilddatei als Referenz für den Auftrag."
+                finalText += "\n\nImage reference from PaintADE:\nFile: \(materializedURL.path)\nDisplay name: \(artifact.displayName)\n\nUse this image file as a reference for the task."
                 imageName = artifact.displayName
             } catch {
-                return ["ok": false, "error": "Die Bildreferenz konnte nicht im Agent-Workspace vorbereitet werden."]
+                return ["ok": false, "error": "The image reference could not be prepared in the agent workspace."]
             }
         }
         feedback?.commandState(
             .delivering,
-            detail: "Peer-Nachricht wird an \(targetName) zugestellt",
+            detail: "Delivering peer message to \(targetName)",
             targetName: targetName
         )
         guard let message = windowManager.sendPeerMessageFromUser(
@@ -2548,7 +2647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             conversationID: conversationID,
             replyToID: replyToID
         ) else {
-            return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer-Nachricht konnte nicht gesendet werden."]
+            return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer message could not be sent."]
         }
         feedback?.peerMessageCreated(message)
         if let imageName, config.grokRealtimeBuddyEnabled {
@@ -2557,7 +2656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         return [
             "ok": true,
-            "message": "Peer-Nachricht an \(message.targetName) in die Inbox gelegt.",
+            "message": "Peer message to \(message.targetName) was placed in the inbox.",
             "peerMessage": PeerMessaging.messageData(message, fullBody: false),
         ]
     }
@@ -2578,7 +2677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "piper": label = "Piper"
         default: label = "System"
         }
-        windowManager.speech.respond("Stimme: \(label).")
+        windowManager.speech.respond("Voice: \(label).")
         settingsPanel.refreshIfVisible()
     }
 
@@ -2599,11 +2698,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard mode != windowManager.currentAgentPermissionMode else { return true }
         if mode == .yolo {
             let alert = NSAlert()
-            alert.messageText = "CLI-YOLO für neue Fenster aktivieren?"
-            alert.informativeText = "Neue Agenten überspringen Anbieter-Rückfragen. Codex startet dabei zusätzlich ohne Sandbox. Dieser Modus gilt nur für neue Fenster und verändert keine Anbieter-Konfiguration."
+            alert.messageText = "Enable CLI YOLO for new windows?"
+            alert.informativeText = "New agents will skip provider confirmations. Codex also starts without a sandbox. This mode applies only to new windows and does not change provider configuration."
             alert.alertStyle = .warning
-            alert.addButton(withTitle: "CLI-YOLO aktivieren")
-            alert.addButton(withTitle: "Abbrechen")
+            alert.addButton(withTitle: "Enable CLI YOLO")
+            alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
         windowManager.setAgentPermissionMode(mode)
@@ -2611,9 +2710,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         AppConfig.write { $0["agentPermissionMode"] = mode.rawValue }
         let response: String
         switch mode {
-        case .normal: response = "Neue Agenten fragen wieder selbst nach."
-        case .automatic: response = "Neue Agenten starten im Anbieter-Auto-Modus, falls verfügbar."
-        case .yolo: response = "CLI-YOLO gilt für neue Agenten."
+        case .normal: response = "New agents will ask for provider confirmations again."
+        case .automatic: response = "New agents start in provider auto mode when available."
+        case .yolo: response = "CLI YOLO applies to new agents."
         }
         windowManager.speech.respond(response)
         return true
@@ -2629,7 +2728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func exitFocusMode(_ sender: Any?) {
         guard windowManager.exitFocusMode() else { return }
-        windowManager.speech.respond("Fokusmodus beendet.")
+        windowManager.speech.respond("Focus mode ended.")
     }
 
     @objc private func resetCanvas(_ sender: Any?) {
@@ -2638,7 +2737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateCommandCenterMenuShortcut(_ registeredCombo: String) {
         guard let commandCenterItem else { return }
-        commandCenterItem.title = "Spotlight-Suche (\(registeredCombo))"
+        commandCenterItem.title = "Command search (\(registeredCombo))"
         // Carbon owns this global shortcut. Registering the same equivalent in
         // the local menu delivered a second toggle while PaintADE was active.
         commandCenterItem.keyEquivalent = ""
@@ -2647,7 +2746,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateGrokRealtimeMenuItem() {
         guard let grokRealtimeItem else { return }
-        let action = grokRealtimeVoice?.isActive == true ? "stoppen" : "starten"
+        let action = grokRealtimeVoice?.isActive == true ? "stop" : "start"
         let combo = hotKey?.registeredVoiceCombo ?? "⌥⌘V"
         grokRealtimeItem.title = "Grok Voice \(action) (\(combo))"
         grokRealtimeItem.state = grokRealtimeVoice?.isActive == true ? .on : .off
@@ -2672,16 +2771,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !windowManager.projects.isEmpty {
             projektMenu.addItem(NSMenuItem.separator())
         }
-        let newItem = NSMenuItem(title: "Neues Projekt…", action: #selector(newProjectMenu(_:)), keyEquivalent: "")
+        let newItem = NSMenuItem(title: "New project…", action: #selector(newProjectMenu(_:)), keyEquivalent: "")
         newItem.target = self
         projektMenu.addItem(newItem)
-        let openItem = NSMenuItem(title: "Projekt öffnen…", action: #selector(openProjectMenu(_:)), keyEquivalent: "")
+        let openItem = NSMenuItem(title: "Open project…", action: #selector(openProjectMenu(_:)), keyEquivalent: "")
         openItem.target = self
         projektMenu.addItem(openItem)
         if let current = windowManager.currentProject {
             projektMenu.addItem(NSMenuItem.separator())
             let forget = NSMenuItem(
-                title: "«\(current.name)» aus Liste entfernen",
+                title: "Remove «\(current.name)» from list",
                 action: #selector(forgetCurrentProject(_:)),
                 keyEquivalent: ""
             )
@@ -2692,13 +2791,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showNewProjectDialog() {
         let alert = NSAlert()
-        alert.messageText = "Neues Projekt"
-        alert.informativeText = "Name des Projektordners (unter ~/Documents/PaintADE-Projekte):"
+        alert.messageText = "New project"
+        alert.informativeText = "Project folder name (under ~/Documents/PaintADE-Projekte):"
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        input.placeholderString = "z. B. Website Relaunch"
+        input.placeholderString = "e.g. Website Relaunch"
         alert.accessoryView = input
-        alert.addButton(withTitle: "Anlegen")
-        alert.addButton(withTitle: "Abbrechen")
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = input
         if alert.runModal() == .alertFirstButtonReturn {
             let name = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2753,7 +2852,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fullScreenItem.target = self
         viewMenu.addItem(fullScreenItem)
         let commandCenterItem = NSMenuItem(
-            title: "Spotlight-Suche (⌥Space)",
+            title: "Command search (⌥Space)",
             action: #selector(toggleCommandCenter(_:)),
             keyEquivalent: ""
         )
@@ -2761,7 +2860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(commandCenterItem)
         self.commandCenterItem = commandCenterItem
         let onboardingItem = NSMenuItem(
-            title: "Onboarding erneut öffnen…",
+            title: "Open onboarding again…",
             action: #selector(openOnboarding(_:)),
             keyEquivalent: ""
         )
@@ -2770,7 +2869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(NSMenuItem.separator())
 
         let chooseBgItem = NSMenuItem(
-            title: "Hintergrundbild wählen…",
+            title: "Choose wallpaper…",
             action: #selector(chooseBackground(_:)),
             keyEquivalent: ""
         )
@@ -2778,7 +2877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(chooseBgItem)
 
         let removeBgItem = NSMenuItem(
-            title: "Hintergrundbild entfernen",
+            title: "Remove wallpaper",
             action: #selector(removeBackground(_:)),
             keyEquivalent: ""
         )
@@ -2798,7 +2897,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.representedObject = wallpaper.filename
             wallpaperMenu.addItem(item)
         }
-        let wallpaperMenuItem = NSMenuItem(title: "Pixel-Wallpaper", action: nil, keyEquivalent: "")
+        let wallpaperMenuItem = NSMenuItem(title: "Pixel wallpaper", action: nil, keyEquivalent: "")
         wallpaperMenuItem.submenu = wallpaperMenu
         viewMenu.addItem(wallpaperMenuItem)
 
@@ -2806,16 +2905,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
-        let windowMenu = NSMenu(title: "Fenster")
+        let windowMenu = NSMenu(title: "Window")
         let newTerminalItem = NSMenuItem(
-            title: "Neues Terminal",
+            title: "New terminal",
             action: #selector(openTerminal(_:)),
             keyEquivalent: "t"
         )
         newTerminalItem.target = self
         windowMenu.addItem(newTerminalItem)
         let newBrowserItem = NSMenuItem(
-            title: "Neuer Browser",
+            title: "New browser",
             action: #selector(openBrowser(_:)),
             keyEquivalent: "b"
         )
@@ -2823,21 +2922,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newBrowserItem.target = self
         windowMenu.addItem(newBrowserItem)
         let exitFocusItem = NSMenuItem(
-            title: "Fokusmodus beenden",
+            title: "Exit focus mode",
             action: #selector(exitFocusMode(_:)),
             keyEquivalent: ""
         )
         exitFocusItem.target = self
         windowMenu.addItem(exitFocusItem)
         let arrangeItem = NSMenuItem(
-            title: "Fenster automatisch anordnen",
+            title: "Arrange windows automatically",
             action: #selector(arrangeWindows(_:)),
             keyEquivalent: ""
         )
         arrangeItem.target = self
         windowMenu.addItem(arrangeItem)
         let resetCanvasItem = NSMenuItem(
-            title: "Canvas zentrieren",
+            title: "Center canvas",
             action: #selector(resetCanvas(_:)),
             keyEquivalent: "0"
         )
@@ -2848,7 +2947,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
-        let projektMenu = NSMenu(title: "Projekt")
+        let projektMenu = NSMenu(title: "Project")
         self.projektMenu = projektMenu
         let projektMenuItem = NSMenuItem()
         projektMenuItem.submenu = projektMenu
@@ -2856,7 +2955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let voiceMenu = NSMenu(title: "Voice")
         let item = NSMenuItem(
-            title: "Sprechen (Control halten)",
+            title: "Speak (hold Control)",
             action: #selector(toggleDictation(_:)),
             keyEquivalent: "v"
         )
@@ -2866,7 +2965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dictationItem = item
 
         let grokItem = NSMenuItem(
-            title: "Grok Voice starten (⌥⌘V)",
+            title: "Start Grok Voice (⌥⌘V)",
             action: #selector(toggleGrokRealtimeVoiceMenu(_:)),
             keyEquivalent: ""
         )
@@ -2885,8 +2984,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateDictationItem(listening: Bool) {
         guard let dictationItem else { return }
         dictationItem.title = listening
-            ? "Hört zu – Control loslassen zum Senden"
-            : "Sprechen (Control halten)"
+            ? "Listening – release Control to send"
+            : "Speak (hold Control)"
         dictationItem.state = listening ? .on : .off
     }
 }

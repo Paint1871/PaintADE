@@ -15,7 +15,7 @@ private final class BrowserAddressField: NSTextField {
         textColor = Theme.textDim
         usesSingleLineMode = true
         lineBreakMode = .byTruncatingMiddle
-        placeholderString = "Adresse oder Suche eingeben"
+        placeholderString = "Enter an address or search"
         target = self
         action = #selector(commit)
     }
@@ -178,7 +178,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         toolbarDivider.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(toolbarDivider)
 
-        let back = BrowserToolbarButton(symbol: "chevron.backward", label: "Zurück")
+        let back = BrowserToolbarButton(symbol: "chevron.backward", label: "Back")
         back.target = self
         back.action = #selector(goBack)
         back.translatesAutoresizingMaskIntoConstraints = false
@@ -357,7 +357,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
 
     private func navigate(text: String) {
         guard let url = BrowserNavigation.resolve(text) else {
-            statusLabel = "ungültige adresse"
+            statusLabel = "invalid address"
             applyTitle()
             return
         }
@@ -417,13 +417,13 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        statusLabel = "laden fehlgeschlagen"
+        statusLabel = "load failed"
         applyTitle()
         onNavigationChanged?(self)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        statusLabel = "laden fehlgeschlagen"
+        statusLabel = "load failed"
         applyTitle()
         onNavigationChanged?(self)
     }

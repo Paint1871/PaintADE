@@ -364,23 +364,23 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         boardStripLabel.textColor = Theme.textDim
         boardStripLabel.translatesAutoresizingMaskIntoConstraints = false
         boardStrip.addSubview(boardStripLabel)
-        // German labels (v1 ship bar): Qwen/Grok users need an obvious
-        // non-CLI report path on the card — not English Done/Block/Fail.
-        boardDoneButton = makeBoardStripButton(title: "Fertig", color: Accent.mint.color, width: 44)
-        boardDoneButton.toolTip = "Als erledigt markieren (User-Override für collect)"
-        boardDoneButton.setAccessibilityLabel("Board-Ergebnis erledigt")
+        // English labels: Qwen/Grok users need an obvious
+        // non-CLI report path on the card.
+        boardDoneButton = makeBoardStripButton(title: "Done", color: Accent.mint.color, width: 38)
+        boardDoneButton.toolTip = "Mark as complete (user override for collect)"
+        boardDoneButton.setAccessibilityLabel("Board result complete")
         boardDoneButton.target = self
         boardDoneButton.action = #selector(boardStripDone)
         boardStrip.addSubview(boardDoneButton)
         boardBlockedButton = makeBoardStripButton(title: "Block", color: Accent.amber.color, width: 40)
-        boardBlockedButton.toolTip = "Als blockiert markieren (User-Override)"
-        boardBlockedButton.setAccessibilityLabel("Board-Ergebnis blockiert")
+        boardBlockedButton.toolTip = "Mark as blocked (user override)"
+        boardBlockedButton.setAccessibilityLabel("Board result blocked")
         boardBlockedButton.target = self
         boardBlockedButton.action = #selector(boardStripBlocked)
         boardStrip.addSubview(boardBlockedButton)
         boardFailedButton = makeBoardStripButton(title: "Fail", color: Accent.red.color, width: 36)
-        boardFailedButton.toolTip = "Als fehlgeschlagen markieren (User-Override)"
-        boardFailedButton.setAccessibilityLabel("Board-Ergebnis fehlgeschlagen")
+        boardFailedButton.toolTip = "Mark as failed (user override)"
+        boardFailedButton.setAccessibilityLabel("Board result failed")
         boardFailedButton.target = self
         boardFailedButton.action = #selector(boardStripFailed)
         boardStrip.addSubview(boardFailedButton)
@@ -585,18 +585,18 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         let line = status.primary
         let title: String
         switch line.title {
-        case "AGENT · STARTET": title = "STARTET"
-        case "AGENT · BEREIT": title = "BEREIT"
-        case "AGENT · FEHLER":
+        case "AGENT · STARTING": title = "STARTING"
+        case "AGENT · READY": title = "READY"
+        case "AGENT · ERROR":
             switch status.launchFailureKind {
-            case .cliMissing: title = "CLI FEHLT"
-            case .workspaceUnavailable: title = "WORKSPACE FEHLT"
-            case .launchTimeout: title = "START FEHLER"
-            case .peerChannelUnavailable: title = "MCP FEHLER"
-            case .persistence: title = "PERSISTENZ FEHLER"
-            case .unknown, nil: title = "FEHLER"
+            case .cliMissing: title = "CLI MISSING"
+            case .workspaceUnavailable: title = "WORKSPACE UNAVAILABLE"
+            case .launchTimeout: title = "STARTUP ERROR"
+            case .peerChannelUnavailable: title = "PEER ERROR"
+            case .persistence: title = "PERSISTENCE ERROR"
+            case .unknown, nil: title = "ERROR"
             }
-        case "PEER-KANAL · FEHLER": title = "MCP FEHLER"
+        case "PEER CHANNEL · ERROR": title = "PEER ERROR"
         default: title = line.title
         }
         return title.lowercased()
@@ -635,7 +635,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
                 failLaunch(
-                    reason: "Der Workspace ist nicht verfügbar.",
+                    reason: "The workspace is unavailable.",
                     kind: .workspaceUnavailable,
                     notify: true
                 )
@@ -919,7 +919,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         return b
     }
 
-    /// Show/hide Fertig/Block/Fail strip for an open board assignment.
+    /// Show/hide the Done/Block/Fail strip for an open board assignment.
     func setBoardAssignmentChrome(assignmentId: String?, shortLabel: String?) {
         boardAssignmentId = assignmentId
         let open = assignmentId != nil
@@ -930,7 +930,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             let task = shortLabel.map { String($0.prefix(22)) } ?? ""
             // Hint the report path in the strip label (Happy Path P0.1).
             boardStripLabel.stringValue = task.isEmpty
-                ? "Board \(idShort) · Fertig?"
+                ? "Board \(idShort) · Done?"
                 : "\(task) · \(idShort)"
         }
         window?.contentView?.layoutSubtreeIfNeeded()
@@ -1189,7 +1189,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard let helper else {
             updateDeliveryCapability(
                 fallbackAvailable ? .cliFallback : .unavailable,
-                issue: "PaintADE-MCP ist nicht im App-Bundle verfügbar."
+                issue: "PaintADE MCP is unavailable in the app bundle."
             )
             return false
         }
@@ -1210,7 +1210,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
             updateDeliveryCapability(
                 fallbackAvailable ? .cliFallback : .unavailable,
-                issue: "Qwen-MCP konnte für diesen Workspace nicht sicher vorbereitet werden."
+                issue: "Qwen MCP could not be prepared safely for this workspace."
             )
             return false
         }
@@ -1230,7 +1230,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 : prepared?.contains("mcp_servers.paintade") == true
             updateDeliveryCapability(
                 native ? .nativeMCP : (fallbackAvailable ? .cliFallback : .unavailable),
-                issue: native ? nil : "Der session-lokale MCP-Aufbau für \(provider.label) ist fehlgeschlagen."
+            issue: native ? nil : "The session-local MCP setup for \(provider.label) failed."
             )
             return native
         }
@@ -1239,7 +1239,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             let native = ProviderDelivery.isMCPConfigured(providerID: provider.id, workspace: workspace)
             updateDeliveryCapability(
                 native ? .nativeMCP : (fallbackAvailable ? .cliFallback : .unavailable),
-                issue: native ? nil : "OpenCode verweist nicht auf den aktuellen PaintADE-MCP-Helper."
+                issue: native ? nil : "OpenCode does not point to the current PaintADE MCP helper."
             )
             return native
         }
@@ -1259,7 +1259,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         updateDeliveryCapability(
             fallbackAvailable ? .cliFallback : .unavailable,
-            issue: "Gemini-MCP konnte für diesen Workspace nicht sicher vorbereitet werden."
+            issue: "Gemini MCP could not be prepared safely for this workspace."
         )
         return false
     }
@@ -1328,9 +1328,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 || launchConfiguration.command?.contains("dangerously-bypass") == true
             tooltipLines.append(unsandboxed
                 ? "CLI-YOLO · Sandbox umgangen (unsandboxed)"
-                : "CLI-YOLO · Anbieter-Bestätigungen übersprungen")
+                : "CLI-YOLO · provider confirmations skipped")
         } else if let badge = launchConfiguration.badge {
-            tooltipLines.append("Agenten-Rechte: \(badge)")
+            tooltipLines.append("Agent permissions: \(badge)")
         }
         if let status = lastCardStatus {
             let line = status.primary
@@ -1346,7 +1346,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard expectsProviderLaunch, !didReportMissingProviderCLI, !didReportLaunchFailure else { return }
         expectsProviderLaunch = false
         failLaunch(
-            reason: "\(provider.label) hat innerhalb von \(Int(AgentTerminalView.providerLaunchTimeout))s keinen interaktiven Prompt geliefert.",
+            reason: "\(provider.label) did not provide an interactive prompt within \(Int(AgentTerminalView.providerLaunchTimeout))s.",
             kind: .launchTimeout,
             notify: true
         )
@@ -1364,7 +1364,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         didReportMissingProviderCLI = true
         deliveryCapability = .unavailable
         launchFailureKind = .cliMissing
-        launchFailureReason = "\(provider.label)-CLI fehlt"
+        launchFailureReason = "\(provider.label) CLI is missing"
         onCapabilityChanged?(self, .unavailable)
         expectsProviderLaunch = false
         terminal.cancelProviderLaunchTimeout()

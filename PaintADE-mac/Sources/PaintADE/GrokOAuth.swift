@@ -21,17 +21,17 @@ final class GrokOAuthStore {
         var errorDescription: String? {
             switch self {
             case .authFileMissing:
-                return "Keine Grok-OAuth-Sitzung gefunden."
+                return "No Grok OAuth session was found."
             case .invalidAuthFile:
-                return "Die lokale Grok-OAuth-Datei konnte nicht gelesen werden."
+                return "The local Grok OAuth file could not be read."
             case .tokenMissing:
-                return "Die Grok-OAuth-Sitzung enthält keinen nutzbaren Token."
+                return "The Grok OAuth session contains no usable token."
             case .refreshUnavailable:
-                return "Die Grok-OAuth-Sitzung kann nicht automatisch erneuert werden."
+                return "The Grok OAuth session cannot be refreshed automatically."
             case .refreshFailed(let reason):
-                return "Grok-OAuth konnte nicht erneuert werden: \(reason)"
+                return "Grok OAuth could not be refreshed: \(reason)"
             case .invalidResponse:
-                return "xAI hat eine ungültige OAuth-Antwort geliefert."
+                return "xAI returned an invalid OAuth response."
             }
         }
     }
@@ -46,15 +46,15 @@ final class GrokOAuthStore {
             switch self {
             case .connected(let expiresAt):
                 if let expiresAt {
-                    return "Verbunden · Token bis \(GrokOAuthStore.shortDate.string(from: expiresAt))"
+                    return "Connected · token until \(GrokOAuthStore.shortDate.string(from: expiresAt))"
                 }
-                return "Verbunden"
+                return "Connected"
             case .missing:
-                return "Nicht verbunden · Grok-OAuth fehlt"
+                return "Not connected · Grok OAuth missing"
             case .expired:
-                return "Erneuerung nötig · Grok-OAuth abgelaufen"
+                return "Refresh needed · Grok OAuth expired"
             case .invalid:
-                return "Grok-OAuth-Datei nicht lesbar"
+                return "Grok OAuth file unreadable"
             }
         }
     }
@@ -92,8 +92,8 @@ final class GrokOAuthStore {
 
     private static let shortDate: DateFormatter = {
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "de_DE")
-        formatter.dateFormat = "dd.MM. HH:mm"
+        formatter.locale = AppLanguage.locale
+        formatter.dateFormat = "MMM d, HH:mm"
         return formatter
     }()
 
@@ -189,13 +189,13 @@ final class GrokOAuthStore {
         do {
             (discoveryData, discoveryResponse) = try await URLSession.shared.data(for: discoveryRequest)
         } catch {
-            throw StoreError.refreshFailed("Discovery-Netzwerkfehler")
+            throw StoreError.refreshFailed("Discovery network error")
         }
         guard (discoveryResponse as? HTTPURLResponse)?.statusCode == 200,
               let discovery = try? JSONDecoder().decode(Discovery.self, from: discoveryData),
               let tokenEndpoint = discovery.tokenEndpoint,
               let tokenURL = URL(string: tokenEndpoint) else {
-            throw StoreError.refreshFailed("OIDC-Discovery nicht verfügbar")
+            throw StoreError.refreshFailed("OIDC discovery unavailable")
         }
 
         var request = URLRequest(url: tokenURL)
@@ -213,13 +213,13 @@ final class GrokOAuthStore {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
-            throw StoreError.refreshFailed("Token-Endpoint nicht erreichbar")
+            throw StoreError.refreshFailed("Token endpoint unavailable")
         }
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let tokenResponse = try? JSONDecoder().decode(TokenResponse.self, from: data),
               let accessToken = tokenResponse.accessToken,
               !accessToken.isEmpty else {
-            throw StoreError.refreshFailed("Refresh wurde abgelehnt")
+            throw StoreError.refreshFailed("Refresh was rejected")
         }
 
         var updated = session.json
@@ -236,7 +236,7 @@ final class GrokOAuthStore {
 
         guard let encoded = try? JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys]),
               BridgeFilePermissions.atomicWriteRestricted(encoded, to: session.fileURL) else {
-            throw StoreError.refreshFailed("Auth-Datei konnte nicht sicher aktualisiert werden")
+            throw StoreError.refreshFailed("Auth file could not be updated safely")
         }
         return accessToken
     }

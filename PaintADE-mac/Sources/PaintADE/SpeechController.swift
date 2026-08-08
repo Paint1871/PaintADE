@@ -92,7 +92,7 @@ final class SpeechController {
     /// (also bounds the Groq upload size).
     private let maxRecordingDuration: TimeInterval = 60
 
-    init(config: AppConfig, locale: String = "de-DE") {
+    init(config: AppConfig, locale: String = AppLanguage.speechRecognitionLocale) {
         self.config = config
         self.localRecognizer = SFSpeechRecognizer(locale: Locale(identifier: locale))
         installHoldToTalk()

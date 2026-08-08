@@ -49,6 +49,14 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 ## Aktuelle Produktregeln
 
 - PaintADE ist eine native macOS-App; der aktive Stack ist Swift/AppKit.
+- Die aktuelle Produktoberfläche ist English-only: Menüs, Onboarding, Karten,
+  Command-Feedback, Bestätigungen, Voice-Prompts und TTS-Defaults verwenden
+  Englisch. Deutsche Parser-/Sprachaliasse bleiben höchstens als unsichtbare
+  Rückwärtskompatibilität erhalten.
+- Das Settings-Panel gruppiert seine Navigation in `Setup`, `Workspace` und
+  `App`: `Connections`, `Voice`, `Agent rights`, `Workspace`, `Shortcuts`,
+  `App safety` und `Activity`. Jede Seite zeigt einen kompakten Live-Status;
+  `App safety` und `Agent rights` bleiben ausdrücklich getrennte Scopes.
 - Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
   zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
   Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste
@@ -56,17 +64,17 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   modales Vordergrund-Panel im PaintADE-Space über den Karten verankert, passt
   sich an die reale Fullscreen-Höhe an und zeigt während einer Space-Transition
   keine leere Ghost-Fläche. Ein unterbrochener Ablauf wird beim nächsten Start
-  nicht automatisch wiederholt; **View → Onboarding erneut öffnen…** startet
+  nicht automatisch wiederholt; **View → Open onboarding again…** startet
   ihn bewusst erneut. Ein vorhandener Workspace wird direkt restauriert.
   Navigation und Session-IDs dürfen persistieren, Aufgaben- und Verlaufstext
   nicht.
 - Agentenkarten zeigen dauerhaft den erklärten Lifecycle und den letzten
   Peer-Auftrag als leisen, einzeiligen Metadatenlauf im Kartenkopf, direkt
   neben Provider, Capability und Berechtigungsmodus:
-  `AGENT · STARTET/BEREIT`, `AUFTRAG · ERSTELLT/ZUGESTELLT/IN ARBEIT/FERTIG/FEHLER`
+  `AGENT · STARTING/READY`, `TASK · CREATED/DELIVERED/IN PROGRESS/COMPLETE/ERROR`
   sowie konkrete CLI-, Workspace-, Timeout-, Peer- und Persistenzfehler. Die
   vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
-  `ZUGESTELLT` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
+  `DELIVERED` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
   Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
 - Die Agent-Kommunikation ist peer-first und rollenneutral. Kein Agent muss automatisch Orchestrator sein, und es soll kein riesiger Manual-Prompt in jede Übergabe injiziert werden.
 - Agents und Grok Voice können über `paintade_preview` eine Ergebnis-Preview öffnen: genau eine `http`/`https`-URL oder ein relativer `.html`/`.htm`-Pfad im eigenen bzw. aktuellen Workspace; lokale Previews sind temporär und brauchen keine Task-ID.
@@ -86,7 +94,12 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Kanal und dieselbe ursprüngliche Zeile für Bestätigungen. Der aufgeklappte
   Verlauf nutzt eine zurückhaltende Pixel-Glass-Fläche; Eingabetext und Verlauf
   bleiben session-only und werden weder persistiert noch auditiert.
-- Grok-Realtime-Transportfehler erscheinen zusätzlich als rote FEHLER-Zeile im
+- The bottom command field is also the single keyboard surface for command
+  search: the dock search button and `⌥Space` focus it, suggestions grow
+  upward from the dock, `Return` opens the selected result, `Tab` autocompletes,
+  `⌘Return` sends raw text, and `Esc` closes suggestions. The suggestion panel
+  remains attached to the dock and uses the active PaintADE workspace frame.
+- Grok-Realtime-Transportfehler erscheinen zusätzlich als rote ERROR-Zeile im
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.

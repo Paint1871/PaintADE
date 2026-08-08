@@ -13,7 +13,7 @@ final class AgentCardStatusTests: XCTestCase {
             senderName: "user",
             targetAgentID: "agent-1",
             targetName: "Agent",
-            body: "Prüfe den Workspace",
+            body: "Check the workspace",
             conversationID: nil,
             replyToID: nil,
             status: status,
@@ -42,7 +42,7 @@ final class AgentCardStatusTests: XCTestCase {
     func testCardShowsDeliveryErrorEvenWhileDurableMessageRemainsQueued() {
         let task = AgentTaskStatus(message: message(
             status: .queued,
-            error: "Peer-Wakeup konnte nicht zugestellt werden."
+            error: "Peer wake-up could not be delivered."
         ))
         let status = AgentCardStatus(
             launchState: .ready,
@@ -54,24 +54,24 @@ final class AgentCardStatusTests: XCTestCase {
             queuedTaskCount: 1
         )
 
-        XCTAssertEqual(status.primary.title, "AUFTRAG · FEHLER")
+        XCTAssertEqual(status.primary.title, "TASK · ERROR")
         XCTAssertEqual(status.primary.tone, .failed)
-        XCTAssertTrue(status.primary.detail.contains("Peer-Wakeup"))
+        XCTAssertTrue(status.primary.detail.contains("Peer wake-up"))
     }
 
     func testCLIFailureOutranksTaskAndCapabilityStates() {
         let status = AgentCardStatus(
             launchState: .failed,
             launchFailureKind: .cliMissing,
-            launchFailureReason: "Codex-CLI fehlt",
+            launchFailureReason: "The Codex CLI is missing",
             capability: .unavailable,
-            capabilityFailureReason: "Peer-Kanal nicht verfügbar",
+            capabilityFailureReason: "Peer channel unavailable",
             task: AgentTaskStatus(message: message(status: .queued)),
             queuedTaskCount: 1
         )
 
-        XCTAssertEqual(status.primary.title, "AGENT · FEHLER")
-        XCTAssertEqual(status.primary.detail, "Codex-CLI fehlt")
+        XCTAssertEqual(status.primary.title, "AGENT · ERROR")
+        XCTAssertEqual(status.primary.detail, "The Codex CLI is missing")
         XCTAssertEqual(status.primary.tone, .failed)
     }
 }

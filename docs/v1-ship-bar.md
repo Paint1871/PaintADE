@@ -27,7 +27,7 @@ This doc is the **cut line**. Features that don’t serve the Happy Path wait. A
 
 ## 1. One-sentence product
 
-> **PaintADE is a native Mac desktop for your existing agent CLIs** — named windows, direct peer collaboration, optional German voice — **lifetime license, bring your own keys, no extra subscription from us.**
+> **PaintADE is a native Mac desktop for your existing agent CLIs** — named windows, direct peer collaboration, optional English voice — **lifetime license, bring your own keys, no extra subscription from us.**
 
 Not: hosted models, multi-tenant cloud, “CNVS but cheaper with everything”, or another monthly AI plan.
 
@@ -39,7 +39,7 @@ Not: hosted models, multi-tenant cloud, “CNVS but cheaper with everything”, 
 | Monthly SaaS | Subscription fatigue (Netflix + Spotify + tools…) | **No PaintADE sub** |
 | Bundled model usage | You become a COGS company | **BYOK** — Claude/Codex/Groq/… stay the user’s bills |
 
-**Support boundary (required for cheap lifetime):** Mac-only, German-first,
+**Support boundary (required for cheap lifetime):** Mac-only, English-only,
 peer product path with optional explicit Board compatibility, best-effort
 updates within the major line, no custom provider consulting at 29 $. Docs +
 selftest + clear “supported Happy Path” instead.
@@ -70,7 +70,7 @@ You can run the **Happy Path script (§4) ten times in a row** on a clean mornin
 - zero unexplained empty collects after a worker actually finished,  
 - zero ghost `working` after close/timeout,  
 - voice *or* typed bar for the same five commands,  
-  - German errors when something is missing (CLI, key, peer or OAuth session).
+  - English errors when something is missing (CLI, key, peer or OAuth session).
 
 **Exit:** short screen recording + checklist log. No public users yet.
 
@@ -101,7 +101,7 @@ Gate B stable for ≥2 weeks of small fixes, plus:
 ## 4. Happy Path v1 (the supported default story)
 
 **Duration:** 15–25 minutes.  
-**Language:** German UI/voice.  
+**Language:** English UI/voice.
 **Collaboration:** direct **peer** path by default; `paintade_send`, pull
 `paintade_inbox`, `paintade_get_message` and scoped memory. The legacy Board
 path is only for explicit compatibility tests.
@@ -124,24 +124,24 @@ handoffs and the removed heavy-run path.
 2. Open Peer A and Peer B from the in-app dock; no crown or Orchestrator briefing.
 3. Send Peer B a short, SAFE task through the command bar or `paintade_send`
    (no rm/sudo/git push — avoid SafetyGate noise in demos).
-4. Peer B liest `paintade_inbox`, arbeitet und antwortet mit `paintade_send`.
-5. Der Nutzer oder Grok Realtime fragt nach neuen Peer-Nachrichten bzw. dem
-   Agentenstatus; nur nachweisbare Zustände werden ehrlich angezeigt.
-6. Historie wird mit `paintade_get_message` gelesen; kein großes Inbox-Polling.
-7. Follow-up senden oder einen Peer mit Bestätigung schließen.
+4. Peer B reads `paintade_inbox`, works, and replies with `paintade_send`.
+5. The user or Grok Realtime asks for new peer messages or agent status; only
+   verifiable states are shown.
+6. Read history with `paintade_get_message`; do not use broad inbox polling.
+7. Send a follow-up or close a peer with confirmation.
 ```
 
-### Voice / bar phrases that must work (DE)
+### Voice / bar phrases that must work (EN)
 
 | Intent | Example |
 | --- | --- |
-| Open | „Öffne Codex als Rumi“ / bar `+` |
-| Focus | „Fokussiere Rumi“ |
-| Send | „Sag Rumi, er soll die README in drei Punkten zusammenfassen“ |
-| Status | „Was macht Rumi?“ / „Wer ist da?“ |
-| Summary | „Was haben die Agents gemacht?“ |
-| Close | „Schließe Rumi“ |
-| Confirm gate | „Ja, mach.“ / „Nein.“ |
+| Open | “Open Codex as Rumi” / bar `+` |
+| Focus | “Focus Rumi” |
+| Send | “Tell Rumi to summarize the README in three points” |
+| Status | “What is Rumi doing?” / “Who is here?” |
+| Summary | “What did the agents do?” |
+| Close | “Close Rumi” |
+| Confirm gate | “Yes, do it.” / “No.” |
 
 Typed command bar must do the **same job** if mic/keys fail (voice is power feature, not sole path).
 
@@ -162,7 +162,7 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 ### In scope (polish only if it serves Happy Path)
 
 - Peer loop reliability: spawn → send → inbox → reply → history
-- Clear German copy when CLI, MCP bridge or OAuth is missing
+- Clear English copy when CLI, MCP bridge or OAuth is missing
 - Voice + typed parity for §4 phrases  
 - SafetyGate defaults (`dangerous`) — no silent shell danger  
 - Arbeitsübersicht BOARD strip readable during the script  
@@ -175,7 +175,7 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 | --- | --- |
 | Heavy runs / G1–G8 / claim inbox as product | Second mental model; park stays |
 | 8–12 worker swarms | Cognitive + report failure, not a demo |
-| English-first voice | DE is the product language now |
+| English-only voice | English is the product language now |
 | Wake word / global PTT when app backgrounded | Needs Accessibility story |
 | Hosted models or PaintADE API credits | Breaks BYOK / lifetime economics |
 | Windows/Linux | Mac-only is the identity |
@@ -262,7 +262,7 @@ Only “broken” items can jump the queue ahead of §6.
 
 **Headline:** Your agent CLIs. One Mac desktop. Lifetime.
 
-**Sub:** PaintADE is a local agent room — floating terminals, direct peer collaboration, optional German voice. You bring Claude, Codex, and your API keys. We don’t add another subscription.
+**Sub:** PaintADE is a local agent room — floating terminals, direct peer collaboration, optional English voice. You bring Claude, Codex, and your API keys. We don’t add another subscription.
 
 **Price line:** Lifetime license · 29–39 USD early · BYOK.
 

@@ -13,36 +13,36 @@ enum AgentFailureKind: String, CaseIterable, Equatable {
 
     var shortLabel: String {
         switch self {
-        case .cliMissing: return "CLI fehlt"
-        case .workspaceUnavailable: return "Workspace nicht verfügbar"
-        case .launchTimeout: return "Provider-Start nicht bestätigt"
-        case .peerChannelUnavailable: return "Peer-Kanal nicht verfügbar"
-        case .persistence: return "Persistenzfehler"
-        case .unknown: return "Unbekannter Fehler"
+        case .cliMissing: return "CLI missing"
+        case .workspaceUnavailable: return "Workspace unavailable"
+        case .launchTimeout: return "Provider startup not confirmed"
+        case .peerChannelUnavailable: return "Peer channel unavailable"
+        case .persistence: return "Persistence error"
+        case .unknown: return "Unknown error"
         }
     }
 
     var defaultReason: String {
         switch self {
         case .cliMissing:
-            return "Die Provider-CLI ist nicht installiert oder nicht im PATH."
+            return "The provider CLI is not installed or is not on PATH."
         case .workspaceUnavailable:
-            return "Der zugehörige Workspace ist nicht verfügbar."
+            return "The associated workspace is unavailable."
         case .launchTimeout:
-            return "Der Provider hat keinen interaktiven Start bestätigt."
+            return "The provider did not confirm an interactive startup."
         case .peerChannelUnavailable:
-            return "Peer-Aufträge können über diesen Agenten nicht zugestellt werden."
+            return "Peer tasks cannot be delivered through this agent."
         case .persistence:
-            return "Der Zustand konnte nicht sicher gespeichert werden."
+            return "The state could not be stored safely."
         case .unknown:
-            return "Der Agent konnte nicht sicher gestartet werden."
+            return "The agent could not be started safely."
         }
     }
 }
 
 /// User-facing projection of the durable peer message status. The protocol
-/// calls the first state `queued`; cards call it `Erstellt`, because the user
-/// needs to understand that the Auftrag exists but is not at the provider yet.
+/// calls the first state `queued`; cards call it `CREATED`, because the user
+/// needs to understand that the task exists but is not at the provider yet.
 enum AgentTaskState: String, CaseIterable, Equatable {
     case created
     case delivered
@@ -62,11 +62,11 @@ enum AgentTaskState: String, CaseIterable, Equatable {
 
     var label: String {
         switch self {
-        case .created: return "ERSTELLT"
-        case .delivered: return "ZUGESTELLT"
-        case .processing: return "IN ARBEIT"
-        case .complete: return "FERTIG"
-        case .failed: return "FEHLER"
+        case .created: return "CREATED"
+        case .delivered: return "DELIVERED"
+        case .processing: return "IN PROGRESS"
+        case .complete: return "COMPLETE"
+        case .failed: return "FAILED"
         }
     }
 }
@@ -90,15 +90,15 @@ struct AgentTaskStatus: Equatable {
         let base: String
         switch state {
         case .created:
-            base = error ?? "Wartet auf Zustellung"
+            base = error ?? "Waiting for delivery"
         case .delivered:
-            base = "Agent hat den Auftrag abgeholt"
+            base = "Agent picked up the task"
         case .processing:
-            base = "Agent verarbeitet den Auftrag"
+            base = "Agent is processing the task"
         case .complete:
-            base = "Agent hat den Auftrag abgeschlossen"
+            base = "Agent completed the task"
         case .failed:
-            base = error ?? "Agent konnte den Auftrag nicht abschließen"
+            base = error ?? "Agent could not complete the task"
         }
         guard let preview, !preview.isEmpty, state != .failed else { return base }
         return "\(base) · \(preview)"
@@ -146,7 +146,7 @@ struct AgentCardStatus: Equatable {
     var primary: AgentCardStatusLine {
         if let launchFailureKind, launchState == .failed {
             return AgentCardStatusLine(
-                title: "AGENT · FEHLER",
+                title: "AGENT · ERROR",
                 detail: launchFailureReason ?? launchFailureKind.defaultReason,
                 symbol: "exclamationmark.triangle.fill",
                 tone: .failed
@@ -154,7 +154,7 @@ struct AgentCardStatus: Equatable {
         }
         if launchState == .failed {
             return AgentCardStatusLine(
-                title: "AGENT · FEHLER",
+                title: "AGENT · ERROR",
                 detail: launchFailureReason ?? AgentFailureKind.unknown.defaultReason,
                 symbol: "exclamationmark.triangle.fill",
                 tone: .failed
@@ -162,7 +162,7 @@ struct AgentCardStatus: Equatable {
         }
         if capability == .unavailable {
             return AgentCardStatusLine(
-                title: "PEER-KANAL · FEHLER",
+                title: "PEER CHANNEL · ERROR",
                 detail: capabilityFailureReason ?? AgentFailureKind.peerChannelUnavailable.defaultReason,
                 symbol: "exclamationmark.triangle.fill",
                 tone: .failed
@@ -182,9 +182,9 @@ struct AgentCardStatus: Equatable {
                 case .failed: .failed
                 }
             }
-            let queueSuffix = queuedTaskCount > 1 ? " · +\(queuedTaskCount - 1) weitere" : ""
+            let queueSuffix = queuedTaskCount > 1 ? " · +\(queuedTaskCount - 1) more" : ""
             return AgentCardStatusLine(
-                title: hasDeliveryError ? "AUFTRAG · FEHLER" : "AUFTRAG · \(task.state.label)",
+                title: hasDeliveryError ? "TASK · ERROR" : "TASK · \(task.state.label)",
                 detail: task.detail + queueSuffix,
                 symbol: hasDeliveryError ? "exclamationmark.triangle.fill" : Self.symbol(for: task.state),
                 tone: tone
@@ -193,21 +193,21 @@ struct AgentCardStatus: Equatable {
         switch launchState {
         case .created:
             return AgentCardStatusLine(
-                title: "AGENT · STARTET",
-                detail: "Provider wird vorbereitet",
+                title: "AGENT · STARTING",
+                detail: "Preparing provider",
                 symbol: "arrow.clockwise",
                 tone: .starting
             )
         case .ready:
             return AgentCardStatusLine(
-                title: "AGENT · BEREIT",
-                detail: "Wartet auf einen Auftrag",
+                title: "AGENT · READY",
+                detail: "Waiting for a task",
                 symbol: "checkmark.circle",
                 tone: .ready
             )
         case .failed:
             return AgentCardStatusLine(
-                title: "AGENT · FEHLER",
+                title: "AGENT · ERROR",
                 detail: AgentFailureKind.unknown.defaultReason,
                 symbol: "exclamationmark.triangle.fill",
                 tone: .failed

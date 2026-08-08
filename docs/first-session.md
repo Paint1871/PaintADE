@@ -7,6 +7,11 @@
 | **Produktmodell** | Rollenneutraler Peer-Bus; kein Lead und kein Orchestrator nötig |
 | **Kanontischer Stand** | [`docs/current-state.md`](./current-state.md) |
 
+Die aktuelle App-Oberfläche, Onboarding-Texte, Bestätigungen und
+Sprachrückmeldungen sind English-only. Deutsche Parser-/Sprachaliasse dürfen
+für die Rückwärtskompatibilität weiterhin erkannt werden, werden aber nicht als
+sichtbarer Produkttext verwendet.
+
 Dieses Runbook beschreibt den aktuellen Standardpfad. Die ältere Board-/Lead-
 Demo bleibt als Kompatibilitätspfad erhalten und steht separat in
 [`docs/board-runbook.md`](./board-runbook.md). Begriffe wie „Krone“, „Lead“
@@ -26,7 +31,7 @@ oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
    ```
 
 3. Optional Grok Realtime aktivieren: In Grok Build CLI einloggen, dann in
-   PaintADE unter **Einstellungen → Verbindungen** den OAuth-Status prüfen.
+   PaintADE unter **Settings → Connections** den OAuth-Status prüfen.
    PaintADE liest `~/.grok/auth.json` und kopiert keinen Token in die
    PaintADE-Konfiguration.
 
@@ -36,27 +41,27 @@ Bei einem leeren Workspace öffnet PaintADE automatisch das Onboarding. Das
 Panel bleibt dabei im Vordergrund des PaintADE-Space über den Karten. Es legt
 zunächst keine Agenten an und fragt keine Mikrofonberechtigung an. Wenn du den
 Ablauf unterbrichst, erscheint er beim nächsten Start nicht automatisch erneut;
-öffne ihn dann bewusst über **View → Onboarding erneut öffnen…**.
+öffne ihn dann bewusst über **View → Open onboarding again…**.
 
-1. **Los geht’s** wählen und einen Provider mit gefundener CLI auswählen.
+1. **Get started** wählen und einen Provider mit gefundener CLI auswählen.
 2. Auf der Workspace-Seite die Standardseite verwenden oder ein Projekt
    anlegen/öffnen.
 3. Die Berechtigung für neue Provider-Prozesse wählen: **Normal**, **Auto**
    oder — nach einer zusätzlichen Warnung — **CLI-YOLO**.
-4. Entscheiden, ob Grok Realtime Voice verbunden werden soll. **Ja, Voice
-   verbinden** nutzt die bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber
-   noch keine Mikrofon-Session; **Später** lässt Voice ausgeschaltet.
-5. **Agent starten** wählen. Die neue Karte bleibt im PaintADE-Fullscreen-
+4. Entscheiden, ob Grok Realtime Voice verbunden werden soll. **Yes, connect
+   Voice** nutzt die bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber
+   noch keine Mikrofon-Session; **Later** lässt Voice ausgeschaltet.
+5. **Start agent** wählen. Die neue Karte bleibt im PaintADE-Fullscreen-
    Space; der Status zeigt, ob der Provider noch startet, bereit ist oder
    eine lokale Voraussetzung fehlt.
-6. Sobald der Agent bereit ist, **Beispielaufgabe senden** wählen. PaintADE
+6. Sobald der Agent bereit ist, **Send example task** wählen. PaintADE
    legt dabei eine normale PeerMessage an, zeigt ihren belegbaren Status und
    führt danach noch über einen expliziten Abschluss zurück zur Arbeitsfläche.
 
-Danach **Zur Arbeitsfläche** wählen. Weitere Agenten öffnest du unten im
+Danach **Return to workspace** wählen. Weitere Agenten öffnest du unten im
 Command-Dock über **+**. Ein Orchestrator-Schalter ist für den Peer-Pfad nicht
 nötig. Das Onboarding speichert keine Aufgaben- oder Verlaufstexte. Über
-**View → Onboarding erneut öffnen…** lässt es sich erneut durchlaufen.
+**View → Open onboarding again…** lässt es sich erneut durchlaufen.
 
 ### Manueller Fallback
 
@@ -68,7 +73,7 @@ Wenn du den geführten Ablauf überspringst:
    oder Codex. Danach in der Command Bar eine Nachricht an einen Peer senden:
 
    ```text
-   Sag Keno: Recherchiere die aktuelle Architektur und schicke mir eine kurze Zusammenfassung.
+   Tell Keno: Research the current architecture and send me a short summary.
    ```
 
 2. Die Nachricht liegt als Peer-Nachricht in der Inbox des Ziels (ein PTY-
@@ -81,9 +86,9 @@ Wenn du den geführten Ablauf überspringst:
 Aus einem Agent-Terminal oder einer autorisierten PaintADE-Shell:
 
 ```bash
-paintade peer_spawn codex --task "Prüfe die aktuelle README-Struktur."
-paintade peer_spawn codex Keno --task "Prüfe die aktuelle README-Struktur."
-paintade peer_send Keno "Bitte nenne die drei wichtigsten Verbesserungen."
+paintade peer_spawn codex --task "Inspect the current README structure."
+paintade peer_spawn codex Keno --task "Inspect the current README structure."
+paintade peer_send Keno "Name the three most important improvements."
 paintade peer_inbox
 paintade peer_get <message-id>
 paintade peer_complete <message-id> processing
@@ -126,10 +131,10 @@ wird nicht als erfolgreicher MCP-Pfad behandelt.
 
 Mit `⌥⌘V` oder einem Klick auf den Pixel-Buddy starten und beispielsweise sagen:
 
-- „Welche Agents sind offen?“
-- „Öffne Keno mit Codex und gib ihm die Aufgabe, die README zu prüfen.“
-- „Welche neuen Peer-Nachrichten gibt es?“
-- „Schließe Keno.“
+- “Which agents are open?”
+- “Open Keno with Codex and ask it to check the README.”
+- “Are there any new peer messages?”
+- “Close Keno.”
 
 Spawn, Senden und Schließen laufen über die App-Tools. Das Schließen verlangt
 eine Bestätigung. Während Realtime aktiv ist, unterdrückt PaintADE normales
@@ -154,9 +159,9 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 
 | Symptom | Prüfung |
 | --- | --- |
-| „CLI fehlt“ | `command -v codex`, `command -v claude` usw. und den Bundle-Start verwenden |
+| “CLI missing” | `command -v codex`, `command -v claude` usw. und den Bundle-Start verwenden |
 | Capability `unavailable` | Titel der Karte; MCP-Setup/CLI-Fallback und Workspace prüfen (`docs/current-state.md`) |
-| Realtime startet nicht | OAuth in `~/.grok/auth.json`, Einstellungen → Verbindungen und Mic-Rechte prüfen |
+| Realtime startet nicht | OAuth in `~/.grok/auth.json`, Settings → Connections und Mic-Rechte prüfen |
 | Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen |
 | Historische Nachricht gesucht | `paintade peer_get <message-id>` statt erneutem Inbox-Poll |
 | Zweite App-Instanz / Bridge-Fehler | Nur eine PaintADE-Instanz; Bridge ist single-instance-gesperrt |

@@ -172,7 +172,7 @@ read_token() {
   # (b) Agent context WITHOUT a token: refuse loudly. Plain cards never set
   # PAINTADE_AGENT_ID, so this branch can only fire inside a provider PTY.
   if [ -n "${PAINTADE_AGENT_ID:-}" ]; then
-    echo "Agent-Kontext ohne Token – PAINTADE_TOKEN fehlt im PTY. Kein Rückgriff auf Benutzerrechte." >&2
+    echo "Agent context has no token — PAINTADE_TOKEN is missing in the PTY. User rights are not used." >&2
     return 3
   fi
   # (c) USER context: a plain terminal inside or outside PaintADE. The
@@ -231,15 +231,15 @@ bridge_call() {
     exit 1 # agent-without-token: specific message already on stderr
   fi
   if [ "$rc" -eq 4 ]; then
-    echo "PaintADE-Session des Agenten ist veraltet oder beendet." >&2
+    echo "The PaintADE agent session is stale or ended." >&2
     exit 1
   fi
   if [ "$rc" -eq 5 ]; then
-    echo "Verwaiste PaintADE-Session gefunden (App beendet oder abgestürzt)." >&2
+    echo "Found an orphaned PaintADE session (the app ended or crashed)." >&2
     exit 1
   fi
   if [ "$rc" -ne 0 ] || [ -z "$token" ]; then
-    echo "PaintADE läuft nicht (keine Bridge-Sitzung gefunden)." >&2
+    echo "PaintADE is not running (no bridge session found)." >&2
     exit 1
   fi
   mkdir -p "$BRIDGE_DIR/inbox" "$BRIDGE_DIR/outbox"
@@ -267,7 +267,7 @@ bridge_call() {
     # both names makes the normal timeout cheap; the app's bounded outbox
     # sweep handles a response that wins the race after this cleanup.
     rm -f "$req" "$res"
-    echo "Keine Antwort von PaintADE (Timeout nach ${BRIDGE_TIMEOUT_SECONDS}s). Läuft die App?" >&2
+    echo "No response from PaintADE (timed out after ${BRIDGE_TIMEOUT_SECONDS}s). Is the app running?" >&2
     exit 124
   }
   status=0
@@ -286,7 +286,7 @@ bridge_call() {
     const stderr = msg => write($.NSFileHandle.fileHandleWithStandardError, msg);
     const raw = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
     if (raw.isNil()) {
-      stderr("Antwort war nicht lesbar.");
+      stderr("The response could not be read.");
       $.exit(1);
     }
     const text = ObjC.unwrap(raw);
@@ -305,7 +305,7 @@ bridge_call() {
       }
       $.exit(0);
     }
-    stderr(reply.message || ("Fehler: " + (reply.error || "unbekannt")));
+    stderr(reply.message || ("Error: " + (reply.error || "unknown")));
     $.exit(1);' || status=$?
   rm -f "$res"
   exit "$status"
@@ -356,7 +356,7 @@ while [ "$remaining" -gt 0 ]; do
       ;;
     --task|--path|--title|--thread|--reply-to|--limit|--scope|--scope-id|--key)
       if [ "$remaining" -lt 2 ]; then
-        echo "$1 braucht einen Wert." >&2
+        echo "$1 requires a value." >&2
         exit 2
       fi
       flag=$1
@@ -421,7 +421,7 @@ case "$command" in
     bridge_call peer_send "$(args_object "to=$to" "text=$*" "conversation_id=$THREAD_VALUE" "reply_to=$REPLY_TO_VALUE")"
     ;;
   peer_inbox)
-    [ "$#" -eq 0 ] || { echo "paintade peer_inbox nimmt keine Positionsargumente." >&2; exit 2; }
+    [ "$#" -eq 0 ] || { echo "paintade peer_inbox takes no positional arguments." >&2; exit 2; }
     bridge_call peer_inbox "$(args_object "limit=$LIMIT_VALUE")"
     ;;
   peer_get)
@@ -443,7 +443,7 @@ case "$command" in
     bridge_call memory_write "$(args_object "scope=$scope" "scope_id=$SCOPE_ID_VALUE" "key=$key" "value=$*")"
     ;;
   memory_read)
-    [ "$#" -eq 0 ] || { echo "paintade memory_read nimmt keine Positionsargumente." >&2; exit 2; }
+    [ "$#" -eq 0 ] || { echo "paintade memory_read takes no positional arguments." >&2; exit 2; }
     bridge_call memory_read "$(args_object "scope=$SCOPE_VALUE" "scope_id=$SCOPE_ID_VALUE" "key=$KEY_VALUE" "limit=$LIMIT_VALUE")"
     ;;
   memory_search)
@@ -464,7 +464,7 @@ case "$command" in
     to=$1
     shift
     if [ "$CANCEL_MODE" = "1" ]; then
-      [ "$#" -eq 0 ] || { echo "assign --cancel nimmt keinen Text." >&2; exit 2; }
+      [ "$#" -eq 0 ] || { echo "assign --cancel takes no text." >&2; exit 2; }
       bridge_call assign "$(args_object "to=$to" "cancel=1")"
     else
       [ "$#" -ge 1 ] || { echo "paintade assign <name|id> \"<assignment>\" oder --cancel" >&2; exit 2; }
@@ -497,10 +497,10 @@ case "$command" in
     ;;
   preview)
     if [ -n "$PREVIEW_PATH_VALUE" ]; then
-      [ "$#" -eq 0 ] || { echo "preview mit --path darf keine zusätzliche URL enthalten." >&2; exit 2; }
+      [ "$#" -eq 0 ] || { echo "preview with --path cannot include an additional URL." >&2; exit 2; }
       url=""
     else
-      [ "$#" -le 1 ] || { echo "preview erwartet höchstens eine URL." >&2; exit 2; }
+      [ "$#" -le 1 ] || { echo "preview accepts at most one URL." >&2; exit 2; }
       url=""
       [ "$#" -eq 0 ] || url=$1
     fi
@@ -511,7 +511,7 @@ case "$command" in
     bridge_call focus "$(args_object "name=$1")"
     ;;
   *)
-    echo "Unbekannter PaintADE-Befehl: $command" >&2
+    echo "Unknown PaintADE command: $command" >&2
     usage >&2
     exit 2
     ;;

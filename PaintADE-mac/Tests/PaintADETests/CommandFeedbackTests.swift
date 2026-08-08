@@ -5,22 +5,22 @@ final class CommandFeedbackTests: XCTestCase {
     func testConfirmationAndCancellationStayOnTheOriginalEntry() {
         let center = CommandFeedbackCenter()
         let channel = center.begin(
-            input: "Sende an Worker",
+            input: "Send to Worker",
             source: .voice,
             displaySource: "FUSION VOICE"
         )
 
-        channel.commandRouting("Worker wird gesucht")
-        channel.respond("Routing läuft")
+        channel.commandRouting("Looking for Worker")
+        channel.respond("Routing")
         XCTAssertEqual(center.entries.first?.state, .routing)
 
-        channel.commandAwaitingConfirmation("Soll ich das senden?", targetName: "Worker")
-        channel.respond("Soll ich das senden?")
+        channel.commandAwaitingConfirmation("Should I send it?", targetName: "Worker")
+        channel.respond("Should I send it?")
         XCTAssertEqual(center.entries.first?.state, .awaitingConfirmation)
         XCTAssertEqual(center.entries.first?.targetName, "Worker")
 
-        channel.commandCancelled("Bestätigung abgelehnt")
-        channel.respond("Okay, mache ich nicht.")
+        channel.commandCancelled("Confirmation rejected")
+        channel.respond("Okay, I will not do that.")
         XCTAssertEqual(center.entries.count, 1)
         XCTAssertEqual(center.entries.first?.state, .cancelled)
         XCTAssertEqual(center.entries.first?.sourceLabel, "FUSION VOICE")
@@ -28,7 +28,7 @@ final class CommandFeedbackTests: XCTestCase {
 
     func testPeerLifecycleTracksDurableStatusOnTheSameEntry() {
         let center = CommandFeedbackCenter()
-        let channel = center.begin(input: "Bitte prüfen", source: .typed)
+        let channel = center.begin(input: "Please check", source: .typed)
         let created = Date(timeIntervalSince1970: 1_700_000_000)
         let base = PeerMessage(
             id: "feedback-test-peer",
@@ -36,7 +36,7 @@ final class CommandFeedbackTests: XCTestCase {
             senderName: "Du",
             targetAgentID: "worker-id",
             targetName: "Worker",
-            body: "Bitte prüfen",
+            body: "Please check",
             conversationID: nil,
             replyToID: nil,
             status: .queued,
@@ -74,10 +74,10 @@ final class CommandFeedbackTests: XCTestCase {
         let second = FeedbackSpy()
         let composite = CompositeFeedbackChannel([first, second])
 
-        composite.commandState(.delivering, detail: "Wird zugestellt", targetName: "Worker")
+        composite.commandState(.delivering, detail: "Delivering", targetName: "Worker")
 
-        XCTAssertEqual(first.states, [FeedbackEvent(.delivering, "Wird zugestellt", "Worker")])
-        XCTAssertEqual(second.states, [FeedbackEvent(.delivering, "Wird zugestellt", "Worker")])
+        XCTAssertEqual(first.states, [FeedbackEvent(.delivering, "Delivering", "Worker")])
+        XCTAssertEqual(second.states, [FeedbackEvent(.delivering, "Delivering", "Worker")])
     }
 }
 

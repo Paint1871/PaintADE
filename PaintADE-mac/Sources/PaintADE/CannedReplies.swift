@@ -1,6 +1,6 @@
 import Foundation
 
-/// Short, warm, butler-toned German replies for social speech and incomplete
+/// Short, warm, butler-toned English replies for social speech and incomplete
 /// utterances. Rotates through variants so the app does not repeat itself.
 /// Persona: polite and functional, at most two sentences — the butler, not
 /// the cook (the real thinking happens in the agents' CLIs).
@@ -13,30 +13,30 @@ enum CannedReplies {
             // Greetings teach the command shape — turns "Hallo!" from a dead
             // end into onboarding.
             return pick([
-                "Hallo! Ich höre. Sag zum Beispiel: Sag Marshall, er soll Hallo sagen.",
-                "Hi! Was kann ich für dich tun? Probier mal: Fokussiere Chase.",
-                "Guten Tag. Die Agenten stehen bereit — was darf es sein?",
+                "Hello! I’m listening. Try: Tell Marshall to say hello.",
+                "Hi! What can I do for you? Try: Focus Chase.",
+                "Hello. The agents are ready — what would you like to do?",
             ])
         case .thanks(let name):
             if let name {
-                return pick(["Gern — \(name) macht das schon.", "Sehr gerne. \(name) kümmert sich darum."])
+                return pick(["You’re welcome — \(name) has it.", "Gladly. \(name) will take care of it."])
             }
-            return pick(["Gern geschehen!", "Sehr gerne. Noch etwas?"])
+            return pick(["You’re welcome!", "Gladly. Anything else?"])
         case .praise:
-            return pick(["Danke! Freut mich.", "Gern — dafür bin ich da."])
+            return pick(["Thanks! Glad to help.", "You’re welcome — that’s what I’m here for."])
         case .farewell:
-            return pick(["Bis gleich — ich bin auf Standby.", "Bis später. Die Agenten laufen weiter."])
+            return pick(["See you — I’ll stay on standby.", "See you later. The agents will keep running."])
         case .identity:
-            return "Ich bin PaintADE — deine Sprachsteuerung für die Agenten. Die Denkarbeit machen Chase und Co."
+            return "I’m PaintADE — your voice control for the agents. Chase and the others do the thinking."
         case .help:
-            return "Du kannst zum Beispiel sagen: Öffne einen Codex-Agenten namens Chase. Oder: Sag Marshall, er soll die Architektur planen. Oder einfach nur: Chase — dann fokussiere ich ihn."
+            return "Try: Open a Codex agent named Chase. Or: Tell Marshall to plan the architecture. Or just say Chase to focus him."
         }
     }
 
     static var incompleteReply: String {
         pick([
-            "Der Satz ist abgerissen — sag ihn bitte nochmal komplett.",
-            "Das war zu früh zu Ende — einmal bitte den ganzen Satz.",
+            "That sentence was cut off — please say it again.",
+            "That ended too soon — please say the whole sentence.",
         ])
     }
 

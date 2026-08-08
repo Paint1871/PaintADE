@@ -119,7 +119,7 @@ final class ActivityOverviewPanel {
             if let n = board.leadName { leadBits.append("lead \(n)") }
             switch board.leadWakeState {
             case .written: leadBits.append("wake ok")
-            case .queued: leadBits.append("wake wartet")
+            case .queued: leadBits.append("wake pending")
             case .failed: leadBits.append("wake fehlgeschlagen")
             case .none: break
             }
@@ -130,12 +130,12 @@ final class ActivityOverviewPanel {
                 root.addArrangedSubview(makeBoardWorkerRow(worker))
             }
             if board.workers.count > visible.count {
-                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) weitere Board-Worker"))
+                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) more Board workers"))
             }
         }
 
         if overview.agents.isEmpty {
-            root.addArrangedSubview(makeEmptyRow("Noch keine aktiven Agenten."))
+            root.addArrangedSubview(makeEmptyRow("No active agents yet."))
         } else {
             root.addArrangedSubview(sectionLabel("TEAM"))
             let visibleAgents = Array(overview.agents.prefix(6))
@@ -143,13 +143,13 @@ final class ActivityOverviewPanel {
                 root.addArrangedSubview(makeAgentRow(agent))
             }
             if overview.agents.count > visibleAgents.count {
-                root.addArrangedSubview(makeOverflowRow("+ \(overview.agents.count - visibleAgents.count) weitere Karten im Canvas"))
+                root.addArrangedSubview(makeOverflowRow("+ \(overview.agents.count - visibleAgents.count) more cards on the canvas"))
             }
         }
 
         let recentMessages = Array(overview.messages.prefix(6))
         if !recentMessages.isEmpty {
-            root.addArrangedSubview(sectionLabel("LETZTE PEER-NACHRICHTEN"))
+            root.addArrangedSubview(sectionLabel("RECENT PEER MESSAGES"))
             for message in recentMessages {
                 root.addArrangedSubview(makePeerMessageRow(message))
             }
@@ -191,12 +191,12 @@ final class ActivityOverviewPanel {
 
     private func makeHeader(agentCount: Int, messageCount: Int) -> NSView {
         let row = NSView(frame: .zero)
-        let title = NSTextField(labelWithString: "Arbeitsübersicht")
+        let title = NSTextField(labelWithString: "Activity overview")
         title.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         title.textColor = Theme.text
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
-        let summary = NSTextField(labelWithString: "\(agentCount) Agenten · \(messageCount) offen")
+        let summary = NSTextField(labelWithString: "\(agentCount) agents · \(messageCount) open")
         summary.font = Theme.mono(10)
         summary.textColor = Theme.textDim
         summary.alignment = .right
@@ -241,7 +241,7 @@ final class ActivityOverviewPanel {
         row.action = #selector(focusAgent(_:))
         row.agentName = agent.name
         row.toolTip = "\(status.title) · \(status.detail)"
-        row.setAccessibilityLabel("\(agent.name), \(status.title), \(status.detail), fokussieren")
+        row.setAccessibilityLabel("\(agent.name), \(status.title), \(status.detail), focus")
         return row
     }
 
@@ -263,37 +263,37 @@ final class ActivityOverviewPanel {
         let trailing: String
         if worker.closed {
             stateColor = Theme.textDim
-            trailing = "geschlossen"
+            trailing = "closed"
         } else if worker.state == .working, let a = worker.assignment {
             if a.delivery.channel == "pty-queued" {
                 stateColor = Accent.amber.color
-                trailing = "Eingabe wartet"
+                trailing = "Input pending"
             } else if worker.isStale {
                 stateColor = Accent.amber.color
-                trailing = "hängend"
+                trailing = "stalled"
             } else if let r = worker.lastResult, r.origin == .app,
-                      r.text.contains("nicht rechtzeitig") {
+                      r.text.contains("not delivered in time") {
                 stateColor = Accent.red.color
-                trailing = "Zustellung fehlgeschlagen"
+                trailing = "delivery failed"
             } else {
                 stateColor = Accent.cyan.color
-                trailing = "arbeitet"
+                trailing = "working"
             }
         } else if worker.isStale {
             stateColor = Accent.amber.color
-            trailing = "hängend"
+            trailing = "stalled"
         } else {
             switch worker.state {
             case .working:
                 stateColor = Accent.cyan.color
-                trailing = "arbeitet"
+                trailing = "working"
             case .idle:
-                if let r = worker.lastResult, r.origin == .app, r.text.contains("nicht rechtzeitig") {
+                if let r = worker.lastResult, r.origin == .app, r.text.contains("not delivered in time") {
                     stateColor = Accent.red.color
-                    trailing = "Zustellung fehlgeschlagen"
+                    trailing = "delivery failed"
                 } else {
                     stateColor = Theme.textDim
-                    trailing = "bereit"
+                    trailing = "ready"
                 }
             }
         }
@@ -301,7 +301,7 @@ final class ActivityOverviewPanel {
         if let a = worker.assignment {
             detail = truncated(a.text, at: 48)
         } else if let r = worker.lastResult {
-            let origin = r.origin == .user ? "du" : (r.origin == .worker ? "worker" : "app")
+            let origin = r.origin == .user ? "user" : (r.origin == .worker ? "worker" : "app")
             detail = truncated("\(r.status.rawValue) (\(origin)): \(r.text)", at: 48)
         } else {
             detail = worker.providerID
@@ -316,7 +316,7 @@ final class ActivityOverviewPanel {
         row.target = self
         row.action = #selector(focusAgent(_:))
         row.agentName = worker.name
-        row.toolTip = "Board-Worker fokussieren"
+        row.toolTip = "Focus board worker"
         return row
     }
 

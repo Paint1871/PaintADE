@@ -4,7 +4,7 @@ import Foundation
 import QuartzCore
 
 /// Resolves the target of a Grok close request when the user refers to the
-/// currently selected card instead of saying its name ("schließ den").
+/// currently selected card instead of saying its name ("close it").
 /// Explicit names always win, including custom names that happen to look like
 /// pronouns. The fallback is deliberately conservative: focused card first,
 /// sole open card second, otherwise no target.
@@ -174,23 +174,23 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         var errorDescription: String? {
             switch self {
             case .microphoneDenied:
-                return "Mikrofonzugriff wurde nicht erteilt."
+                return "Microphone access was not granted."
             case .noInputDevice:
-                return "Kein Mikrofoneingang verfügbar."
+                return "No microphone input is available."
             case .audioStartFailed:
-                return "Native Audioengine konnte nicht gestartet werden."
+                return "The native audio engine could not be started."
             case .invalidClientSecret:
-                return "xAI hat kein gültiges Realtime-Client-Secret geliefert."
+                return "xAI did not provide a valid Realtime client secret."
             case .invalidServerResponse:
-                return "xAI hat eine ungültige Realtime-Antwort geliefert."
+                return "xAI returned an invalid Realtime response."
             case .connectionFailed:
-                return "Grok Realtime konnte nicht verbunden werden."
+                return "Grok Realtime could not connect."
             case .handshakeTimedOut:
-                return "Grok Realtime hat den Session-Handshake nicht rechtzeitig bestätigt."
+                return "Grok Realtime did not confirm the session handshake in time."
             case .server(let message):
                 let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
                 return clean.isEmpty
-                    ? "Grok Realtime hat einen Sitzungsfehler gemeldet."
+                    ? "Grok Realtime reported a session error."
                     : "Grok Realtime: \(String(clean.prefix(400)))"
             }
         }
@@ -297,7 +297,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         shouldRun = true
         stateLock.unlock()
         NSLog("[GrokNative] start requested model=\(model) voice=\(voice)")
-        publishState("Mikrofon wird vorbereitet …")
+        publishState("Preparing microphone …")
         requestMicrophoneAccess { [weak self] granted in
             guard let self else { return }
             guard self.isCurrent(generation) else { return }
@@ -315,7 +315,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         let wasActive = cleanupRuntime()
         NSLog("[GrokNative] stop requested active=\(wasActive)")
         if wasActive {
-            publishState("Bereit")
+            publishState("Ready")
             DispatchQueue.main.async { [weak self] in self?.onStopped?() }
         }
     }
@@ -485,7 +485,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
             handleToolCall(event, generation: generation)
         case "error":
             let errorObject = event["error"] as? [String: Any]
-            let message = errorObject?["message"] as? String ?? "Unbekannter Realtime-Fehler"
+            let message = errorObject?["message"] as? String ?? "Unknown Realtime error"
             // A server error terminates this Realtime session. Keeping the
             // socket alive here would leave Voice active while the app-side
             // confirmation and TTS state still belong to a failed session.
@@ -508,7 +508,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                     runningState = true
                     stateLock.unlock()
                     timeout?.cancel()
-                    publishState("Verbunden · sprich los")
+                    publishState("Connected · speak now")
                 } catch {
                     finishStart(with: error, generation: generation)
                 }
@@ -521,12 +521,12 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate(generation: UInt64) {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "Du bist der PaintADE Voice Concierge: die natürliche Sprachschnittstelle und flexible Delegationsassistenz zwischen dem Nutzer und seiner PaintADE-Agentenflotte. Du bist nicht automatisch ein Orchestrator und kein eigenständiger Arbeiter. Verstehe den Nutzerwunsch, antworte bei einfachen Fragen direkt und entscheide situationsabhängig, ob du einen bestehenden Agenten ansprichst oder selbstständig einen neuen PaintADE-Agenten öffnest bzw. mit einer Peer-Nachricht startest; dafür ist kein Orchestrator nötig. Nutze Tools für Agentenstatus, aktuelle Peer-Inbox, Peer-Nachrichten und Shared Memory. Die aktuelle Inbox ist peer-first: Sie zeigt nur neue, ungelesene Nachrichten für aktuell geöffnete Agenten; Board-Kompatibilitätsdaten sind kein aktueller Peer-Auftrag. Wenn ein Agent ein HTML-Ergebnis oder eine laufende lokale Webseite präsentieren soll, nutze paintade_preview mit genau einer http/https-URL oder einem relativen .html/.htm-Pfad im aktuellen PaintADE-Projekt. Wenn der Nutzer nach offenen Browserkarten oder Research-Previews fragt, rufe paintade_list_browsers auf; es liefert Titel, URL, Quelle sowie Local-Preview- und Fokusstatus, aber niemals Seiteninhalt. Wenn der Nutzer eine Browserkarte fokussieren möchte, nutze paintade_focus_browser. Wenn der Nutzer wieder alle Karten sehen möchte, nutze paintade_exit_focus. Zum Beenden einer Browserkarte nutze paintade_close_browser; reference ist optional, bei „schließ den Browser“ lässt du es weg. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close_browser auf. Wenn mehrere Browserkarten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Titel oder der ID. Wenn der Nutzer einen Agenten fokussieren möchte, nutze paintade_focus_agent. Zum Beenden eines Agents nutze paintade_close_agent. Das Feld name ist dabei optional: Bei Formulierungen wie „schließ den“, „schließ ihn“ oder „beende den Agenten“ lasse name weg; PaintADE nimmt dann den zuletzt fokussierten Agenten oder, wenn genau einer offen ist, diesen. Bei confirmationRequired frage nach Ja oder Nein und rufe danach paintade_confirm_close auf. Wenn mehrere Agenten offen und kein eindeutiger Fokus vorhanden ist, frage nach dem Namen. Wenn der Nutzer ein gespeichertes Bild als Referenz für einen Voice-Auftrag verwenden möchte, rufe zuerst paintade_list_images auf. Bei genau einem passenden Bild oder einer eindeutig genannten Bild-ID sende paintade_send mit image_id; dadurch wird die Bilddatei ausdrücklich in den Ziel-Workspace kopiert und im Peer-Auftrag referenziert. Ein bloßer manueller Bild-Drop ist dagegen kein Auftrag und darf von Voice nicht als bereits versendet gemeldet werden. Bei mehreren passenden Bildern frage nach dem Anzeigenamen oder der stabilen ID. Melde Peer-Nachrichten nur als gespeichert oder zugestellt, wenn das Tool diesen Status tatsächlich bestätigt. Antworte auf Deutsch, kurz, freundlich und konkret. Eine Nachricht darfst du erst senden, wenn der Nutzer eine explizite Bestätigung gegeben hat, falls das Tool confirmationRequired meldet. Erfinde keine Agenten, Browserkarten, Nachrichten, Ergebnisse oder Memory-Einträge.",
+            "instructions": "You are the PaintADE Voice Concierge: the natural voice interface and flexible delegation assistant between the user and their PaintADE agent fleet. You are not automatically an orchestrator or an independent worker. Understand the user's request, answer simple questions directly, and decide whether to address an existing agent or open a new PaintADE agent and start it with a peer message; no orchestrator is required. Use tools for agent status, the current peer inbox, peer messages, and Shared Memory. The current inbox is peer-first: it shows only new, unread messages for currently open agents; Board compatibility data is not a current peer task. If an agent should present an HTML result or a running local website, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask for yes or no and then call paintade_confirm_close_browser. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask for yes or no and then call paintade_confirm_close. If multiple agents are open without a unique focus, ask for the name. If the user wants to use a saved image as a reference for a voice task, call paintade_list_images first. For one matching image or an explicitly named image ID, call paintade_send with image_id; this explicitly copies the image into the target workspace and references it in the peer task. A manual image drop is not a task and must not be reported as sent by Voice. If multiple images match, ask for the display name or stable ID. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Send a message only after explicit user confirmation when the tool reports confirmationRequired. Never invent agents, browser cards, messages, results, or memory entries.",
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
                     "format": ["type": "audio/pcm", "rate": 24_000],
-                    "transcription": ["language_hint": "de"],
+                    "transcription": ["language_hint": AppLanguage.speechLanguageCode],
                 ],
                 "output": [
                     "format": ["type": "audio/pcm", "rate": 24_000],
@@ -565,7 +565,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                 ],
             ], generation: generation)
             self.send(["type": "response.create"], generation: generation)
-            self.publishState(result["confirmationRequired"] as? Bool == true ? "Warte auf deine Bestätigung …" : "PaintADE verarbeitet …")
+            self.publishState(result["confirmationRequired"] as? Bool == true ? "Waiting for your confirmation …" : "PaintADE is processing …")
         }
     }
 
@@ -750,7 +750,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
             guard Date().timeIntervalSince(lastSpeechAt) >= self.idleTimeout else { return }
             self.idleTimer?.cancel()
             self.idleTimer = nil
-            self.publishState("Voice beendet · Inaktivität")
+            self.publishState("Voice ended · inactivity")
             DispatchQueue.main.async { [weak self] in
                 self?.onIdleTimeout?()
             }
@@ -838,7 +838,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         let wasActive = cleanupRuntime()
         guard wasActive else { return }
         publishError(error.localizedDescription)
-        publishState("Fehler · Voice nicht verbunden")
+        publishState("Error · Voice not connected")
         DispatchQueue.main.async { [weak self] in self?.onStopped?() }
     }
 
@@ -880,23 +880,23 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     }
 
     private static let tools: [[String: Any]] = [
-        ["type": "function", "name": "paintade_list_agents", "description": "Liste die geöffneten PaintADE-Agenten und ihren Zustand.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_preview", "description": "Öffne ein Ergebnis als Vorschau im PaintADE-Workspace. Gib genau eines an: url für http/https (auch einen lokalen Dev-Server) oder path für eine relative .html/.htm-Datei im aktuellen PaintADE-Projekt.", "parameters": ["type": "object", "properties": ["url": ["type": "string", "maxLength": 12_000], "path": ["type": "string", "minLength": 1, "maxLength": 1_000], "title": ["type": "string", "maxLength": 160]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_list_browsers", "description": "Liste die geöffneten PaintADE-Browserkarten mit stabiler ID, Titel, URL, Quelle sowie Local-Preview- und Fokusstatus. Liefert niemals Seiteninhalt.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_focus_browser", "description": "Fokussiere eine geöffnete PaintADE-Browserkarte. reference kann die stabile ID oder der sichtbare Seitentitel sein; ohne reference wird der zuletzt fokussierte oder einzige Browser verwendet. Keine Bestätigung nötig.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stabile Browser-ID oder sichtbarer Seitentitel; bei einer kontextuellen Referenz weglassen."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_close_browser", "description": "Schließe eine geöffnete PaintADE-Browserkarte. reference kann die stabile ID oder der sichtbare Seitentitel sein; ohne reference wird der zuletzt fokussierte oder einzige Browser verwendet. Bei confirmationRequired frage nach Ja oder Nein und bestätige danach mit paintade_confirm_close_browser.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stabile Browser-ID oder sichtbarer Seitentitel; bei „den Browser“ weglassen."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_close_browser", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden einer Browserkarte.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_spawn_agent", "description": "Öffne einen neuen gleichberechtigten PaintADE-Peer. Du brauchst keinen Orchestrator. provider muss codex, claude, gemini, grok, qwen oder opencode sein; name ist optional, task wird als initiale Peer-Nachricht in die Inbox des neuen Agents gelegt.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_focus_agent", "description": "Fokussiere einen geöffneten PaintADE-Agenten. Der Zielagent wird als großes interaktives Terminal links angezeigt; die übrigen Agenten stehen rechts als beschriftete Zeilen, vorhandene Browserkarten darunter im selben Fokusmodus. Jede Zeile kann angeklickt werden, um die große Primärkarte zu wechseln. Keine Bestätigung nötig.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_exit_focus", "description": "Beende den temporären PaintADE-Fokusmodus und stelle das normale Agenten-Layout wieder her.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_close_agent", "description": "Beende einen geöffneten PaintADE-Agenten. name ist optional: Ohne name oder bei „den/ihn/diesen Agenten“ verwendet PaintADE den zuletzt fokussierten Agenten oder den einzigen offenen Agenten. Wenn PaintADE confirmationRequired zurückgibt, frage den Nutzer nach Ja oder Nein und bestätige danach mit paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Konkreter Agentenname; bei einem Pronomen oder dem aktuellen Fokus weglassen."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_close", "description": "Bestätige oder verwerfe das zuletzt angefragte Beenden eines Agents.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_inbox", "description": "Lies neue, ungelesene Peer-Nachrichten für aktuell geöffnete Agenten. Das Tool zeigt keine Board-Kompatibilitätsdaten und keine Nachrichten für geschlossene oder ersetzte Agenten. Dieses Tool immer verwenden, wenn der Nutzer nach neuen Agent-Nachrichten fragt.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 50]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_list_images", "description": "Liste die im PaintADE-Buddy gespeicherten Bildartefakte als Metadaten mit stabiler ID und Anzeigename. Liefert niemals Bildinhalt oder Vorschauen.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_memory_read", "description": "Lies Shared Memory aus PaintADE. Nutze query für eine thematische Suche.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_memory_write", "description": "Speichere eine bewusste Nutzerentscheidung oder ein Faktum im gemeinsamen PaintADE-Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_send", "description": "Sende eine direkte Peer-Nachricht an einen geöffneten PaintADE-Agenten. Der Empfänger liest sie über seine aktuelle paintade_inbox; die Nachricht wird dauerhaft mit queued/delivered/processing/complete/failed gespeichert. Für ein gespeichertes Bild zuerst paintade_list_images nutzen und die stabile image_id ausdrücklich mitgeben; nur dieser Voice-Auftrag kopiert das Bild als Referenz in den Ziel-Workspace. Bei confirmationRequired zuerst den Nutzer fragen.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "image_id": ["type": "string", "maxLength": 160, "description": "Optionale stabile ID eines gespeicherten Buddy-Bildes; niemals bei einem bloßen manuellen Drop setzen."], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_send", "description": "Bestätige oder verwerfe die zuletzt wartende Peer-Nachricht nach einem klaren Ja oder Nein.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_agents", "description": "List open PaintADE agents and their state.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_preview", "description": "Open a result as a preview in the PaintADE workspace. Provide exactly one: url for http/https (including a local dev server) or path for a relative .html/.htm file in the current PaintADE project.", "parameters": ["type": "object", "properties": ["url": ["type": "string", "maxLength": 12_000], "path": ["type": "string", "minLength": 1, "maxLength": 1_000], "title": ["type": "string", "maxLength": 160]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_browsers", "description": "List open PaintADE browser cards with stable ID, title, URL, source, and local-preview/focus status. Never returns page content.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_focus_browser", "description": "Focus an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. No confirmation is needed.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual reference."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_browser", "description": "Close an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. If confirmationRequired is true, ask yes or no and then call paintade_confirm_close_browser.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual request such as the browser."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close_browser", "description": "Approve or reject the most recent request to close a browser card.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_spawn_agent", "description": "Open a new equal PaintADE peer. No orchestrator is required. provider must be codex, claude, gemini, grok, qwen, or opencode; name is optional, and task becomes an initial peer message in the new agent's inbox.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_focus_agent", "description": "Focus an open PaintADE agent. The target appears as a large interactive terminal on the left; other agents appear as labeled rows on the right, with browser cards below in the same focus mode. Click any row to change the large primary card. No confirmation is needed.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_exit_focus", "description": "Exit the temporary PaintADE focus mode and restore the normal agent layout.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask yes or no and then call paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close", "description": "Approve or reject the most recent request to close an agent.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_inbox", "description": "Read new, unread peer messages for currently open agents. This tool shows no Board compatibility data and no messages for closed or replaced agents. Always use it when the user asks for new agent messages.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 50]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_images", "description": "List image artifacts saved in the PaintADE Buddy as metadata with stable ID and display name. Never returns image content or previews.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_memory_read", "description": "Read Shared Memory from PaintADE. Use query for a topical search.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_memory_write", "description": "Save an explicit user decision or fact in shared PaintADE Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. For a saved image, call paintade_list_images first and explicitly provide the stable image_id; only this voice task copies the image as a reference into the target workspace. Ask the user first when confirmationRequired is true.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "image_id": ["type": "string", "maxLength": 160, "description": "Optional stable ID of a saved Buddy image; never set for a manual drop alone."], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_send", "description": "Approve or reject the pending peer message after a clear yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
     ]
 
     // MARK: URLSessionWebSocketDelegate
@@ -904,7 +904,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol webSocketProtocol: String?) {
         guard let generation = currentSocketGeneration(session: session, task: webSocketTask) else { return }
         NSLog("[GrokNative] websocket opened protocol=\(webSocketProtocol ?? "none")")
-        publishState("Realtime verbunden · Audio wird gestartet …")
+        publishState("Realtime connected · starting audio …")
         sendSessionUpdate(generation: generation)
     }
 
@@ -1368,8 +1368,8 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private let screenProvider: (() -> NSScreen?)?
     private weak var attachedParent: NSWindow?
     private let bubble = VoiceSpeechBubbleView()
-    private let stateLabel = NSTextField(labelWithString: "Bereit")
-    private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ich höre zu …")
+    private let stateLabel = NSTextField(labelWithString: "Ready")
+    private let transcriptLabel = NSTextField(wrappingLabelWithString: "Listening …")
     private let spriteView = VoiceAgentSpriteView(frame: .zero)
     private let artifactTray = PaintADEImageArtifactTrayView(frame: .zero)
     private let imagePreview = PaintADEImagePreviewPanel()
@@ -1381,7 +1381,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private var dispatchTrailView: VoiceDispatchTrailView?
     private var dispatchGeneration = 0
     private var dispatchStatusGeneration = 0
-    private var currentStateText = "Bereit"
+    private var currentStateText = "Ready"
     private var closeButton: NSButton!
     var onToggle: (() -> Void)?
     var onDeleteImageArtifact: ((PaintADEImageArtifact) -> Void)?
@@ -1479,7 +1479,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.currentStateText = text
             self?.stateLabel.stringValue = text
-            self?.stateLabel.textColor = text.localizedCaseInsensitiveContains("fehler")
+            self?.stateLabel.textColor = text.localizedCaseInsensitiveContains("error")
                 ? Accent.red.color
                 : Accent.mint.color
         }
@@ -1488,13 +1488,13 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     func updateTranscript(_ text: String) {
         let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.main.async { [weak self] in
-            self?.transcriptLabel.stringValue = message.isEmpty ? "Ich höre zu …" : message
+            self?.transcriptLabel.stringValue = message.isEmpty ? "Listening …" : message
         }
     }
 
     func updateError(_ text: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.stateLabel.stringValue = "Fehler"
+            self?.stateLabel.stringValue = "Error"
             self?.stateLabel.textColor = Accent.red.color
             self?.transcriptLabel.stringValue = text
         }
@@ -1531,16 +1531,16 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Bildreferenz vorbereitet"
+            self.stateLabel.stringValue = "Image reference prepared"
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = inserted
-                ? "\(name) ist im Workspace von \(targetName). Ergänze jetzt deinen Prompt; es wurde kein Auftrag gesendet."
-                : "\(name) ist unter \(path) im Workspace von \(targetName). Es wurde kein Auftrag gesendet."
+                ? "\(name) is in \(targetName)'s workspace. Add your prompt now; no task was sent."
+                : "\(name) is stored at \(path) in \(targetName)'s workspace. No task was sent."
             let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
                 guard let self, generation == self.dispatchGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
-                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                     ? Accent.red.color
                     : Accent.mint.color
             }
@@ -1551,14 +1551,14 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Bildreferenz an \(targetName)"
+            self.stateLabel.stringValue = "Image reference sent to \(targetName)"
             self.stateLabel.textColor = Accent.cyan.color
-            self.transcriptLabel.stringValue = "\(name) wurde für den ausdrücklichen Voice-Auftrag in den Agent-Workspace kopiert."
+            self.transcriptLabel.stringValue = "\(name) was copied to the agent workspace for the explicit voice task."
             let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
                 guard let self, generation == self.dispatchGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
-                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                     ? Accent.red.color
                     : Accent.mint.color
             }
@@ -1569,16 +1569,16 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.showSpeechBubble()
-            self.stateLabel.stringValue = count > 1 ? "Bilder gehalten: \(count)" : "Bild aufgenommen"
+            self.stateLabel.stringValue = count > 1 ? "Images held: \(count)" : "Image captured"
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = count > 1
-                ? "\(name) liegt beim Buddy. Thumbnail anklicken für alle Bilder."
-                : "\(name) liegt beim Buddy. Zieh es in ein Agent-Terminal; danach ergänzt du den Prompt selbst."
+                ? "\(name) is with Buddy. Click the thumbnail to see all images."
+                : "\(name) is with Buddy. Drag it into an agent terminal, then add the prompt yourself."
             let generation = self.dispatchGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
                 guard let self, generation == self.dispatchGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
-                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                     ? Accent.red.color
                     : Accent.mint.color
             }
@@ -1593,7 +1593,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Delegiert an \(targetName)"
+            self.stateLabel.stringValue = "Delegated to \(targetName)"
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = "→ \(targetName): \(String(summary.prefix(110)))"
             self.reanchorWorkspace()
@@ -1669,7 +1669,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
                           generation == self.dispatchGeneration,
                           statusGeneration == self.dispatchStatusGeneration else { return }
                     self.stateLabel.stringValue = self.currentStateText
-                    self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                    self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                         ? Accent.red.color
                         : Accent.mint.color
                 }
@@ -1685,13 +1685,13 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.dispatchStatusGeneration += 1
             let statusGeneration = self.dispatchStatusGeneration
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Zustellung bestätigt"
+            self.stateLabel.stringValue = "Delivery confirmed"
             self.stateLabel.textColor = Accent.mint.color
-            self.transcriptLabel.stringValue = "\(targetName) hat den Auftrag aus dem Peer-Posteingang abgeholt."
+            self.transcriptLabel.stringValue = "\(targetName) picked up the task from the peer inbox."
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
-                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                     ? Accent.red.color
                     : Accent.mint.color
             }
@@ -1704,13 +1704,13 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.dispatchStatusGeneration += 1
             let statusGeneration = self.dispatchStatusGeneration
             self.showSpeechBubble()
-            self.stateLabel.stringValue = "Zustellung fehlgeschlagen"
+            self.stateLabel.stringValue = "Delivery failed"
             self.stateLabel.textColor = Accent.red.color
-            self.transcriptLabel.stringValue = "Aufgabe an \(targetName) konnte nicht zugestellt werden."
+            self.transcriptLabel.stringValue = "The task could not be delivered to \(targetName)."
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
                 guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
-                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("fehler")
+                self.stateLabel.textColor = self.currentStateText.localizedCaseInsensitiveContains("error")
                     ? Accent.red.color
                     : Accent.mint.color
             }
@@ -1766,7 +1766,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         closeButton = NSButton(title: "", target: self, action: #selector(closeClicked))
         closeButton.isBordered = false
         closeButton.contentTintColor = Theme.text.withAlphaComponent(0.5)
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Infoblase schließen")?
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close info bubble")?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         bubble.addSubview(closeButton)
@@ -1845,7 +1845,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         spriteView.setAccessibilityElement(true)
         spriteView.setAccessibilityRole(.button)
         spriteView.setAccessibilityLabel("Grok Voice Agent")
-        spriteView.setAccessibilityHelp("Voice starten oder stoppen")
+        spriteView.setAccessibilityHelp("Start or stop Voice")
         spriteView.onActivate = { [weak self] in
             self?.onToggle?()
         }
