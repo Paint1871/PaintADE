@@ -164,7 +164,7 @@ Nach Swift-Änderungen mindestens Build, `swift test` und beide Selftests ausfü
 - Grok Voice, OAuth, STT und TTS: `docs/grok-realtime-voice.md`, `PaintADE-mac/VOICE-SETUP.md`, `GrokRealtimeVoice.swift`, `VoiceCoordinator.swift`, `GrokTTS.swift`; die Grok-App-Tools enthalten außerdem `paintade_preview`.
 - Visuals, Fullscreen und Fenster: `DesktopBackground.swift`, `CanvasViewport.swift`, `Theme.swift`, `AgentWindowController.swift`, `Windows.swift`, `WindowManager.swift` (`FocusLayout`), `FocusAgentRail.swift`, `CanvasOverviewProxy.swift`, `CommandBarController.swift`, `CommandCenterPopup.swift`, `SettingsPanel.swift`, `GrokRealtimeVoice.swift`, `Assets/`.
 - Peer-Kommunikation, Board-Kompatibilität und Handoffs: `docs/current-state.md`, `PeerMessaging.swift`, `BridgeServer.swift`, `BoardCenter.swift`, `BoardModel.swift`, `BoardOrchestration.swift`.
-- Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`, `SafeLogging.swift`.
+- Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`, `ConfirmationCoordinator.swift`, `SafeLogging.swift`.
 - Persistenz und Nachvollziehbarkeit: `SessionStore.swift`, `PaintADEPaths.swift`, `ProjectPathPolicy.swift`, `PersistenceCoordinator.swift`, `StorageRetention.swift`, `WorkspaceActivityOverview.swift`, `AuditLog.swift`.
 - Tests und CI: `docs/testing.md`, `SelfTest.swift`, `Tests/PaintADETests/`, `.github/workflows/macos.yml`.
 

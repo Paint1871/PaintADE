@@ -161,11 +161,26 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 | --- | --- |
 | “CLI missing” | `command -v codex`, `command -v claude` usw. und den Bundle-Start verwenden |
 | Capability `unavailable` | Titel der Karte; MCP-Setup/CLI-Fallback und Workspace prüfen (`docs/current-state.md`) |
-| Realtime startet nicht | OAuth in `~/.grok/auth.json`, Settings → Connections und Mic-Rechte prüfen |
-| Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen |
+| Capability `cli-fallback` (OpenCode) | Strukturierter `paintade`-Server in der OpenCode-JSON/JSONC-Config; sonst CLI-Fallback |
+| Realtime startet nicht | OAuth in `~/.grok/auth.json`, Settings → Connections und Mic-Rechte prüfen; **Bundle**, nicht nur `swift run` |
+| Realtime endet nach ~2 Min | Idle-Timeout (Default 120 s ohne Sprache) — erwartet, kein Crash |
+| Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen; Karte zeigt `TASK · CREATED` bis zum Pull |
+| User-`peer_inbox` zeigt „alles“ | User-Shell = nicht-konsumierender **workspace dump**; Agent-MCP-Pull ist die echte Inbox |
 | Historische Nachricht gesucht | `paintade peer_get <message-id>` statt erneutem Inbox-Poll |
+| Dangerous task hängt | Eine Confirmation gleichzeitig (Fusion/Grok/Bridge teilen den Slot, 20 s TTL); Yes/No im Command-Dock |
+| Board / Lead / Collect | **Compatibility only** — Peer-Pfad nutzen; Board-Verben sind nicht der MCP-Default |
 | Zweite App-Instanz / Bridge-Fehler | Nur eine PaintADE-Instanz; Bridge ist single-instance-gesperrt |
 | Agent auf falschem Bildschirm | App neu als Bundle starten; Workspace-Anker und Child-Window-Vererbung prüfen |
 | Normale Sprache doppelt | Realtime-Verbindung stoppen oder prüfen, ob die normale TTS-Ausgabe unterdrückt wird |
+| Same-user trust | Ein Prozess unter demselben macOS-Login kann lokale User-Dateien lesen — dokumentierte Grenze, kein Cross-User-Sandbox |
+
+### Sharp edges (kurz, Gate B)
+
+- **Supported product path:** peer spawn → send → agent inbox pull → complete/reply → optional preview. Board is optional compatibility.
+- **Providers are not equal:** Claude/Codex often `native-mcp`; OpenCode/Gemini/Qwen/Grok frequently `cli-fallback` unless leases/config probe succeed.
+- **Mic/OAuth need the signed bundle.** `swift run` is for selftests, not Realtime permissions.
+- **Delivered ≠ wake.** Only the durable inbox pull advances to `DELIVERED`.
+- **App YOLO ≠ CLI YOLO.** App safety skips PaintADE confirmations; Agent rights set provider flags for new cards only.
+- **Durable peer bodies contain task text** in SQLite; only audit/logs are content-free.
 
 Für den Fusion-Voice-Pfad siehe [`PaintADE-mac/VOICE-SETUP.md`](../PaintADE-mac/VOICE-SETUP.md).

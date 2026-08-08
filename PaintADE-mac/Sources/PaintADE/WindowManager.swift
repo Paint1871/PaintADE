@@ -2270,7 +2270,7 @@ final class WindowManager {
             scopeID = "workspace"
         case .thread:
             guard let requestedScopeID = requestedScopeID.flatMap({ PeerMessaging.clean($0, max: PeerMessaging.maxConversationIDLength) }) else {
-                throw PeerMessagingError.invalidArgs("thread-Memory braucht eine conversation_id.")
+                throw PeerMessagingError.invalidArgs("Thread memory requires a conversation_id.")
             }
             scopeID = requestedScopeID
         case .agent:
@@ -2282,7 +2282,7 @@ final class WindowManager {
                 scopeID = identity.agentID
             case .user:
                 guard let requestedScopeID = requestedScopeID.flatMap({ PeerMessaging.clean($0, max: 160) }) else {
-                    throw PeerMessagingError.invalidArgs("agent-Memory braucht eine agent_id.")
+                    throw PeerMessagingError.invalidArgs("Agent memory requires an agent_id.")
                 }
                 scopeID = requestedScopeID
             case .none:

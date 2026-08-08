@@ -579,6 +579,8 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
 - `PaintADE-mac/Sources/PaintADE/PersistenceCoordinator.swift` — testbarer
   Save-Debounce-Seam; Snapshotbildung und SQLite-Fehlerbehandlung bleiben im
   `WindowManager`.
+- `PaintADE-mac/Sources/PaintADE/ConfirmationCoordinator.swift` — gemeinsamer
+  20s-Confirm-Slot für Fusion, Grok Realtime und user-facing Bridge.
 - `PaintADE-mac/Sources/PaintADE/SafetyGate.swift` und
   `VoiceCoordinator.swift` — finale Textklassifikation nach Rewrite.
 - `PaintADE-mac/Sources/PaintADEMCP/main.swift` — MCP-Facade und Tool-Liste.

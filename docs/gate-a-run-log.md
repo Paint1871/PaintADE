@@ -1,39 +1,39 @@
 # Gate A Run Log
 
-> **Historischer Run-Log.** Die Testzahlen und der damalige Board-/Lead-Kontext
-> sind eine Momentaufnahme vom 2026-08-01 (damals u. a. **610** Selftest-Checks
-> mit anderer Testmatrix). Für den aktuellen Vertrag und die aktuelle
-> Selftest-Aussage (**70** Peer-/Workspace-Checks + XCTest) gilt
+> **Historischer Run-Log + aktuelle Owner-Checkliste.** Die alten Board-/Lead-
+> Abschnitte und die 610er Selftest-Zahlen sind Momentaufnahmen vom
+> 2026-08-01. Für den aktuellen Vertrag gelten
 > [`docs/current-state.md`](./current-state.md) und
-> [`docs/testing.md`](./testing.md).
+> [`docs/testing.md`](./testing.md): **72** Selftest-Checks, **70** XCTest.
 
-> Der unten erhaltene Lead/Worker/Collect-Abschnitt ist historische Evidenz.
-> Der aktuelle Gate-A-Owner-Lauf folgt dem Peer-Skript aus
-> [`docs/v1-ship-bar.md`](./v1-ship-bar.md): `peer_spawn` → `peer_send` →
-> Agent-`peer_inbox` → Peer-Antwort/History.
+> Der aktuelle Gate-A-Owner-Lauf folgt dem **Peer**-Skript aus
+> [`docs/first-session.md`](./first-session.md) und
+> [`docs/v1-ship-bar.md`](./v1-ship-bar.md): open/spawn → `peer_send` →
+> Agent-`peer_inbox` → reply/history → optional preview. Lead/Collect ist
+> Compatibility only.
 
 | Field | Value |
 | --- | --- |
-| **Date** | 2026-08-01 |
-| **SoT** | `docs/v1-ship-bar.md` §3 Gate A + §4 Happy Path |
-| **Operator** | Automated agent + code polish (live 10× CLI room still needs owner) |
-| **Owner live runs** | **Deferred to next day** (2026-08-01 evening) — use rebuilt `PaintADE.app` + `docs/first-session.md` |
+| **Date** | 2026-08-08 (automated battery refreshed); live 10× still owner |
+| **SoT** | `docs/v1-ship-bar.md` §3 Gate A + `docs/first-session.md` |
+| **Operator** | Automated hardening + push on `main` |
+| **Owner live runs** | **Still open** — use rebuilt `PaintADE.app` + peer script below |
 
 ---
 
-## Automated battery (this session)
+## Automated battery (2026-08-08)
 
 | Check | Result |
 | --- | --- |
 | `swift build` | **PASS** |
-| `PaintADE --selftest` | **610 passed, 0 failed** |
-| `PaintADEMCP --selftest` | **PASS** |
-| CLIs on machine | `claude`, `codex`, `qwen`, `grok` present |
-| Bundle | `PaintADE-mac/PaintADE.app` present |
-| Live script ×10 (Claude lead + worker) | **OWNER — not run in this session** (needs interactive TUIs + human confirm) |
-| Kill worker while working | **OWNER** |
-| No Groq key path | **OWNER** (parser/typed) |
-| Dangerous phrase → gate | Covered by SelfTest SafetyGate suite; **OWNER** live confirm |
+| `swift test` | **70 passed, 0 failed** |
+| `PaintADE --selftest` | **72 passed, 0 failed** |
+| `PaintADEMCP --selftest` | **PASS** (incl. `conversation_id`/`--thread`) |
+| Shared ConfirmationCoordinator | **PASS** (Selftest + XCTest) |
+| SafetyGate user/voice parity | **PASS** |
+| Bundle | rebuild with `./build_app.sh debug` before live runs |
+| Live script ×10 (peer path) | **OWNER — not run in this session** |
+| Kill agent mid-task / no Groq / dangerous phrase live | **OWNER** |
 
 ---
 
@@ -65,19 +65,19 @@
 
 ## Owner Gate A checklist (do this next)
 
-Use `docs/first-session.md`. Tick only when **boring**.
+Use `docs/first-session.md`. Tick only when **boring**. Peer path only.
 
 ### Script ×10 (mix typed + voice)
 
-| # | Mode | Lead | Worker | Collect OK? | Notes |
-|---|------|------|--------|-------------|-------|
-| 1 | typed | | | ☐ | |
+| # | Mode | Peer A | Peer B | Inbox pull OK? | Notes |
+|---|------|--------|--------|----------------|-------|
+| 1 | typed | | | ☐ | spawn → send → peer_inbox |
 | 2 | typed | | | ☐ | |
-| 3 | voice | | | ☐ | |
+| 3 | voice (Fusion or Realtime) | | | ☐ | |
 | 4 | voice | | | ☐ | |
-| 5 | typed | | | ☐ | |
-| 6 | voice + Fertig button | | | ☐ | Qwen/Grok if available |
-| 7 | typed | | | ☐ | |
+| 5 | typed | | | ☐ | dangerous phrase → confirm |
+| 6 | typed | | | ☐ | close mid-task → no ghost |
+| 7 | typed | | | ☐ | delegated spawn stays in PaintADE Space |
 | 8 | voice | | | ☐ | |
 | 9 | typed | | | ☐ | |
 | 10 | voice | | | ☐ | |
