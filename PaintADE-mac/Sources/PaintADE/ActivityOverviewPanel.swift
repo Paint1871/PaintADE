@@ -14,6 +14,7 @@ final class ActivityOverviewPanel {
     private var wantsPresentation = false
     private var outsideClickMonitor: Any?
     private var workspaceFrameResolver = WorkspaceFrameResolver()
+    private weak var attachedParent: NSWindow?
 
     var overviewProvider: (() -> WorkspaceActivityOverview)?
     var onFocusAgent: ((String) -> Void)?
@@ -54,6 +55,24 @@ final class ActivityOverviewPanel {
 
     var isVisible: Bool { isPresented }
 
+    func attach(to parent: NSWindow?) {
+        if let parent,
+           attachedParent === parent,
+           parent.childWindows?.contains(where: { $0 === panel }) == true {
+            return
+        }
+        if parent == nil, attachedParent == nil { return }
+        let wasVisible = panel.isVisible
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        guard isPresented && wasVisible else {
+            panel.orderOut(nil)
+            return
+        }
+        panel.orderFront(nil)
+    }
+
     func toggle() {
         if isPresented || wantsPresentation { hide() } else { show() }
     }
@@ -91,7 +110,7 @@ final class ActivityOverviewPanel {
         isPresented = true
         installDismissMonitor()
         panel.alphaValue = 0
-        panel.orderFrontRegardless()
+        panel.orderFront(nil)
         Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
             self?.panel.animator().alphaValue = 1
         }

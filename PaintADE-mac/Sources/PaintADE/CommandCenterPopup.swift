@@ -233,7 +233,7 @@ final class CommandCenterPopup {
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none

@@ -348,6 +348,11 @@ final class WindowManager {
     /// AppKit momentarily reports no screen. Keep the actual workspace frame
     /// rather than silently moving the card to the primary display.
     private var workspaceFrameResolver = WorkspaceFrameResolver()
+    /// AppKit moves child windows while the background window enters/exits a
+    /// fullscreen Space. Those callbacks are system choreography, not user
+    /// layout edits. Freeze the canonical Canvas projection until the parent
+    /// has reached its target mode, then re-project all cards once.
+    private var isWorkspaceTransitioning = false
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
     /// Lightweight lifecycle snapshot for workspace overlays such as the
@@ -805,6 +810,9 @@ final class WindowManager {
         }
         controller.onFrameChanged = { [weak self] changed in
             guard let self else { return }
+            guard !self.isWorkspaceTransitioning else {
+                return
+            }
             if !self.isApplyingCanvasProjection,
                !self.isApplyingTransientPresentation,
                !self.isFocusModeActive {
@@ -1055,6 +1063,49 @@ final class WindowManager {
         auditEvent?(AuditEvent(action: "app.shutdown.cleanup", source: "app", target: "cards:\(snapshot.count)", outcome: "requested"))
     }
 
+    /// Begin an AppKit fullscreen/Space transition. Native card windows may
+    /// emit move/resize callbacks while their parent is being rehomed; those
+    /// callbacks must not overwrite the canonical Canvas coordinates.
+    func beginWorkspaceTransition() {
+        guard !isWorkspaceTransitioning else { return }
+        persistenceCoordinator.cancel()
+        isWorkspaceTransitioning = true
+    }
+
+    /// Complete an AppKit fullscreen/Space transition. The background window
+    /// is now the authoritative anchor again, so project the untouched world
+    /// frames into the new workspace and persist only that settled geometry.
+    func completeWorkspaceTransition() {
+        guard isWorkspaceTransitioning else {
+            reanchorWorkspacePresentation()
+            return
+        }
+        isWorkspaceTransitioning = false
+        if isFocusModeActive {
+            applyFocusPresentation()
+        } else {
+            applyWorldFrames()
+            // AppKit may detach auxiliary child windows while moving the
+            // parent between Spaces. Reassert the parent relationship and
+            // ordering after the settled projection so cards cannot remain
+            // stranded behind the background when returning to windowed mode.
+            bringAllToFront()
+        }
+        _ = saveNow()
+    }
+
+    /// Re-run the settled presentation after AppKit has finished updating the
+    /// screen/frame metadata. This is intentionally idempotent and is also
+    /// used by ordinary background-window resize/display notifications.
+    func reanchorWorkspacePresentation() {
+        guard !isWorkspaceTransitioning else { return }
+        if isFocusModeActive {
+            applyFocusPresentation()
+        } else {
+            applyWorldFrames()
+        }
+    }
+
     func bringAllToFront() {
         if isFocusModeActive {
             applyFocusPresentation()
@@ -1062,9 +1113,15 @@ final class WindowManager {
         }
         if usesCanvasOverview {
             for controller in currentProjectWindows {
-                agentOverviewProxies[ObjectIdentifier(controller)]?.orderFront()
+                if let proxy = agentOverviewProxies[ObjectIdentifier(controller)] {
+                    proxy.attach(to: workspaceWindowProvider?())
+                    proxy.orderFront()
+                }
             }
-            for proxy in browserOverviewProxies.values { proxy.orderFront() }
+            for proxy in browserOverviewProxies.values {
+                proxy.attach(to: workspaceWindowProvider?())
+                proxy.orderFront()
+            }
             return
         }
         for controller in currentProjectWindows { controller.bringToCurrentWorkspace() }
@@ -1113,6 +1170,7 @@ final class WindowManager {
             guard let self, let controller else { return }
             self.focusOverviewCard(controller)
         }
+        proxy.attach(to: workspaceWindowProvider?())
         agentOverviewProxies[key] = proxy
         return proxy
     }
@@ -1124,6 +1182,7 @@ final class WindowManager {
             guard let self, let browser else { return }
             self.focusOverviewCard(browser)
         }
+        proxy.attach(to: workspaceWindowProvider?())
         browserOverviewProxies[key] = proxy
         return proxy
     }
@@ -1319,6 +1378,9 @@ final class WindowManager {
         }
         controller.onFrameChanged = { [weak self] changed in
             guard let self else { return }
+            guard !self.isWorkspaceTransitioning else {
+                return
+            }
             if !self.isApplyingCanvasProjection,
                !self.isApplyingTransientPresentation,
                !self.isFocusModeActive {
@@ -2345,6 +2407,7 @@ final class WindowManager {
 
     /// Debounce saves while a window is being dragged or resized.
     private func scheduleSave() {
+        guard !isWorkspaceTransitioning else { return }
         persistenceCoordinator.schedule { [weak self] in
             self?.saveNow()
         }
@@ -2352,6 +2415,7 @@ final class WindowManager {
 
     @discardableResult
     private func saveNow() -> Bool {
+        guard !isWorkspaceTransitioning else { return true }
         let stored = windows.map { controller in
             let world = agentWorldFrames[ObjectIdentifier(controller)] ?? worldFrame(for: controller.window)
             let frame = isFocusModeActive ? displayFrame(for: world) : controller.window.frame

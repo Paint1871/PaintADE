@@ -250,6 +250,7 @@ final class SettingsPanel {
     private var outsideClickMonitor: Any?
     private var keyDownMonitor: Any?
     private var workspaceFrameResolver = WorkspaceFrameResolver()
+    private weak var attachedParent: NSWindow?
     private var selectedCategory: SettingsCategory = .connections
 
     var configProvider: (() -> AppConfig)?
@@ -326,6 +327,24 @@ final class SettingsPanel {
 
     var isVisible: Bool { isPresented }
 
+    func attach(to parent: NSWindow?) {
+        if let parent,
+           attachedParent === parent,
+           parent.childWindows?.contains(where: { $0 === panel }) == true {
+            return
+        }
+        if parent == nil, attachedParent == nil { return }
+        let wasVisible = panel.isVisible
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        guard isPresented && wasVisible else {
+            panel.orderOut(nil)
+            return
+        }
+        panel.orderFront(nil)
+    }
+
     func toggle() {
         if isPresented || wantsPresentation { hide() } else { show() }
     }
@@ -386,8 +405,10 @@ final class SettingsPanel {
         keysStatusLabel = nil
 
         let resolvedScreen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame)
-        let fallbackScreen = NSScreen.main?.visibleFrame
-        guard let screen = resolvedScreen ?? fallbackScreen else { return false }
+        // A missing frame is a transient workspace state, not permission to
+        // jump to the primary monitor. The caller retries after the Space
+        // transition has published the PaintADE screen again.
+        guard let screen = resolvedScreen else { return false }
 
         let availableH = max(320, screen.height - 60)
         let targetH = min(Self.height, availableH)

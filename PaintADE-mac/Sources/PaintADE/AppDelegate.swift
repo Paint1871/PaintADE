@@ -40,7 +40,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var projektMenu: NSMenu?
     private var didCreateWorkspace = false
     private var startupFullscreenAttempts = 0
-    private var fullscreenTransitionPending = false
+    private var startupFullscreenRequested = false
+    private var startupFullscreenWatchdog: DispatchWorkItem?
+    private var fullscreenTransitionWatchdog: DispatchWorkItem?
+    private var fullscreenGate = FullscreenTransitionGate()
+    private var windowedBackgroundFrame: NSRect?
+    private let fullscreenTransitionTimeout: TimeInterval = 3.5
     /// Finder / shell URL events can arrive before the full-screen workspace
     /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
     private var pendingDesktopURLs: [URL] = []
@@ -163,11 +168,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
         commandBar.screenProvider = workspaceScreen
         commandFeedbackPanel.screenProvider = workspaceScreen
+        commandBar.attach(to: backgroundWindow)
+        commandFeedbackPanel.attach(to: backgroundWindow)
         popup.screenProvider = workspaceScreen
         popup.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
         popup.attach(to: commandBar.panel)
         activityOverview.screenProvider = workspaceScreen
+        activityOverview.attach(to: backgroundWindow)
         settingsPanel.screenProvider = workspaceScreen
+        settingsPanel.attach(to: backgroundWindow)
         onboardingPanel.screenProvider = workspaceScreen
         onboardingPanel.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
         onboardingPanel.attach(to: backgroundWindow)
@@ -694,64 +703,197 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: NSWindowDelegate
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let backgroundWindow,
+              (notification.object as AnyObject?) === backgroundWindow else { return }
+        _ = beginFullscreenTransition(to: .fullscreen)
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        guard let backgroundWindow,
+              (notification.object as AnyObject?) === backgroundWindow else { return }
+        _ = beginFullscreenTransition(to: .windowed)
+    }
+
     func windowDidEnterFullScreen(_ notification: Notification) {
         guard let backgroundWindow,
               (notification.object as AnyObject?) === backgroundWindow else { return }
-        fullscreenTransitionPending = false
         startupFullscreenAttempts = 0
-        // Create (or re-show) the workspace now that we are on the full-screen Space,
-        // so the windows are born on the same Space as the background.
+        startupFullscreenRequested = false
+        startupFullscreenWatchdog?.cancel()
+        startupFullscreenWatchdog = nil
+        // Create (or re-show) the workspace now that we are on the full-screen
+        // Space, so the windows are born on the same Space as the background.
         popup.attach(to: commandBar.panel)
         ensureWorkspace()
-        // AppKit can deliver the notification just before the new Space is
-        // active. One deferred pass makes the auxiliary cards follow the
-        // background even on slower Space transitions.
-        DispatchQueue.main.async { [weak self] in
-            self?.windowManager.bringAllToFront()
-            self?.reanchorWorkspaceOverlays()
-        }
+        completeFullscreenTransition(actual: .fullscreen)
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
         guard let backgroundWindow,
               (notification.object as AnyObject?) === backgroundWindow else { return }
-        // Keep the normal-window escape hatch usable too; cards must never
-        // remain stranded in the former full-screen Space.
-        windowManager.bringAllToFront()
+        // Restore the validated normal frame before re-projecting cards. The
+        // parent frame is the physical canvas in windowed mode too.
+        restoreWindowedBackgroundFrame()
+        completeFullscreenTransition(actual: .windowed)
+    }
+
+    private func beginFullscreenTransition(to target: WorkspaceFullscreenMode) -> UInt64? {
+        guard let backgroundWindow else { return nil }
+        let actual = WorkspaceFullscreenMode(
+            fullscreen: backgroundWindow.styleMask.contains(.fullScreen)
+        )
+        if actual == .windowed, target == .fullscreen {
+            windowedBackgroundFrame = backgroundWindow.frame
+        }
+
+        let generation = fullscreenGate.begin(target: target)
+        windowManager.beginWorkspaceTransition()
+        fullscreenTransitionWatchdog?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            self?.handleFullscreenTransitionTimeout(generation: generation, target: target)
+        }
+        fullscreenTransitionWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + fullscreenTransitionTimeout,
+            execute: watchdog
+        )
+        return generation
+    }
+
+    private func completeFullscreenTransition(actual: WorkspaceFullscreenMode) {
+        fullscreenTransitionWatchdog?.cancel()
+        fullscreenTransitionWatchdog = nil
+        let followUp = fullscreenGate.complete(actual: actual)
+        windowManager.completeWorkspaceTransition()
         reanchorWorkspaceOverlays()
+        // AppKit can deliver the completion notification just before the new
+        // Space has finished publishing screen/frame metadata. A deferred,
+        // idempotent pass settles cards and overlays after that boundary.
+        scheduleWorkspaceOverlayReanchor()
+
+        guard let followUp else {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.startFullscreenTransition(to: followUp)
+        }
+    }
+
+    private func handleFullscreenTransitionTimeout(
+        generation: UInt64,
+        target: WorkspaceFullscreenMode
+    ) {
+        guard fullscreenGate.generation == generation,
+              fullscreenGate.isTransitioning,
+              let backgroundWindow else { return }
+
+        let actual = WorkspaceFullscreenMode(
+            fullscreen: backgroundWindow.styleMask.contains(.fullScreen)
+        )
+        let followUp = fullscreenGate.recover(actual: actual)
+        fullscreenTransitionWatchdog = nil
+        windowManager.completeWorkspaceTransition()
+
+        if actual == .fullscreen {
+            startupFullscreenAttempts = 0
+            startupFullscreenRequested = false
+            ensureWorkspace()
+            reanchorWorkspaceOverlays()
+        } else if target == .fullscreen,
+                  startupFullscreenRequested,
+                  startupFullscreenAttempts < 2 {
+            requestStartupFullscreen()
+        } else {
+            startupFullscreenRequested = false
+            ensureWorkspace()
+            reanchorWorkspaceOverlays()
+        }
+
+        if let followUp, followUp != actual {
+            DispatchQueue.main.async { [weak self] in
+                self?.startFullscreenTransition(to: followUp)
+            }
+        }
+    }
+
+    private func startFullscreenTransition(to target: WorkspaceFullscreenMode) {
+        guard let backgroundWindow else { return }
+        // A physical transition is already in flight. The gate retains the
+        // final desired target; the completion callback will start any
+        // required follow-up after AppKit reaches the current target.
+        guard !fullscreenGate.isTransitioning else { return }
+        let actual = WorkspaceFullscreenMode(
+            fullscreen: backgroundWindow.styleMask.contains(.fullScreen)
+        )
+        guard actual != target else {
+            let followUp = fullscreenGate.complete(actual: actual)
+            windowManager.completeWorkspaceTransition()
+            if let followUp, followUp != actual {
+                startFullscreenTransition(to: followUp)
+            }
+            return
+        }
+
+        _ = beginFullscreenTransition(to: target)
+        backgroundWindow.makeKeyAndOrderFront(nil)
+        backgroundWindow.toggleFullScreen(nil)
+    }
+
+    private func restoreWindowedBackgroundFrame() {
+        guard let backgroundWindow,
+              let candidate = windowedBackgroundFrame else { return }
+        let visibleFrame = backgroundWindow.screen?.visibleFrame
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(candidate) })?.visibleFrame
+        guard let visibleFrame else { return }
+        let frame = WorkspaceWindowGeometry.clampedWindowedFrame(candidate, within: visibleFrame)
+        if backgroundWindow.frame != frame {
+            backgroundWindow.setFrame(frame, display: true, animate: false)
+        }
+        windowedBackgroundFrame = frame
+    }
+
+    private func cancelStartupFullscreenRequest() {
+        startupFullscreenRequested = false
+        startupFullscreenWatchdog?.cancel()
+        startupFullscreenWatchdog = nil
     }
 
     private func requestStartupFullscreen() {
         guard let backgroundWindow else { return }
-        if backgroundWindow.styleMask.contains(.fullScreen) {
+        if fullscreenGate.mode == .fullscreen, !fullscreenGate.isTransitioning {
             ensureWorkspace()
             return
         }
-        guard !fullscreenTransitionPending else { return }
-
-        // A launch can briefly race AppKit's activation. Retry once after the
-        // transition window instead of constructing cards on the wrong Space.
+        guard !fullscreenGate.isTransitioning else { return }
         guard startupFullscreenAttempts < 2 else {
             NSLog("[Workspace] fullscreen unavailable after startup retries; restoring cards in the current space")
+            startupFullscreenRequested = false
             ensureWorkspace()
             return
         }
 
         startupFullscreenAttempts += 1
-        fullscreenTransitionPending = true
+        startupFullscreenRequested = true
+        windowedBackgroundFrame = backgroundWindow.frame
+        _ = beginFullscreenTransition(to: .fullscreen)
         NSApp.activate(ignoringOtherApps: true)
         backgroundWindow.makeKeyAndOrderFront(nil)
         backgroundWindow.toggleFullScreen(nil)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            guard let self else { return }
-            self.fullscreenTransitionPending = false
-            if self.backgroundWindow?.styleMask.contains(.fullScreen) == true {
-                self.ensureWorkspace()
-            } else {
-                self.requestStartupFullscreen()
-            }
+        let generation = fullscreenGate.generation
+        startupFullscreenWatchdog?.cancel()
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.fullscreenGate.generation == generation,
+                  self.startupFullscreenRequested else { return }
+            self.startupFullscreenWatchdog = nil
+            // The transition watchdog owns the bounded retry. This callback
+            // only prevents a stale launch intent from surviving indefinitely.
         }
+        startupFullscreenWatchdog = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
     }
 
     private func ensureWorkspace() {
@@ -1509,8 +1651,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func setupBackground() {
         guard let screen = NSScreen.main else { return }
+        let windowedFrame = screen.visibleFrame
         let background = DesktopBackgroundWindow(
-            contentRect: screen.frame,
+            contentRect: windowedFrame,
             styleMask: [.titled, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -1522,42 +1665,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         background.hasShadow = false
         background.isReleasedWhenClosed = false
         background.isRestorable = false
+        background.minSize = NSSize(width: 480, height: 320)
         background.collectionBehavior = [.fullScreenPrimary]
         background.delegate = self
 
-        let view = DesktopBackgroundView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        let view = DesktopBackgroundView(frame: NSRect(origin: .zero, size: windowedFrame.size))
         view.autoresizingMask = [.width, .height]
         background.contentView = view
 
         background.orderFront(nil)
         backgroundWindow = background
+        windowedBackgroundFrame = background.frame
 
         // Wallpaper: load persisted image (decode is off-main, never blocks
         // the full-screen transition) and re-bake on resize/display changes.
         view.loadPersistedImage()
         let center = NotificationCenter.default
-        for name in [NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification] {
+        for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification, NSWindow.didChangeBackingPropertiesNotification] {
             center.addObserver(self, selector: #selector(backgroundNeedsRebake), name: name, object: background)
         }
     }
 
     @objc private func backgroundNeedsRebake(_ notification: Notification) {
         backgroundView?.scheduleRebake()
+        if let backgroundWindow,
+           !fullscreenGate.isTransitioning,
+           !backgroundWindow.styleMask.contains(.fullScreen) {
+            windowedBackgroundFrame = backgroundWindow.frame
+        }
         // Re-anchor every overlay on resize/display moves, not just the Dock.
         // A short defer covers AppKit's nil-screen interval while entering a
         // full-screen Space without ever using the primary display as a fall-
         // back.
+        guard !fullscreenGate.isTransitioning else { return }
         reanchorWorkspaceOverlays()
         scheduleWorkspaceOverlayReanchor()
     }
 
     private func reanchorWorkspaceOverlays() {
-        windowManager.reanchorFocusPresentation()
+        windowManager.reanchorWorkspacePresentation()
+        commandBar.attach(to: backgroundWindow)
         _ = commandBar.reanchorWorkspace()
+        commandFeedbackPanel.attach(to: backgroundWindow)
         commandFeedbackPanel.reanchorWorkspace()
         popup.attach(to: commandBar.panel)
         popup.reanchorWorkspace()
+        activityOverview.attach(to: backgroundWindow)
         activityOverview.reanchorWorkspace()
+        settingsPanel.attach(to: backgroundWindow)
         settingsPanel.reanchorWorkspace()
         onboardingPanel.attach(to: backgroundWindow)
         onboardingPanel.reanchorWorkspace()
@@ -1566,7 +1721,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func scheduleWorkspaceOverlayReanchor() {
         deferredOverlayReanchor?.cancel()
-        let retry = DispatchWorkItem { [weak self] in self?.reanchorWorkspaceOverlays() }
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reanchorWorkspaceOverlays()
+            // AppKit can finish detaching/re-attaching auxiliary windows one
+            // run-loop turn after the fullscreen notification. Repeat the
+            // child-window ownership/order pass after that boundary too.
+            self.windowManager.bringAllToFront()
+        }
         deferredOverlayReanchor = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: retry)
     }
@@ -1576,7 +1738,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func toggleFullScreen(_ sender: Any?) {
-        backgroundWindow?.toggleFullScreen(nil)
+        guard backgroundWindow != nil else { return }
+        cancelStartupFullscreenRequest()
+        let target = fullscreenGate.requestToggle()
+        startFullscreenTransition(to: target)
     }
 
     // MARK: Wallpaper

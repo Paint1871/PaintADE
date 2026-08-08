@@ -103,6 +103,19 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
+- Der In-App-Command-Dock, Feedback-Streifen, Launcher, Activity- und
+  Settings-Panel sind ebenfalls Child-Windows des PaintADE-Hintergrunds. Sie
+  dürfen keine `.stationary`-Semantik verwenden und dürfen beim Wechsel in
+  eine andere App oder einen anderen Desktop nicht als Floating-Überrest auf
+  dem normalen Homescreen stehen bleiben.
+- Fullscreen-/Fenstermodus ist ein serialisierter Übergang: Vor dem Eintritt wird
+  der gültige normale Hintergrund-Frame gehalten, während AppKit die Space-
+  Transition ausführt werden Kartenbewegungen nicht als Benutzer-Layout
+  persistiert, und nach `didEnter`/`didExit` werden Agenten, Browserkarten,
+  Overview-Proxies und Overlays einmal gegen den bestätigten Workspace neu
+  projiziert. Schnelle Toggles werden koalesziert; ein abgelaufener Übergang
+  fällt auf den tatsächlich beobachteten Modus zurück und darf keine alte
+  Startup-Absicht wieder aktivieren.
 - „Fokussiere <Agent>“ aktiviert den temporären Spotlight-Fokus: Das ausgewählte echte Terminal wird groß links gezeigt, die übrigen Agenten erscheinen rechts in einer schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter stehen Browserkarten mit dezenter Abschnittstrennung in denselben klickbaren Zeilen; ein Klick wechselt die große Primärkarte zwischen Agent und Browser. `paintade_exit_focus` bzw. „Zeig wieder alle Agenten“ stellt das vorherige Layout wieder her.
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
 - Providerkarten zeigen den expliziten MCP-Zustand `native-mcp`, `cli-fallback` oder `unavailable`; OpenCode wird nur nach einer strukturellen JSON/JSONC-Prüfung als nativ markiert, Details der gemeinsamen Matrix stehen in `docs/current-state.md`.

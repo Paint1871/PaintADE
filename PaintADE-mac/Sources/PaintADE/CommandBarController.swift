@@ -781,6 +781,10 @@ final class CommandBarController {
     /// Space. Keep the bar on its last real workspace instead of silently
     /// falling back to the primary display.
     private var workspaceFrameResolver = WorkspaceFrameResolver()
+    /// The command dock belongs to the PaintADE background Space. Keeping it
+    /// as a child window prevents a floating panel from remaining on the
+    /// desktop that was active before PaintADE entered fullscreen.
+    private weak var attachedParent: NSWindow?
 
     private static let capsuleW: CGFloat = 594
     private static let capsuleH: CGFloat = 40
@@ -799,7 +803,7 @@ final class CommandBarController {
         panel.level = .floating
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
-        panel.collectionBehavior = [.fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.fullScreenAuxiliary]
         panel.acceptsMouseMovedEvents = false
         panel.becomesKeyOnlyIfNeeded = true // field clicks key the panel; mic/menu clicks don't
         panel.isFloatingPanel = true
@@ -959,10 +963,31 @@ final class CommandBarController {
 
     // MARK: Public API
 
+    /// Reassert the physical Space anchor after setup and native fullscreen
+    /// transitions. A hidden, not-yet-presented dock stays hidden when the
+    /// child relationship is installed.
+    func attach(to parent: NSWindow?) {
+        if let parent,
+           attachedParent === parent,
+           parent.childWindows?.contains(where: { $0 === panel }) == true {
+            return
+        }
+        if parent == nil, attachedParent == nil { return }
+        let wasVisible = panel.isVisible
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        guard wantsPresentation && wasVisible else {
+            panel.orderOut(nil)
+            return
+        }
+        panel.orderFront(nil)
+    }
+
     func show() {
         wantsPresentation = true
         guard positionAtBottom() else { return }
-        panel.orderFrontRegardless()
+        panel.orderFront(nil)
     }
 
     /// Called after the workspace changes displays or completes a full-screen
@@ -1194,6 +1219,7 @@ final class CommandFeedbackPanelController {
     private var wantsPresentation = false
     private var frameResolver = WorkspaceFrameResolver()
     private var observer: NSObjectProtocol?
+    private weak var attachedParent: NSWindow?
 
     var screenProvider: (() -> NSScreen?)?
 
@@ -1214,7 +1240,7 @@ final class CommandFeedbackPanelController {
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.fullScreenAuxiliary, .stationary]
+        panel.collectionBehavior = [.fullScreenAuxiliary]
         panel.isFloatingPanel = true
 
         surface = CommandFeedbackSurface(frame: NSRect(
@@ -1264,10 +1290,28 @@ final class CommandFeedbackPanelController {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 
+    func attach(to parent: NSWindow?) {
+        if let parent,
+           attachedParent === parent,
+           parent.childWindows?.contains(where: { $0 === panel }) == true {
+            return
+        }
+        if parent == nil, attachedParent == nil { return }
+        let wasVisible = panel.isVisible
+        attachedParent?.removeChildWindow(panel)
+        attachedParent = parent
+        parent?.addChildWindow(panel, ordered: .above)
+        guard wantsPresentation && wasVisible else {
+            panel.orderOut(nil)
+            return
+        }
+        panel.orderFront(nil)
+    }
+
     func show() {
         wantsPresentation = true
         guard position() else { return }
-        panel.orderFrontRegardless()
+        panel.orderFront(nil)
     }
 
     func reanchorWorkspace() {

@@ -332,17 +332,15 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         anchor.addChildWindow(window, ordered: .above)
     }
 
-    /// Reattach a browser card to the active PaintADE Space after a native
-    /// fullscreen transition without making worker-originated cards globally
-    /// follow unrelated Spaces.
+    /// Reassert child-window ownership after a native fullscreen transition.
+    /// The PaintADE background, not the currently active unrelated Space, is
+    /// the authority for where this research card belongs.
     func bringToCurrentWorkspace() {
-        let originalBehavior = window.collectionBehavior
-        window.collectionBehavior.insert(.moveToActiveSpace)
-        window.orderFrontRegardless()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.window.collectionBehavior = originalBehavior
+        if let anchor = workspaceAnchorWindow {
+            anchor.removeChildWindow(window)
+            anchor.addChildWindow(window, ordered: .above)
         }
+        window.orderFront(nil)
     }
 
     func close() {

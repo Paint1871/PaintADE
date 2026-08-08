@@ -24,6 +24,7 @@ final class CanvasOverviewProxy {
     }
 
     private let window: FloatingWindow
+    private weak var attachedParent: NSWindow?
     private let imageView = ClickableImageView()
     private let titleOverlay = ClickableOverlayView()
     private let titleLabel = NSTextField(labelWithString: "")
@@ -40,7 +41,7 @@ final class CanvasOverviewProxy {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.level = .floating
-        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        window.collectionBehavior = [.fullScreenAuxiliary]
         // A live GlassCard intentionally has translucent pixels. Keep the
         // same glass hierarchy behind its snapshot; a nearly opaque ink slab
         // looked like a different application as soon as zoom crossed the
@@ -118,6 +119,16 @@ final class CanvasOverviewProxy {
                 titleLabel.centerYAnchor.constraint(equalTo: titleOverlay.centerYAnchor),
             ])
         }
+    }
+
+    /// Overview cards are still PaintADE workspace cards. Keep them as child
+    /// windows of the physical background anchor instead of letting
+    /// `.moveToActiveSpace` place a miniature on an unrelated Space.
+    func attach(to parent: NSWindow?) {
+        guard attachedParent !== parent else { return }
+        attachedParent?.removeChildWindow(window)
+        attachedParent = parent
+        parent?.addChildWindow(window, ordered: .above)
     }
 
     /// Adds the compact name chip used by the temporary focus rail. Normal

@@ -21,7 +21,7 @@ Erwartung (2026-08-07):
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (37 Fälle inkl. Onboarding-Policy, Setup-Auswahl und Provider-PATH-Check) |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (43 Fälle inkl. Onboarding-Policy, Setup-Auswahl, Provider-PATH-Check und Fullscreen-Transition-Gate) |
 | `PaintADE --selftest` | **66 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, Preview, Limits) |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
@@ -43,6 +43,9 @@ Bridge-Helfer.
   Probe, Projektpfad-Symlinkgrenzen, Bildmanifest-Traversal/Symlinkschutz,
   PersistenceCoordinator-Debounce, atomarer Layout-Snapshot und die gemeinsame
   Command-Feedback-Zustandsfolge für Text, Fusion Voice und Bestätigungen.
+  Zusätzlich prüfen `FullscreenTransitionTests` das Koaleszieren schneller
+  Toggles, die bounded Recovery nach einem fehlenden AppKit-Callback und die
+  sichere Rückkehr-/Clamp-Geometrie des normalen Hintergrundfensters.
   Zusätzlich prüft `OnboardingTests` den Fresh-vs.-Restore-Entscheid, die
   siebenstufige Navigation mit Berechtigungs-/Voice-/Abschluss-Schritt,
   rückwärts kompatible Setup-Defaults, den versionierten Navigationszustand
@@ -85,18 +88,30 @@ Systemrechte und werden manuell als Bundle geprüft:
    darf keine leere Ghost-Fläche am Rand erscheinen. Die Antwort auf eine
    Sicherheitsfrage darf keine zweite
    Verlaufzeile erzeugen.
-8. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
+8. Den Moduswechsel mit mindestens einer Agentenkarte, einer Browserkarte und
+   sichtbarem Dock prüfen: im Fenstermodus Größe/Position merken, in den
+   Vollbildmodus wechseln, wieder zurückkehren und danach erneut in den
+   Vollbildmodus wechseln. Die Karten müssen sichtbar, ansprechbar und an
+   derselben Canvas-Position bleiben; während des Wechsels darf kein Overlay
+   auf einem anderen Monitor erscheinen. Zu einer anderen App bzw. auf den
+   normalen Desktop wechseln: In-App-Dock und Feedback-Streifen dürfen dort
+   nicht als Floating-Überrest sichtbar bleiben; beim Zurückkehren müssen sie
+   wieder in PaintADE sitzen. Den Toggle während der Animation zweimal schnell
+   auslösen und prüfen, dass nur der finale Zielmodus zählt.
+   Zusätzlich einmal mit aktivem Fokusmodus und einmal mit einer Canvas-
+   Übersicht unterhalb der Overview-Schwelle prüfen.
+9. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
    fokussieren dasselbe Dock-Feld; beim Tippen muss die Vorschlagsfläche direkt
    darüber wachsen. Mit Pfeilen bzw. Hover selektieren, mit `Tab` ergänzen,
    mit `Return` den Treffer ausführen, mit `⌘Return` denselben Text als freien
    Command senden und mit `Esc` schließen. Danach muss das Dock sichtbar und
    der Command-Feedback-Eintrag erhalten bleiben.
-9. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
+10. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
    Close-Aktion prüfen. Die ursprüngliche `GROK VOICE`-Zeile muss sich von
    `CONFIRMATION` zu `CANCELLED`/`COMPLETE` bzw. zur Peer-Zustellung bewegen;
    nach 20 Sekunden muss sie `EXPIRED` zeigen. Der Buddy-Effekt ist nur der
    App-seitige Hand-off und kein Zustellbeleg.
-10. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
+11. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
    Buddy in ein Agent-Terminal ziehen und kontrollieren, dass nur eine nicht
    absendende `Bildreferenz` im Composer erscheint, keine neue PeerMessage bzw.
    kein Peer-Wakeup entsteht und der Nutzer den Prompt selbst mit Return senden

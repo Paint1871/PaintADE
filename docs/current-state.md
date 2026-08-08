@@ -304,6 +304,26 @@ befestigt. Ein delegierter Spawn oder eine Research-Preview soll dadurch im
 PaintADE-Space erscheinen, auch wenn der Aufruf aus einem Agenten kommt,
 während der Benutzer gerade auf einem anderen Monitor oder Desktop arbeitet.
 
+Fullscreen und Fenstermodus sind ein serialisierter AppKit-Übergang. Vor dem
+Eintritt wird der aktuelle normale Hintergrund-Frame als Rückkehrziel gehalten;
+beim Austritt wird er gegen die aktuelle sichtbare Displayfläche validiert und
+bei einem Displaywechsel geklemmt. Während `willEnter`/`willExit` bis zum
+bestätigten `didEnter`/`didExit` ignoriert PaintADE systembedingte Child-Window-
+Move-/Resize-Callbacks für die Layout-Persistenz. Danach werden die
+kanonischen Weltframes der Agenten und Browserkarten einmal neu projiziert,
+inklusive Fokus-/Overview-Darstellung und Overlays. Ein zweiter Toggle während
+der Transition wird nur als finales Ziel vorgemerkt; ein bounded Watchdog nutzt
+bei ausbleibendem AppKit-Callback den tatsächlich beobachteten Modus und lässt
+keine veraltete Startup-Fullscreen-Absicht wiederaufleben. Kein Overlay darf
+für diesen Zwischenzustand auf `NSScreen.main` ausweichen.
+
+Der In-App-Command-Dock, der flüchtige Feedback-Streifen, die Command-Suche,
+Activity-Übersicht und Settings bleiben als Child-Windows am PaintADE-
+Hintergrund verankert. `.stationary`-Floating-Panels sind für diese Flächen
+nicht zulässig: Beim Wechsel in eine andere App oder einen anderen Desktop
+müssen sie mit der PaintADE-Space verschwinden und beim Zurückkehren dort
+wieder erscheinen.
+
 Der aktuelle Arbeitsstand enthält zusätzlich die Spawn-Weitergabe von
 Quell-Agent, Spawn-Tiefe und Actor-Identität. Das verhindert, dass ein
 Agent-Spawn versehentlich als unabhängiger Main-Screen-Spawn behandelt wird.

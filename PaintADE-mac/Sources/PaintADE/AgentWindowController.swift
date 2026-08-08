@@ -540,18 +540,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         anchor.addChildWindow(window, ordered: .above)
     }
 
-    /// Reattach a card to the active PaintADE Space after the background
-    /// window completes its native fullscreen transition. The flag is scoped
-    /// to this recovery pass so background workers still remain user-space
-    /// neutral when they are spawned from another application.
+    /// Reassert child-window ownership after the background completes its
+    /// native fullscreen transition. The parent, rather than
+    /// `.moveToActiveSpace`, is the authority: a temporary active-Space move
+    /// could strand a delegated worker on whichever Space happened to be
+    /// frontmost during the callback.
     func bringToCurrentWorkspace() {
-        let originalBehavior = window.collectionBehavior
-        window.collectionBehavior.insert(.moveToActiveSpace)
-        window.orderFrontRegardless()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.window.collectionBehavior = originalBehavior
+        if let anchor = workspaceAnchorWindow {
+            anchor.removeChildWindow(window)
+            anchor.addChildWindow(window, ordered: .above)
         }
+        window.orderFront(nil)
     }
 
     /// Canvas navigation deliberately does not scale terminal typography or
