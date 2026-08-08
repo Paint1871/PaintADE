@@ -75,6 +75,73 @@ enum SelfTest {
             "normal diagnostic redaction hides content",
             !PaintADELog.redacted("synthetic-secret", diagnosticsEnabled: false).contains("synthetic-secret")
         )
+        check(
+            "Realtime same-text mutations use the rewrite-aware SafetyGate",
+            SafetyGate.requiresConfirmationForUserMutation(
+                text: "rm -rf build",
+                confirmationMode: "dangerous",
+                bypassesConfirmations: false
+            ) == SafetyGate.requiresConfirmation(
+                originalText: "rm -rf build",
+                finalText: "rm -rf build",
+                confirmationMode: "dangerous",
+                bypassesConfirmations: false
+            )
+        )
+        let confirmationCoordinator = ConfirmationCoordinator(ttl: 20)
+        let confirmationNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let fusionHandle = confirmationCoordinator.arm(owner: .fusion, now: confirmationNow)
+        check(
+            "confirmation slot is shared across Fusion and Grok",
+            fusionHandle != nil && confirmationCoordinator.arm(owner: .grok, now: confirmationNow) == nil
+        )
+        check(
+            "confirmation clear releases the shared slot",
+            confirmationCoordinator.clear(fusionHandle) && !confirmationCoordinator.hasPending
+        )
+        var confirmationExpired = false
+        _ = confirmationCoordinator.arm(owner: .grok, now: confirmationNow, onExpired: { confirmationExpired = true })
+        check(
+            "confirmation expiry releases the shared slot",
+            confirmationCoordinator.expire(at: confirmationNow.addingTimeInterval(20))
+                && confirmationExpired
+                && !confirmationCoordinator.hasPending
+        )
+        check(
+            "voice close falls back to the focused or sole open agent",
+            GrokVoiceCloseTarget.resolve(
+                requestedName: "it",
+                focusedName: "Rumi",
+                openNames: ["Rumi", "Keno"]
+            ) == "Rumi"
+                && GrokVoiceCloseTarget.resolve(
+                    requestedName: nil,
+                    focusedName: nil,
+                    openNames: ["Solo"]
+                ) == "Solo"
+                && GrokVoiceCloseTarget.resolve(
+                    requestedName: "it",
+                    focusedName: nil,
+                    openNames: ["Rumi", "Keno"]
+                ) == nil
+        )
+        let browserCandidates = [
+            GrokVoiceBrowserCloseTarget.Candidate(id: "b1", title: "Docs"),
+            GrokVoiceBrowserCloseTarget.Candidate(id: "b2", title: "API"),
+        ]
+        check(
+            "voice browser close prefers stable id and sole open card",
+            GrokVoiceBrowserCloseTarget.resolve(
+                requestedReference: "b2",
+                focusedID: "b1",
+                open: browserCandidates
+            ) == "b2"
+                && GrokVoiceBrowserCloseTarget.resolve(
+                    requestedReference: nil,
+                    focusedID: nil,
+                    open: [GrokVoiceBrowserCloseTarget.Candidate(id: "only", title: "Only")]
+                ) == "only"
+        )
 
         print("\nWorkspace persistence:")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("paintade-selftest-" + UUID().uuidString, isDirectory: true)

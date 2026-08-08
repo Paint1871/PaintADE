@@ -1446,6 +1446,20 @@ final class SettingsPanel {
         card.addSubview(stack)
 
         let cfg = configProvider?() ?? AppConfig.load()
+        let realtimeDescription = NSTextField(wrappingLabelWithString: "Realtime conversation uses the Buddy, the lower Command Dock, and ⌥⌘V. Realtime sends, dangerous first tasks, and close actions show their confirmation in the Command Dock; while Realtime is active, normal PaintADE TTS confirmations are suppressed.")
+        realtimeDescription.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        realtimeDescription.textColor = Theme.text.withAlphaComponent(0.58)
+        realtimeDescription.preferredMaxLayoutWidth = width - 24
+        realtimeDescription.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(realtimeDescription)
+
+        let fusionDescription = NSTextField(wrappingLabelWithString: "Push-to-talk commands use Fusion: hold Control and release to send. Fusion routes typed and spoken mutations through SafetyGate; dangerous tasks and agent closes ask for an explicit Yes or No.")
+        fusionDescription.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        fusionDescription.textColor = Theme.text.withAlphaComponent(0.58)
+        fusionDescription.preferredMaxLayoutWidth = width - 24
+        fusionDescription.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(fusionDescription)
+
         let stt = cfg.usesGroq
             ? "STT: Groq Whisper (access under Connections)"
             : "STT: On-device / no cloud access"
@@ -1464,6 +1478,8 @@ final class SettingsPanel {
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            realtimeDescription.widthAnchor.constraint(equalToConstant: width - 24),
+            fusionDescription.widthAnchor.constraint(equalToConstant: width - 24),
             note.widthAnchor.constraint(equalToConstant: width - 24),
         ])
         return card
@@ -1539,7 +1555,7 @@ final class SettingsPanel {
 
         let idleSeconds = (configProvider?() ?? AppConfig.load()).grokRealtimeIdleTimeoutSec
         let idleLabel = idleSeconds > 0 ? "\(Int(idleSeconds / 60)) min of silence" : "disabled"
-        let hint = NSTextField(wrappingLabelWithString: "The pixel Voice agent appears at the bottom right and shows responses in a speech bubble. After \(idleLabel) without speech, the Realtime connection ends automatically. Agent, Memory, and peer tools continue to use PaintADE permissions and safety confirmations.")
+        let hint = NSTextField(wrappingLabelWithString: "The pixel Voice agent appears at the bottom right; the Command Dock shows its live status and feedback. The speech bubble is hidden in the current surface. After \(idleLabel) without speech, the Realtime connection ends automatically. Agent, Memory, and peer tools continue to use PaintADE permissions and safety confirmations.")
         hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hint.textColor = Theme.text.withAlphaComponent(0.50)
         hint.preferredMaxLayoutWidth = width - 24
@@ -1617,7 +1633,7 @@ final class SettingsPanel {
             subtitle: "Keep the character visible in the PaintADE workspace",
             width: width,
             rows: [
-                ("On", "Character and speech bubble are visible", enabled, false, { [weak self] in
+                ("On", "Character and image tray are visible; voice status appears in the Command Dock", enabled, false, { [weak self] in
                     self?.onSelectGrokBuddyEnabled?(true)
                     self?.refreshIfVisible()
                 }),

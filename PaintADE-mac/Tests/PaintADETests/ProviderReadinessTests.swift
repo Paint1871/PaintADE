@@ -1,0 +1,66 @@
+import XCTest
+@testable import PaintADE
+
+final class ProviderReadinessTests: XCTestCase {
+    func testCodexChromeUnlocksAfterAnsiIsStripped() {
+        let output = """
+        \u{001B}[2J\u{001B}[H╭─ OpenAI Codex ─╮
+        >_ OpenAI Codex
+        Tip: use /fast for faster answers and /skills for more tools.
+        gpt-5.6 high · ~/Documents/PaintADE
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+    }
+
+    func testClaudePermissionChromeIsInteractivePrompt() {
+        let output = """
+        Claude Code
+        Shift+Tab to cycle permission modes
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+    }
+
+    func testOpenCodeRequiresBothInputChromePieces() {
+        XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("The guide says to ask anything…"))
+        XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("> ask anything..."))
+        XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("ask anything..."))
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt("ask anything...\nTab agents · Ctrl+P commands"))
+    }
+
+    func testPromptEvidenceCombinesChunksAndPermitIsConsumable() {
+        var evidence = ProviderPromptEvidence()
+        XCTAssertFalse(evidence.observe("ask anything..."))
+        XCTAssertTrue(evidence.observe("\nTab agents · Ctrl+P commands"))
+
+        var permit = ProviderInputPermit()
+        XCTAssertTrue(permit.observePrompt())
+        XCTAssertFalse(permit.observePrompt())
+        XCTAssertTrue(permit.consume())
+        XCTAssertFalse(permit.consume())
+    }
+
+    func testProviderLaunchWaitsForProviderPromptAfterCommandEcho() {
+        var readiness = ProviderLaunchReadiness()
+        readiness.configure(command: "codex")
+        XCTAssertEqual(readiness.receivedOutput(), .sendProviderCommand)
+
+        readiness.providerCommandDidSend()
+        XCTAssertEqual(readiness.receivedOutput("codex\r\nprovider booting\r\n"), .none)
+        XCTAssertEqual(
+            readiness.receivedOutput("Tip: use /skills for more tools.\r\ngpt-5.6 high · ~/Documents/PaintADE"),
+            .ready
+        )
+    }
+
+    func testCapabilityGuidanceNamesOpenCodeStructuredServerRequirement() {
+        XCTAssertNil(ProviderDelivery.capabilityGuidance(providerID: "codex", capability: .nativeMCP))
+        XCTAssertTrue(
+            ProviderDelivery.capabilityGuidance(providerID: "opencode", capability: .cliFallback)?.contains("structured PaintADE MCP server") == true
+        )
+        XCTAssertTrue(
+            ProviderDelivery.capabilityGuidance(providerID: "grok", capability: .unavailable)?.contains("provider CLI") == true
+        )
+    }
+}

@@ -76,13 +76,13 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
   `DELIVERED` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
   Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
-- Die Agent-Kommunikation ist peer-first und rollenneutral. Kein Agent muss automatisch Orchestrator sein, und es soll kein riesiger Manual-Prompt in jede Übergabe injiziert werden.
+- Die Agent-Kommunikation ist peer-first und rollenneutral. Kein Agent muss automatisch Orchestrator sein, und es soll kein riesiger Manual-Prompt in jede Übergabe injiziert werden. **Board is compatibility only; peer is the product path.** Board-Lead-UI und CLI-Verben bleiben optional/legacy und werden nicht als Happy Path beworben.
 - Agents und Grok Voice können über `paintade_preview` eine Ergebnis-Preview öffnen: genau eine `http`/`https`-URL oder ein relativer `.html`/`.htm`-Pfad im eigenen bzw. aktuellen Workspace; lokale Previews sind temporär und brauchen keine Task-ID.
 - Die automatische Canvas-Anordnung behandelt Agenten- und Browserkarten gemeinsam. „Nur neue Karten“ vergibt für beide den nächsten Layout-Slot; „Automatisch“ ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an. Der explizite Befehl „Fenster automatisch anordnen“ bleibt immer verfügbar.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden Terminal-Controller und PTYs erhalten, sichtbar und anordnbar sind aber nur Terminalkarten des aktiven Projekts; Browserkarten bleiben als globale Workspace-Researchkarten erhalten. Benutzerseitig neue Terminals gehören zur aktuellen Projektmappe; delegierte Spawns behalten den Workspace ihres Quell-Agenten. Beim Zurückwechseln werden die vorherigen Karten und ihre Positionen wiederhergestellt. Karten ohne Workspace-Zuordnung gehören nur zur projektlosen Standardseite und werden auf ausgewählten Projektseiten ausgeblendet.
 - Aufwecken und Zustellen sind getrennte Vorgänge. Für Nachrichten immer den aktuellen Inbox-/History-Vertrag aus `docs/current-state.md` verwenden.
-- Der Peer-Spawn-Vertrag verlangt nur den Provider: Name und Erstauftrag sind optional (`paintade peer_spawn codex --task "…"`); MCP, CLI und Grok verwenden denselben Vertrag.
-- `peer_inbox` markiert einen Batch transaktional; ein verspäteter Wake-Fehler darf gelesene, laufende oder terminale Nachrichten nicht auf `queued` zurücksetzen. Statusänderungen werden per SQL-CAS gegen den beobachteten Status gesichert.
+- Der Peer-Spawn-Vertrag verlangt nur den Provider: Name und Erstauftrag sind optional (`paintade peer_spawn codex --task "…" --thread <conversation_id>`); MCP, CLI und Grok verwenden denselben Vertrag. Gefährliche User-/Voice-Erstaufträge werden erst nach Confirmation zugestellt; Agent-zu-Agent-Spawns bleiben ungegated.
+- `peer_inbox` markiert einen Batch transaktional; ein verspäteter Wake-Fehler darf gelesene, laufende oder terminale Nachrichten nicht auf `queued` zurücksetzen. Statusänderungen werden per SQL-CAS gegen den beobachteten Status gesichert. Die User-CLI ist dabei ein nicht-konsumierender Workspace-Message-Dump; nur ein identitätsgebundener Agent-Pull bewegt seinen Inbox-Cursor.
 - Ein Spawn mit Erstnachricht wird bei einem Persistenzfehler zurückgerollt. Nur wenn auch der Rollback nicht persistiert werden kann, wird ein expliziter Teilzustand mit stabiler Agent-ID und Retry-Hinweis ausgegeben.
 - Projektordner werden als einzelne, validierte Komponenten unter `~/Documents/PaintADE-Projekte` angelegt. `.`, `..`, leere Namen, Separatoren und Control Characters werden abgelehnt; Basis- und Zielpfad-Symlinks werden nicht verfolgt, der real aufgelöste Pfad muss unter der Basis bleiben, und ein leerer neu erzeugter Ordner wird bei einem nachgelagerten Fehler sicher bereinigt.
 - SQLite-Initialisierung sowie relevante Query-Fehler sind fail-closed; `busy_timeout` und ein gemeinsamer transaktionaler Layout-Snapshot für Agenten- und Browserkarten liefern Fehler an das UI zurück. Layout-Fehler werden als content-freies Feedback/Audit-Ereignis sichtbar gemacht.
@@ -94,6 +94,11 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Kanal und dieselbe ursprüngliche Zeile für Bestätigungen. Der aufgeklappte
   Verlauf nutzt eine zurückhaltende Pixel-Glass-Fläche; Eingabetext und Verlauf
   bleiben session-only und werden weder persistiert noch auditiert.
+- Fusion Voice, Grok Realtime und User-Bridge-Mutationen teilen einen einzigen
+  20-Sekunden-Confirmation-Slot. Eine zweite gated Action wird abgelehnt;
+  `Yes`/`No` und Ablauf aktualisieren dieselbe ursprüngliche Feedback-Zeile.
+  Agent-zu-Agent-Peer-Sends und -Spawns über die Bridge bleiben bewusst
+  ungegated.
 - The bottom command field is also the single keyboard surface for command
   search: the dock search button and `⌥Space` focus it, suggestions grow
   upward from the dock, `Return` opens the selected result, `Tab` autocompletes,
@@ -122,7 +127,7 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Die Bridge ist pro PaintADE-Prozess single-instance-gesperrt; CLI/MCP-Aufrufe haben endliche Timeouts, Gemini-/Qwen-Leases sind symlink- und crashfest, PTY-Starts prüfen Workspace/Prozessidentität, und Grok Realtime begrenzt Audio sowie Handshake.
 - Keine Secrets in Nachrichten, Logs oder Auditdaten. Zugangsdaten bleiben in lokaler Konfiguration, Keychain oder dem vorgesehenen OAuth-Store.
 - Der SafetyGate klassifiziert nach einem optionalen Voice-Task-Rewrite den tatsächlich versendeten finalen Text; ein Rewrite ist keine Shell-Sandbox. Normale Logs bleiben content-free. Rohdiagnostik ist nur lokal über `PAINTADE_DEBUG_DIAGNOSTICS=1` erlaubt.
-- Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
+- Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Der Store prüft Launch/Migration und danach alle 15 Minuten mit denselben `StorageRetention`-Konstanten. Peer-Bodies und Board-JSON sind dauerhafter Volltext; nur normale Logs/Auditdaten bleiben content-free. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
 - Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten.
 - Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche aber absichtlich verborgen. Buddy und Bild-Tray bleiben sichtbar; der untere Command-Dock zeigt den Grok-Realtime-Zustand separat. Buddy, Dock-Schalter und `⌥⌘V` müssen denselben Start-/Stop-Toggle verwenden.

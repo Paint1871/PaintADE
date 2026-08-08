@@ -3,9 +3,14 @@
 > **Historischer Run-Log.** Die Testzahlen und der damalige Board-/Lead-Kontext
 > sind eine Momentaufnahme vom 2026-08-01 (damals u. a. **610** Selftest-Checks
 > mit anderer Testmatrix). Für den aktuellen Vertrag und die aktuelle
-> Selftest-Aussage (**64** Peer-/Workspace-Checks + XCTest) gilt
+> Selftest-Aussage (**70** Peer-/Workspace-Checks + XCTest) gilt
 > [`docs/current-state.md`](./current-state.md) und
 > [`docs/testing.md`](./testing.md).
+
+> Der unten erhaltene Lead/Worker/Collect-Abschnitt ist historische Evidenz.
+> Der aktuelle Gate-A-Owner-Lauf folgt dem Peer-Skript aus
+> [`docs/v1-ship-bar.md`](./v1-ship-bar.md): `peer_spawn` → `peer_send` →
+> Agent-`peer_inbox` → Peer-Antwort/History.
 
 | Field | Value |
 | --- | --- |

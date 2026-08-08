@@ -1326,7 +1326,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             let unsandboxed = launchConfiguration.command?.contains("sandbox") == true
                 || launchConfiguration.command?.contains("dangerously-bypass") == true
             tooltipLines.append(unsandboxed
-                ? "CLI-YOLO · Sandbox umgangen (unsandboxed)"
+                ? "CLI-YOLO · Sandbox bypassed (unsandboxed)"
                 : "CLI-YOLO · provider confirmations skipped")
         } else if let badge = launchConfiguration.badge {
             tooltipLines.append("Agent permissions: \(badge)")
@@ -1337,6 +1337,17 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             titleLabel.setAccessibilityLabel("\(name), \(provider.label), \(line.title), \(line.detail)")
         } else {
             titleLabel.setAccessibilityLabel("\(name), \(provider.label)")
+        }
+        if let guidance = ProviderDelivery.capabilityGuidance(
+            providerID: provider.id,
+            capability: deliveryCapability
+        ) {
+            tooltipLines.append(guidance)
+        }
+        if let capabilityFailureReason,
+           !capabilityFailureReason.isEmpty,
+           !tooltipLines.contains(capabilityFailureReason) {
+            tooltipLines.append(capabilityFailureReason)
         }
         titleLabel.toolTip = tooltipLines.isEmpty ? nil : tooltipLines.joined(separator: "\n")
     }

@@ -2163,6 +2163,14 @@ final class WindowManager {
         }
     }
 
+    /// Run the documented local retention policy without changing any visible
+    /// workspace state. AppDelegate calls this at launch and on a quiet timer;
+    /// the returned report is available to diagnostics without UI spam.
+    @discardableResult
+    func runStorageRetentionTick(now: Date = Date()) -> PaintADERetentionReport {
+        store.pruneExpiredData(now: now)
+    }
+
     /// Non-consuming user-facing Realtime snapshot. Unlike an agent's MCP
     /// inbox this does not advance any agent's read cursor. It follows the
     /// current peer contract by limiting the view to unread, non-terminal

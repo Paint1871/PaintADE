@@ -132,27 +132,6 @@ final class ActivityOverviewPanel {
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
-        // Board-first when session active (product path orientation).
-        if let board = boardSnapshotProvider?(), !board.workers.isEmpty {
-            var leadBits: [String] = []
-            if let n = board.leadName { leadBits.append("lead \(n)") }
-            switch board.leadWakeState {
-            case .written: leadBits.append("wake ok")
-            case .queued: leadBits.append("wake pending")
-            case .failed: leadBits.append("wake fehlgeschlagen")
-            case .none: break
-            }
-            let lead = leadBits.isEmpty ? "" : " · " + leadBits.joined(separator: " · ")
-            root.addArrangedSubview(sectionLabel("BOARD\(lead)"))
-            let visible = Array(board.workers.prefix(8))
-            for worker in visible {
-                root.addArrangedSubview(makeBoardWorkerRow(worker))
-            }
-            if board.workers.count > visible.count {
-                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) more Board workers"))
-            }
-        }
-
         if overview.agents.isEmpty {
             root.addArrangedSubview(makeEmptyRow("No active agents yet."))
         } else {
@@ -174,8 +153,30 @@ final class ActivityOverviewPanel {
             }
         }
 
+        // Board is a compatibility report, intentionally below the peer
+        // activity so it cannot read as the default collaboration path.
+        if let board = boardSnapshotProvider?(), !board.workers.isEmpty {
+            var leadBits: [String] = []
+            if let n = board.leadName { leadBits.append("compatibility lead \(n)") }
+            switch board.leadWakeState {
+            case .written: leadBits.append("wake ok")
+            case .queued: leadBits.append("wake pending")
+            case .failed: leadBits.append("wake failed")
+            case .none: break
+            }
+            let lead = leadBits.isEmpty ? "" : " · " + leadBits.joined(separator: " · ")
+            root.addArrangedSubview(sectionLabel("BOARD COMPATIBILITY · OPTIONAL\(lead)"))
+            let visible = Array(board.workers.prefix(8))
+            for worker in visible {
+                root.addArrangedSubview(makeBoardWorkerRow(worker))
+            }
+            if board.workers.count > visible.count {
+                root.addArrangedSubview(makeOverflowRow("+ \(board.workers.count - visible.count) more Board compatibility workers"))
+            }
+        }
+
         if !overview.browsers.isEmpty {
-            root.addArrangedSubview(sectionLabel("RECHERCHE"))
+            root.addArrangedSubview(sectionLabel("RESEARCH"))
             for browser in overview.browsers.prefix(3) {
                 root.addArrangedSubview(makeBrowserRow(browser))
             }
@@ -183,7 +184,7 @@ final class ActivityOverviewPanel {
 
         let events = (auditProvider?() ?? []).prefix(6)
         if !events.isEmpty {
-            root.addArrangedSubview(sectionLabel("EREIGNISSE"))
+            root.addArrangedSubview(sectionLabel("EVENTS"))
             for event in events {
                 root.addArrangedSubview(makeAuditRow(event))
             }
@@ -248,7 +249,7 @@ final class ActivityOverviewPanel {
 
     private func makeAgentRow(_ agent: WorkspaceActivityOverview.Agent) -> NSButton {
         let status = agent.cardStatus.primary
-        let title = agent.isOrchestrator ? "\(agent.name)  ·  BOARD LEAD" : agent.name
+        let title = agent.isOrchestrator ? "\(agent.name)  ·  BOARD COMPATIBILITY LEAD" : agent.name
         let row = compactRow(
             title: title,
             subtitle: "\(agent.provider.label.uppercased()) · \(agent.capability.rawValue) · \(status.title)",
@@ -335,7 +336,7 @@ final class ActivityOverviewPanel {
         row.target = self
         row.action = #selector(focusAgent(_:))
         row.agentName = worker.name
-        row.toolTip = "Focus board worker"
+        row.toolTip = "Focus Board compatibility worker"
         return row
     }
 

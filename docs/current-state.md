@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-07
+**Stand:** 2026-08-08
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -27,6 +27,11 @@ Ein Agent kann bei Bedarf selbst `paintade_spawn` beziehungsweise
 Stack ist entfernt. Der explizite Board-Pfad bleibt als kleine, getrennte
 Kompatibilität für bestehende UI-/Workspace-Daten erhalten; er ist weder
 Voraussetzung für Peer-Kommunikation noch Teil des MCP-Peer-Vertrags.
+
+**Board is compatibility only; peer is the product path.** Board-Verben und
+Board-Lead-UI bleiben für vorhandene Legacy-Workflows und Daten sichtbar,
+werden aber als optional/compatibility gekennzeichnet. Neue Zusammenarbeit,
+MCP-Aufrufe, Voice und der Gate-A-Happy-Path verwenden direkte PeerMessages.
 
 ## Erststart und Onboarding
 
@@ -73,7 +78,8 @@ Wakeups/Receipts, OpenCode-Run-Steuerung, Canvas-Edges und die zugehörigen
 Run-/Task-/Research-CLI-Verben sind nicht mehr im Swift-Target verdrahtet.
 `paintade` akzeptiert nur noch den Peer-Vertrag, Workspace-Befehle und die
 expliziten Board-Kompatibilitätsverben `spawn`, `assign`, `result`, `collect`
-und `board`; das MCP-Toolset bleibt ausschließlich Peer/MCP.
+und `board`; das MCP-Toolset bleibt ausschließlich Peer/MCP. Die Board-Verben
+sind kein alternativer MCP-Peer-Vertrag und kein Happy-Path-Einstieg.
 
 Die frische SQLite-Struktur erzeugt keine alten Claim-/Run-Tabellen mehr.
 Vorhandene Datenbanken werden bei der Migration nicht gelöscht: alte Tabellen
@@ -104,8 +110,12 @@ Reasoning-Orchestrator.
 Beim Spawn ist nur `provider` verpflichtend. `name` und `task` sind optional;
 ohne Namen vergibt PaintADE einen eindeutigen Anzeigenamen, und ein Erstauftrag
 wird als normale Peer-Nachricht in der neuen Inbox gespeichert. CLI und MCP
-verwenden denselben Vertrag: `paintade peer_spawn codex --task "…"` ist gültig,
-ebenso `paintade_spawn` mit nur `provider`.
+verwenden denselben Vertrag: `paintade peer_spawn codex --task "…" --thread
+<conversation_id>` ist gültig, ebenso `paintade_spawn` mit nur `provider` oder
+mit `conversation_id`. Ein gefährlicher User-/Voice-Erstauftrag wird zunächst
+als idle Agent geöffnet und erst nach derselben SafetyGate-Bestätigung wie ein
+Peer-Send in die Inbox geschrieben; Agent-zu-Agent-Spawns bleiben intern
+ungegated.
 
 `paintade_preview` ist die kleine Präsentationsfläche für Agent-Ergebnisse:
 Es akzeptiert genau eine `http`/`https`-URL (auch einen lokalen Dev-Server) oder
@@ -133,6 +143,11 @@ Datei- oder Custom-Scheme-URLs.
 - Eine autorisierte Plain-User-Shell erhält eine User-Ansicht und bewegt nicht
   den Inbox-Cursor eines Agenten; die konsumierende Semantik gilt für die
   identitätsgebundene Agenten-Inbox.
+- In der User-CLI ist `paintade peer_inbox` ausdrücklich ein nicht-
+  konsumierender **workspace message dump**: Er liest die gespeicherten
+  Peer-Nachrichten in einem begrenzten Ausschnitt, markiert nichts als gelesen
+  und bewegt keinen Agenten-Cursor. Agenten-/MCP-Aufrufe bleiben beim
+  ungelesenen, transaktionalen Pull für die konkrete Ziel-Agent-ID.
 - Shared-, Thread- und Agent-Memory wird nur bei Bedarf über Tools gelesen und
   nicht pauschal in jeden Prompt kopiert.
 - Ein nicht-operationaler SQLite-Store wird auch in den lesenden Peer-/Memory-
@@ -156,6 +171,10 @@ Fehlt zusätzlich die CLI-Fallback-Installation, wird jede Zeile zu
 `unavailable`. Die Karte zeigt diese Capability direkt im Titel; ein
 fehlgeschlagener MCP-Setup-Versuch wird nicht als erfolgreicher Native-Pfad
 ausgegeben.
+Bei `cli-fallback` bzw. `unavailable` zeigt die Karte zusätzlich eine konkrete
+englische Hilfestellung. Für OpenCode nennt sie ausdrücklich die Voraussetzung
+eines strukturierten PaintADE-MCP-Servers; eine bloße oder unstrukturierte
+Konfigurationsdatei wird nie als `native-mcp` behandelt.
 
 ## Sichtbare Agenten- und Auftragszustände
 
@@ -212,11 +231,19 @@ Rollbacks scheitert, wird stattdessen ein explizites `partial`-Ergebnis mit
 stabiler Agent-ID und Retry-Hinweis geliefert. Der Realtime-Handler verwendet
 dafür ausschließlich den Peer-Bus.
 
-Bestätigungen für Voice-Sends und Close-Aktionen halten stabile Agent-/Browser-
+Bestätigungen für Voice-Sends, gefährliche Erstaufträge und Close-Aktionen halten stabile Agent-/Browser-
 IDs statt flüchtiger Namen und verfallen nach 20 Sekunden. Beim asynchronen
 Voice-Rewrite wird der einzelne Confirmation-Slot bereits während der
 Vorbereitung reserviert, sodass ein zweiter Auftrag die wartende Aktion nicht
 ersetzen kann. Ein Realtime-Verbindungsfehler löscht diesen Zustand ebenfalls.
+
+Fusion Voice, Grok Realtime und User-Bridge-Mutationen teilen einen globalen
+`ConfirmationCoordinator` mit genau einem Pending-Slot und 20 Sekunden TTL.
+Eine zweite gated Action wird abgelehnt; `Yes`/`No` bzw. ein Ablauf aktualisiert
+die ursprüngliche flüchtige `CommandFeedbackEntry` (`cancelled`/`expired`).
+Grok-Send, gefährliche Erstaufträge und Agent-/Browser-Schließen verwenden
+denselben Slot. Agent-zu-Agent-Peer-Sends und -Spawns über die Bridge bleiben
+bewusst ungegated.
 
 `paintade_inbox` in der Voice-Oberfläche ist eine nicht-konsumierende
 Benutzeransicht: Sie zeigt nur ungelesene, nicht-terminale Peer-Nachrichten,
@@ -390,6 +417,13 @@ UI-Orientierung:
   Karten“ vergibt für beide Kartentypen den nächsten Layout-Slot, „Automatisch“
   ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an; der
   explizite Anordnen-Befehl bleibt in jedem Modus verfügbar.
+- Canvas-Navigation (Pan/Pinch-Zoom und die zugehörige Kamera) ist weiterhin
+  experimentell und über `canvasNavigationEnabled` standardmäßig **off**. Bei
+  ausgeschaltetem Flag bleibt die Kamera auf Identity; dieser Stand reaktiviert
+  die Navigation nicht und besitzt keinen stillen Settings-Reenable.
+- Die Activity-Übersicht und Command-Suche stellen den Board-Lead nur als
+  **optional Board compatibility lead** dar. Peer-Nachrichten und aktive
+  Agenten bleiben die primäre Orientierung.
 - Fokusmodus über „Fokussiere <Agent>“: große Live-Karte links, eine schmale
   vertikale Workspace-Leiste rechts mit klickbaren Agenten und Statuspunkten;
   Browserkarten erscheinen darunter, durch eine dezente Abschnittstrennung
@@ -431,12 +465,20 @@ lokalen Dateien begrenzt PaintADE den Zugriff auf den jeweiligen Workspace.
 
 Der SafetyGate klassifiziert den tatsächlich versendeten Text. Bei Voice wird
 ein optionaler Task-Rewrite zuerst abgeschlossen; erst danach wird der finale
-Text geprüft und in der Bestätigungsfrage vollständig angezeigt. Ein Rewrite
-ist damit keine Sanitizer- oder Shell-Sandbox-Grenze. Provider-Rechte und die
-CLI bleiben eine zusätzliche, getrennte Schutzschicht.
+Text geprüft und in der Bestätigungsfrage vollständig angezeigt. Fusion,
+Grok-Realtime-Send/Spawn und User-Bridge-Mutationen rufen dafür dieselbe
+rewrite-aware Gate-API auf, auch wenn `finalText == originalText`. Der explizite
+App-YOLO-/`confirmMode`-Bypass bleibt der einzige dokumentierte User-Bypass.
+Ein Rewrite ist damit keine Sanitizer- oder Shell-Sandbox-Grenze. Agent-zu-
+Agent-Peer-Texte über die Bridge umgehen den User-SafetyGate absichtlich.
+Provider-Rechte und die CLI bleiben eine zusätzliche, getrennte Schutzschicht.
 
 Normale Logs und Auditdaten bleiben content-free: Transkripte, Aufgaben,
 Audiodaten, Modellantworten und HTTP-Response-Bodies werden nicht geschrieben.
+Das ist von den ausdrücklich dauerhaften Fachdaten getrennt: `PeerMessage.body`
+sowie Assignment-/Result-Text in den Board-JSON-Dateien sind begrenzter,
+dauerhafter Volltext, damit Inbox-History bzw. der bestehende Compatibility-
+Workflow nachlesbar bleiben. Diese Bodies gehören nicht in Logs oder Auditdaten.
 Rohdiagnostik ist nur über den ausdrücklich lokalen Schalter
 `PAINTADE_DEBUG_DIAGNOSTICS=1` verfügbar und darf nicht in Bugs, CI oder
 Commits landen.
@@ -446,7 +488,9 @@ PaintADE-Retention ist festgelegt: `audit.jsonl` rotiert bei 1 MiB oder nach
 nach 90 Tagen, Memory-Einträge nach 180 Tagen bereinigt. Queued-, delivered-
 und processing-Nachrichten bleiben erhalten. Das Bildartefakt-Verzeichnis ist
 `0700`, seine Dateien `0600`; gelieferte Kopien im Workspace werden niemals
-von dieser Bereinigung gelöscht.
+von dieser Bereinigung gelöscht. Die Peer-/Memory-Bereinigung läuft einmal
+beim Store-Launch/Migrationspfad und danach in einem leisen 15-Minuten-Tick;
+Board-JSON und Workspace-Kopien werden dabei nicht automatisch gelöscht.
 
 ## Branch- und Arbeitsablauf
 
@@ -484,7 +528,7 @@ Details und manuelle Live-Checks: [`docs/testing.md`](./testing.md). Die
 macOS-GitHub-Action (`.github/workflows/macos.yml`) führt Build, XCTest,
 beide Selftests und Bundle-Lint aus.
 
-### Selftest (2026-08-07)
+### Selftest (2026-08-08)
 
 Der Selftest prüft jetzt ausschließlich den aktuellen Peer-/Workspace-Vertrag,
 Bridge-Autorität, Provider-Readiness, Runtime-Grenzen (Lock, Capability, Audio-
@@ -492,11 +536,12 @@ Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
 und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Aktueller Stand: **`PaintADE --selftest` → 66 passed, 0 failed**;
+Aktueller Stand: **`PaintADE --selftest` → 72 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
-Spawn-Namen); `swift test` deckt SafetyGate, Retention, Bridge/Qwen/PTY-,
-OpenCode-, Projektpfad-, Bildmanifest-, PersistenceCoordinator- und
-Onboarding- und AgentCardStatus-Fälle ab (35 XCTest-Fälle).
+Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
+Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
+Phonetics, Canvas-Transform, Voice-Close-Targets und Legacy-Schema-Fail-soft
+ab (70 XCTest-Fälle; die finale Verifikation ist maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.

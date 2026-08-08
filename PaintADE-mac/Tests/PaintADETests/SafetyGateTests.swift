@@ -48,6 +48,37 @@ final class SafetyGateTests: XCTestCase {
         )
     }
 
+    func testRealtimeMutationUsesTheSameGateAsAnUnrewrittenFusionCommand() {
+        let text = "rm -rf build"
+        XCTAssertEqual(
+            SafetyGate.requiresConfirmationForUserMutation(
+                text: text,
+                confirmationMode: "dangerous",
+                bypassesConfirmations: false
+            ),
+            SafetyGate.requiresConfirmation(
+                originalText: text,
+                finalText: text,
+                confirmationMode: "dangerous",
+                bypassesConfirmations: false
+            )
+        )
+        XCTAssertFalse(
+            SafetyGate.requiresConfirmationForUserMutation(
+                text: text,
+                confirmationMode: "dangerous",
+                bypassesConfirmations: true
+            )
+        )
+        XCTAssertTrue(
+            SafetyGate.requiresConfirmationForUserMutation(
+                text: "Check the files",
+                confirmationMode: "always",
+                bypassesConfirmations: false
+            )
+        )
+    }
+
     func testConfirmationMatchingRejectsAmbiguousText() {
         XCTAssertEqual(SafetyGate.classifyConfirmation("yes, do it"), .yes)
         XCTAssertEqual(SafetyGate.classifyConfirmation("no, please don't"), .no)

@@ -299,6 +299,39 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertFalse(damaged.saveLayout(windows: [], browsers: []))
     }
 
+    func testLegacyRetiredTablesRemainUntouchedDuringUpgrade() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let databaseURL = root.appendingPathComponent("legacy.db")
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(
+                database,
+                "CREATE TABLE runs (id TEXT PRIMARY KEY, payload TEXT); INSERT INTO runs VALUES ('legacy-1', 'historical');",
+                nil,
+                nil,
+                nil
+            ),
+            SQLITE_OK
+        )
+        sqlite3_close(database)
+
+        let store = SessionStore(databaseURL: databaseURL)
+        XCTAssertTrue(store.isOperational)
+        XCTAssertTrue(store.loadWindows().isEmpty)
+        XCTAssertTrue(store.saveLayout(windows: [], browsers: []))
+
+        var verify: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(databaseURL.path, &verify, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        defer { sqlite3_close(verify) }
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(verify, "SELECT COUNT(*) FROM runs;", -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(statement, 0), 1)
+    }
+
     func testCombinedLayoutRoundTripsAsOneSnapshot() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

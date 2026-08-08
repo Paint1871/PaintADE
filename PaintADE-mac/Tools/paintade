@@ -56,7 +56,7 @@ usage() {
   cat <<'EOF'
 PaintADE control client
 
-Current peer collaboration:
+Current peer collaboration (product path):
   paintade agents
   paintade peer_spawn <provider> [name] [--task "<first message>"]
   paintade peer_send <agent-id|name> "<message>" [--thread <id>] [--reply-to <id>]
@@ -67,7 +67,11 @@ Current peer collaboration:
   paintade memory_read [--scope <scope>] [--scope-id <id>] [--key <key>] [--limit <n>]
   paintade memory_search "<query>" [--scope <scope>] [--limit <n>]
 
-Explicit Board compatibility:
+User shell note: `peer_inbox` is a non-consuming workspace message dump. It
+does not move an agent's inbox cursor. Provider-agent calls use the unread,
+consuming inbox pull for the addressed agent.
+
+Explicit Board compatibility only (not the peer/MCP product path):
   paintade spawn <provider> <name> [--task "<assignment>"]
   paintade assign <name|id> "<assignment>" | --cancel
   paintade result <done|blocked|failed> <assignment-id> "<text>"
@@ -92,8 +96,9 @@ Flags:
   --cancel              With assign: clear the Board assignment
   --json                Print the complete response envelope
 
-The Claim, Heavy Run, and legacy Orchestrator commands are removed. Peer
-messages are addressed directly; Board commands remain explicit compatibility.
+The Claim, Heavy Run, and legacy Orchestrator commands are removed. Use
+`peer_*` for current collaboration; Board commands remain explicit
+compatibility for legacy Board data and workflows.
 EOF
 }
 

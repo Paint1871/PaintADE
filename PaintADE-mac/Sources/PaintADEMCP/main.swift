@@ -90,14 +90,17 @@ enum PaintADEMCP {
                   peerProviderIDs.contains(provider) else {
                 toolResult(id, "provider is required and must be a supported peer provider", true); return
             }
+            let conversationID = string(input, "conversation_id", max: 160)
+            guard input["conversation_id"] == nil || conversationID != nil else {
+                toolResult(id, "conversation_id is invalid", true); return
+            }
             command = "peer_spawn"
-            arguments = [provider]
-            if let worker = string(input, "name", max: 80) {
-                arguments.append(worker)
-            }
-            if let task = string(input, "task", max: 12_000) {
-                arguments += ["--task", task]
-            }
+            arguments = spawnCLIArguments(
+                provider: provider,
+                name: string(input, "name", max: 80),
+                task: string(input, "task", max: 12_000),
+                conversationID: conversationID
+            )
         case "paintade_send":
             guard let target = string(input, "to", max: 80) ?? string(input, "target", max: 80),
                   let text = string(input, "text", max: 12_000) else {
@@ -179,6 +182,19 @@ enum PaintADEMCP {
         guard let raw = input[key] as? String else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return !value.isEmpty && value.count <= max ? value : nil
+    }
+
+    static func spawnCLIArguments(
+        provider: String,
+        name: String?,
+        task: String?,
+        conversationID: String?
+    ) -> [String] {
+        var arguments = [provider]
+        if let name { arguments.append(name) }
+        if let task { arguments += ["--task", task] }
+        if let conversationID { arguments += ["--thread", conversationID] }
+        return arguments
     }
 
     private static func integer(_ input: [String: Any], _ key: String, min: Int, max: Int) -> Int? {
@@ -450,10 +466,12 @@ enum PaintADEMCP {
         }
         if (spawnSchema["required"] as? [String]) == ["provider"],
            spawnProps["name"] is [String: Any],
-           spawnProps["task"] is [String: Any] {
-            print("PASS  MCP paintade_spawn optional name contract")
+           spawnProps["task"] is [String: Any],
+           spawnProps["conversation_id"] is [String: Any],
+           spawnCLIArguments(provider: "codex", name: "Worker", task: "Check files", conversationID: "thread-1") == ["codex", "Worker", "--task", "Check files", "--thread", "thread-1"] {
+            print("PASS  MCP paintade_spawn optional name + conversation contract")
         } else {
-            print("FAIL  MCP paintade_spawn optional name contract")
+            print("FAIL  MCP paintade_spawn optional name + conversation contract")
             ok = false
         }
 

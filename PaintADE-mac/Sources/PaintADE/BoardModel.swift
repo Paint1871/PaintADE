@@ -61,6 +61,37 @@ enum BoardLeadWakeState: String, Codable, Equatable {
     case failed
 }
 
+/// Board is retained as a compatibility surface, not as the peer product
+/// path. Keeping the copy and wake budget here gives CLI, Voice and tests one
+/// unambiguous description of that boundary.
+enum BoardCompatibility {
+    static let leadWakeAttemptCap = 3
+
+    static let leadVoiceRefusal =
+        "Peer mode has no lead. Board is compatibility-only; send a direct peer message instead."
+    static let collectVoiceRefusal =
+        "Board collect is compatibility-only. Use the peer inbox for current messages."
+    static let statusVoiceRefusal =
+        "Board status is compatibility-only. Use direct peer messages for the current workspace."
+    static let resultVoiceRefusal =
+        "Board results are compatibility-only. Use a direct peer message for the current workflow."
+}
+
+enum BoardLeadWakePolicy {
+    static let maxAttempts = BoardCompatibility.leadWakeAttemptCap
+
+    static func canAttempt(meta: BoardMeta?) -> Bool {
+        guard let meta, !meta.archived else { return false }
+        guard meta.leadWakeState != .written, meta.leadWakeState != .queued else { return false }
+        return meta.leadWakeAttempts < maxAttempts
+    }
+
+    static func isCapped(meta: BoardMeta?) -> Bool {
+        guard let meta, !meta.archived else { return false }
+        return meta.leadWakeAttempts >= maxAttempts
+    }
+}
+
 // MARK: - Board records
 
 struct BoardDeliveryMeta: Codable, Equatable {
@@ -327,7 +358,7 @@ enum BoardFormatting {
     /// Short Board-lead contract for interactive TUIs (one submit). Long
     /// manuals clutter the composer and are not part of Peer messaging.
     static let leadWakePrompt =
-        "[PaintADE Lead] You are the Board lead. Use only real worker results — never invent them. " +
+        "[PaintADE Board compatibility lead] Use only real worker results — never invent them. " +
         "Loop: paintade spawn <provider> <name> → paintade assign <name> \"<task>\" → " +
         "paintade collect <name> (before assigning again) → paintade board. " +
         "Cancel: paintade assign <name> --cancel. " +
@@ -337,7 +368,7 @@ enum BoardFormatting {
     static func renderBoardMarkdown(meta: BoardMeta, workers: [BoardWorker]) -> String {
         let lead = meta.leadName ?? "—"
         var lines: [String] = [
-            "# Board  (session \(meta.sessionID.prefix(8))… · lead \(lead))",
+            "# Board compatibility  (session \(meta.sessionID.prefix(8))… · lead \(lead))",
             "",
             "| Worker | Provider | State | Assignment | Last result |",
             "| --- | --- | --- | --- | --- |",

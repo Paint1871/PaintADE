@@ -422,7 +422,7 @@ final class CommandCenterPopup {
         }
 
         for agent in agentsProvider?() ?? [] {
-            let boardLead = agent.isOrchestrator ? " · Board lead" : ""
+            let boardLead = agent.isOrchestrator ? " · optional Board compatibility lead" : ""
             add(
                 kind: .agent,
                 title: agent.name,

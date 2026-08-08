@@ -1,6 +1,6 @@
 # PaintADE – Test- und Privacy-Runbook
 
-**Stand:** 2026-08-07. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
+**Stand:** 2026-08-08. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
 
 ## Automatische Prüfung
 
@@ -16,14 +16,14 @@ swift run PaintADEMCP --selftest
 PaintADE.app/Contents/MacOS/PaintADE --selftest
 ```
 
-Erwartung (2026-08-07):
+Erwartung (2026-08-08):
 
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (43 Fälle inkl. Onboarding-Policy, Setup-Auswahl, Provider-PATH-Check und Fullscreen-Transition-Gate) |
-| `PaintADE --selftest` | **66 passed, 0 failed** |
-| `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, Preview, Limits) |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (70 Fälle; inklusive Provider-Readiness, Board-/Peer-CAS, Intent-/Canvas-Pure-Tests, Voice-Close-Targets und Legacy-Schema-Fail-soft) |
+| `PaintADE --selftest` | **72 passed, 0 failed** |
+| `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
 
 Die macOS-GitHub-Action (`.github/workflows/macos.yml`) führt dieselben Schritte
@@ -35,14 +35,19 @@ Bridge-Helfer.
 - **Selftest:** Peer-Statusmaschine und CAS/late-wake, transaktionaler Inbox-
   Pull, Projektpfad-Policy, fail-closed SQLite, Bridge-Autorität, Provider-
   Capability-Matrix, Bridge-Lock, Grok-Audio-Backpressure, PTY-Identität,
-  Board-Kompatibilität, Command-Feedback-Lifecycle und Layout-/Projekt-Scope —
-  ohne echte OAuth/Mic-Session.
+  Board-Kompatibilität, Command-Feedback-Lifecycle, SafetyGate-Parität und
+  den gemeinsamen Confirmation-Slot mit 20-Sekunden-Ablauf, Voice-Close-
+  Target-Auflösung (Fokus/Sole-Open) sowie Layout-/Projekt-Scope — ohne
+  echte OAuth/Mic-Session.
 - **XCTest:** u. a. SafetyGate nach Rewrite, Audit-Rotation und Dateirechte,
   Peer-/Memory-Retention (nur terminale/alte Zeilen), Bridge zweite Instanz /
   CLI-Timeout, Qwen-Symlink- und Qwen/Gemini-Recovery-Leases, OpenCode-JSONC-
   Probe, Projektpfad-Symlinkgrenzen, Bildmanifest-Traversal/Symlinkschutz,
   PersistenceCoordinator-Debounce, atomarer Layout-Snapshot und die gemeinsame
   Command-Feedback-Zustandsfolge für Text, Fusion Voice und Bestätigungen.
+  `ConfirmationCoordinatorTests` prüfen die Isolation von Fusion/Grok und den
+  20-Sekunden-Expiry-Callback; `SafetyGateTests` prüfen die Parität des
+  unrewritten Grok-/User-Mutationshelfers mit der Fusion-Gate-API.
   Zusätzlich prüfen `FullscreenTransitionTests` das Koaleszieren schneller
   Toggles, die bounded Recovery nach einem fehlenden AppKit-Callback und die
   sichere Rückkehr-/Clamp-Geometrie des normalen Hintergrundfensters.
@@ -50,6 +55,20 @@ Bridge-Helfer.
   siebenstufige Navigation mit Berechtigungs-/Voice-/Abschluss-Schritt,
   rückwärts kompatible Setup-Defaults, den versionierten Navigationszustand
   und den direkten Provider-PATH-Check ohne Shell-Aufruf.
+  `ProviderReadinessTests` halten realistische Codex-/Claude-/OpenCode-Chrome
+  sowie negative Prosa-/Markdown-Fälle fest. `BoardCompatibilityTests` prüfen
+  Result-CAS, Delivery-Abandon, Close-Abandon und die Lead-Wake-Cap; Board
+  bleibt dabei ausdrücklich Compatibility-only. `PeerMessagingTests` prüfen
+  späte Wake-Fehler, transaktionalen Batch-Pull, Status-CAS und idempotentes
+  Speichern. `IntentParserTests` decken englische Send/Focus/Close-/Incomplete-
+  und Smalltalk-Fälle, Fuzzy-/Phonetic-Namen und die explizite Board-Refusal-
+  Route ab. `CanvasNavigationTests` prüfen Roundtrip/Identity-Geometrie, ohne
+  die standardmäßig ausgeschaltete Navigation zu aktivieren.
+  `RuntimeBoundaryTests` öffnen außerdem eine Upgrade-Datenbank mit einer
+  historischen Tabelle und prüfen, dass der aktive Store sie weder liest noch
+  schreibt oder löscht. `GrokVoiceCloseTargetTests` pinnen die konservative
+  Close-Auflösung für Agenten und Browserkarten (expliziter Name/ID, Fokus,
+  Sole-Open, kein Mehrdeutigkeits-Rate).
 
 ## Optionale Live-Prüfung
 
@@ -72,8 +91,13 @@ Systemrechte und werden manuell als Bundle geprüft:
    Bedarf den Kopfbereich überfahren, um die vollständige Ursache bzw. den
    letzten Auftragstext als Tooltip zu prüfen. Im Zielagenten
    `paintade peer_inbox` ziehen und anschließend `paintade peer_complete`
-   ausführen.
-5. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen.
+   ausführen. Als User-Shell zusätzlich prüfen, dass `paintade peer_inbox`
+   ein nicht-konsumierender Workspace-Dump ist und keinen Agenten-Cursor
+   bewegt. Board-Verben nur als expliziten Compatibility-Check verwenden.
+5. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen;
+   zusätzlich einen `--thread <conversation_id>`-Spawn prüfen. Ein gefährlicher
+   User-Erstauftrag muss als idle Agent erscheinen und erst nach Confirmation
+   in die Inbox geschrieben werden; Agent-zu-Agent-Spawns bleiben ungegated.
 6. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und
    leere Bestätigungszustände nach Abbruch prüfen. Einen absichtlichen Voice-
@@ -100,14 +124,17 @@ Systemrechte und werden manuell als Bundle geprüft:
    auslösen und prüfen, dass nur der finale Zielmodus zählt.
    Zusätzlich einmal mit aktivem Fokusmodus und einmal mit einer Canvas-
    Übersicht unterhalb der Overview-Schwelle prüfen.
+   Die Canvas-Navigation bleibt im Produktstand standardmäßig aus; ein
+   Navigationstest ist nur mit bewusst gesetztem Experiment-Flag zulässig.
 9. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
    fokussieren dasselbe Dock-Feld; beim Tippen muss die Vorschlagsfläche direkt
    darüber wachsen. Mit Pfeilen bzw. Hover selektieren, mit `Tab` ergänzen,
    mit `Return` den Treffer ausführen, mit `⌘Return` denselben Text als freien
    Command senden und mit `Esc` schließen. Danach muss das Dock sichtbar und
    der Command-Feedback-Eintrag erhalten bleiben.
-10. Im Grok-Realtime-Pfad `paintade_send` und eine bestätigungspflichtige
-   Close-Aktion prüfen. Die ursprüngliche `GROK VOICE`-Zeile muss sich von
+10. Im Grok-Realtime-Pfad `paintade_send`, einen gefährlichen optionalen
+   Erstauftrag und eine bestätigungspflichtige Close-Aktion prüfen. Die
+   ursprüngliche `GROK VOICE`-Zeile muss sich von
    `CONFIRMATION` zu `CANCELLED`/`COMPLETE` bzw. zur Peer-Zustellung bewegen;
    nach 20 Sekunden muss sie `EXPIRED` zeigen. Der Buddy-Effekt ist nur der
    App-seitige Hand-off und kein Zustellbeleg.
@@ -135,4 +162,7 @@ owner-only Archive. Terminale Peer-Nachrichten werden nach 90 Tagen entfernt,
 Memory-Einträge nach 180 Tagen. Nicht-terminale Peer-Nachrichten bleiben
 erhalten. Das Bildartefakt-Verzeichnis ist `0700`, seine Dateien sind `0600`;
 gelieferte Kopien im aktuellen Workspace werden von dieser Retention niemals
-gelöscht.
+gelöscht. PeerMessage-Bodies und Board-Assignment-/Result-JSON sind dagegen
+bewusst dauerhafter Volltext innerhalb ihrer jeweiligen Limits; content-free
+gilt für normale Logs und Auditdaten. Der Store bereinigt beim Launch und
+danach leise alle 15 Minuten mit denselben Konstanten aus `StorageRetention`.

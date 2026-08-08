@@ -75,6 +75,23 @@ enum SafetyGate {
             || classify(taskText: finalText) != nil
     }
 
+    /// Shared entry point for user/voice mutations that do not rewrite their
+    /// text.  Keeping this as a thin wrapper over the rewrite-aware API makes
+    /// the Grok Realtime and bridge paths use exactly the Fusion rule,
+    /// including the explicit App-YOLO bypass.
+    static func requiresConfirmationForUserMutation(
+        text: String,
+        confirmationMode: String,
+        bypassesConfirmations: Bool
+    ) -> Bool {
+        requiresConfirmation(
+            originalText: text,
+            finalText: text,
+            confirmationMode: confirmationMode,
+            bypassesConfirmations: bypassesConfirmations
+        )
+    }
+
     // MARK: Confirmation answers
 
     enum Confirmation { case yes, no, unclear }

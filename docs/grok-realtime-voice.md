@@ -7,9 +7,9 @@ does not copy them into `~/Library/Application Support/PaintADE/config.json`.
 ## Setup
 
 1. Install and log in to the Grok Build CLI once (`grok login --oauth`).
-2. Open PaintADE → Command Center → Einstellungen → Stimme.
-3. Check the Grok-OAuth status and choose a voice.
-4. Click **Voice starten**, use `⌥⌘V`, click the Buddy, or use the Waveform
+2. Open PaintADE → Settings → Connections and check the Grok-OAuth status.
+3. Open Settings → Voice and choose a voice.
+4. Click **Start Voice**, use `⌥⌘V`, click the Buddy, or use the Waveform
    control in the lower Command Dock. PaintADE shows the original pixel-art
    Voice Agent in the bottom-right corner and asks for microphone access when
    needed. The Dock control remains visible and shows off, starting, active,
@@ -26,7 +26,8 @@ native client exposes only the capabilities needed by the voice session:
 - present an HTML result preview from the current workspace or a local dev
   server;
 - spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
-  optional first task — no orchestrator role is required;
+  optional first task and `conversation_id` — no orchestrator role is required;
+  dangerous first tasks ask for the same confirmation as peer sends;
 - list open browser cards with metadata only (id, title, URL, source and
   local-preview/focus status), focus a card by id/title, and close it with an explicit
   confirmation step — browser page contents are never exposed;
@@ -45,9 +46,12 @@ MCP `paintade_inbox` remains the consuming pull (default
 `paintade_get_message`; a PTY wake-up never consumes a message.
 
 Optional first tasks on `paintade_spawn_agent` use the same peer-spawn path as
-CLI/MCP (rollback or explicit `partial` on first-message failure). Mutating
-tools still go through PaintADE confirmation gates; a connection drop clears
-pending send/close confirmations and restores normal TTS.
+CLI/MCP (rollback or explicit `partial` on first-message failure). User/Voice
+send, dangerous first-task, agent-close and browser-close confirmations share
+one 20-second slot and keep the original Command Dock feedback entry. A second
+gated action is rejected; agent-to-agent bridge sends remain intentionally
+ungated. A connection drop clears pending confirmations and restores normal
+TTS.
 
 The configured model defaults to `grok-voice-latest`; the model alias is kept
 in PaintADE config so xAI can move the underlying voice snapshot without a

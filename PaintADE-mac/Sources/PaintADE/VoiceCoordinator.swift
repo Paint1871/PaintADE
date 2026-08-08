@@ -35,7 +35,14 @@ final class VoiceCoordinator {
 
     private struct PendingAction {
         enum Kind {
-            case sendPeer(id: String, name: String, text: String, alreadyRewritten: Bool)
+            case sendPeer(
+                id: String,
+                name: String,
+                text: String,
+                conversationID: String?,
+                replyToID: String?,
+                alreadyRewritten: Bool
+            )
             case boardAssign(id: String, name: String, text: String)
             case close(id: String, name: String)
         }
@@ -55,19 +62,15 @@ final class VoiceCoordinator {
         }
     }
 
+    private let confirmationCoordinator: ConfirmationCoordinator
     private var pendingAction: PendingAction?
-    /// A dangerous send is undecided while its optional voice rewrite is still
-    /// running. Reserve the singular confirmation slot during that gap so a
-    /// second action cannot replace the question after the rewrite.
-    private var confirmationPreparationInFlight = false
-    private var confirmationPreparationToken = 0
-    /// A confirmation is outstanding — the bridge refuses additional gated
-    /// tasks while one dangles, because the confirmation slot is singular
-    /// and a second dispatch would silently replace the first.
-    var hasPendingConfirmation: Bool { pendingAction != nil || confirmationPreparationInFlight }
+    /// The coordinator is shared with Grok Realtime and the user bridge.  A
+    /// Fusion instance therefore reports the global slot, not just its local
+    /// action payload.
+    private var confirmationHandle: ConfirmationCoordinator.Handle?
+    private var confirmationPreparationFeedback: FeedbackChannel?
+    var hasPendingConfirmation: Bool { confirmationCoordinator.hasPending }
     var isAwaitingConfirmation: Bool { pendingAction != nil }
-    private var pendingExpiry: DispatchWorkItem?
-    private let confirmationTTL: TimeInterval = 20
 
     // MARK: Conversation state
 
@@ -84,9 +87,14 @@ final class VoiceCoordinator {
         if let bargeInMonitor { NSEvent.removeMonitor(bargeInMonitor) }
     }
 
-    init(windowManager: WindowManager, config: AppConfig) {
+    init(
+        windowManager: WindowManager,
+        config: AppConfig,
+        confirmationCoordinator: ConfirmationCoordinator = ConfirmationCoordinator()
+    ) {
         self.windowManager = windowManager
         self.config = config
+        self.confirmationCoordinator = confirmationCoordinator
         self.speechController = SpeechController(config: config)
         speechController.onTranscript = { [weak self] result in
             self?.handle(result)
@@ -172,6 +180,44 @@ final class VoiceCoordinator {
         ask(
             PendingAction(kind: .boardAssign(id: target.id, name: target.name, text: text), source: .typed),
             question: "This would send \(quoted) as a board task to \(target.name). Should I send it?",
+            feedback: feedback
+        )
+    }
+
+    /// User-capability bridge sends use the same final-text SafetyGate as the
+    /// typed/Fusion path. Agent-to-agent bridge sends intentionally bypass this
+    /// user gate and continue through WindowManager's peer authority path.
+    @discardableResult
+    func dispatchBridgedPeerSend(
+        targetName: String,
+        text: String,
+        conversationID: String?,
+        replyToID: String?
+    ) -> Bool {
+        guard let target = windowManager.agentRecord(idOrName: targetName) else {
+            return false
+        }
+        guard SafetyGate.requiresConfirmationForUserMutation(
+            text: text,
+            confirmationMode: config.confirmMode,
+            bypassesConfirmations: config.bypassesConfirmations
+        ) else {
+            return false
+        }
+        let feedback = windowManager.speech
+        return ask(
+            PendingAction(
+                kind: .sendPeer(
+                    id: target.id,
+                    name: target.name,
+                    text: text,
+                    conversationID: conversationID,
+                    replyToID: replyToID,
+                    alreadyRewritten: true
+                ),
+                source: .typed
+            ),
+            question: "This would send \u{AB}\(text)\u{BB} as a peer message to \(target.name). Should I send it?",
             feedback: feedback
         )
     }
@@ -262,9 +308,9 @@ final class VoiceCoordinator {
             }
         }
 
-        if confirmationPreparationInFlight {
-            feedback.commandFailed("A security-sensitive action is still being prepared.")
-            feedback.respond("A security-sensitive action is still being prepared. Please wait for the confirmation question.")
+        if confirmationCoordinator.hasPending {
+            feedback.commandFailed("Another safety confirmation is already pending.")
+            feedback.respond("Another safety confirmation is already pending. Please wait for it to finish.")
             return
         }
 
@@ -456,27 +502,22 @@ final class VoiceCoordinator {
 
         case .setLead(let name):
             _ = name
-            feedback.commandComplete("Peer mode: agents are equal peers; lead selection is disabled.")
-            feedback.respond("Peer mode: agents are equal peers; lead selection is disabled.")
+            feedback.commandFailed(BoardCompatibility.leadVoiceRefusal)
+            feedback.respond(BoardCompatibility.leadVoiceRefusal)
 
         case .boardCollect(let name):
-            if let target = resolve(name) {
-                windowManager.speakBoardCollect(nameOrID: target, feedback: feedback)
-            } else {
-                feedback.commandFailed(missingAgentMessage(name))
-                feedback.respond(missingAgentMessage(name))
-            }
+            _ = name
+            feedback.commandFailed(BoardCompatibility.collectVoiceRefusal)
+            feedback.respond(BoardCompatibility.collectVoiceRefusal)
 
         case .boardStatus:
-            windowManager.speakBoardStatus(feedback: feedback)
+            feedback.commandFailed(BoardCompatibility.statusVoiceRefusal)
+            feedback.respond(BoardCompatibility.statusVoiceRefusal)
 
         case .boardUserResult(let name, let status, let text):
-            if let target = resolve(name) {
-                windowManager.commitUserBoardResult(nameOrID: target, status: status, text: text, feedback: feedback)
-            } else {
-                feedback.commandFailed(missingAgentMessage(name))
-                feedback.respond(missingAgentMessage(name))
-            }
+            _ = (name, status, text)
+            feedback.commandFailed(BoardCompatibility.resultVoiceRefusal)
+            feedback.respond(BoardCompatibility.resultVoiceRefusal)
         }
     }
 
@@ -491,6 +532,8 @@ final class VoiceCoordinator {
         text: String,
         source: InputSource,
         feedback: FeedbackChannel,
+        conversationID: String? = nil,
+        replyToID: String? = nil,
         preparedText: String? = nil,
         safetyAlreadyConfirmed: Bool = false
     ) {
@@ -507,16 +550,31 @@ final class VoiceCoordinator {
             targetName: targetName
         )
         let reservesConfirmationSlot = !safetyAlreadyConfirmed
+        let preparationHandle: ConfirmationCoordinator.Handle?
         if reservesConfirmationSlot {
-            confirmationPreparationToken += 1
-            confirmationPreparationInFlight = true
+            guard let handle = confirmationCoordinator.arm(
+                owner: .fusion,
+                onExpired: { [weak self] in self?.handleFusionConfirmationExpiry() }
+            ) else {
+                feedback.commandFailed("Another safety confirmation is already pending.", targetName: targetName)
+                feedback.respond("Another safety confirmation is already pending.")
+                return
+            }
+            preparationHandle = handle
+            confirmationHandle = handle
+            confirmationPreparationFeedback = feedback
+        } else {
+            preparationHandle = nil
         }
-        let preparationToken = confirmationPreparationToken
         let previous = sendChains[targetID]
         let task = Task { @MainActor in
             defer {
-                if reservesConfirmationSlot, self.confirmationPreparationToken == preparationToken {
-                    self.confirmationPreparationInFlight = false
+                if let preparationHandle,
+                   self.confirmationHandle == preparationHandle,
+                   self.pendingAction == nil {
+                    _ = self.confirmationCoordinator.clear(preparationHandle)
+                    self.confirmationHandle = nil
+                    self.confirmationPreparationFeedback = nil
                 }
             }
             _ = await previous?.value
@@ -524,8 +582,14 @@ final class VoiceCoordinator {
                 feedback.commandCancelled("Delivery cancelled")
                 return
             }
-            guard !reservesConfirmationSlot || self.confirmationPreparationToken == preparationToken else {
-                feedback.commandCancelled("Delivery cancelled")
+            guard !reservesConfirmationSlot
+                || (preparationHandle != nil
+                    && self.confirmationCoordinator.pending?.handle == preparationHandle) else {
+                // An expired preparation already updated the original entry;
+                // do not overwrite EXPIRED with a late cancellation.
+                if self.confirmationPreparationFeedback != nil {
+                    feedback.commandCancelled("Delivery cancelled")
+                }
                 return
             }
             // Rewrite only VOICE — typed text is deliberate prose; rewriting
@@ -553,19 +617,37 @@ final class VoiceCoordinator {
                 let wording = finalText == text
                     ? "This would send \(quoted) as a peer message to \(targetName)."
                     : "The final rewritten text is \(quoted) and would be sent as a peer message to \(targetName)."
-                self.confirmationPreparationInFlight = false
+                guard let preparationHandle,
+                      self.confirmationCoordinator.activate(preparationHandle) else {
+                    feedback.commandState(.expired, detail: "Confirmation expired", targetName: targetName)
+                    feedback.respond("The confirmation expired. Nothing was executed.")
+                    return
+                }
                 self.ask(
                     PendingAction(
-                        kind: .sendPeer(id: targetID, name: targetName, text: finalText, alreadyRewritten: true),
+                        kind: .sendPeer(
+                            id: targetID,
+                            name: targetName,
+                            text: finalText,
+                            conversationID: conversationID,
+                            replyToID: replyToID,
+                            alreadyRewritten: true
+                        ),
                         source: source
                     ),
                     question: "\(wording) Should I send it?",
-                    feedback: feedback
+                    feedback: feedback,
+                    reservedHandle: preparationHandle
                 )
                 return
             }
 
-            if let message = self.windowManager.sendPeerMessageFromUser(toName: targetID, text: finalText) {
+            if let message = self.windowManager.sendPeerMessageFromUser(
+                toName: targetID,
+                text: finalText,
+                conversationID: conversationID,
+                replyToID: replyToID
+            ) {
                 feedback.peerMessageCreated(message)
                 feedback.respond("Peer message to \(targetName) queued")
             } else if let specific = self.windowManager.lastPeerMessageFailureMessage {
@@ -582,49 +664,89 @@ final class VoiceCoordinator {
         sendChains[targetID] = task
     }
 
-    private func ask(_ action: PendingAction, question: String, feedback: FeedbackChannel) {
+    @discardableResult
+    private func ask(
+        _ action: PendingAction,
+        question: String,
+        feedback: FeedbackChannel,
+        reservedHandle: ConfirmationCoordinator.Handle? = nil
+    ) -> Bool {
         guard pendingAction == nil else {
             feedback.commandFailed("Another confirmation is already pending.")
             feedback.respond("Another confirmation is already pending.")
-            return
+            return false
         }
-        pendingExpiry?.cancel()
+        let handle: ConfirmationCoordinator.Handle
+        if let reservedHandle {
+            guard confirmationCoordinator.pending?.handle == reservedHandle else {
+                feedback.commandState(.expired, detail: "Confirmation expired", targetName: nil)
+                feedback.respond("The confirmation expired. Nothing was executed.")
+                return false
+            }
+            handle = reservedHandle
+        } else {
+            guard let armed = confirmationCoordinator.arm(
+                owner: .fusion,
+                onExpired: { [weak self] in self?.handleFusionConfirmationExpiry() }
+            ) else {
+                feedback.commandFailed("Another confirmation is already pending.")
+                feedback.respond("Another confirmation is already pending.")
+                return false
+            }
+            handle = armed
+        }
+        guard confirmationCoordinator.activate(handle) else {
+            feedback.commandState(.expired, detail: "Confirmation expired", targetName: nil)
+            feedback.respond("The confirmation expired. Nothing was executed.")
+            return false
+        }
+        confirmationHandle = handle
+        confirmationPreparationFeedback = nil
         let boundAction = PendingAction(kind: action.kind, source: action.source, feedback: feedback)
         pendingAction = boundAction
-        let expiry = DispatchWorkItem { [weak self] in
-            guard let self, let pending = self.pendingAction else { return }
-            self.pendingAction = nil
-            pending.feedback.commandState(.expired, detail: "Confirmation expired", targetName: nil)
-            pending.feedback.respond("The confirmation expired. Nothing was executed.")
-            PaintADELog.event("Voice", "pending confirmation expired")
-        }
-        pendingExpiry = expiry
-        DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTTL, execute: expiry)
         let targetName: String? = switch action.kind {
-        case .sendPeer(_, let name, _, _): name
+        case .sendPeer(_, let name, _, _, _, _): name
         case .boardAssign(_, let name, _): name
         case .close(_, let name): name
         }
         feedback.commandAwaitingConfirmation(question, targetName: targetName)
         feedback.respond(question)
+        return true
     }
 
     private func clearPending() {
-        pendingExpiry?.cancel()
-        pendingExpiry = nil
+        if let confirmationHandle {
+            _ = confirmationCoordinator.clear(confirmationHandle)
+        }
+        confirmationHandle = nil
         pendingAction = nil
-        confirmationPreparationToken += 1
-        confirmationPreparationInFlight = false
+        confirmationPreparationFeedback = nil
+    }
+
+    /// The coordinator clears its slot before calling this callback.  Keep the
+    /// owner payload and its original feedback entry in sync with that global
+    /// transition, including expiry during asynchronous voice preparation.
+    private func handleFusionConfirmationExpiry() {
+        let pending = pendingAction
+        let feedback = pending?.feedback ?? confirmationPreparationFeedback
+        pendingAction = nil
+        confirmationHandle = nil
+        confirmationPreparationFeedback = nil
+        feedback?.commandState(.expired, detail: "Confirmation expired", targetName: nil)
+        feedback?.respond("The confirmation expired. Nothing was executed.")
+        PaintADELog.event("Voice", "pending confirmation expired")
     }
 
     private func perform(_ action: PendingAction, feedback: FeedbackChannel) {
         switch action.kind {
-        case .sendPeer(let id, _, let text, let alreadyRewritten):
+        case .sendPeer(let id, _, let text, let conversationID, let replyToID, let alreadyRewritten):
             send(
                 target: id,
                 text: text,
                 source: action.source,
                 feedback: feedback,
+                conversationID: conversationID,
+                replyToID: replyToID,
                 preparedText: alreadyRewritten ? text : nil,
                 safetyAlreadyConfirmed: true
             )

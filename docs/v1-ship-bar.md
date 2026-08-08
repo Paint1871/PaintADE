@@ -8,7 +8,7 @@
 | **Pricing target** | **Lifetime 25–50 USD** (anchor test: **39 $**, launch promo: **29 $**) |
 | **Business model** | One-time license · **BYOK** (user brings CLIs + API keys) · no PaintADE subscription |
 | **Related** | `docs/current-state.md`, `docs/first-session.md`, `docs/gate-a-run-log.md`, `docs/mcp-voice-audit-2026-08-01.md`, `docs/readiness-assessment.md`, `README.md` |
-| **Gate A** | Automated battery green (selftest **64**, XCTest, MCP, CI); live 10× script still owner (`docs/gate-a-run-log.md`) |
+| **Gate A** | Automated battery green (selftest **70**, XCTest **67**, MCP, CI); current live 10× script is the direct-peer script in §4 and still owner (`docs/gate-a-run-log.md`) |
 
 This doc is the **cut line**. Features that don’t serve the Happy Path wait. Architecture that doesn’t serve the Happy Path doesn’t expand.
 
@@ -22,6 +22,11 @@ This doc is the **cut line**. Features that don’t serve the Happy Path wait. A
 > post-rewrite, bridge lock, capabilities, retention, XCTest/CI) is landed —
 > see [`docs/current-state.md`](./current-state.md) and
 > [`docs/agent-workplan-deep-dive-2026-08-06.md`](./agent-workplan-deep-dive-2026-08-06.md).
+
+> **Gate-A wording:** The current ship script is peer-first (`peer_spawn` →
+> `peer_send` → agent `peer_inbox` → reply/history). The older Lead/Worker/
+> Collect checklist in `docs/gate-a-run-log.md` is retained as a historical
+> run record and is not the current product path.
 
 ---
 
@@ -245,7 +250,7 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 - [ ] Once: kill worker card while `working` → idle + no ghost
 - [ ] Once: no Groq key → still open/focus/send via parser + typed
 - [ ] Once: dangerous phrase → confirmation, not silent send
-- [x] `swift test` + `PaintADE --selftest` (64) + `PaintADEMCP --selftest` green (automated 2026-08-06; re-run before release)
+- [x] `swift test` (67) + `PaintADE --selftest` (70) + `PaintADEMCP --selftest` green (automated 2026-08-08; re-run before release)
 
 ### Feedback questions (Gate B)
 

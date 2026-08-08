@@ -1,3 +1,5 @@
+// Historical filename: PaintADETooling — name historical; this is the
+// peer/CLI tooling seam, not an orchestration contract.
 import Foundation
 import SwiftTerm
 

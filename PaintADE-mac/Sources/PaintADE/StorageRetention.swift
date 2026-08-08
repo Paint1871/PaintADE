@@ -13,6 +13,10 @@ enum PaintADEStorageRetention {
     /// silently discarded.
     static let terminalPeerMessageMaxAge: TimeInterval = 90 * 24 * 60 * 60
     static let memoryMaxAge: TimeInterval = 180 * 24 * 60 * 60
+    /// A quiet app-lifecycle tick supplements the launch migration cleanup.
+    /// It is deliberately much slower than the Board housekeeping timer and
+    /// emits no UI event unless a caller chooses to surface the report.
+    static let periodicTickInterval: TimeInterval = 15 * 60
 }
 
 struct PaintADERetentionReport: Equatable {

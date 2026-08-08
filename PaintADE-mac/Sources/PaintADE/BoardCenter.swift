@@ -507,7 +507,7 @@ final class BoardCenter {
 
     func incrementLeadWakeAttempts() {
         guard var m = meta, !m.archived else { return }
-        m.leadWakeAttempts += 1
+        m.leadWakeAttempts = min(m.leadWakeAttempts + 1, BoardLeadWakePolicy.maxAttempts)
         bump(&m)
         meta = m
         persistMeta()
@@ -517,7 +517,10 @@ final class BoardCenter {
     func writeCheatSheet() {
         guard let dir = sessionDir() else { return }
         let text = """
-        # PaintADE Board — Cheat Sheet
+        # PaintADE Board compatibility — Cheat Sheet
+
+        Board is compatibility-only. The current product path is direct peer
+        messaging: paintade peer_spawn, peer_send, peer_inbox.
 
         Lead:
           paintade spawn <provider> <name>

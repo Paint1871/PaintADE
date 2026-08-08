@@ -211,11 +211,16 @@ extension WindowManager {
         ensureBoardSession()
         if boardCenter.meta?.leadWakeState == .written { return }
         if boardCenter.meta?.leadWakeState == .queued { return }
-        // F9: cap 3 attempts per session (re-elect resets via setLead).
-        if (boardCenter.meta?.leadWakeAttempts ?? 0) >= 3 {
+        // F9: cap attempts per session (re-elect resets via setLead).
+        if BoardLeadWakePolicy.isCapped(meta: boardCenter.meta) {
             boardCenter.setLeadWakeState(.failed)
-            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "capped", detail: "attempts=3")
-            speech.respond("Lead briefing: 3 attempts used — toggle the crown again.")
+            auditBoard(
+                action: "board.lead-wake",
+                target: controller.name,
+                outcome: "capped",
+                detail: "attempts=\(BoardLeadWakePolicy.maxAttempts)"
+            )
+            speech.respond("Board compatibility briefing: \(BoardLeadWakePolicy.maxAttempts) attempts used — toggle the crown again.")
             return
         }
         boardCenter.incrementLeadWakeAttempts()
@@ -227,11 +232,11 @@ extension WindowManager {
         if written {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: nil)
-            speech.respond("Lead briefing delivered to \(controller.name).")
+            speech.respond("Board compatibility briefing delivered to \(controller.name).")
         } else {
             boardCenter.setLeadWakeState(.queued)
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "queued", detail: nil)
-            speech.respond("Lead briefing is still queued.")
+            speech.respond("Board compatibility briefing is still queued.")
         }
     }
 
@@ -283,7 +288,7 @@ extension WindowManager {
     func handleBoardLeadWakeTimeout(controller: AgentWindowController) {
         boardCenter.setLeadWakeState(.failed)
         auditBoard(action: "board.lead-wake", target: controller.name, outcome: "failed", detail: "timeout")
-        speech.respond("Lead briefing failed — toggle the crown again.")
+        speech.respond("Board compatibility briefing failed — toggle the crown again.")
     }
 
     /// Flush success: upgrade pty-queued → pty / lead wake → written.
@@ -295,7 +300,7 @@ extension WindowManager {
         if leadWake {
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: "flush")
-            speech.respond("Lead briefing delivered to \(controller.name).")
+            speech.respond("Board compatibility briefing delivered to \(controller.name).")
         }
     }
 

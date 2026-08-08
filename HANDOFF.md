@@ -1,6 +1,6 @@
 # PaintADE Handoff
 
-## READ FIRST — aktueller Stand (2026-08-06)
+## READ FIRST — aktueller Stand (2026-08-08)
 
 Der aktuelle, kompakte Übergabestand steht in
 [`docs/current-state.md`](./docs/current-state.md). Dieses Dokument ist die
@@ -11,8 +11,8 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
 - Der normale MCP-Vertrag ist **peer-first und rollenneutral**. Kein Agent muss
   zum Orchestrator gemacht werden. `paintade_spawn`/`paintade peer_spawn`,
   `paintade_send`/`peer_send`, Pull-Inbox und scoped Memory bilden den aktuellen
-  Kollaborationspfad. Beim Spawn ist nur `provider` Pflicht; Name und Erstauftrag
-  sind optional.
+  Kollaborationspfad. Beim Spawn ist nur `provider` Pflicht; Name, Erstauftrag
+  und `conversation_id` sind optional (`peer_spawn … --thread <id>`).
 - `paintade_inbox` im MCP-Pfad liest ungelesene Peer-Nachrichten einmalig
   (Standard 20, Maximum 50) und markiert den Batch **transaktional**. Historie
   wird mit `paintade_get_message` gelesen; Wake-ups sind keine Zustellung.
@@ -27,6 +27,10 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
 - SafetyGate klassifiziert den **finalen** Text nach optionalem Voice-Rewrite.
   Normale Logs sind content-free (`PAINTADE_DEBUG_DIAGNOSTICS=1` nur lokal).
   Audit rotiert; Peer-/Memory-Retention und Bildartefakt-Rechte sind definiert.
+- Fusion, Grok Realtime und User-Bridge-Mutationen teilen einen einzigen
+  20-Sekunden-Confirmation-Slot; die ursprüngliche Feedback-Zeile bleibt bei
+  `Yes`/`No`/`expired` erhalten. Agent-zu-Agent-Peer-Texte und -Spawns bleiben
+  bewusst ungegated.
 - Der Grok-Realtime-Voice-Agent ist nativ über die vorhandene
   `~/.grok/auth.json`-OAuth-Sitzung angebunden. Er kann Agenten öffnen,
   schließen (mit Confirmation), HTML-Previews präsentieren, Browserkarten
@@ -40,8 +44,8 @@ Die wichtigsten Änderungen gegenüber den älteren Abschnitten dieser Datei:
 - Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt. Der explizite
   Board-Pfad bleibt als getrennte UI-/Workspace-Kompatibilität bestehen und
   ist nicht die aktuelle MCP-Produktannahme.
-- Automatisierte Prüfung: `swift test` (XCTest), `PaintADE --selftest`
-  (**64** Checks), `PaintADEMCP --selftest`, optional Bundle + CI unter
+- Automatisierte Prüfung: `swift test` (XCTest, **70** Fälle), `PaintADE --selftest`
+  (**72** Checks), `PaintADEMCP --selftest`, optional Bundle + CI unter
   `.github/workflows/macos.yml`. Details: [`docs/testing.md`](./docs/testing.md).
 
 Der Arbeitsstand dieser Übergabe liegt auf `main`; der bestätigte Snapshot wird
@@ -109,8 +113,8 @@ summary is:
 - Image artifacts flow through the Buddy inventory/tray/preview and can be
   dropped into an agent terminal. Command-bar text and Command Center input
   share the session-only `FeedbackChannel`.
-- Headless verification on the current Main snapshot: `swift test`,
-  `PaintADE --selftest` (**64** checks), peer-only `PaintADEMCP --selftest`,
+- Headless verification on the current Main snapshot: `swift test` (70 XCTest
+  cases), `PaintADE --selftest` (**72** checks), peer-only `PaintADEMCP --selftest`,
   and the macOS GitHub Action. Live provider, OAuth, microphone and visual
   checks remain separate (`docs/testing.md`).
 
@@ -168,7 +172,7 @@ Key files:
 - `PaintADE-mac/Sources/PaintADE/OrchestratorSupport.swift` — PTY env with token/agent-id injection; no orchestration contract
 - `PaintADE-mac/Sources/PaintADE/AuditLog.swift` — content-free audit events + rotating jsonl recorder
 - `PaintADE-mac/Tools/paintade` — POSIX-sh CLI over the bridge, `--json` envelope, exit-code contract, finite timeout
-- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless current-contract tests (**64** checks)
+- `PaintADE-mac/Sources/PaintADE/SelfTest.swift` — headless current-contract tests (**70** checks)
 - `PaintADE-mac/Tests/PaintADETests/` — XCTest target (SafetyGate, retention/privacy, runtime boundaries, PersistenceCoordinator)
 - `PaintADE-mac/Sources/PaintADE/Theme.swift` — colors, accents, provider definitions, glass helper
 - `PaintADE-mac/Sources/PaintADE/Windows.swift` — window/title-bar/resize-handle views

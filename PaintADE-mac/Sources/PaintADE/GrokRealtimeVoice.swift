@@ -159,7 +159,11 @@ struct GrokAudioSendBuffer: Equatable {
 }
 
 final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
-    typealias ToolHandler = (_ name: String, _ arguments: [String: Any]) -> [String: Any]
+    typealias ToolHandler = (
+        _ name: String,
+        _ arguments: [String: Any],
+        _ completion: @escaping ([String: Any]) -> Void
+    ) -> Void
 
     enum VoiceError: LocalizedError {
         case microphoneDenied
@@ -550,22 +554,19 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(rawArguments.utf8))) as? [String: Any] ?? [:]
         toolQueue.async { [weak self] in
             guard let self else { return }
-            let result: [String: Any]
-            if Thread.isMainThread {
-                result = self.toolHandler(name, arguments)
-            } else {
-                result = DispatchQueue.main.sync { self.toolHandler(name, arguments) }
+            self.toolHandler(name, arguments) { [weak self] result in
+                guard let self else { return }
+                self.send([
+                    "type": "conversation.item.create",
+                    "item": [
+                        "type": "function_call_output",
+                        "call_id": callID,
+                        "output": Self.jsonString(result),
+                    ],
+                ], generation: generation)
+                self.send(["type": "response.create"], generation: generation)
+                self.publishState(result["confirmationRequired"] as? Bool == true ? "Waiting for your confirmation …" : "PaintADE is processing …")
             }
-            self.send([
-                "type": "conversation.item.create",
-                "item": [
-                    "type": "function_call_output",
-                    "call_id": callID,
-                    "output": Self.jsonString(result),
-                ],
-            ], generation: generation)
-            self.send(["type": "response.create"], generation: generation)
-            self.publishState(result["confirmationRequired"] as? Bool == true ? "Waiting for your confirmation …" : "PaintADE is processing …")
         }
     }
 
@@ -886,7 +887,8 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         ["type": "function", "name": "paintade_focus_browser", "description": "Focus an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. No confirmation is needed.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual reference."]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_close_browser", "description": "Close an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. If confirmationRequired is true, ask yes or no and then call paintade_confirm_close_browser.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual request such as the browser."]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_confirm_close_browser", "description": "Approve or reject the most recent request to close a browser card.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_spawn_agent", "description": "Open a new equal PaintADE peer. No orchestrator is required. provider must be codex, claude, gemini, grok, qwen, or opencode; name is optional, and task becomes an initial peer message in the new agent's inbox.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_spawn_agent", "description": "Open a new equal PaintADE peer. No orchestrator is required. provider must be codex, claude, gemini, grok, qwen, or opencode; name is optional, and task becomes an initial peer message in the new agent's inbox. If confirmationRequired is true, ask yes or no and then call paintade_confirm_spawn.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_spawn", "description": "Approve or reject the pending agent spawn after a clear yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_focus_agent", "description": "Focus an open PaintADE agent. The target appears as a large interactive terminal on the left; other agents appear as labeled rows on the right, with browser cards below in the same focus mode. Click any row to change the large primary card. No confirmation is needed.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_exit_focus", "description": "Exit the temporary PaintADE focus mode and restore the normal agent layout.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask yes or no and then call paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."]], "additionalProperties": false]],

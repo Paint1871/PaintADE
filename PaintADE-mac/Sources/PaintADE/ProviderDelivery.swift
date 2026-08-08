@@ -65,6 +65,26 @@ enum ProviderDelivery {
         )
     }
 
+    /// Short, user-facing guidance for the capability shown on a provider
+    /// card. Native MCP needs no warning; fallback/unavailable states need a
+    /// concrete next step, especially for OpenCode's structured-server check.
+    static func capabilityGuidance(providerID: String, capability: Capability) -> String? {
+        switch capability {
+        case .nativeMCP:
+            return nil
+        case .cliFallback:
+            if providerID == "opencode" {
+                return "CLI fallback is active. OpenCode needs a structured PaintADE MCP server for native-mcp."
+            }
+            return "CLI fallback is active. Native MCP is not configured for this card."
+        case .unavailable:
+            if providerID == "opencode" {
+                return "Peer channel unavailable. OpenCode needs a structured PaintADE MCP server and a working CLI fallback."
+            }
+            return "Peer channel unavailable. Configure the provider CLI or PaintADE MCP helper."
+        }
+    }
+
     /// Checks whether a card can prepare its session-local MCP connection.
     /// Gemini may still acquire a workspace lease when a workspace exists.
     static func isMCPConfigured(providerID: String, workspace: String? = nil) -> Bool {
