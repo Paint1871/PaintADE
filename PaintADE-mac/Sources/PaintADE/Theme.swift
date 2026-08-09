@@ -581,8 +581,14 @@ let providers: [Provider] = [
 ]
 
 /// Short, voice-friendly PaintADE callsigns. These are display names only;
-/// agent identity and MCP routing continue to use the stable UUID.
-let namePool = ["Piko", "Keno", "Tavi", "Rumi", "Zeno", "Nemi", "Lumo", "Bimo"]
+/// agent identity and MCP routing continue to use the stable UUID. The pool
+/// mixes PaintADE-flavoured callsigns with familiar, current English names so
+/// spoken targets stay easy to distinguish.
+let namePool = [
+    "Piko", "Keno", "Tavi", "Rumi", "Zeno", "Nemi", "Lumo", "Bimo",
+    "Arlo", "Nova", "Cleo", "Otis", "Piper", "Atlas", "Rowan", "Vega",
+    "Pixel", "Sable", "Echo", "Hazel", "Jasper", "Willow", "Clover", "Indigo",
+]
 
 /// Names from older PaintADE sessions remain parseable as a migration
 /// courtesy, but are never selected for new agents or shown in the voice

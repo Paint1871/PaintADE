@@ -2132,25 +2132,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         guard let panel = grokRealtimePanel else { return }
-        controller.onStateChanged = { [weak self, weak panel] state in
+        controller.onStateChanged = { [weak self, weak panel, weak controller] state in
+            guard let self, self.grokRealtimeVoice === controller else { return }
             panel?.updateState(state)
-            self?.updateGrokRealtimeDockState(state)
-            self?.updateGrokRealtimeMenuItem()
-            self?.settingsPanel.refreshIfVisible()
+            self.updateGrokRealtimeDockState(state)
+            self.updateGrokRealtimeMenuItem()
+            self.settingsPanel.refreshIfVisible()
         }
-        controller.onTranscript = { [weak panel] transcript in
+        controller.onTranscript = { [weak self, weak panel, weak controller] transcript in
+            guard let self, self.grokRealtimeVoice === controller else { return }
             panel?.updateTranscript(transcript)
         }
-        controller.onError = { [weak self, weak panel] message in
-            let hadPendingGrokConfirmation = self?.pendingGrokConfirmation != nil
-            self?.clearGrokConfirmation(
+        controller.onError = { [weak self, weak panel, weak controller] message in
+            guard let self, self.grokRealtimeVoice === controller else { return }
+            let hadPendingGrokConfirmation = self.pendingGrokConfirmation != nil
+            self.clearGrokConfirmation(
                 state: .failed,
                 detail: "Grok Realtime connection failed: \(message)"
             )
-            self?.windowManager.speech.setSuppressed(false)
+            self.windowManager.speech.setSuppressed(false)
             panel?.updateError(message)
-            self?.grokRealtimeError = message
-            if !hadPendingGrokConfirmation, let self {
+            self.grokRealtimeError = message
+            if !hadPendingGrokConfirmation {
                 let feedback = self.commandFeedback.begin(
                     input: "Grok Voice",
                     source: .voice,
@@ -2159,23 +2162,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.commandFeedbackPanel.show()
                 feedback.commandFailed(message)
             }
-            self?.updateGrokRealtimeDockState(message)
-            self?.updateGrokRealtimeMenuItem()
+            self.updateGrokRealtimeDockState(message)
+            self.updateGrokRealtimeMenuItem()
         }
-        controller.onStopped = { [weak self] in
+        controller.onStopped = { [weak self, weak controller] in
+            guard let self, self.grokRealtimeVoice === controller else { return }
             // A transport failure is terminal for the current Realtime
             // session. Never leave a send/close confirmation armed for a
             // future session or accidentally apply it after reconnect.
-            self?.clearGrokConfirmation()
-            self?.windowManager.speech.setSuppressed(false)
-            self?.updateGrokRealtimeDockState()
-            self?.updateGrokRealtimeMenuItem()
+            self.clearGrokConfirmation()
+            self.windowManager.speech.setSuppressed(false)
+            self.updateGrokRealtimeDockState()
+            self.updateGrokRealtimeMenuItem()
         }
-        controller.onSpeakingChanged = { [weak panel] speaking in
+        controller.onSpeakingChanged = { [weak self, weak panel, weak controller] speaking in
+            guard let self, self.grokRealtimeVoice === controller else { return }
             panel?.setSpeaking(speaking)
         }
-        controller.onIdleTimeout = { [weak self] in
-            self?.stopGrokRealtimeVoice()
+        controller.onIdleTimeout = { [weak self, weak controller] in
+            guard let self, self.grokRealtimeVoice === controller else { return }
+            self.stopGrokRealtimeVoice()
         }
         grokRealtimeVoice = controller
         updateGrokRealtimeDockState()

@@ -108,8 +108,14 @@ capability-geschützte `paintade`-CLI; er ist keine zweite Autorität und kein
 Reasoning-Orchestrator.
 
 Beim Spawn ist nur `provider` verpflichtend. `name` und `task` sind optional;
-ohne Namen vergibt PaintADE einen eindeutigen Anzeigenamen, und ein Erstauftrag
-wird als normale Peer-Nachricht in der neuen Inbox gespeichert. CLI und MCP
+ohne Namen vergibt PaintADE aus einem gemeinsamen Pool kurzer, englisch gut
+sprechbarer PaintADE-Callsigns (`Piko`, `Keno`, `Tavi`, `Rumi`, `Zeno`, `Nemi`,
+`Lumo`, `Bimo`, `Arlo`, `Nova`, `Cleo`, `Otis`, `Piper`, `Atlas`, `Rowan`,
+`Vega`, `Pixel`, `Sable`, `Echo`, `Hazel`, `Jasper`, `Willow`, `Clover`,
+`Indigo`) zunächst immer einen noch freien Basisnamen. Erst wenn alle
+Basisnamen gleichzeitig belegt sind, wird eine nummerierte Variante wie
+`Keno 2` verwendet. Ein Erstauftrag wird als normale Peer-Nachricht in der
+neuen Inbox gespeichert. CLI und MCP
 verwenden denselben Vertrag: `paintade peer_spawn codex --task "…" --thread
 <conversation_id>` ist gültig, ebenso `paintade_spawn` mit nur `provider` oder
 mit `conversation_id`. Ein gefährlicher User-/Voice-Erstauftrag wird zunächst
@@ -219,8 +225,19 @@ strukturell aus JSON/JSONC geprüft; ein unvollständiger Probe darf nie
 Workspace und werden über eine identitätsgeprüfte Prozesswurzel beendet.
 Grok Realtime begrenzt die Audio-Pufferung auf den neuesten Frame, trennt
 Control-Nachrichten vom Audio-Versand und beendet Start/Handshake mit festen
-Timeouts. Ein Verbindungsfehler räumt Voice-Zustand, TTS-Unterdrückung und
-offene Voice-Bestätigungen gemeinsam auf.
+Timeouts. Die native AVAudio-Eingabe versucht macOS Voice Processing/AEC;
+wenn die Audio-Route dadurch ein inkompatibles Kanal-Layout meldet, wird der
+Start automatisch ohne AEC wiederholt. Ein lokaler Output-Gate blockiert
+Mikrofon-Uploads während der eigenen Antwort und bleibt auch im Fallback aktiv.
+Audio-Ausgabe wird zusätzlich gegen die aktuelle Laufzeitgeneration und den
+laufenden AVAudio-Engine-Zustand geprüft; beim Stop werden geplante
+Player-Puffer und die Eingabe-Tap-Installation synchron entfernt. Ein
+Verbindungsfehler räumt Voice-Zustand, TTS-Unterdrückung und offene
+Voice-Bestätigungen gemeinsam auf. Mehrere Function-Calls einer Realtime-
+Antwort werden gesammelt und erst nach einem einzigen `response.create`
+fortgesetzt; dieser Folge-Response wartet außerdem, bis bereits eingeplantes
+lokales Audio weitgehend abgespielt ist. Ein nicht behebbarer Audio-Startfehler
+zeigt den betroffenen Startschritt und den OSStatus im flüchtigen Feedback an.
 
 Die nativen Grok-Realtime-Tools folgen demselben Peer-Vertrag: `paintade_send`
 legt eine normale `PeerMessage` in die Ziel-Inbox, und ein optionaler Erstauftrag

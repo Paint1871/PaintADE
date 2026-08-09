@@ -286,6 +286,29 @@ enum SelfTest {
             _ = audioBuffer.enqueue("first")
             let dropped = audioBuffer.enqueue("latest")
             check("Grok audio backpressure keeps one latest frame", dropped && audioBuffer.frames == ["latest"] && audioBuffer.droppedFrames == 1)
+            var outputGate = GrokVoiceOutputGate()
+            outputGate.assistantOutputStarted()
+            let blocksAssistantEcho = outputGate.isInputBlocked
+            outputGate.assistantOutputFinished()
+            check("Grok output gate blocks assistant echo", blocksAssistantEcho && !outputGate.isInputBlocked)
+            var toolBatch = GrokToolBatchTracker()
+            toolBatch.registerCall("call-a")
+            toolBatch.registerCall("call-b")
+            let waitsForAllToolOutputs = !toolBatch.markResponseFinished()
+                && (toolBatch.finishCall("call-a") == false)
+                && (toolBatch.finishCall("call-b") == true)
+                && toolBatch.finishCall("call-b") == nil
+            check("Grok tool outputs share one continuation", waitsForAllToolOutputs)
+            do {
+                let controller = GrokRealtimeVoiceController(
+                    model: "grok-voice-latest",
+                    voice: "eve",
+                    toolHandler: { _, _, completion in completion(["ok": true]) }
+                )
+                controller.stop()
+                controller.stop()
+                check("Grok Voice stop is idempotent", !controller.isActive)
+            }
             let currentPID = Int32(ProcessInfo.processInfo.processIdentifier)
             if let start = ProcessTreeTermination.startTime(for: currentPID) {
                 check("PTY process identity matches the live root", ProcessTreeTermination.isCurrent(pid: currentPID, expectedStart: start))

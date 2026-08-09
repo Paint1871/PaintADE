@@ -72,7 +72,11 @@ Wenn Realtime läuft, unterdrückt PaintADE die normalen TTS-Bestätigungen, dam
 Realtime-Stimme und Qwen/Grok/Piper/System-TTS nicht gleichzeitig sprechen.
 Bei Stop oder Verbindungsabbruch werden offene Voice-Bestätigungen geleert und
 die TTS-Unterdrückung zurückgesetzt. Audio- und Handshake-Pfade sind begrenzt
-(Backpressure, Timeouts); Details: [`docs/grok-realtime-voice.md`](../docs/grok-realtime-voice.md).
+(Backpressure, Timeouts). Die native Eingabe versucht macOS Voice
+Processing/AEC; falls die gewählte Audio-Route damit nicht startfähig ist,
+wird automatisch auf den lokalen Output-Gate-Fallback gewechselt, der eigene
+Wiedergabe während der Antwort nicht wieder als Mikrofon-Input hochlädt.
+Details: [`docs/grok-realtime-voice.md`](../docs/grok-realtime-voice.md).
 
 Normale Logs bleiben content-free. Rohdiagnostik (Transkripte/Tasks) nur lokal
 über `PAINTADE_DEBUG_DIAGNOSTICS=1` und nicht teilen.

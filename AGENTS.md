@@ -76,6 +76,11 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
   `DELIVERED` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
   Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
+- Namenlose Provider-Agenten erhalten aus einem gemeinsamen Pool kurzer,
+  englisch gut aussprechbarer PaintADE-Callsigns zuerst einen noch freien
+  Basisnamen; nummerierte Varianten wie `Keno 2` sind erst der Fallback, wenn
+  der gesamte Pool gleichzeitig belegt ist. Stable Agent-IDs bleiben davon
+  unabhängig.
 - Die Agent-Kommunikation ist peer-first und rollenneutral. Kein Agent muss automatisch Orchestrator sein, und es soll kein riesiger Manual-Prompt in jede Übergabe injiziert werden. **Board is compatibility only; peer is the product path.** Board-Lead-UI und CLI-Verben bleiben optional/legacy und werden nicht als Happy Path beworben.
 - Agents und Grok Voice können über `paintade_preview` eine Ergebnis-Preview öffnen: genau eine `http`/`https`-URL oder ein relativer `.html`/`.htm`-Pfad im eigenen bzw. aktuellen Workspace; lokale Previews sind temporär und brauchen keine Task-ID.
 - Die automatische Canvas-Anordnung behandelt Agenten- und Browserkarten gemeinsam. „Nur neue Karten“ vergibt für beide den nächsten Layout-Slot; „Automatisch“ ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an. Der explizite Befehl „Fenster automatisch anordnen“ bleibt immer verfügbar.
@@ -107,6 +112,11 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Grok-Realtime-Transportfehler erscheinen zusätzlich als rote ERROR-Zeile im
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
+- Grok-Realtime-Audio darf nur aus der aktuellen Laufzeitgeneration in eine
+  laufende AVAudio-Engine eingeplant werden; beim Stop werden Player-Puffer
+  synchron verworfen. Function-Call-Ausgaben werden als Batch gesammelt und
+  erst nach dem weitgehenden Ablauf bereits eingeplanten Audios mit genau
+  einem anschließenden `response.create` fortgesetzt.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
 - Der In-App-Command-Dock, Feedback-Streifen, Launcher, Activity- und
   Settings-Panel sind ebenfalls Child-Windows des PaintADE-Hintergrunds. Sie
@@ -124,7 +134,7 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - „Fokussiere <Agent>“ aktiviert den temporären Spotlight-Fokus: Das ausgewählte echte Terminal wird groß links gezeigt, die übrigen Agenten erscheinen rechts in einer schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter stehen Browserkarten mit dezenter Abschnittstrennung in denselben klickbaren Zeilen; ein Klick wechselt die große Primärkarte zwischen Agent und Browser. `paintade_exit_focus` bzw. „Zeig wieder alle Agenten“ stellt das vorherige Layout wieder her.
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
 - Providerkarten zeigen den expliziten MCP-Zustand `native-mcp`, `cli-fallback` oder `unavailable`; OpenCode wird nur nach einer strukturellen JSON/JSONC-Prüfung als nativ markiert, Details der gemeinsamen Matrix stehen in `docs/current-state.md`.
-- Die Bridge ist pro PaintADE-Prozess single-instance-gesperrt; CLI/MCP-Aufrufe haben endliche Timeouts, Gemini-/Qwen-Leases sind symlink- und crashfest, PTY-Starts prüfen Workspace/Prozessidentität, und Grok Realtime begrenzt Audio sowie Handshake.
+- Die Bridge ist pro PaintADE-Prozess single-instance-gesperrt; CLI/MCP-Aufrufe haben endliche Timeouts, Gemini-/Qwen-Leases sind symlink- und crashfest, PTY-Starts prüfen Workspace/Prozessidentität, und Grok Realtime begrenzt Audio sowie Handshake. MacOS Voice Processing/AEC wird versucht und bei inkompatibler Audio-Route automatisch übersprungen; der lokale Output-Gate verhindert auch im Fallback, dass die eigene Antwort als neuer Voice-Auftrag zurückläuft.
 - Keine Secrets in Nachrichten, Logs oder Auditdaten. Zugangsdaten bleiben in lokaler Konfiguration, Keychain oder dem vorgesehenen OAuth-Store.
 - Der SafetyGate klassifiziert nach einem optionalen Voice-Task-Rewrite den tatsächlich versendeten finalen Text; ein Rewrite ist keine Shell-Sandbox. Normale Logs bleiben content-free. Rohdiagnostik ist nur lokal über `PAINTADE_DEBUG_DIAGNOSTICS=1` erlaubt.
 - Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Der Store prüft Launch/Migration und danach alle 15 Minuten mit denselben `StorageRetention`-Konstanten. Peer-Bodies und Board-JSON sind dauerhafter Volltext; nur normale Logs/Auditdaten bleiben content-free. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.

@@ -273,6 +273,48 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(GrokRealtimeVoiceController.handshakeTimeout, 5)
     }
 
+    func testGrokVoiceOutputGateBlocksInputOnlyWhileAssistantSpeaks() {
+        var gate = GrokVoiceOutputGate()
+        XCTAssertFalse(gate.isInputBlocked)
+        gate.assistantOutputStarted()
+        XCTAssertTrue(gate.isInputBlocked)
+        gate.assistantOutputFinished()
+        XCTAssertFalse(gate.isInputBlocked)
+        gate.assistantOutputStarted()
+        gate.reset()
+        XCTAssertFalse(gate.isInputBlocked)
+    }
+
+    func testGrokToolBatchWaitsForAllOutputsBeforeOneContinuation() {
+        var tracker = GrokToolBatchTracker()
+        tracker.registerCall("call-a")
+        tracker.registerCall("call-b")
+
+        XCTAssertFalse(tracker.markResponseFinished())
+        XCTAssertFalse(tracker.finishCall("call-a") ?? true)
+        XCTAssertTrue(tracker.finishCall("call-b") == true)
+        XCTAssertNil(tracker.finishCall("call-b"))
+
+        tracker.reset()
+        tracker.registerCall("call-single")
+        XCTAssertTrue(tracker.finishCall("call-single") == false)
+        XCTAssertTrue(tracker.markResponseFinished())
+        XCTAssertFalse(tracker.markResponseFinished())
+    }
+
+    func testGrokVoiceStopIsIdempotentBeforeControllerRelease() {
+        do {
+            let controller = GrokRealtimeVoiceController(
+                model: "grok-voice-latest",
+                voice: "eve",
+                toolHandler: { _, _, completion in completion(["ok": true]) }
+            )
+            controller.stop()
+            controller.stop()
+            XCTAssertFalse(controller.isActive)
+        }
+    }
+
     func testSessionStoreRejectsUnsupportedSchemaAndQueryFailure() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

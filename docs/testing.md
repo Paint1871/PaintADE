@@ -21,8 +21,8 @@ Erwartung (2026-08-08):
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (70 Fälle; inklusive Provider-Readiness, Board-/Peer-CAS, Intent-/Canvas-Pure-Tests, Voice-Close-Targets und Legacy-Schema-Fail-soft) |
-| `PaintADE --selftest` | **72 passed, 0 failed** |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (76 Fälle; inklusive Provider-Readiness, Board-/Peer-CAS, Intent-/Canvas-Pure-Tests, Agent-Namenspool, Voice-Close-Targets und Legacy-Schema-Fail-soft) |
+| `PaintADE --selftest` | **75 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
 
@@ -34,7 +34,9 @@ Bridge-Helfer.
 
 - **Selftest:** Peer-Statusmaschine und CAS/late-wake, transaktionaler Inbox-
   Pull, Projektpfad-Policy, fail-closed SQLite, Bridge-Autorität, Provider-
-  Capability-Matrix, Bridge-Lock, Grok-Audio-Backpressure, PTY-Identität,
+  Capability-Matrix, Bridge-Lock, Grok-Audio-Backpressure, Grok-Output-Gate
+  und Grok-Tool-Batch,
+  PTY-Identität,
   Board-Kompatibilität, Command-Feedback-Lifecycle, SafetyGate-Parität und
   den gemeinsamen Confirmation-Slot mit 20-Sekunden-Ablauf, Voice-Close-
   Target-Auflösung (Fokus/Sole-Open) sowie Layout-/Projekt-Scope — ohne
@@ -95,9 +97,12 @@ Systemrechte und werden manuell als Bundle geprüft:
    ein nicht-konsumierender Workspace-Dump ist und keinen Agenten-Cursor
    bewegt. Board-Verben nur als expliziten Compatibility-Check verwenden.
 5. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen;
-   zusätzlich einen `--thread <conversation_id>`-Spawn prüfen. Ein gefährlicher
-   User-Erstauftrag muss als idle Agent erscheinen und erst nach Confirmation
-   in die Inbox geschrieben werden; Agent-zu-Agent-Spawns bleiben ungegated.
+   zusätzlich einen `--thread <conversation_id>`-Spawn prüfen. Mehrere
+   namenlose Spawns müssen zunächst unterschiedliche freie Callsigns verwenden;
+   eine Variante wie `Keno 2` erscheint erst nach Ausschöpfung des Pools. Ein
+   gefährlicher User-Erstauftrag muss als idle Agent erscheinen und erst nach
+   Confirmation in die Inbox geschrieben werden; Agent-zu-Agent-Spawns bleiben
+   ungegated.
 6. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und
    leere Bestätigungszustände nach Abbruch prüfen. Einen absichtlichen Voice-

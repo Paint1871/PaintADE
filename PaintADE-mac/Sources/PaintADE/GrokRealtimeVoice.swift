@@ -158,6 +158,68 @@ struct GrokAudioSendBuffer: Equatable {
     }
 }
 
+/// Keeps function-call outputs together until the provider has finished the
+/// response that produced them. Realtime may emit more than one tool call for
+/// a response; only one response.create belongs after all outputs are sent.
+struct GrokToolBatchTracker {
+    private var pendingCallIDs = Set<String>()
+    private var responseFinished = false
+    private var responseRequested = false
+    private(set) var hasCalls = false
+
+    mutating func reset() {
+        pendingCallIDs.removeAll(keepingCapacity: true)
+        responseFinished = false
+        responseRequested = false
+        hasCalls = false
+    }
+
+    mutating func registerCall(_ callID: String) {
+        guard pendingCallIDs.insert(callID).inserted else { return }
+        hasCalls = true
+    }
+
+    /// Returns true when the caller should send the single continuation.
+    mutating func markResponseFinished() -> Bool {
+        responseFinished = true
+        return takeResponseRequest()
+    }
+
+    /// Returns nil for a duplicate/unknown completion, otherwise whether the
+    /// final response.create is now ready.
+    mutating func finishCall(_ callID: String) -> Bool? {
+        guard pendingCallIDs.remove(callID) != nil else { return nil }
+        return takeResponseRequest()
+    }
+
+    private mutating func takeResponseRequest() -> Bool {
+        guard hasCalls, responseFinished, pendingCallIDs.isEmpty, !responseRequested else {
+            return false
+        }
+        responseRequested = true
+        return true
+    }
+}
+
+/// Local safety gate for speaker playback. Voice processing is the primary
+/// echo cancellation path, but the gate makes a failed/weak AEC configuration
+/// harmless: PaintADE never uploads its own answer as a new user turn.
+struct GrokVoiceOutputGate {
+    private(set) var isInputBlocked = false
+
+    mutating func assistantOutputStarted() {
+        isInputBlocked = true
+    }
+
+    mutating func assistantOutputFinished() {
+        isInputBlocked = false
+    }
+
+    mutating func reset() {
+        isInputBlocked = false
+    }
+}
+
 final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     typealias ToolHandler = (
         _ name: String,
@@ -168,7 +230,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     enum VoiceError: LocalizedError {
         case microphoneDenied
         case noInputDevice
-        case audioStartFailed
+        case audioStartFailed(stage: String, code: Int?)
         case invalidClientSecret
         case invalidServerResponse
         case connectionFailed
@@ -181,8 +243,9 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                 return "Microphone access was not granted."
             case .noInputDevice:
                 return "No microphone input is available."
-            case .audioStartFailed:
-                return "The native audio engine could not be started."
+            case .audioStartFailed(let stage, let code):
+                let codeDetail = code.map { ", OSStatus \($0)" } ?? ""
+                return "The native audio engine could not be started (\(stage)\(codeDetail))."
             case .invalidClientSecret:
                 return "xAI did not provide a valid Realtime client secret."
             case .invalidServerResponse:
@@ -209,6 +272,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private let audioQueueKey = DispatchSpecificKey<Void>()
     private let controlQueue = DispatchQueue(label: "com.paintade.grok-native-control", qos: .userInitiated)
     private let toolQueue = DispatchQueue(label: "com.paintade.grok-native-tools", qos: .userInitiated)
+    private let toolStateQueue = DispatchQueue(label: "com.paintade.grok-native-tool-state", qos: .userInitiated)
     /// At most two capture callbacks may be waiting for the serial audio
     /// worker. A stalled socket therefore drops frames at the edge instead
     /// of growing a GCD block queue.
@@ -233,6 +297,14 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private var idleTimer: DispatchSourceTimer?
     private var handshakeTimeoutWork: DispatchWorkItem?
     private var lastSpeechAt = Date()
+    /// Accessed only on audioQueue. This is the local end time of the buffers
+    /// already handed to AVAudioPlayerNode, in mach-absolute nanoseconds.
+    private var scheduledAudioEndNanos: UInt64 = 0
+    /// Protected by stateLock. This blocks microphone uploads while the
+    /// assistant is speaking, in addition to AVAudio voice processing/AEC.
+    private var outputGate = GrokVoiceOutputGate()
+    private var toolBatch = GrokToolBatchTracker()
+    private var toolBatchGeneration: UInt64?
 
     /// UI-facing state. All callbacks are delivered on the main queue.
     private var runningState = false
@@ -269,9 +341,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         audioQueue.setSpecific(key: audioQueueKey, value: ())
     }
 
-    deinit {
-        stop()
-    }
+    // AppDelegate is the lifecycle owner and calls stop() before releasing
+    // this controller. Do not call stop() from deinit: stop() intentionally
+    // schedules queue work and UI callbacks, and weak captures created while
+    // NSObject deallocation is already in progress can crash in objc_initWeak.
 
     private func isCurrent(_ generation: UInt64) -> Bool {
         stateLock.lock()
@@ -332,6 +405,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         shouldRun = false
         isStarting = false
         runningState = false
+        outputGate.reset()
         let timeout = handshakeTimeoutWork
         handshakeTimeoutWork = nil
         let activeSocket = socket
@@ -342,9 +416,9 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         timeout?.cancel()
         activeSocket?.cancel(with: .goingAway, reason: nil)
         activeSession?.invalidateAndCancel()
-        audioQueue.async { [weak self] in
-            self?.pendingAudio.removeAll()
-            self?.audioSendInFlight = false
+        toolStateQueue.sync {
+            toolBatch.reset()
+            toolBatchGeneration = nil
         }
         stopAudio()
         return wasActive
@@ -467,13 +541,15 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         switch type {
         case "response.output_audio.delta":
             if let delta = event["delta"] as? String {
+                markAssistantOutputStarted()
                 publishSpeaking(true)
-                playAudio(delta)
+                playAudio(delta, generation: generation)
             }
         case "response.audio.delta":
             if let delta = event["delta"] as? String {
+                markAssistantOutputStarted()
                 publishSpeaking(true)
-                playAudio(delta)
+                playAudio(delta, generation: generation)
             }
         case "conversation.item.input_audio_transcription.updated",
              "conversation.item.input_audio_transcription.completed":
@@ -481,12 +557,26 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             if let delta = event["delta"] as? String { appendTranscript(delta) }
         case "response.created":
+            resetToolBatch(generation: generation)
             transcriptBuffer = ""
             publishTranscript("")
         case "response.done":
             publishSpeaking(false)
+            releaseAssistantOutputAfterPlayback(generation: generation)
+            if markToolBatchFinished(generation: generation) {
+                sendResponseCreateAfterPlayback(generation: generation)
+            }
         case "response.function_call_arguments.done":
             handleToolCall(event, generation: generation)
+        case "input_audio_buffer.speech_started":
+            // Server VAD can report a barge-in while the previous answer is
+            // still queued locally. Drop that answer before accepting new
+            // output so Voice does not sound delayed or talk over the user.
+            publishSpeaking(false)
+            interruptPlayback(generation: generation)
+        case "response.cancelled", "response.canceled":
+            publishSpeaking(false)
+            interruptPlayback(generation: generation)
         case "error":
             let errorObject = event["error"] as? [String: Any]
             let message = errorObject?["message"] as? String ?? "Unknown Realtime error"
@@ -550,24 +640,92 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func handleToolCall(_ event: [String: Any], generation: UInt64) {
         guard let name = event["name"] as? String,
               let callID = event["call_id"] as? String else { return }
+        guard registerToolCall(callID, generation: generation) else { return }
         let rawArguments = event["arguments"] as? String ?? "{}"
         let arguments = (try? JSONSerialization.jsonObject(with: Data(rawArguments.utf8))) as? [String: Any] ?? [:]
         toolQueue.async { [weak self] in
             guard let self else { return }
             self.toolHandler(name, arguments) { [weak self] result in
                 guard let self else { return }
+                guard let shouldRequestResponse = self.finishToolCall(callID, generation: generation) else { return }
                 self.send([
                     "type": "conversation.item.create",
                     "item": [
                         "type": "function_call_output",
                         "call_id": callID,
                         "output": Self.jsonString(result),
-                    ],
+                ],
                 ], generation: generation)
-                self.send(["type": "response.create"], generation: generation)
+                if shouldRequestResponse {
+                    self.sendResponseCreateAfterPlayback(generation: generation)
+                }
                 self.publishState(result["confirmationRequired"] as? Bool == true ? "Waiting for your confirmation …" : "PaintADE is processing …")
             }
         }
+    }
+
+    private func resetToolBatch(generation: UInt64) {
+        toolStateQueue.sync {
+            guard isCurrent(generation) else { return }
+            toolBatch.reset()
+            toolBatchGeneration = generation
+        }
+    }
+
+    private func registerToolCall(_ callID: String, generation: UInt64) -> Bool {
+        var accepted = false
+        toolStateQueue.sync {
+            guard isCurrent(generation) else { return }
+            if toolBatchGeneration != generation {
+                toolBatch.reset()
+                toolBatchGeneration = generation
+            }
+            toolBatch.registerCall(callID)
+            accepted = true
+        }
+        return accepted
+    }
+
+    private func markToolBatchFinished(generation: UInt64) -> Bool {
+        var shouldRequestResponse = false
+        toolStateQueue.sync {
+            guard toolBatchGeneration == generation, isCurrent(generation) else { return }
+            shouldRequestResponse = toolBatch.markResponseFinished()
+        }
+        return shouldRequestResponse
+    }
+
+    private func markAssistantOutputStarted() {
+        stateLock.lock()
+        outputGate.assistantOutputStarted()
+        stateLock.unlock()
+    }
+
+    private func releaseAssistantOutputAfterPlayback(generation: UInt64) {
+        audioQueue.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard self.scheduledAudioEndNanos > now else {
+                self.stateLock.lock()
+                self.outputGate.assistantOutputFinished()
+                self.stateLock.unlock()
+                return
+            }
+            let remaining = min(self.scheduledAudioEndNanos - now, UInt64(Int.max))
+            let deadline = DispatchTime.now() + .nanoseconds(Int(remaining))
+            self.audioQueue.asyncAfter(deadline: deadline) { [weak self] in
+                self?.releaseAssistantOutputAfterPlayback(generation: generation)
+            }
+        }
+    }
+
+    private func finishToolCall(_ callID: String, generation: UInt64) -> Bool? {
+        var shouldRequestResponse: Bool?
+        toolStateQueue.sync {
+            guard toolBatchGeneration == generation, isCurrent(generation) else { return }
+            shouldRequestResponse = toolBatch.finishCall(callID)
+        }
+        return shouldRequestResponse
     }
 
     private func send(_ object: [String: Any], generation: UInt64? = nil) {
@@ -646,15 +804,41 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func startAudioOnAudioQueue() throws {
+        do {
+            try startAudioOnAudioQueue(enableVoiceProcessing: true)
+        } catch {
+            let code = (error as NSError).code
+            NSLog("[GrokNative] voice-processing audio start failed; retrying without AEC code=\(code)")
+            try startAudioOnAudioQueue(enableVoiceProcessing: false)
+        }
+    }
+
+    private func startAudioOnAudioQueue(enableVoiceProcessing: Bool) throws {
         guard audioEngine == nil else { return }
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
         let input = engine.inputNode
+        if enableVoiceProcessing {
+            // macOS voice processing removes audio rendered by the output
+            // device from the input signal. The local output gate below is a
+            // second line of defense for devices where AEC is unavailable.
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                NSLog("[GrokNative] voice processing enabled")
+            } catch {
+                let code = (error as NSError).code
+                NSLog("[GrokNative] voice processing unavailable; retrying with local output gate code=\(code)")
+                throw VoiceError.audioStartFailed(stage: "voice-processing setup", code: code)
+            }
+        }
         guard input.inputFormat(forBus: 0).channelCount > 0 else { throw VoiceError.noInputDevice }
         let inputFormat = input.inputFormat(forBus: 0)
         guard let converter = AVAudioConverter(from: inputFormat, to: target) else {
-            throw VoiceError.audioStartFailed
+            throw VoiceError.audioStartFailed(
+                stage: enableVoiceProcessing ? "voice-processing input conversion" : "input conversion",
+                code: nil
+            )
         }
         engine.attach(player)
         // Keep the player input deterministic. The mixer converts this mono
@@ -678,7 +862,19 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         } catch {
             input.removeTap(onBus: 0)
             didInstallInputTap = false
-            throw VoiceError.audioStartFailed
+            stateLock.lock()
+            inputConverter = nil
+            inputTargetFormat = nil
+            stateLock.unlock()
+            player.stop()
+            player.reset()
+            engine.stop()
+            engine.detach(player)
+            let code = (error as NSError).code
+            throw VoiceError.audioStartFailed(
+                stage: enableVoiceProcessing ? "voice-processing audio route" : "audio route",
+                code: code
+            )
         }
         player.play()
         audioEngine = engine
@@ -689,10 +885,11 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func capture(_ buffer: AVAudioPCMBuffer) {
         stateLock.lock()
         let active = shouldRun
+        let inputBlocked = outputGate.isInputBlocked
         let converter = inputConverter
         let target = inputTargetFormat
         stateLock.unlock()
-        guard active, let converter, let target else { return }
+        guard active, !inputBlocked, let converter, let target else { return }
         let ratio = target.sampleRate / max(1, buffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(1, Int(ceil(Double(buffer.frameLength) * ratio)) + 1))
         guard let converted = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
@@ -723,6 +920,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         audioQueue.async { [weak self] in
             defer { self?.audioWorkGate.signal() }
             guard let self else { return }
+            self.stateLock.lock()
+            let inputBlocked = self.outputGate.isInputBlocked
+            self.stateLock.unlock()
+            guard !inputBlocked else { return }
             // The audio still reaches xAI for server-side VAD, but only real
             // speech resets the local idle guard. A silent microphone must not
             // keep a paid Realtime session alive forever.
@@ -765,12 +966,23 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         idleTimer = nil
     }
 
-    private func playAudio(_ base64: String) {
-        guard let data = Data(base64Encoded: base64), data.count >= 2 else { return }
+    private func playAudio(_ base64: String, generation: UInt64) {
+        guard let data = Data(base64Encoded: base64), data.count >= 2,
+              data.count.isMultiple(of: MemoryLayout<Int16>.size) else { return }
         audioQueue.async { [weak self] in
-            guard let self, let player = self.playerNode else { return }
+            guard let self,
+                  self.isCurrent(generation),
+                  let engine = self.audioEngine,
+                  engine.isRunning,
+                  let player = self.playerNode,
+                  player.isPlaying else { return }
             let samples = data.count / MemoryLayout<Int16>.size
-            let sourceFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+            guard let sourceFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 24_000,
+                channels: 1,
+                interleaved: false
+            ) else { return }
             guard let source = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: AVAudioFrameCount(samples)),
                   let floats = source.floatChannelData?[0] else { return }
             source.frameLength = AVAudioFrameCount(samples)
@@ -780,9 +992,12 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
             }
 
             let playerFormat = player.outputFormat(forBus: 0)
-            if playerFormat.sampleRate == sourceFormat.sampleRate,
+            guard playerFormat.sampleRate.isFinite,
+                  playerFormat.sampleRate > 0,
+                  playerFormat.channelCount > 0 else { return }
+            if abs(playerFormat.sampleRate - sourceFormat.sampleRate) < 0.5,
                playerFormat.channelCount == sourceFormat.channelCount {
-                player.scheduleBuffer(source)
+                schedulePlayback(source, on: player)
                 return
             }
 
@@ -805,7 +1020,56 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                 return source
             }
             guard conversionError == nil, converted.frameLength > 0 else { return }
-            player.scheduleBuffer(converted)
+            schedulePlayback(converted, on: player)
+        }
+    }
+
+    private func schedulePlayback(_ buffer: AVAudioPCMBuffer, on player: AVAudioPlayerNode) {
+        let sampleRate = buffer.format.sampleRate
+        guard sampleRate.isFinite, sampleRate > 0 else { return }
+        player.scheduleBuffer(buffer)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let start = max(now, scheduledAudioEndNanos)
+        let duration = max(
+            1,
+            UInt64((Double(buffer.frameLength) / sampleRate) * 1_000_000_000)
+        )
+        scheduledAudioEndNanos = start &+ duration
+    }
+
+    private func sendResponseCreateAfterPlayback(generation: UInt64) {
+        audioQueue.async { [weak self] in
+            guard let self, self.isCurrent(generation) else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard self.scheduledAudioEndNanos > now else {
+                self.send(["type": "response.create"], generation: generation)
+                return
+            }
+            let remaining = min(self.scheduledAudioEndNanos - now, UInt64(Int.max))
+            let deadline = DispatchTime.now() + .nanoseconds(Int(remaining))
+            self.audioQueue.asyncAfter(deadline: deadline) { [weak self] in
+                self?.sendResponseCreateAfterPlayback(generation: generation)
+            }
+        }
+    }
+
+    private func interruptPlayback(generation: UInt64) {
+        audioQueue.async { [weak self] in
+            guard let self,
+                  self.isCurrent(generation) else { return }
+            if let engine = self.audioEngine,
+               engine.isRunning,
+               let player = self.playerNode {
+                player.stop()
+                player.reset()
+            }
+            self.scheduledAudioEndNanos = 0
+            if let player = self.playerNode, self.audioEngine?.isRunning == true {
+                player.play()
+            }
+            self.stateLock.lock()
+            self.outputGate.assistantOutputFinished()
+            self.stateLock.unlock()
         }
     }
 
@@ -819,11 +1083,15 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
 
     private func stopAudioOnAudioQueue() {
         stopIdleMonitor()
+        pendingAudio.removeAll()
+        audioSendInFlight = false
         if let engine = audioEngine, didInstallInputTap {
             engine.inputNode.removeTap(onBus: 0)
             didInstallInputTap = false
         }
         playerNode?.stop()
+        playerNode?.reset()
+        scheduledAudioEndNanos = 0
         audioEngine?.stop()
         if let playerNode { audioEngine?.detach(playerNode) }
         playerNode = nil

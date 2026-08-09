@@ -549,8 +549,13 @@ final class WindowManager {
             // double as STT vocabulary and shouldn't label dumb terminals.
             base = "Terminal"
         } else {
-            base = namePool[nameIndex % namePool.count]
-            nameIndex += 1
+            let allocation = AgentNaming.nextAvailable(
+                pool: namePool,
+                takenNames: windows.map(\.name),
+                startingAt: nameIndex
+            )
+            nameIndex = allocation.nextIndex
+            base = allocation.name
         }
         let name = uniqueName(base)
 

@@ -63,6 +63,10 @@ Grok subscription/account.
 - Outbound audio is back-pressured: only the latest frame is retained when the
   socket stalls (`GrokAudioSendBuffer` capacity 1); control/tool traffic uses a
   separate queue so it is not blocked behind audio.
+- Native input first tries macOS Voice Processing/AEC. Some macOS routes change
+  the input channel layout when AEC is enabled and cannot start PaintADE's
+  mono Realtime chain; PaintADE retries without AEC and keeps a local output
+  gate that blocks microphone uploads while the assistant is speaking.
 - Handshake and client-secret request timeouts are finite (15s).
 - `finishStart` / stop share the same cleanup path (socket, audio, pending
   buffers). Dock, Buddy and TTS-suppression state reset together.
