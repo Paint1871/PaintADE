@@ -53,10 +53,14 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Command-Feedback, Bestätigungen, Voice-Prompts und TTS-Defaults verwenden
   Englisch. Deutsche Parser-/Sprachaliasse bleiben höchstens als unsichtbare
   Rückwärtskompatibilität erhalten.
-- Das Settings-Panel gruppiert seine Navigation in `Setup`, `Workspace` und
-  `App`: `Connections`, `Voice`, `Agent rights`, `Workspace`, `Shortcuts`,
-  `App safety` und `Activity`. Jede Seite zeigt einen kompakten Live-Status;
+- Das Settings-Panel startet mit einer `Overview` und gruppiert seine Navigation
+  in `Setup`, `Workspace` und `App`: `Connections`, `Voice`, `Agent rights`,
+  `Workspace`, `Shortcuts`, `App safety` und `Activity`. Die Overview erklärt
+  aktuelle Betriebsart, TTS-/Providerkosten und die nicht verdrahtete
+  GPT-/API-Key-Realtime-Grenze. Jede Seite zeigt einen kompakten Live-Status;
   `App safety` und `Agent rights` bleiben ausdrücklich getrennte Scopes.
+  Settings ist über den Dock, **View → Settings…** und `⌘,` erreichbar und
+  öffnet beim erneuten Anzeigen wieder die Overview.
 - Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
   zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
   Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste
@@ -68,6 +72,12 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   ihn bewusst erneut. Ein vorhandener Workspace wird direkt restauriert.
   Navigation und Session-IDs dürfen persistieren, Aufgaben- und Verlaufstext
   nicht.
+- Text-only ist eine echte Erststart-Betriebsart: Neue Installationen starten
+  ohne sichtbare Mikrofon-/Grok-Bedienelemente, Buddy und Sprachrückmeldungen;
+  der Command-Dock bleibt vollständig typed nutzbar. Unter `Settings → Voice`
+  werden Voice controls und TTS unabhängig voneinander aktiviert. `Off` ist
+  ein gültiger TTS-Modus und ein neu gespeicherter Groq-/DashScope-Key schaltet
+  keinen Cloud-Sprachdienst automatisch um.
 - Agentenkarten zeigen dauerhaft den erklärten Lifecycle und den letzten
   Peer-Auftrag als leisen, einzeiligen Metadatenlauf im Kartenkopf, direkt
   neben Provider, Capability und Berechtigungsmodus:
@@ -112,17 +122,28 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Grok-Realtime-Transportfehler erscheinen zusätzlich als rote ERROR-Zeile im
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
+- Der native Realtime-Transport ist aktuell Grok-only und nutzt Grok-/SuperGrok-
+  OAuth. Es gibt noch keinen generischen Realtime-API-Key- oder OpenAI-
+  Transport; die Oberfläche benennt diese Grenze ausdrücklich. Fusion kann
+  ohne Groq-Key über lokale macOS-Spracherkennung arbeiten.
 - Grok-Realtime-Audio darf nur aus der aktuellen Laufzeitgeneration in eine
   laufende AVAudio-Engine eingeplant werden; beim Stop werden Player-Puffer
   synchron verworfen. Function-Call-Ausgaben werden als Batch gesammelt und
   erst nach dem weitgehenden Ablauf bereits eingeplanten Audios mit genau
   einem anschließenden `response.create` fortgesetzt.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
+- Der Voice-Buddy ist eine Workspace-Affordanz und darf weder Key- noch
+  Main-Window werden; ein sichtbarer Hide-Schalter blendet ihn aus, ohne Voice-
+  Controls oder Settings zu entfernen. Start/Stop-Zustände in Settings müssen
+  dem echten Realtime-Laufzeitstatus entsprechen.
 - Der In-App-Command-Dock, Feedback-Streifen, Launcher, Activity- und
   Settings-Panel sind ebenfalls Child-Windows des PaintADE-Hintergrunds. Sie
   dürfen keine `.stationary`-Semantik verwenden und dürfen beim Wechsel in
   eine andere App oder einen anderen Desktop nicht als Floating-Überrest auf
   dem normalen Homescreen stehen bleiben.
+  Nach einem Space-/Fullscreen-Reorder werden Settings und Onboarding nach der
+  Terminal-Reprojektion erneut als oberste PaintADE-Child-Windows geordnet,
+  damit eine geöffnete Einstellungsfläche interaktiv bleibt.
 - Fullscreen-/Fenstermodus ist ein serialisierter Übergang: Vor dem Eintritt wird
   der gültige normale Hintergrund-Frame gehalten, während AppKit die Space-
   Transition ausführt werden Kartenbewegungen nicht als Benutzer-Layout
@@ -140,7 +161,7 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Der Store prüft Launch/Migration und danach alle 15 Minuten mit denselben `StorageRetention`-Konstanten. Peer-Bodies und Board-JSON sind dauerhafter Volltext; nur normale Logs/Auditdaten bleiben content-free. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
 - Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten.
-- Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche aber absichtlich verborgen. Buddy und Bild-Tray bleiben sichtbar; der untere Command-Dock zeigt den Grok-Realtime-Zustand separat. Buddy, Dock-Schalter und `⌥⌘V` müssen denselben Start-/Stop-Toggle verwenden.
+- Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche absichtlich verborgen. Buddy, Bild-Tray, Voice-Dock und `⌥⌘V` sind im neuen Text-only-Default ausgeblendet und erscheinen erst nach explizitem Voice-Opt-in; danach verwenden Buddy, Dock-Schalter und `⌥⌘V` denselben Start-/Stop-Toggle.
 - Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — `delivered` gilt erst nach dem durable Inbox-Pull des Ziel-Agenten.
 - Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Bestätigungsaktionen halten stabile IDs, verfallen nach 20 Sekunden und werden bei Realtime-Abbruch gelöscht. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
 - Grok Voice kann Browserkarten über `paintade_list_browsers` als Metadaten auflisten, über `paintade_focus_browser` fokussieren und über `paintade_close_browser` plus `paintade_confirm_close_browser` mit Bestätigung schließen. Seiteninhalt wird dabei nie an Voice übergeben; bei mehreren Karten braucht Voice eine stabile ID oder einen eindeutigen Titel.

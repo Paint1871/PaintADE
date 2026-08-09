@@ -156,8 +156,9 @@ Typed command bar must do the **same job** if mic/keys fail (voice is power feat
 | --- | --- | --- |
 | At least one provider CLI on PATH | Peer session | — |
 | PaintADE.app from `build_app.sh` | Mic permissions | `swift run` without voice |
-| Groq API key | Good STT + intent router | On-device STT + system TTS |
+| Groq API key | Good STT + intent router | On-device STT |
 | DashScope key | Nice Qwen TTS | Piper / system voice |
+| Speech output | Explicitly selected engine | `Off` / visual feedback only |
 | Project folder | Nice | Home dir default |
 
 ---
@@ -213,6 +214,7 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 | P1.3 | SafetyGate vs rewrite: no consent drift (re-gate or rewrite-before-gate) | **Landed 2026-08-06** — final text re-gated + quoted in confirmation (`SafetyGate.requiresConfirmation`, XCTest) |
 | P1.4 | Peer inbox and Realtime summary labels consistent DE | No random EN tokens in the user-facing summary |
 | P1.5 | Wake-up is never mistaken for delivery | **Landed** — wake ≠ delivery; transactional pull + CAS; docs/selftest pin the contract |
+| P1.6 | Settings orientation: Overview, cost paths, honest provider boundaries, compact Activity | **Landed 2026-08-09** — Overview, `⌘,`/View entry, Voice state guards and inline Activity summary |
 
 ### P2 — Nice for paid v1 (Gate C polish)
 
@@ -220,7 +222,7 @@ Only pull from this list. New ideas go to a parking lot, not into the sprint.
 | --- | --- |
 | P2.1 | License / purchase flow (even manual at first) |
 | P2.2 | Limitations page + “supported Happy Path” in app About |
-| P2.3 | Optional mute TTS / quieter butler |
+| P2.3 | Optional mute TTS / quieter butler | **Landed 2026-08-09** — `Off` TTS and text-only Voice controls |
 | P2.4 | nameAliases for personal STT mishearings |
 | P2.5 | Card chrome Done/Blocked for non-MCP workers |
 

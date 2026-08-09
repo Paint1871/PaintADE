@@ -1,6 +1,6 @@
 # PaintADE – Test- und Privacy-Runbook
 
-**Stand:** 2026-08-08. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
+**Stand:** 2026-08-09. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
 
 ## Automatische Prüfung
 
@@ -16,7 +16,7 @@ swift run PaintADEMCP --selftest
 PaintADE.app/Contents/MacOS/PaintADE --selftest
 ```
 
-Erwartung (2026-08-08):
+Erwartung (2026-08-09):
 
 | Check | Ergebnis |
 | --- | --- |
@@ -81,13 +81,26 @@ Systemrechte und werden manuell als Bundle geprüft:
 1. `./build_app.sh debug && open PaintADE.app` ausführen.
 2. Bei einer frischen lokalen Session prüfen, dass das Onboarding ohne
    automatisch erzeugte Agenten erscheint; Provider-CLI auswählen, Projekt
-   optional anlegen/öffnen, Berechtigungsmodus festlegen, Voice verbinden oder
-   überspringen, Agent starten und die Beispiel-PeerMessage bis zum
-   belegbaren Status verfolgen. Nach der eingereihten Nachricht muss ein
-   eigener Abschlussbildschirm erscheinen.
-3. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
+   optional anlegen/öffnen, Berechtigungsmodus festlegen, **Text only** wählen
+   oder Voice bewusst aktivieren, Agent starten und die Beispiel-PeerMessage
+   bis zum belegbaren Status verfolgen. Im Text-only-Modus dürfen Buddy,
+   Mikrofon-/Grok-Dock und TTS nicht sichtbar bzw. hörbar werden; unter
+   Settings → Voice muss Voice später explizit aktivierbar sein. Nach der
+   eingereihten Nachricht muss ein eigener Abschlussbildschirm erscheinen.
+3. Settings über den Dock, **View → Settings…** und `⌘,` öffnen. Die
+   **Overview** muss aktuelle Betriebsart, TTS, OAuth/API-Key-Zustände sowie
+   die Wege Text-only, on-device, optionale Cloud-Sprache, Grok Realtime und
+   die noch nicht verdrahtete GPT-/API-Key-Realtime anzeigen. Unter **Voice**
+   muss `Stop` im Idle-Zustand deaktiviert sein; bei aktivem Realtime darf
+   `Start Voice` nicht erneut starten. Ein abgelaufener Grok-OAuth-Status muss
+   **Reconnect Grok OAuth** anbieten. Wenn der Buddy sichtbar ist, darf er
+   beim Restaurieren nicht den Terminal-Fokus übernehmen; **Hide Voice Buddy**
+   muss ihn ausblenden, während Voice controls in Dock und Settings erhalten
+   bleiben. **Activity** muss Inline-Zählungen zeigen, bevor die vollständige
+   read-only Übersicht geöffnet wird.
+4. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
-4. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im
+5. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im
    Kartenkopf von `CREATED` über `DELIVERED` und `IN PROGRESS` bis `COMPLETE`
    oder `ERROR` prüfen. Bei
    Bedarf den Kopfbereich überfahren, um die vollständige Ursache bzw. den
@@ -96,19 +109,20 @@ Systemrechte und werden manuell als Bundle geprüft:
    ausführen. Als User-Shell zusätzlich prüfen, dass `paintade peer_inbox`
    ein nicht-konsumierender Workspace-Dump ist und keinen Agenten-Cursor
    bewegt. Board-Verben nur als expliziten Compatibility-Check verwenden.
-5. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen;
+6. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen;
    zusätzlich einen `--thread <conversation_id>`-Spawn prüfen. Mehrere
    namenlose Spawns müssen zunächst unterschiedliche freie Callsigns verwenden;
    eine Variante wie `Keno 2` erscheint erst nach Ausschöpfung des Pools. Ein
    gefährlicher User-Erstauftrag muss als idle Agent erscheinen und erst nach
    Confirmation in die Inbox geschrieben werden; Agent-zu-Agent-Spawns bleiben
    ungegated.
-6. Fusion Voice und – falls OAuth/Mikrofon vorhanden – Grok Realtime starten,
+7. Nach explizitem Voice-Opt-in Fusion Voice und – falls OAuth/Mikrofon
+   vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und
    leere Bestätigungszustände nach Abbruch prüfen. Einen absichtlichen Voice-
    Verbindungsfehler muss der Command-Verlauf als rote `ERROR`-Zeile mit
    Ursache zeigen.
-7. Für denselben ungefährlichen Befehl einmal im Text-Dock und einmal über
+8. Für denselben ungefährlichen Befehl einmal im Text-Dock und einmal über
    Fusion Voice auslösen. Die Statuszeile muss jeweils mit `CHECKING` beginnen;
    bei einer Peer-Nachricht folgen `DELIVERING`/`QUEUED`, später
    `DELIVERED`, `WORKING` und erst nach einem nachweisbaren Peer-Abschluss
@@ -117,7 +131,7 @@ Systemrechte und werden manuell als Bundle geprüft:
    darf keine leere Ghost-Fläche am Rand erscheinen. Die Antwort auf eine
    Sicherheitsfrage darf keine zweite
    Verlaufzeile erzeugen.
-8. Den Moduswechsel mit mindestens einer Agentenkarte, einer Browserkarte und
+9. Den Moduswechsel mit mindestens einer Agentenkarte, einer Browserkarte und
    sichtbarem Dock prüfen: im Fenstermodus Größe/Position merken, in den
    Vollbildmodus wechseln, wieder zurückkehren und danach erneut in den
    Vollbildmodus wechseln. Die Karten müssen sichtbar, ansprechbar und an
@@ -125,25 +139,27 @@ Systemrechte und werden manuell als Bundle geprüft:
    auf einem anderen Monitor erscheinen. Zu einer anderen App bzw. auf den
    normalen Desktop wechseln: In-App-Dock und Feedback-Streifen dürfen dort
    nicht als Floating-Überrest sichtbar bleiben; beim Zurückkehren müssen sie
-   wieder in PaintADE sitzen. Den Toggle während der Animation zweimal schnell
-   auslösen und prüfen, dass nur der finale Zielmodus zählt.
+   wieder in PaintADE sitzen. Bei geöffneter Settings- oder Onboarding-Fläche
+   muss die jeweilige Oberfläche nach dem Space-Wechsel weiterhin über den
+   Terminalkarten liegen und bedienbar sein. Den Toggle während der Animation
+   zweimal schnell auslösen und prüfen, dass nur der finale Zielmodus zählt.
    Zusätzlich einmal mit aktivem Fokusmodus und einmal mit einer Canvas-
    Übersicht unterhalb der Overview-Schwelle prüfen.
    Die Canvas-Navigation bleibt im Produktstand standardmäßig aus; ein
    Navigationstest ist nur mit bewusst gesetztem Experiment-Flag zulässig.
-9. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
+10. Die integrierte Command-Suche prüfen: Suchbutton oder `⌥Space` öffnen und
    fokussieren dasselbe Dock-Feld; beim Tippen muss die Vorschlagsfläche direkt
    darüber wachsen. Mit Pfeilen bzw. Hover selektieren, mit `Tab` ergänzen,
    mit `Return` den Treffer ausführen, mit `⌘Return` denselben Text als freien
    Command senden und mit `Esc` schließen. Danach muss das Dock sichtbar und
    der Command-Feedback-Eintrag erhalten bleiben.
-10. Im Grok-Realtime-Pfad `paintade_send`, einen gefährlichen optionalen
+11. Im Grok-Realtime-Pfad `paintade_send`, einen gefährlichen optionalen
    Erstauftrag und eine bestätigungspflichtige Close-Aktion prüfen. Die
    ursprüngliche `GROK VOICE`-Zeile muss sich von
    `CONFIRMATION` zu `CANCELLED`/`COMPLETE` bzw. zur Peer-Zustellung bewegen;
    nach 20 Sekunden muss sie `EXPIRED` zeigen. Der Buddy-Effekt ist nur der
    App-seitige Hand-off und kein Zustellbeleg.
-11. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
+12. Den Bildfluss getrennt prüfen: Bild auf die Canvas-Fläche ziehen, aus dem
    Buddy in ein Agent-Terminal ziehen und kontrollieren, dass nur eine nicht
    absendende `Bildreferenz` im Composer erscheint, keine neue PeerMessage bzw.
    kein Peer-Wakeup entsteht und der Nutzer den Prompt selbst mit Return senden

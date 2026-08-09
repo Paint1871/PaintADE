@@ -368,7 +368,7 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
 
     private func makeProgress(model: OnboardingPanelModel) -> NSView {
         let box = NSView()
-        let left = label("SCHRITT \(model.step.number) / \(OnboardingStep.totalSteps)", size: 10, weight: .semibold, color: Theme.textDim)
+        let left = label("STEP \(model.step.number) / \(OnboardingStep.totalSteps)", size: 10, weight: .semibold, color: Theme.textDim)
         left.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
         let right = label(model.step.title.uppercased(), size: 10, weight: .semibold, color: Theme.text)
         right.alignment = .right
@@ -430,21 +430,21 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
                 title: "What to expect",
                 detail: "Check provider  ·  choose workspace  ·  start agent  ·  track first peer message"
             ), to: stack)
-            add(paragraph("Microphone access and Grok Voice are optional and are not requested automatically here."), to: stack)
+            add(paragraph("Text-only work is the default. PaintADE has no subscription: provider usage follows the services you choose. Microphone access, cloud speech services, and Grok Voice are optional and are not requested automatically here."), to: stack)
             if !model.persistenceAvailable {
                 add(warningCard("Local persistence is currently unavailable. Resolve this in the logs or Settings first."), to: stack)
             }
 
         case .provider:
             add(label("Which agent should start?", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("PaintADE only checks whether the local provider CLI is on the current PATH. It does not change provider configuration."), to: stack)
+            add(paragraph("PaintADE checks whether a local provider CLI is on the current PATH. It does not change provider configuration or require a PaintADE subscription."), to: stack)
             for (index, option) in model.providers.enumerated() {
                 add(providerRow(option, index: index, selected: option.provider.id == model.selectedProviderID), to: stack)
             }
             let refresh = makeButton("Check providers again", action: #selector(refreshProvidersPressed(_:)), primary: false, small: true)
             add(refresh, to: stack)
             if !model.providers.contains(where: \.isInstalled) {
-                add(warningCard("No provider CLI found. You can continue and open a terminal later."), to: stack)
+                add(warningCard("No provider CLI found. A provider CLI is required to start an agent. You can skip onboarding and install one later."), to: stack)
             }
 
         case .workspace:
@@ -497,30 +497,30 @@ final class OnboardingPanelController: NSObject, NSWindowDelegate {
             add(paragraph("We recommend Normal for the first start."), to: stack)
 
         case .voice:
-            add(label("Would you like to connect the Voice Agent?", size: 27, weight: .bold, color: Theme.text), to: stack)
-            add(paragraph("Grok Realtime Voice is optional. PaintADE uses the existing Grok/SuperGrok OAuth session and stores no xAI token in its configuration. Microphone access is not requested at this step."), to: stack)
-            let oauthTone: CardTone = model.voice.isConnected ? .normal : .warning
-            add(statusCard(title: "GROK OAUTH", detail: model.voice.connectionLabel, tone: oauthTone), to: stack)
+            add(label("Choose your interaction mode", size: 27, weight: .bold, color: Theme.text), to: stack)
+            add(paragraph("Text only keeps the microphone, Buddy, and voice controls off. Enable Voice if you want Fusion push-to-talk or the optional Grok Realtime path. No microphone permission is requested until you use Voice."), to: stack)
+            let oauthTone: CardTone = model.voice.choice == .connect && !model.voice.isConnected ? .warning : .normal
+            add(statusCard(title: "OPTIONAL GROK OAUTH", detail: model.voice.connectionLabel, tone: oauthTone), to: stack)
             let choices = NSStackView()
             choices.orientation = .horizontal
             choices.spacing = 8
             choices.alignment = .centerY
-            let connect = makeButton("Connect Voice", action: #selector(connectVoicePressed(_:)), primary: model.voice.choice == .connect)
+            let connect = makeButton("Enable Voice", action: #selector(connectVoicePressed(_:)), primary: model.voice.choice == .connect)
             connect.tag = 1
-            let later = makeButton("Later", action: #selector(laterVoicePressed(_:)), primary: model.voice.choice == .later)
+            let later = makeButton("Text only", action: #selector(laterVoicePressed(_:)), primary: model.voice.choice == .later)
             later.tag = 0
             choices.addArrangedSubview(connect)
             choices.addArrangedSubview(later)
             add(choices, to: stack)
             if model.voice.choice == .connect {
                 if model.voice.isConnected {
-                    add(infoCard(title: "Voice prepared", detail: "The Buddy stays available in the workspace. Start the Realtime session later with ⌥⌘V or the Voice dock."), to: stack)
+                    add(infoCard(title: "Voice enabled", detail: "Fusion controls are available now. Start Grok Realtime later with ⌥⌘V or the Voice dock."), to: stack)
                 } else {
                     add(makeButton("Connect Grok OAuth…", action: #selector(connectOAuthPressed(_:)), primary: false), to: stack)
-                    add(paragraph("Return here after signing in and continue with Next. To set up Voice later, choose Later."), to: stack)
+                    add(paragraph("Grok Realtime needs the existing Grok/SuperGrok OAuth session. Fusion can still use on-device speech recognition without this connection."), to: stack)
                 }
             } else if model.voice.choice == .later {
-                add(paragraph("Voice stays off. You can connect it later under Settings → Connections."), to: stack)
+                add(paragraph("Text only is active. You can enable Voice later under Settings → Voice."), to: stack)
             }
 
         case .firstTask:

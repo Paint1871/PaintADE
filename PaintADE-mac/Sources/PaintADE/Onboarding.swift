@@ -39,7 +39,7 @@ enum OnboardingStep: String, Codable, CaseIterable {
         case .provider: return "Provider"
         case .workspace: return "Workspace"
         case .permissions: return "Permissions"
-        case .voice: return "Voice"
+        case .voice: return "Optional voice"
         case .firstTask: return "First task"
         case .finish: return "Ready"
         }
@@ -285,9 +285,9 @@ struct OnboardingProviderOption {
 
     var capabilityLabel: String {
         switch capability {
-        case .nativeMCP: return "native-mcp"
-        case .cliFallback: return "CLI-Fallback"
-        case .unavailable: return "Peer channel unavailable"
+        case .nativeMCP: return "MCP + CLI"
+        case .cliFallback: return "CLI fallback"
+        case .unavailable: return "No peer channel"
         }
     }
 }
@@ -431,7 +431,7 @@ final class OnboardingCoordinator {
             refresh()
         case .provider:
             guard selectedOption()?.isInstalled == true else {
-                transientError = "Install a provider CLI first, or open a terminal later."
+                transientError = "Install a provider CLI first, or skip onboarding and open a terminal later."
                 refresh()
                 return
             }
@@ -445,7 +445,7 @@ final class OnboardingCoordinator {
             refresh()
         case .voice:
             guard store.state.voiceChoice != .undecided else {
-                transientError = "Choose whether to connect Grok Voice now or set it up later."
+                transientError = "Choose Voice or Text only before starting the agent."
                 refresh()
                 return
             }
@@ -508,9 +508,13 @@ final class OnboardingCoordinator {
         store.selectVoice(choice)
         transientError = nil
         if choice == .connect {
+            // Enabling Voice also enables the local Fusion controls. Grok
+            // OAuth is an optional second capability, so a missing session
+            // must not make the whole Voice choice look inactive.
+            onEnableVoiceBuddy?(true)
             switch GrokOAuthStore.shared.state() {
             case .connected:
-                onEnableVoiceBuddy?(true)
+                break
             case .missing, .expired, .invalid:
                 onConnectVoice?()
             }
@@ -650,7 +654,7 @@ final class OnboardingCoordinator {
             providers: options,
             selectedProviderID: store.state.selectedProviderID,
             permissionMode: permissionMode,
-            projectName: windowManager.currentProject?.name ?? "(Standardseite)",
+            projectName: windowManager.currentProject?.name ?? "(Default)",
             projectPath: windowManager.currentProject?.path,
             persistenceAvailable: windowManager.isPersistenceOperational,
             agent: agent,

@@ -361,7 +361,7 @@ final class ActivityOverviewPanel {
 
     private func makeBrowserRow(_ browser: WorkspaceActivityOverview.Browser) -> NSView {
         let host = browser.url.host ?? browser.url.absoluteString
-        let source = browser.sourceName.map { "von \($0)" } ?? "Research-Karte"
+        let source = browser.sourceName.map { "from \($0)" } ?? "Research card"
         return compactRow(
             title: truncated(browser.title, at: 48),
             subtitle: "\(source) · \(host)",
@@ -384,7 +384,7 @@ final class ActivityOverviewPanel {
         return compactRow(
             title: truncated(event.action, at: 30),
             subtitle: "\(time) · \(event.source)\(arrow)",
-            trailing: isError ? "abgelehnt" : "ok",
+            trailing: isError ? "rejected" : "OK",
             color: isError ? Accent.red.color : Theme.textDim,
             symbol: isError ? "xmark.octagon" : "checkmark.circle"
         )

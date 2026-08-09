@@ -113,6 +113,8 @@ final class SpeechFeedback {
         }
 
         switch config.ttsEngine {
+        case "off":
+            print("[TTS] primary=off (visual feedback only)")
         case "grok":
             print("[TTS] primary=Grok TTS (OAuth / voice \(config.grokRealtimeVoice))")
         case "qwen" where qwen != nil:
@@ -137,6 +139,10 @@ final class SpeechFeedback {
     func speak(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard primaryEngine != "off" else {
+            // Text-only is a deliberate modality, not a failed fallback.
+            return
+        }
         guard !isSuppressed else {
             print("[TTS] suppressed while Grok Realtime Voice is active")
             return
@@ -245,9 +251,9 @@ final class SpeechFeedback {
     }
 }
 
-/// The butler speaks for both modalities — typed commands get spoken
-/// confirmations too (v1 identity; the FeedbackChannel seam makes a mute
-/// knob or visual channel a small later change).
+/// The same feedback channel serves typed and spoken commands. Speech output
+/// can be explicitly disabled, in which case the visual command feedback
+/// remains the source of truth.
 extension SpeechFeedback: FeedbackChannel {
     func respond(_ text: String) {
         speak(text)

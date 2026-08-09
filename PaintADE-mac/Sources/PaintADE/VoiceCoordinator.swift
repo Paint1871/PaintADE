@@ -128,6 +128,10 @@ final class VoiceCoordinator {
         speechController.toggle()
     }
 
+    func cancelVoiceInput() {
+        speechController.cancel()
+    }
+
     var isAvailable: Bool {
         speechController.available
     }

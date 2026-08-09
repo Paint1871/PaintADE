@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-08
+**Stand:** 2026-08-09
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -52,9 +52,12 @@ Es führt durch:
 4. die session-lokale Provider-Berechtigung für neue Agenten (`Normal`, `Auto`
    oder `CLI-YOLO`; der riskantere `YOLO`-Pfad verlangt weiterhin eine
    ausdrückliche Bestätigung);
-5. die optionale Grok-Voice-Entscheidung. `Yes, connect Voice` verwendet die
-   bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber noch keine
-   Mikrofon-Session; `Later` lässt den Voice-Pfad ausgeschaltet;
+5. die optionale Interaktionswahl. `Text only` ist der sichere Standard und
+   hält Mikrofon, Buddy, Voice-Dock und Sprachrückmeldungen ausgeschaltet.
+   `Enable Voice` zeigt Fusion Push-to-talk und die optionalen Grok-Voice-
+   Bedienelemente; eine Mikrofon-Session startet erst bei tatsächlicher
+   Nutzung. Grok Realtime verwendet die bestehende Grok-/SuperGrok-OAuth-
+   Sitzung; `Text only` lässt diesen Pfad ausgeschaltet;
 6. den Start eines ausgewählten Agents und eine feste, harmlose
    Beispielaufgabe als normale `PeerMessage`;
 7. einen echten Abschlussbildschirm, bevor die Fläche wieder freigegeben wird.
@@ -69,6 +72,10 @@ automatisch erneut eingeblendet; **View → Open onboarding again…** ist der
 bewusste Reopen-Pfad. Bei einem vorhandenen gespeicherten Workspace wird die Karte
 restauriert und das Onboarding nicht störend eingeblendet. Über **View →
 Open onboarding again…** kann es jederzeit wieder gestartet werden.
+
+PaintADE selbst hat kein Abo. Provider- und Sprachkosten entstehen nur bei den
+jeweils gewählten externen Diensten; deshalb erklärt das Onboarding den
+Text-only-Pfad und die optionalen Voice-/Cloud-Wege ausdrücklich.
 
 ## Entfernt: Claim-/Heavy-Run-/Orchestrator-Stack
 
@@ -272,6 +279,17 @@ markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
 
 ## Voice: zwei bewusst getrennte Pfade
 
+Voice ist eine Opt-in-Oberfläche. Neue Installationen starten im Modus
+**Text only**: Der Command-Dock bleibt vollständig nutzbar, der linke Bereich
+nimmt keinen Mikrofon-/Grok-Platz ein, und TTS steht auf `off` (visuelles
+Feedback bleibt die Quelle der Wahrheit). Unter **Settings → Voice** lässt
+sich die Voice-Oberfläche ausdrücklich einschalten und TTS unabhängig davon
+als `Off`, `System`, `Piper`, `Qwen` oder `Grok TTS` wählen. Ein neuer Groq-
+oder DashScope-Key verändert den ausgewählten Sprachmodus nicht automatisch;
+Cloud-Nutzung bleibt eine bewusste Auswahl. `Text only` verhindert Mikrofon-
+und Realtime-Nutzung; wer auch Sprachprovider-Nutzung vermeiden möchte, lässt
+die separate TTS-Auswahl auf `Off`.
+
 1. **Grok Realtime Voice:** native xAI-Realtime-WebSocket-Verbindung über die
    bestehende Grok-/SuperGrok-OAuth-Sitzung in `~/.grok/auth.json`. Standard:
    Modellalias `grok-voice-latest`, Stimme `eve`, Idle-Abschaltung nach 120 s.
@@ -279,7 +297,9 @@ markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
    aktuellen Oberfläche verborgen. Im persistenten unteren Command-Dock zeigt
    ein eigener Waveform-Schalter den Zustand: grau = off, amber = starting,
    mint = active, rot = error. Dock-Klick, Buddy-Klick und `⌥⌘V` verwenden
-   denselben Start-/Stop-Toggle.
+   denselben Start-/Stop-Toggle. Der Transport ist aktuell Grok-only und
+   verwendet OAuth; ein generischer Realtime-API-Key-/OpenAI-Transport ist
+   noch nicht verdrahtet und PaintADE fragt dafür bewusst keinen Key ab.
 2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste
    (Groq Whisper, lokaler macOS-Fallback, Parser/LLM-Router, SafetyGate).
    Dieser Pfad ist für kurze Sprachbefehle und Diktat gedacht.
@@ -288,7 +308,9 @@ Wenn Grok Realtime aktiv ist, unterdrückt PaintADE seine normalen TTS-
 Bestätigungen, damit nicht zwei Stimmen gleichzeitig sprechen. Außerhalb der
 Realtime-Session kann Grok TTS mit derselben Stimme als normale
 Bestätigungsstimme verwendet werden; danach greifen Qwen, Piper oder die
-macOS-Systemstimme als Fallbacks.
+macOS-Systemstimme als Fallbacks. Fusion kann ohne Groq-Key die lokale
+macOS-Spracherkennung verwenden. Groq ist optionales Cloud-STT plus Intent-
+Routing und Voice-Task-Rewrite; DashScope ist optionales Cloud-Qwen-TTS.
 
 Eine über `paintade_send` angenommene Grok-Voice-Aufgabe wird visuell als
 blau-lilaner Neonpunkt mit kurzer Nachziehspur vom Buddy zum Ziel dargestellt.
@@ -300,7 +322,10 @@ separat und wird erst durch den durable Inbox-Pull zu `delivered` bestätigt.
 Fehler der Grok-Realtime-Verbindung erscheinen zusätzlich als rote `ERROR`-
 Zeile im flüchtigen Command-Verlauf und mit der konkreten Ursache im Dock-
 Tooltip/Accessibility-Text. Die absichtlich verborgene Buddy-Blase ist damit
-nicht mehr die einzige sichtbare Fehlerquelle.
+nicht mehr die einzige sichtbare Fehlerquelle. Der Buddy ist eine
+Workspace-Affordanz und wird weder zum Key- noch zum Main-Window; ein
+sichtbarer **Hide Voice Buddy**-Button blendet ihn aus, ohne die Voice-
+Einstellungen aus dem Dock oder Settings zu entfernen.
 
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
@@ -366,7 +391,10 @@ Activity-Übersicht und Settings bleiben als Child-Windows am PaintADE-
 Hintergrund verankert. `.stationary`-Floating-Panels sind für diese Flächen
 nicht zulässig: Beim Wechsel in eine andere App oder einen anderen Desktop
 müssen sie mit der PaintADE-Space verschwinden und beim Zurückkehren dort
-wieder erscheinen.
+wieder erscheinen. Nach einem Space-/Fullscreen-Reorder werden die Terminal-
+Geschwister zuerst wiederhergestellt; anschließend reasserten Settings und
+Onboarding ihre eigene Child-Window-Reihenfolge, damit eine geöffnete
+Einstellungsfläche interaktiv über den Terminalkarten bleibt.
 
 Der aktuelle Arbeitsstand enthält zusätzlich die Spawn-Weitergabe von
 Quell-Agent, Spawn-Tiefe und Actor-Identität. Das verhindert, dass ein
@@ -375,11 +403,22 @@ Agent-Spawn versehentlich als unabhängiger Main-Screen-Spawn behandelt wird.
 UI-Orientierung:
 
 - Fullscreen-PaintADE mit wählbarem Pixel-Wallpaper.
-- The Settings panel uses grouped navigation for `Setup`, `Workspace`, and
-  `App`: `Connections`, `Voice`, `Agent rights`, `Workspace`, `Shortcuts`,
-  `App safety`, and `Activity`. Each page shows a compact live status summary;
-  `App safety` and `Agent rights` explicitly describe their separate scopes.
-  Choice rows expose their selected state as radio-style controls, destructive
+- The Settings panel starts on an `Overview` with the current interaction mode,
+  speech output, connection status and a path guide from text-only through
+  on-device/cloud speech to Grok Realtime. It has grouped navigation for
+  `Setup`, `Workspace`, and `App`: `Connections`, `Voice`, `Agent rights`,
+  `Workspace`, `Shortcuts`, `App safety`, and `Activity`. Each page shows a
+  compact live status summary; `App safety` and `Agent rights` explicitly
+  describe their separate scopes. Settings is reachable from the dock,
+  **View → Settings…**, and `⌘,`; reopening it returns to the Overview.
+- The Voice page separates interaction mode, TTS, Fusion, Grok Realtime and
+  Buddy presentation. `Start Voice` is unavailable while Realtime is already
+  running and `Stop` is unavailable while it is idle. Connections names the
+  Grok OAuth path and the not-yet-wired OpenAI/GPT API-key path separately.
+- Activity has inline counts for agent cards, open peer messages and research
+  cards before the optional full read-only overview. Short pages use a shorter
+  panel height so an empty Activity surface does not dominate the workspace.
+- Choice rows expose their selected state as radio-style controls, destructive
   actions are marked separately, and the panel remains accessible to VoiceOver.
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
 - In-App-Command-Dock unten mit getrenntem Fusion-Mikrofon und dauerhaft
@@ -553,12 +592,12 @@ Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
 und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Aktueller Stand: **`PaintADE --selftest` → 72 passed, 0 failed**;
+Aktueller Stand: **`PaintADE --selftest` → 75 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
 Phonetics, Canvas-Transform, Voice-Close-Targets und Legacy-Schema-Fail-soft
-ab (70 XCTest-Fälle; die finale Verifikation ist maßgeblich).
+ab (76 XCTest-Fälle; die finale Verifikation ist maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.

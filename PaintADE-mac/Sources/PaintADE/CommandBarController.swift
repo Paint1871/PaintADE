@@ -1020,6 +1020,22 @@ final class CommandBarController {
         grokVoice.setState(state)
     }
 
+    /// Voice is an opt-in part of the workspace. In text-only mode reclaim
+    /// the left side of the dock for the command field instead of leaving two
+    /// inactive microphone affordances visible.
+    func setVoiceControlsVisible(_ visible: Bool) {
+        mic.isHidden = !visible
+        grokVoice.isHidden = !visible
+        barHairline?.isHidden = !visible
+        voiceHairline?.isHidden = !visible
+        field.frame = NSRect(
+            x: visible ? 90 : 6,
+            y: 4,
+            width: visible ? 254 : 338,
+            height: 32
+        )
+    }
+
     func setLastTranscript(_ text: String) {
         guard !text.isEmpty else { return }
         field.setPlaceholder(text)
@@ -1064,17 +1080,31 @@ final class CommandBarController {
         refreshSettingsPresentation()
     }
 
+    /// Refreshes the compact Settings affordance after either of the two
+    /// independent safety scopes changes. The dock must not collapse them into
+    /// one ambiguous "YOLO active" label.
+    func refreshSettingsStatus() {
+        refreshSettingsPresentation()
+    }
+
     func setAutoArrangeMode(_ mode: AutoArrangeMode) {
         currentAutoArrangeMode = mode
         refreshSettingsPresentation()
     }
 
     private func refreshSettingsPresentation() {
-        // YOLO remains explicit in the menu; the gear itself is a selected
-        // control, not a destructive action, so its ring stays cool.
+        // Keep the gear's accent quiet, but make its tooltip precise: PaintADE
+        // confirmations and provider-window rights are separate scopes.
         settingsButton.setPersistentAccent(isYoloMode ? Theme.controlFocus : nil)
-        let yolo = isYoloMode ? " · YOLO active" : ""
-        settingsButton.toolTip = "Settings · Arrangement: \(currentAutoArrangeMode.title)\(yolo)"
+        let appSafety = isYoloMode ? "YOLO" : "Standard"
+        let agentRights: String = {
+            switch agentPermissionModeProvider?() ?? .defaultMode {
+            case .normal: return "Normal"
+            case .automatic: return "Auto"
+            case .yolo: return "CLI YOLO"
+            }
+        }()
+        settingsButton.toolTip = "Settings · Layout: \(currentAutoArrangeMode.title) · App safety: \(appSafety) · Agent rights: \(agentRights)"
     }
 
     /// Release the bar's field editor only — used when the popup takes over

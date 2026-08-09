@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var backgroundWindow: DesktopBackgroundWindow?
     private var dictationItem: NSMenuItem?
     private var grokRealtimeItem: NSMenuItem?
+    private var voiceMenuItem: NSMenuItem?
     private var removeBackgroundItem: NSMenuItem?
     private var commandCenterItem: NSMenuItem?
     private var projektMenu: NSMenu?
@@ -171,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandBar.screenProvider = workspaceScreen
         commandFeedbackPanel.screenProvider = workspaceScreen
         commandBar.attach(to: backgroundWindow)
+        commandBar.setVoiceControlsVisible(config.voiceInterfaceEnabled)
         commandFeedbackPanel.attach(to: backgroundWindow)
         popup.screenProvider = workspaceScreen
         popup.workspaceWindowProvider = { [weak self] in self?.backgroundWindow }
@@ -208,7 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.selectAgentPermissionMode(mode) ?? false
         }
         onboarding.onEnableVoiceBuddy = { [weak self] enabled in
-            self?.selectGrokRealtimeBuddyEnabled(enabled)
+            self?.selectOnboardingVoiceMode(enabled)
             self?.onboardingCoordinator?.refresh()
         }
         onboarding.onConnectVoice = { [weak self] in
@@ -257,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onUserPeerMessageDispatched = { [weak self] message in
             guard let self else { return }
-            guard self.config.grokRealtimeBuddyEnabled else { return }
+            guard self.config.voiceInterfaceEnabled && self.config.grokRealtimeBuddyEnabled else { return }
             self.ensureGrokRealtimePanel()
             let targetFrame = self.windowManager.agentFrame(idOrName: message.targetAgentID)
             self.grokRealtimePanel?.showDispatch(
@@ -343,7 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.popup.autocomplete() ?? false
         }
         commandBar.onMicClick = { [weak self] in
-            self?.voice?.toggleDictation()
+            guard let self, self.config.voiceInterfaceEnabled else { return }
+            self.voice?.toggleDictation()
         }
         commandBar.onGrokVoiceClick = { [weak self] in
             self?.toggleGrokRealtimeVoice()
@@ -409,6 +412,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.onSelectTTSEngine = { [weak self] engine in
             self?.selectTTSEngine(engine)
         }
+        settingsPanel.voiceInterfaceEnabledProvider = { [weak self] in
+            self?.config.voiceInterfaceEnabled ?? false
+        }
+        settingsPanel.onSelectVoiceInterfaceEnabled = { [weak self] enabled in
+            self?.selectVoiceInterfaceEnabled(enabled)
+        }
         settingsPanel.onTestVoice = { [weak self] in
             self?.windowManager.speech.speak("PaintADE. The voice is ready.")
         }
@@ -418,13 +427,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.grokRealtimeStatusProvider = { [weak self] in
             if self?.grokRealtimeVoice?.isRunning == true { return "Running · native macOS Voice" }
             if self?.grokRealtimeVoice?.isActive == true { return "Starting · native macOS Voice" }
-            return "Ready"
+            switch GrokOAuthStore.shared.state() {
+            case .connected:
+                return "Available · Grok OAuth"
+            case .missing:
+                return "Unavailable · connect Grok OAuth"
+            case .expired:
+                return "Refresh needed · Grok OAuth"
+            case .invalid:
+                return "Unavailable · Grok OAuth unreadable"
+            }
+        }
+        settingsPanel.grokRealtimeRunningProvider = { [weak self] in
+            self?.grokRealtimeVoice?.isRunning == true || self?.grokRealtimeVoice?.isActive == true
         }
         settingsPanel.grokVoiceProvider = { [weak self] in
             self?.config.grokRealtimeVoice ?? "eve"
         }
         settingsPanel.grokBuddyEnabledProvider = { [weak self] in
-            self?.config.grokRealtimeBuddyEnabled ?? true
+            self?.config.grokRealtimeBuddyEnabled ?? false
         }
         settingsPanel.onConnectGrokOAuth = { [weak self] in
             self?.startGrokOAuthLogin()
@@ -469,6 +490,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.autoArrangeModeProvider = commandBar.autoArrangeModeProvider
         settingsPanel.onSelectAutoArrangeMode = { [weak self] mode in
             self?.commandBar.onSelectAutoArrangeMode?(mode)
+        }
+        settingsPanel.activityOverviewProvider = { [weak self] in
+            self?.windowManager.activityOverview()
+                ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
         }
         settingsPanel.onOpenActivityOverview = { [weak self] in
             self?.activityOverview.toggle()
@@ -1813,6 +1838,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         onboardingPanel.attach(to: backgroundWindow)
         onboardingPanel.reanchorWorkspace()
         grokRealtimePanel?.reanchorWorkspace()
+        // Terminal cards are projected before overlays and can reorder the
+        // shared child-window stack. Settings must remain the interactive
+        // foreground surface whenever it is open; onboarding stays above it
+        // when the two guided surfaces ever overlap.
+        settingsPanel.bringToFront()
+        onboardingPanel.bringToFront()
     }
 
     private func scheduleWorkspaceOverlayReanchor() {
@@ -1824,12 +1855,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // run-loop turn after the fullscreen notification. Repeat the
             // child-window ownership/order pass after that boundary too.
             self.windowManager.bringAllToFront()
+            self.settingsPanel.bringToFront()
+            self.onboardingPanel.bringToFront()
         }
         deferredOverlayReanchor = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: retry)
     }
 
     @objc private func toggleDictation(_ sender: Any?) {
+        guard config.voiceInterfaceEnabled else { return }
         voice?.toggleDictation()
     }
 
@@ -1937,11 +1971,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } else {
                     json["dashscopeApiKey"] = dashscope
                     setDash = true
-                    // Prefer Qwen TTS once a DashScope key exists (unless user locked Piper).
-                    let engine = (json["ttsEngine"] as? String) ?? "system"
-                    if engine == "system" || engine.isEmpty {
-                        json["ttsEngine"] = "qwen"
-                    }
                 }
             }
         }
@@ -1957,7 +1986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if cleared && !setGroq && !setDash {
             windowManager.speech.respond("API keys cleared.")
         } else {
-            windowManager.speech.respond("Keys saved. Voice and transcription now use the new values.")
+            windowManager.speech.respond("Keys saved. Optional cloud voice features are available in Settings.")
         }
         settingsPanel.refreshIfVisible()
     }
@@ -1994,8 +2023,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func selectGrokRealtimeBuddyEnabled(_ enabled: Bool) {
-        AppConfig.write { $0["grokRealtimeBuddyEnabled"] = enabled }
+        AppConfig.write {
+            $0["grokRealtimeBuddyEnabled"] = enabled
+            if enabled { $0["voiceInterfaceEnabled"] = true }
+        }
         config = AppConfig.load()
+        commandBar.setVoiceControlsVisible(config.voiceInterfaceEnabled)
         if enabled {
             ensureGrokRealtimePanel(forceShow: true)
             grokRealtimePanel?.showSpeechBubble()
@@ -2005,6 +2038,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             grokRealtimePanel?.hide()
         }
+        updateVoiceInterfaceMenu()
+        settingsPanel.refreshIfVisible()
+    }
+
+    /// Onboarding treats Voice as one deliberate opt-in choice. Enabling it
+    /// exposes both Fusion and the Grok affordances; choosing Text only hides
+    /// the Buddy and releases any active audio session.
+    private func selectOnboardingVoiceMode(_ enabled: Bool) {
+        if !enabled {
+            stopGrokRealtimeVoice(showPanel: false)
+            voice?.cancelVoiceInput()
+        }
+        AppConfig.write {
+            $0["voiceInterfaceEnabled"] = enabled
+            $0["grokRealtimeBuddyEnabled"] = enabled
+            if !enabled { $0["ttsEngine"] = "off" }
+        }
+        reloadVoiceConfigFromDisk()
+        commandBar.setVoiceControlsVisible(enabled)
+        if enabled {
+            ensureGrokRealtimePanel(forceShow: true)
+        } else {
+            grokRealtimePanel?.hide()
+        }
+        updateVoiceInterfaceMenu()
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func selectVoiceInterfaceEnabled(_ enabled: Bool) {
+        if !enabled {
+            stopGrokRealtimeVoice(showPanel: false)
+            voice?.cancelVoiceInput()
+        }
+        AppConfig.write {
+            $0["voiceInterfaceEnabled"] = enabled
+            if !enabled { $0["grokRealtimeBuddyEnabled"] = false }
+        }
+        reloadVoiceConfigFromDisk()
+        commandBar.setVoiceControlsVisible(enabled)
+        if !enabled {
+            grokRealtimePanel?.hide()
+        } else if config.grokRealtimeBuddyEnabled {
+            ensureGrokRealtimePanel(forceShow: true)
+        }
+        updateVoiceInterfaceMenu()
         settingsPanel.refreshIfVisible()
     }
 
@@ -2091,6 +2169,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startGrokRealtimeVoice() {
+        guard config.voiceInterfaceEnabled else {
+            return
+        }
         switch GrokOAuthStore.shared.state() {
         case .missing, .invalid:
             showGrokAlert(
@@ -2216,10 +2297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func ensureGrokRealtimePanel(forceShow: Bool = false) {
+        let shouldShow = config.voiceInterfaceEnabled
+            && (forceShow || config.grokRealtimeBuddyEnabled)
         if let panel = grokRealtimePanel {
             panel.attach(to: backgroundWindow)
             panel.updateImageArtifacts(imageArtifacts.artifacts)
-            if forceShow || config.grokRealtimeBuddyEnabled {
+            if shouldShow {
                 panel.show()
             }
             return
@@ -2233,6 +2316,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.onToggle = { [weak self] in
             self?.toggleGrokRealtimeVoice()
         }
+        panel.onHide = { [weak self] in
+            // Hiding the Buddy is a persistent presentation choice, while
+            // keeping Voice controls available in the dock. Reuse the same
+            // path as Settings so realtime audio and the panel cannot drift.
+            self?.selectGrokRealtimeBuddyEnabled(false)
+        }
         panel.onDeleteImageArtifact = { [weak self] artifact in
             self?.imageArtifacts.remove(artifact)
         }
@@ -2240,7 +2329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.updateState("Ready")
         panel.updateTranscript("Click me or press \(hotKey?.registeredVoiceCombo ?? "⌥⌘V")")
         grokRealtimePanel = panel
-        if forceShow || config.grokRealtimeBuddyEnabled {
+        if shouldShow {
             panel.show()
         }
     }
@@ -2250,7 +2339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let artifact = imageArtifacts.ingest(sourceURL: url) else {
             return false
         }
-        guard config.grokRealtimeBuddyEnabled else { return true }
+        guard config.voiceInterfaceEnabled && config.grokRealtimeBuddyEnabled else { return true }
         ensureGrokRealtimePanel(forceShow: true)
         grokRealtimePanel?.showImageCaptured(name: artifact.displayName, count: imageArtifacts.artifacts.count)
         return true
@@ -2270,7 +2359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // reuse or an explicit Voice send.
             let reference = "Bildreferenz: \(PaintADEMCPSession.shellQuote(materializedURL.path)) "
             let inserted = controller.insertManualText(reference)
-            if config.grokRealtimeBuddyEnabled {
+            if config.voiceInterfaceEnabled && config.grokRealtimeBuddyEnabled {
                 ensureGrokRealtimePanel()
                 grokRealtimePanel?.showImageStaged(
                     to: controller.name,
@@ -2286,6 +2375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func toggleGrokRealtimeVoice() {
+        guard config.voiceInterfaceEnabled else { return }
         if grokRealtimeVoice?.isActive == true {
             stopGrokRealtimeVoice()
         } else {
@@ -3004,7 +3094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return ["ok": false, "error": windowManager.lastPeerMessageFailureMessage ?? "Peer message could not be sent."]
         }
         feedback?.peerMessageCreated(message)
-        if let imageName, config.grokRealtimeBuddyEnabled {
+        if let imageName, config.voiceInterfaceEnabled && config.grokRealtimeBuddyEnabled {
             ensureGrokRealtimePanel()
             grokRealtimePanel?.showImageReferenced(to: message.targetName, name: imageName)
         }
@@ -3026,7 +3116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         reloadVoiceConfigFromDisk()
         let label: String
         switch engine {
-        case "grok": label = "Grok Voice"
+        case "off": label = "Off"
+        case "grok": label = "Grok TTS"
         case "qwen": label = "Qwen"
         case "piper": label = "Piper"
         default: label = "System"
@@ -3062,6 +3153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowManager.setAgentPermissionMode(mode)
         config.agentPermissionMode = mode
         AppConfig.write { $0["agentPermissionMode"] = mode.rawValue }
+        commandBar.refreshSettingsStatus()
         let response: String
         switch mode {
         case .normal: response = "New agents will ask for provider confirmations again."
@@ -3074,6 +3166,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleCommandCenter(_ sender: Any?) {
         popup.toggle()
+    }
+
+    @objc private func openSettingsMenu(_ sender: Any?) {
+        settingsPanel.show()
     }
 
     @objc private func arrangeWindows(_ sender: Any?) {
@@ -3104,6 +3200,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let combo = hotKey?.registeredVoiceCombo ?? "⌥⌘V"
         grokRealtimeItem.title = "Grok Voice \(action) (\(combo))"
         grokRealtimeItem.state = grokRealtimeVoice?.isActive == true ? .on : .off
+    }
+
+    private func updateVoiceInterfaceMenu() {
+        let enabled = config.voiceInterfaceEnabled
+        voiceMenuItem?.isHidden = !enabled
+        dictationItem?.isHidden = !enabled
+        grokRealtimeItem?.isHidden = !enabled
+        if !enabled {
+            dictationItem?.state = .off
+            grokRealtimeItem?.state = .off
+        }
     }
 
     @objc private func toggleGrokRealtimeVoiceMenu(_ sender: Any?) {
@@ -3213,6 +3320,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandCenterItem.target = self
         viewMenu.addItem(commandCenterItem)
         self.commandCenterItem = commandCenterItem
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettingsMenu(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.keyEquivalentModifierMask = [.command]
+        settingsItem.target = self
+        viewMenu.addItem(settingsItem)
         let onboardingItem = NSMenuItem(
             title: "Open onboarding again…",
             action: #selector(openOnboarding(_:)),
@@ -3329,8 +3444,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let voiceMenuItem = NSMenuItem()
         voiceMenuItem.submenu = voiceMenu
         mainMenu.addItem(voiceMenuItem)
+        self.voiceMenuItem = voiceMenuItem
 
         NSApp.mainMenu = mainMenu
+        updateVoiceInterfaceMenu()
     }
 
     /// Reflect the push-to-talk state in the Voice menu (the only app-level

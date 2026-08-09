@@ -6,7 +6,8 @@ import Foundation
 /// {
 ///   "groqApiKey": "gsk_...",
 ///   "dashscopeApiKey": "sk-...",
-///   "ttsEngine": "qwen",
+///   "ttsEngine": "off",
+///   "voiceInterfaceEnabled": false,
 ///   "qwenTtsVoice": "Cherry",
 ///   "confirmMode": "dangerous"
 /// }
@@ -15,9 +16,10 @@ struct AppConfig {
     /// Alibaba DashScope / Model Studio key — used for Qwen TTS (and later
     /// optional Omni Realtime on the converse lane only).
     var dashscopeApiKey: String?
-    /// "grok" (xAI OAuth TTS, same voice id as Realtime), "qwen"
-    /// (DashScope Qwen3-TTS), "piper" (local), or "system" (AVSpeech).
-    /// Fallback chain on failure always ends in an available local voice.
+    /// "off" (visual feedback only), "grok" (xAI OAuth TTS, same voice id
+    /// as Realtime), "qwen" (DashScope Qwen3-TTS), "piper" (local), or
+    /// "system" (AVSpeech). Fallback chain on failure always ends in an
+    /// available local voice unless speech output is explicitly off.
     var ttsEngine: String
     var piperBinary: String?
     var piperModel: String?
@@ -101,7 +103,10 @@ struct AppConfig {
     var grokRealtimeIdleTimeoutSec: TimeInterval = 120
     /// Keeps the Buddy visible on the PaintADE workspace when enabled. A
     /// manual Voice start can still reveal it on demand.
-    var grokRealtimeBuddyEnabled: Bool = true
+    var grokRealtimeBuddyEnabled: Bool = false
+    /// Shows Fusion microphone controls and the Grok Realtime affordances.
+    /// Text-only is the default so Voice remains an opt-in capability.
+    var voiceInterfaceEnabled: Bool = false
 
     var usesGroq: Bool {
         !(groqApiKey ?? "").isEmpty
@@ -125,7 +130,7 @@ struct AppConfig {
     }
 
     static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
-    static let ttsEngines: Set<String> = ["grok", "qwen", "piper", "system"]
+    static let ttsEngines: Set<String> = ["off", "grok", "qwen", "piper", "system"]
     static let grokRealtimeVoices: Set<String> = ["ara", "eve", "leo", "rex", "sal"]
 
     /// Both names bypass today's confirmation gates. "yolo" is the visible,
@@ -138,7 +143,7 @@ struct AppConfig {
         var config = AppConfig(
             groqApiKey: nil,
             dashscopeApiKey: nil,
-            ttsEngine: "system",
+            ttsEngine: "off",
             piperBinary: nil,
             piperModel: nil,
             // Token Plan (sk-sp-…) defaults — payg uses qwen3-tts-flash / Cherry.
@@ -170,7 +175,8 @@ struct AppConfig {
             grokRealtimeModel: "grok-voice-latest",
             grokRealtimeVoice: "eve",
             grokRealtimeIdleTimeoutSec: 120,
-            grokRealtimeBuddyEnabled: true
+            grokRealtimeBuddyEnabled: false,
+            voiceInterfaceEnabled: false
         )
 
         if let data = try? Data(contentsOf: configURL()),
@@ -181,10 +187,12 @@ struct AppConfig {
             if let engine = explicitEngine, ttsEngines.contains(engine) {
                 config.ttsEngine = engine
             } else if explicitEngine == nil {
-                // Leave default "system"; may upgrade to qwen after key resolve.
+                // Existing config files predate the explicit silent default.
+                // Preserve their historical audible system feedback unless
+                // the user has selected an engine explicitly.
                 config.ttsEngine = "system"
             } else {
-                config.ttsEngine = "system"
+                config.ttsEngine = "off"
             }
             config.piperBinary = json["piperBinary"] as? String
             config.piperModel = json["piperModel"] as? String
@@ -286,6 +294,14 @@ struct AppConfig {
             if let buddyEnabled = json["grokRealtimeBuddyEnabled"] as? Bool {
                 config.grokRealtimeBuddyEnabled = buddyEnabled
             }
+            if let voiceEnabled = json["voiceInterfaceEnabled"] as? Bool {
+                config.voiceInterfaceEnabled = voiceEnabled
+            } else if json.keys.contains("grokRealtimeBuddyEnabled") {
+                // Older builds used the Buddy preference as the only visible
+                // Voice opt-in. Preserve that explicit choice on migration;
+                // installs without the key remain text-only.
+                config.voiceInterfaceEnabled = config.grokRealtimeBuddyEnabled
+            }
         }
 
         // Environment fallback (useful when running the bundle binary from a terminal).
@@ -297,22 +313,9 @@ struct AppConfig {
                 ProcessInfo.processInfo.environment["DASHSCOPE_API_KEY"]
                 ?? ProcessInfo.processInfo.environment["QWEN_API_KEY"]
         }
-        // Prefer natural Qwen speech when a DashScope key is present and the
-        // config never set ttsEngine explicitly (default remains "system" only
-        // for key-less installs).
-        if config.ttsEngine == "system", config.usesDashScope {
-            let explicit: String? = {
-                guard let data = try? Data(contentsOf: configURL()),
-                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                    // Env-only key, no config file → still prefer Qwen.
-                    return nil
-                }
-                return json["ttsEngine"] as? String
-            }()
-            if explicit == nil {
-                config.ttsEngine = "qwen"
-            }
-        }
+        // A provider key must never silently change the selected speech
+        // engine. Cloud speech is an explicit user choice, which keeps cost
+        // and privacy expectations stable after a key is added.
         return config
     }
 

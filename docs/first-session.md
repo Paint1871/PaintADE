@@ -35,6 +35,13 @@ oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
    PaintADE liest `~/.grok/auth.json` und kopiert keinen Token in die
    PaintADE-Konfiguration.
 
+PaintADE selbst hat kein Abo. Wer die günstigste Betriebsart möchte, bleibt
+bei **Text only** und stellt unter **Settings → Voice → Local TTS** zusätzlich
+`Off` ein; der jeweilige Agent-Provider kann davon unabhängig eigene Nutzung
+oder Kosten haben. **Overview** zeigt diese Wege zusammengefasst. Ein
+OpenAI-/GPT-Realtime-API-Key kann aktuell nicht hinterlegt werden, weil dieser
+Transport noch nicht implementiert ist.
+
 ## Erststart über das Onboarding
 
 Bei einem leeren Workspace öffnet PaintADE automatisch das Onboarding. Das
@@ -48,9 +55,11 @@ Ablauf unterbrichst, erscheint er beim nächsten Start nicht automatisch erneut;
    anlegen/öffnen.
 3. Die Berechtigung für neue Provider-Prozesse wählen: **Normal**, **Auto**
    oder — nach einer zusätzlichen Warnung — **CLI-YOLO**.
-4. Entscheiden, ob Grok Realtime Voice verbunden werden soll. **Yes, connect
-   Voice** nutzt die bestehende Grok-/SuperGrok-OAuth-Sitzung, startet aber
-   noch keine Mikrofon-Session; **Later** lässt Voice ausgeschaltet.
+4. Den Interaktionsmodus wählen. **Text only** ist der Standard und hält
+   Mikrofon, Buddy, Voice-Dock und TTS ausgeschaltet. **Enable Voice** zeigt
+   Fusion Push-to-talk und die optionalen Grok-Realtime-Bedienelemente;
+   Grok Realtime nutzt die bestehende Grok-/SuperGrok-OAuth-Sitzung und
+   startet noch keine Mikrofon-Session.
 5. **Start agent** wählen. Die neue Karte bleibt im PaintADE-Fullscreen-
    Space; der Status zeigt, ob der Provider noch startet, bereit ist oder
    eine lokale Voraussetzung fehlt.
@@ -61,7 +70,8 @@ Ablauf unterbrichst, erscheint er beim nächsten Start nicht automatisch erneut;
 Danach **Return to workspace** wählen. Weitere Agenten öffnest du unten im
 Command-Dock über **+**. Ein Orchestrator-Schalter ist für den Peer-Pfad nicht
 nötig. Das Onboarding speichert keine Aufgaben- oder Verlaufstexte. Über
-**View → Open onboarding again…** lässt es sich erneut durchlaufen.
+**View → Open onboarding again…** lässt es sich erneut durchlaufen. Settings
+öffnet sich jederzeit über den Dock, **View → Settings…** oder `⌘,`.
 
 ### Manueller Fallback
 

@@ -162,6 +162,7 @@ private final class SidebarItemButton: NSButton {
 // MARK: - Categories
 
 private enum SettingsCategory: Int, CaseIterable {
+    case overview
     case connections
     case voice
     case agents
@@ -172,6 +173,7 @@ private enum SettingsCategory: Int, CaseIterable {
 
     var title: String {
         switch self {
+        case .overview: return "Overview"
         case .connections: return "Connections"
         case .voice: return "Voice"
         case .agents: return "Agent rights"
@@ -184,6 +186,7 @@ private enum SettingsCategory: Int, CaseIterable {
 
     var symbol: String {
         switch self {
+        case .overview: return "rectangle.grid.2x2"
         case .connections: return "point.3.connected.trianglepath.dotted"
         case .voice: return "waveform"
         case .agents: return "person.badge.key"
@@ -196,6 +199,7 @@ private enum SettingsCategory: Int, CaseIterable {
 
     var pageTitle: String {
         switch self {
+        case .overview: return "Overview"
         case .connections: return "Connections"
         case .voice: return "Voice"
         case .agents: return "Agent rights"
@@ -208,6 +212,7 @@ private enum SettingsCategory: Int, CaseIterable {
 
     var pageSubtitle: String {
         switch self {
+        case .overview: return "Your current mode, provider paths, and cost guidance."
         case .connections: return "Provider access, OAuth, and local credentials."
         case .voice: return "Realtime Voice, speech output, and your pixel Buddy."
         case .agents: return "Permissions for new provider windows and peer work."
@@ -220,7 +225,7 @@ private enum SettingsCategory: Int, CaseIterable {
 
     var groupTitle: String {
         switch self {
-        case .connections, .voice: return "SETUP"
+        case .overview, .connections, .voice: return "SETUP"
         case .agents, .workspace: return "WORKSPACE"
         case .shortcuts, .safety, .activity: return "APP"
         }
@@ -251,14 +256,17 @@ final class SettingsPanel {
     private var keyDownMonitor: Any?
     private var workspaceFrameResolver = WorkspaceFrameResolver()
     private weak var attachedParent: NSWindow?
-    private var selectedCategory: SettingsCategory = .connections
+    private var selectedCategory: SettingsCategory = .overview
 
     var configProvider: (() -> AppConfig)?
     var onSaveAPIKeys: ((_ groq: String?, _ dashscope: String?) -> Void)?
     var onSelectTTSEngine: ((String) -> Void)?
     var onTestVoice: (() -> Void)?
+    var voiceInterfaceEnabledProvider: (() -> Bool)?
+    var onSelectVoiceInterfaceEnabled: ((Bool) -> Void)?
     var grokOAuthStatusProvider: (() -> String)?
     var grokRealtimeStatusProvider: (() -> String)?
+    var grokRealtimeRunningProvider: (() -> Bool)?
     var grokVoiceProvider: (() -> String)?
     var grokBuddyEnabledProvider: (() -> Bool)?
     var onConnectGrokOAuth: (() -> Void)?
@@ -280,6 +288,7 @@ final class SettingsPanel {
     var autoArrangeModeProvider: (() -> AutoArrangeMode)?
     var onSelectAutoArrangeMode: ((AutoArrangeMode) -> Void)?
     var onOpenActivityOverview: (() -> Void)?
+    var activityOverviewProvider: (() -> WorkspaceActivityOverview)?
     var screenProvider: (() -> NSScreen?)?
 
     private var groqField: NSSecureTextField?
@@ -351,6 +360,10 @@ final class SettingsPanel {
 
     func show() {
         wantsPresentation = true
+        // Every new Settings session starts with a compact overview. Keeping a
+        // previous deep page while the panel is open is useful; reopening the
+        // panel should always give the user a reliable orientation point.
+        selectedCategory = .overview
         guard rebuild() else { return }
         presentAnchored()
     }
@@ -383,6 +396,30 @@ final class SettingsPanel {
     func reanchorWorkspace() {
         guard wantsPresentation, rebuild() else { return }
         if !isPresented { presentAnchored() }
+        else { bringToFront() }
+    }
+
+    /// Reassert Settings as the topmost PaintADE child after AppKit or a
+    /// terminal card has reordered sibling windows during a Space transition.
+    /// The panel stays attached to the workspace anchor; it never follows the
+    /// active desktop as an independent floating window.
+    func bringToFront() {
+        guard isPresented, panel.isVisible else { return }
+        let frame = panel.frame
+        if let parent = attachedParent {
+            parent.removeChildWindow(panel)
+            parent.addChildWindow(panel, ordered: .above)
+        }
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.isPresented,
+                  self.panel.isVisible,
+                  self.panel.frame == frame else { return }
+            self.panel.setFrame(frame, display: true)
+        }
     }
 
     private func presentAnchored() {
@@ -411,7 +448,19 @@ final class SettingsPanel {
         guard let screen = resolvedScreen else { return false }
 
         let availableH = max(320, screen.height - 60)
-        let targetH = min(Self.height, availableH)
+        let preferredH: CGFloat = {
+            switch selectedCategory {
+            case .overview, .connections, .voice, .workspace:
+                return Self.height
+            case .agents, .safety:
+                // Short pages should read like focused preference panes, not
+                // like a mostly empty canvas-sized modal.
+                return 420
+            case .shortcuts, .activity:
+                return 400
+            }
+        }()
+        let targetH = min(preferredH, availableH)
         let targetW = min(Self.width, screen.width - 40)
 
         // Root: sidebar | divider | detail
@@ -706,6 +755,18 @@ final class SettingsPanel {
     private func statusSummary(for category: SettingsCategory) -> SummarySpec {
         let cfg = configProvider?() ?? AppConfig.load()
         switch category {
+        case .overview:
+            let voice = cfg.voiceInterfaceEnabled ? "Voice controls on" : "Text only"
+            let speech = ttsTitle(cfg.ttsEngine)
+            let realtime = cfg.voiceInterfaceEnabled
+                ? compactStatus(grokRealtimeStatusProvider?(), fallback: "Unavailable")
+                : "Disabled"
+            return (
+                "rectangle.grid.2x2",
+                voice,
+                "Speech output: \(speech) · Realtime: \(realtime)",
+                Accent.cyan.color
+            )
         case .connections:
             let keyCount = [cfg.usesGroq, cfg.usesDashScope].filter { $0 }.count
             let oauth = compactStatus(grokOAuthStatusProvider?(), fallback: "Not connected")
@@ -713,24 +774,36 @@ final class SettingsPanel {
             let oauthNeedsAttention = oauthLower.contains("refresh")
                 || oauthLower.contains("expired")
                 || oauthLower.contains("error")
-            let connected = keyCount == 2 && !oauthNeedsAttention
-            let summaryTitle = oauthNeedsAttention
-                ? "OAuth needs attention"
-                : (connected ? "Connections ready" : "Provider access incomplete")
+            let hasOptionalConnection = keyCount > 0 || oauthLower.hasPrefix("connected")
+            let summaryTitle: String
+            let color: NSColor
+            if oauthNeedsAttention {
+                summaryTitle = "OAuth needs attention"
+                color = Accent.amber.color
+            } else if hasOptionalConnection {
+                summaryTitle = "Optional connections ready"
+                color = Accent.mint.color
+            } else {
+                summaryTitle = "Text mode ready"
+                color = Accent.cyan.color
+            }
             return (
                 "checkmark.shield",
                 summaryTitle,
-                "Grok OAuth: \(oauth) · provider keys \(keyCount)/2",
-                connected ? Accent.mint.color : Accent.amber.color
+                "Cloud access is optional · Grok OAuth: \(oauth) · optional keys \(keyCount)/2",
+                color
             )
         case .voice:
             let tts = ttsTitle(cfg.ttsEngine)
-            let realtime = compactStatus(grokRealtimeStatusProvider?(), fallback: "Ready")
-            let buddy = (grokBuddyEnabledProvider?() ?? true) ? "Buddy on" : "Buddy off"
+            let enabled = voiceInterfaceEnabledProvider?() ?? cfg.voiceInterfaceEnabled
+            let realtime = enabled
+                ? compactStatus(grokRealtimeStatusProvider?(), fallback: "Unavailable")
+                : "Disabled"
+            let buddy = (grokBuddyEnabledProvider?() ?? cfg.grokRealtimeBuddyEnabled) ? "Buddy on" : "Buddy off"
             return (
                 "waveform",
-                "Voice status",
-                "TTS: \(tts) · Realtime: \(realtime) · \(buddy)",
+                enabled ? "Voice controls on" : (cfg.ttsEngine == "off" ? "Text only" : "Voice controls off"),
+                "Speech output: \(tts) · Realtime: \(realtime) · \(buddy)",
                 Accent.cyan.color
             )
         case .agents:
@@ -751,7 +824,10 @@ final class SettingsPanel {
                 Accent.cyan.color
             )
         case .shortcuts:
-            return ("keyboard", "3 global shortcuts", "⌥⌘V Voice · ⌘K Command Center · ⌘, Settings", Accent.blue.color)
+            if cfg.voiceInterfaceEnabled {
+                return ("keyboard", "3 global shortcuts", "⌥⌘V Voice · ⌘K Command Center · ⌘, Settings", Accent.blue.color)
+            }
+            return ("keyboard", "2 active shortcuts", "Voice controls off · ⌘K Command Center · ⌘, Settings", Accent.blue.color)
         case .safety:
             let mode = confirmationModeProvider?() ?? "dangerous"
             let title = confirmationTitle(mode)
@@ -772,10 +848,21 @@ final class SettingsPanel {
 
     private func ttsTitle(_ engine: String) -> String {
         switch engine {
-        case "grok": return "Grok Voice"
+        case "off": return "Off"
+        case "grok": return "Grok TTS"
         case "qwen": return "Qwen"
         case "piper": return "Piper"
         default: return "System"
+        }
+    }
+
+    private func ttsUsageDetail(_ engine: String) -> String {
+        switch engine {
+        case "off": return "visual feedback only"
+        case "grok": return "Grok plan usage may apply"
+        case "qwen": return "DashScope usage may apply"
+        case "piper": return "local speech"
+        default: return "local macOS speech"
         }
     }
 
@@ -818,13 +905,23 @@ final class SettingsPanel {
         stack.spacing = 12
 
         switch cat {
+        case .overview:
+            stack.addArrangedSubview(overviewSetupCard(width: width))
+            stack.addArrangedSubview(usagePathsCard(width: width))
         case .connections:
             stack.addArrangedSubview(grokOAuthCard(width: width))
             stack.addArrangedSubview(keysContent(width: width))
+            stack.addArrangedSubview(realtimeProviderCard(width: width))
         case .voice:
             stack.addArrangedSubview(sectionCard(
+                title: "Interaction mode",
+                subtitle: "Voice is optional; the command field always remains available",
+                width: width,
+                rows: voiceInterfaceRows()
+            ))
+            stack.addArrangedSubview(sectionCard(
                 title: "Local TTS",
-                subtitle: "Fallback and voice test",
+                subtitle: "Speech output for acknowledgements and status",
                 width: width,
                 rows: ttsRows()
             ))
@@ -883,6 +980,406 @@ final class SettingsPanel {
         return stack
     }
 
+    // MARK: Overview / provider guidance
+
+    private func openCategory(_ category: SettingsCategory) {
+        selectedCategory = category
+        _ = rebuild()
+    }
+
+    private func overviewSetupCard(width: CGFloat) -> NSView {
+        let cfg = configProvider?() ?? AppConfig.load()
+        let card = makeCardChrome()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: Self.cardInset, left: 10, bottom: Self.cardInset, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        let innerW = width - 20
+        let tileW = (innerW - 8) / 2
+        let voiceMode = cfg.voiceInterfaceEnabled ? "Voice controls" : "Text only"
+        let buddy = cfg.grokRealtimeBuddyEnabled ? "Buddy visible" : "Buddy hidden"
+        let oauth = compactStatus(grokOAuthStatusProvider?(), fallback: "Not connected")
+        let keys = [
+            cfg.usesGroq ? "Groq" : nil,
+            cfg.usesDashScope ? "DashScope" : nil,
+        ].compactMap { $0 }
+        let keyDetail = keys.isEmpty ? "No optional cloud keys" : keys.joined(separator: " + ") + " configured"
+
+        stack.addArrangedSubview(sectionLabel(
+            "Current setup",
+            subtitle: "A quick read of what PaintADE will use right now",
+            width: innerW
+        ))
+
+        let firstMetrics = NSStackView()
+        firstMetrics.orientation = .horizontal
+        firstMetrics.alignment = .top
+        firstMetrics.spacing = 8
+        firstMetrics.translatesAutoresizingMaskIntoConstraints = false
+        firstMetrics.addArrangedSubview(compactMetricTile(
+            title: "Interaction",
+            detail: "\(voiceMode) · \(buddy)",
+            symbol: cfg.voiceInterfaceEnabled ? "waveform" : "keyboard",
+            color: Accent.cyan.color,
+            width: tileW
+        ))
+        firstMetrics.addArrangedSubview(compactMetricTile(
+            title: "Speech output",
+            detail: "\(ttsTitle(cfg.ttsEngine)) · \(ttsUsageDetail(cfg.ttsEngine))",
+            symbol: "speaker.wave.2",
+            color: Accent.mint.color,
+            width: tileW
+        ))
+        stack.addArrangedSubview(firstMetrics)
+
+        let secondMetrics = NSStackView()
+        secondMetrics.orientation = .horizontal
+        secondMetrics.alignment = .top
+        secondMetrics.spacing = 8
+        secondMetrics.translatesAutoresizingMaskIntoConstraints = false
+        secondMetrics.addArrangedSubview(compactMetricTile(
+            title: "Grok OAuth",
+            detail: oauth,
+            symbol: "person.crop.circle.badge.checkmark",
+            color: oauth.lowercased().hasPrefix("connected") ? Accent.mint.color : Accent.amber.color,
+            width: tileW
+        ))
+        secondMetrics.addArrangedSubview(compactMetricTile(
+            title: "Optional cloud keys",
+            detail: keyDetail,
+            symbol: "key",
+            color: keys.isEmpty ? Accent.cyan.color : Accent.mint.color,
+            width: tileW
+        ))
+        stack.addArrangedSubview(secondMetrics)
+
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        actions.translatesAutoresizingMaskIntoConstraints = false
+        actions.addArrangedSubview(makePillButton(title: "Voice settings", emphasis: true) { [weak self] in
+            self?.openCategory(.voice)
+        })
+        actions.addArrangedSubview(makePillButton(title: "Connections", emphasis: false) { [weak self] in
+            self?.openCategory(.connections)
+        })
+        stack.addArrangedSubview(actions)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+            firstMetrics.widthAnchor.constraint(equalToConstant: innerW),
+            secondMetrics.widthAnchor.constraint(equalToConstant: innerW),
+            actions.widthAnchor.constraint(equalToConstant: innerW),
+        ])
+        return card
+    }
+
+    private func usagePathsCard(width: CGFloat) -> NSView {
+        let cfg = configProvider?() ?? AppConfig.load()
+        let card = makeCardChrome()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+        stack.edgeInsets = NSEdgeInsets(top: Self.cardInset, left: 10, bottom: Self.cardInset, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        let innerW = width - 20
+        stack.addArrangedSubview(sectionLabel(
+            "Usage paths",
+            subtitle: "Lowest-cost defaults first · provider usage is optional · PaintADE has no subscription",
+            width: innerW
+        ))
+        let textBadge = !cfg.voiceInterfaceEnabled && cfg.ttsEngine == "off" ? "CURRENT" : "LOWEST COST"
+        stack.addArrangedSubview(pathOptionRow(
+            title: "Text only",
+            detail: "Typed commands; no microphone or Realtime. Set TTS to Off to avoid speech-provider usage.",
+            badge: textBadge,
+            symbol: "keyboard",
+            color: Accent.cyan.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(pathOptionRow(
+            title: "Fusion · on-device",
+            detail: "Push-to-talk with macOS speech recognition; no cloud key required.",
+            badge: "NO CLOUD KEY",
+            symbol: "mic",
+            color: Accent.mint.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(pathOptionRow(
+            title: "Optional cloud speech",
+            detail: "Groq Whisper and Qwen TTS; provider quota or billing may apply.",
+            badge: "OPTIONAL CLOUD",
+            symbol: "cloud",
+            color: Accent.amber.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(pathOptionRow(
+            title: "Grok Realtime",
+            detail: "Live two-way voice through Grok OAuth; usage follows your Grok plan.",
+            badge: "GROK PLAN",
+            symbol: "waveform",
+            color: Accent.cyan.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(pathOptionRow(
+            title: "GPT / API-key Realtime",
+            detail: "No transport or API-key field is active in PaintADE yet.",
+            badge: "NOT WIRED",
+            symbol: "exclamationmark.triangle",
+            color: Accent.amber.color,
+            width: innerW,
+            muted: true
+        ))
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        ])
+        for view in stack.arrangedSubviews {
+            view.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+        }
+        return card
+    }
+
+    private func compactMetricTile(
+        title: String,
+        detail: String,
+        symbol: String,
+        color: NSColor,
+        width: CGFloat
+    ) -> NSView {
+        let tile = NSView(frame: .zero)
+        tile.wantsLayer = true
+        tile.layer?.cornerRadius = 9
+        tile.layer?.backgroundColor = SettingsSurface.hoverFill.cgColor
+        tile.layer?.borderWidth = 1
+        tile.layer?.borderColor = Theme.border.cgColor
+        tile.translatesAutoresizingMaskIntoConstraints = false
+        tile.widthAnchor.constraint(equalToConstant: width).isActive = true
+        tile.heightAnchor.constraint(equalToConstant: 64).isActive = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        icon.contentTintColor = color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        tile.addSubview(icon)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = Theme.text.withAlphaComponent(0.84)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let detailLabel = NSTextField(wrappingLabelWithString: detail)
+        detailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        detailLabel.textColor = Theme.text.withAlphaComponent(0.54)
+        detailLabel.preferredMaxLayoutWidth = width - 42
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let textStack = NSStackView(views: [titleLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        tile.addSubview(textStack)
+
+        tile.setAccessibilityElement(true)
+        tile.setAccessibilityRole(.group)
+        tile.setAccessibilityLabel("\(title). \(detail)")
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 10),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            icon.heightAnchor.constraint(equalToConstant: 18),
+            icon.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            textStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -10),
+            textStack.centerYAnchor.constraint(equalTo: tile.centerYAnchor),
+        ])
+        return tile
+    }
+
+    private func pathOptionRow(
+        title: String,
+        detail: String,
+        badge: String,
+        symbol: String,
+        color: NSColor,
+        width: CGFloat,
+        muted: Bool = false
+    ) -> NSView {
+        let row = NSView(frame: .zero)
+        row.wantsLayer = true
+        row.layer?.cornerRadius = 9
+        row.layer?.backgroundColor = (muted ? SettingsSurface.fill : SettingsSurface.hoverFill).cgColor
+        row.layer?.borderWidth = 1
+        row.layer?.borderColor = Theme.border.cgColor
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: 58).isActive = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        icon.contentTintColor = color.withAlphaComponent(muted ? 0.72 : 1)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(icon)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = Theme.text.withAlphaComponent(muted ? 0.72 : 0.88)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let detailLabel = NSTextField(wrappingLabelWithString: detail)
+        detailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        detailLabel.textColor = Theme.text.withAlphaComponent(muted ? 0.42 : 0.54)
+        detailLabel.preferredMaxLayoutWidth = width - 158
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let textStack = NSStackView(views: [titleLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(textStack)
+
+        let badgeLabel = NSTextField(labelWithString: badge)
+        badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 8, weight: .semibold)
+        badgeLabel.textColor = color.withAlphaComponent(muted ? 0.78 : 0.92)
+        badgeLabel.alignment = .center
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 5
+        badgeLabel.layer?.backgroundColor = color.withAlphaComponent(muted ? 0.08 : 0.13).cgColor
+        badgeLabel.layer?.borderWidth = 1
+        badgeLabel.layer?.borderColor = color.withAlphaComponent(muted ? 0.18 : 0.28).cgColor
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(badgeLabel)
+
+        row.setAccessibilityElement(true)
+        row.setAccessibilityRole(.group)
+        let accessibilityDetail = detail.hasSuffix(".") ? detail : "\(detail)."
+        row.setAccessibilityLabel("\(title). \(accessibilityDetail) \(badge)")
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 10),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            icon.heightAnchor.constraint(equalToConstant: 18),
+            icon.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            textStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: badgeLabel.leadingAnchor, constant: -8),
+            textStack.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            badgeLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
+            badgeLabel.widthAnchor.constraint(equalToConstant: 96),
+            badgeLabel.heightAnchor.constraint(equalToConstant: 20),
+            badgeLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+        ])
+        return row
+    }
+
+    private func realtimeProviderCard(width: CGFloat) -> NSView {
+        let card = makeCardChrome()
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: Self.cardInset, left: 10, bottom: Self.cardInset, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        let innerW = width - 20
+        stack.addArrangedSubview(sectionLabel(
+            "Realtime providers",
+            subtitle: "PaintADE shows the current transport boundary explicitly",
+            width: innerW
+        ))
+        let grokStatus = compactStatus(grokRealtimeStatusProvider?(), fallback: "Unavailable")
+        stack.addArrangedSubview(infoRow(
+            title: "Grok OAuth",
+            detail: "Native Realtime · \(grokStatus)",
+            symbol: "waveform",
+            color: grokStatus.lowercased().contains("available") || grokStatus.lowercased().contains("running") ? Accent.mint.color : Accent.amber.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "OpenAI / GPT Realtime",
+            detail: "Not wired yet · no API-key field or transport is active",
+            symbol: "exclamationmark.triangle",
+            color: Accent.amber.color,
+            width: innerW
+        ))
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        ])
+        for view in stack.arrangedSubviews {
+            view.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+        }
+        return card
+    }
+
+    private func infoRow(
+        title: String,
+        detail: String,
+        symbol: String,
+        color: NSColor,
+        width: CGFloat
+    ) -> NSView {
+        let row = NSView(frame: .zero)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.heightAnchor.constraint(equalToConstant: 48).isActive = true
+
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        icon.contentTintColor = color
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(icon)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = Theme.text.withAlphaComponent(0.88)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(titleLabel)
+
+        let detailLabel = NSTextField(wrappingLabelWithString: detail)
+        detailLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        detailLabel.textColor = Theme.text.withAlphaComponent(0.50)
+        detailLabel.preferredMaxLayoutWidth = width - 58
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(detailLabel)
+
+        row.setAccessibilityElement(true)
+        row.setAccessibilityRole(.group)
+        row.setAccessibilityLabel("\(title). \(detail)")
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+            icon.topAnchor.constraint(equalTo: row.topAnchor, constant: 11),
+            icon.widthAnchor.constraint(equalToConstant: 18),
+            titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 10),
+            titleLabel.topAnchor.constraint(equalTo: row.topAnchor, constant: 7),
+            titleLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -12),
+            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+        ])
+        return row
+    }
+
     // MARK: Row data
 
     private typealias RowSpec = (title: String, detail: String, selected: Bool, destructive: Bool, action: () -> Void)
@@ -891,17 +1388,33 @@ final class SettingsPanel {
         let cfg = configProvider?() ?? AppConfig.load()
         let current = cfg.ttsEngine
         return [
-            ("Grok Voice", "OAuth · same voice as Realtime (\(cfg.grokRealtimeVoice))", current == "grok", false, { [weak self] in
+            ("Off", "Visual feedback only; no speech-provider usage", current == "off", false, { [weak self] in
+                self?.onSelectTTSEngine?("off"); self?.refreshIfVisible()
+            }),
+            ("Grok TTS", "Grok OAuth · same voice as Realtime (\(cfg.grokRealtimeVoice)); plan usage may apply", current == "grok", false, { [weak self] in
                 self?.onSelectTTSEngine?("grok"); self?.refreshIfVisible()
             }),
-            ("System", "Always available (Mac)", current == "system" || !AppConfig.ttsEngines.contains(current), false, { [weak self] in
+            ("System", "Always available (macOS) · local speech", current == "system" || !AppConfig.ttsEngines.contains(current), false, { [weak self] in
                 self?.onSelectTTSEngine?("system"); self?.refreshIfVisible()
             }),
-            ("Qwen", cfg.usesDashScope ? "DashScope access configured" : "Needs DashScope access under Connections", current == "qwen", false, { [weak self] in
+            ("Qwen", cfg.usesDashScope ? "DashScope access configured · usage may apply" : "Needs DashScope access under Connections", current == "qwen", false, { [weak self] in
                 self?.onSelectTTSEngine?("qwen"); self?.refreshIfVisible()
             }),
-            ("Piper", cfg.piperConfigured ? "Configured locally" : "Binary/model in config.json", current == "piper", false, { [weak self] in
+            ("Piper", cfg.piperConfigured ? "Configured locally · no cloud usage" : "Binary/model in config.json", current == "piper", false, { [weak self] in
                 self?.onSelectTTSEngine?("piper"); self?.refreshIfVisible()
+            }),
+        ]
+    }
+
+    private func voiceInterfaceRows() -> [RowSpec] {
+        let cfg = configProvider?() ?? AppConfig.load()
+        let enabled = voiceInterfaceEnabledProvider?() ?? cfg.voiceInterfaceEnabled
+        return [
+            ("Text only", "Hide microphone and Grok controls; speech output is configured below", !enabled, false, { [weak self] in
+                self?.onSelectVoiceInterfaceEnabled?(false); self?.refreshIfVisible()
+            }),
+            ("Voice controls", "Show Fusion push-to-talk and the optional Grok Realtime controls", enabled, false, { [weak self] in
+                self?.onSelectVoiceInterfaceEnabled?(true); self?.refreshIfVisible()
             }),
         ]
     }
@@ -1129,6 +1642,31 @@ final class SettingsPanel {
             width: innerW
         ))
 
+        let overview = activityOverviewProvider?()
+            ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
+        let openMessages = overview.messages.filter { !$0.status.isTerminal }.count
+        stack.addArrangedSubview(infoRow(
+            title: "Agent cards",
+            detail: overview.agents.isEmpty ? "No active agents" : "\(overview.agents.count) visible in this workspace",
+            symbol: "person.2",
+            color: Accent.cyan.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "Peer activity",
+            detail: openMessages == 0 ? "No open peer messages" : "\(openMessages) open peer message\(openMessages == 1 ? "" : "s")",
+            symbol: "arrow.triangle.2.circlepath",
+            color: openMessages == 0 ? Accent.cyan.color : Accent.mint.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "Research cards",
+            detail: overview.browsers.isEmpty ? "No browser cards" : "\(overview.browsers.count) browser card\(overview.browsers.count == 1 ? "" : "s")",
+            symbol: "safari",
+            color: Accent.cyan.color,
+            width: innerW
+        ))
+
         let row = linkRow(title: "Open activity overview", symbol: "list.bullet.rectangle") { [weak self] in
             self?.hide()
             self?.onOpenActivityOverview?()
@@ -1323,7 +1861,7 @@ final class SettingsPanel {
 
         let groq = makeKeyField(
             title: "Groq",
-            detail: "STT (Whisper) + Intent-Router",
+            detail: "Optional cloud STT, intent routing, and voice task rewrite",
             hasKey: cfg.usesGroq,
             width: innerW
         )
@@ -1332,7 +1870,7 @@ final class SettingsPanel {
 
         let dash = makeKeyField(
             title: "DashScope",
-            detail: "Qwen TTS (Voice)",
+            detail: "Optional cloud Qwen TTS · provider usage may apply",
             hasKey: cfg.usesDashScope,
             width: innerW
         )
@@ -1351,7 +1889,7 @@ final class SettingsPanel {
         })
         stack.addArrangedSubview(actions)
 
-        let hint = NSTextField(wrappingLabelWithString: "Empty field = unchanged. Stored locally in config.json (0600); credentials are never inserted into agent chats.")
+        let hint = NSTextField(wrappingLabelWithString: "Empty field = unchanged. Keys are optional: text-only mode and local speech recognition work without them. Stored locally in config.json (0600); credentials are never inserted into agent chats.")
         hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hint.textColor = Theme.text.withAlphaComponent(0.50)
         hint.preferredMaxLayoutWidth = innerW
@@ -1374,8 +1912,8 @@ final class SettingsPanel {
     }
 
     private func keysStatusLine(_ cfg: AppConfig) -> String {
-        let g = cfg.usesGroq ? "Groq ✓\(maskedTail(cfg.groqApiKey))" : "Groq missing"
-        let d = cfg.usesDashScope ? "DashScope ✓\(maskedTail(cfg.dashscopeApiKey))" : "DashScope missing"
+        let g = cfg.usesGroq ? "Groq ✓\(maskedTail(cfg.groqApiKey))" : "Groq not configured"
+        let d = cfg.usesDashScope ? "DashScope ✓\(maskedTail(cfg.dashscopeApiKey))" : "DashScope not configured"
         return "\(g)  ·  \(d)"
     }
 
@@ -1446,42 +1984,55 @@ final class SettingsPanel {
         card.addSubview(stack)
 
         let cfg = configProvider?() ?? AppConfig.load()
-        let realtimeDescription = NSTextField(wrappingLabelWithString: "Realtime conversation uses the Buddy, the lower Command Dock, and ⌥⌘V. Realtime sends, dangerous first tasks, and close actions show their confirmation in the Command Dock; while Realtime is active, normal PaintADE TTS confirmations are suppressed.")
-        realtimeDescription.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        realtimeDescription.textColor = Theme.text.withAlphaComponent(0.58)
-        realtimeDescription.preferredMaxLayoutWidth = width - 24
-        realtimeDescription.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(realtimeDescription)
-
-        let fusionDescription = NSTextField(wrappingLabelWithString: "Push-to-talk commands use Fusion: hold Control and release to send. Fusion routes typed and spoken mutations through SafetyGate; dangerous tasks and agent closes ask for an explicit Yes or No.")
-        fusionDescription.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        fusionDescription.textColor = Theme.text.withAlphaComponent(0.58)
-        fusionDescription.preferredMaxLayoutWidth = width - 24
-        fusionDescription.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(fusionDescription)
+        let innerW = width - 24
+        stack.addArrangedSubview(sectionLabel(
+            "Voice paths",
+            subtitle: "Local first; cloud and Realtime are deliberate choices",
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "Fusion push-to-talk",
+            detail: "On-device speech recognition works without a cloud key. Optional Groq Whisper may use provider quota.",
+            symbol: "mic",
+            color: Accent.mint.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "Grok Realtime",
+            detail: "Live two-way voice through Grok OAuth. Native Realtime is currently Grok-only; GPT/API-key transport is not wired.",
+            symbol: "waveform",
+            color: Accent.cyan.color,
+            width: innerW
+        ))
 
         let stt = cfg.usesGroq
-            ? "STT: Groq Whisper (access under Connections)"
-            : "STT: On-device / no cloud access"
+            ? "STT: Groq Whisper · cloud transcription enabled"
+            : "STT: On-device · no cloud transcription key"
         let note = NSTextField(labelWithString: stt)
         note.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         note.textColor = Theme.text.withAlphaComponent(0.66)
         note.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(note)
 
-        stack.addArrangedSubview(makePillButton(title: "Play test", emphasis: true) { [weak self] in
+        let testButton = makePillButton(title: "Play test", emphasis: true) { [weak self] in
             self?.onTestVoice?()
-        })
+        }
+        if cfg.ttsEngine == "off" {
+            testButton.isEnabled = false
+            testButton.toolTip = "Speech output is off. Select an engine above to test it."
+        }
+        stack.addArrangedSubview(testButton)
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: card.topAnchor),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: card.bottomAnchor),
-            realtimeDescription.widthAnchor.constraint(equalToConstant: width - 24),
-            fusionDescription.widthAnchor.constraint(equalToConstant: width - 24),
             note.widthAnchor.constraint(equalToConstant: width - 24),
         ])
+        for view in stack.arrangedSubviews where view !== note && view !== testButton {
+            view.widthAnchor.constraint(equalToConstant: innerW).isActive = true
+        }
         return card
     }
 
@@ -1501,7 +2052,7 @@ final class SettingsPanel {
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Realtime Voice and standalone spoken feedback using your existing Grok/SuperGrok OAuth session. Both paths use the same voice; no xAI token is copied into PaintADE's config.json.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Native live voice through your existing Grok/SuperGrok OAuth session. No xAI token is copied into PaintADE's config.json.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = Theme.text.withAlphaComponent(0.58)
         subtitle.preferredMaxLayoutWidth = width - 24
@@ -1544,18 +2095,32 @@ final class SettingsPanel {
         actions.orientation = .horizontal
         actions.spacing = 8
         actions.translatesAutoresizingMaskIntoConstraints = false
-        actions.addArrangedSubview(makePillButton(title: "Start Voice", emphasis: true) { [weak self] in
+        let startVoice = makePillButton(title: "Start Voice", emphasis: true) { [weak self] in
             self?.onStartGrokRealtime?()
-        })
-        actions.addArrangedSubview(makePillButton(title: "Stop", emphasis: false) { [weak self] in
+        }
+        let voiceControlsEnabled = voiceInterfaceEnabledProvider?()
+            ?? (configProvider?() ?? AppConfig.load()).voiceInterfaceEnabled
+        let isRunning = grokRealtimeRunningProvider?() ?? false
+        if !voiceControlsEnabled {
+            startVoice.isEnabled = false
+            startVoice.toolTip = "Enable Voice controls above before starting Realtime."
+        } else if isRunning {
+            startVoice.isEnabled = false
+            startVoice.toolTip = "Grok Realtime is already running."
+        }
+        actions.addArrangedSubview(startVoice)
+        let stopVoice = makePillButton(title: "Stop", emphasis: false) { [weak self] in
             self?.onStopGrokRealtime?()
             self?.refreshIfVisible()
-        })
+        }
+        stopVoice.isEnabled = isRunning
+        stopVoice.toolTip = isRunning ? "Stop Grok Realtime" : "Grok Realtime is not running."
+        actions.addArrangedSubview(stopVoice)
         stack.addArrangedSubview(actions)
 
         let idleSeconds = (configProvider?() ?? AppConfig.load()).grokRealtimeIdleTimeoutSec
         let idleLabel = idleSeconds > 0 ? "\(Int(idleSeconds / 60)) min of silence" : "disabled"
-        let hint = NSTextField(wrappingLabelWithString: "The pixel Voice agent appears at the bottom right; the Command Dock shows its live status and feedback. The speech bubble is hidden in the current surface. After \(idleLabel) without speech, the Realtime connection ends automatically. Agent, Memory, and peer tools continue to use PaintADE permissions and safety confirmations.")
+        let hint = NSTextField(wrappingLabelWithString: "The pixel Voice agent appears at the bottom right; the Command Dock shows its live status and feedback. Realtime usage follows your Grok plan. After \(idleLabel) without speech, the connection ends automatically. Agent, Memory, and peer tools continue to use PaintADE permissions and safety confirmations.")
         hint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hint.textColor = Theme.text.withAlphaComponent(0.50)
         hint.preferredMaxLayoutWidth = width - 24
@@ -1610,7 +2175,13 @@ final class SettingsPanel {
         status.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(status)
 
-        stack.addArrangedSubview(makePillButton(title: "Connect Grok OAuth", emphasis: true) { [weak self] in
+        let oauthLower = oauthStatus.lowercased()
+        let oauthNeedsReconnect = oauthLower.hasPrefix("connected")
+            || oauthLower.contains("refresh")
+            || oauthLower.contains("expired")
+            || oauthLower.contains("error")
+        let oauthTitle = oauthNeedsReconnect ? "Reconnect Grok OAuth" : "Connect Grok OAuth"
+        stack.addArrangedSubview(makePillButton(title: oauthTitle, emphasis: true) { [weak self] in
             self?.onConnectGrokOAuth?()
         })
 
@@ -1627,7 +2198,7 @@ final class SettingsPanel {
     }
 
     private func grokBuddyCard(width: CGFloat) -> NSView {
-        let enabled = grokBuddyEnabledProvider?() ?? true
+        let enabled = grokBuddyEnabledProvider?() ?? false
         return sectionCard(
             title: "Voice Buddy",
             subtitle: "Keep the character visible in the PaintADE workspace",
@@ -1637,7 +2208,7 @@ final class SettingsPanel {
                     self?.onSelectGrokBuddyEnabled?(true)
                     self?.refreshIfVisible()
                 }),
-                ("Off", "Hide Buddy completely; ⌥⌘V can show it manually", !enabled, false, { [weak self] in
+                ("Off", "Hide Buddy completely; enable Voice controls before using Realtime", !enabled, false, { [weak self] in
                     self?.onSelectGrokBuddyEnabled?(false)
                     self?.refreshIfVisible()
                 }),
@@ -1662,11 +2233,14 @@ final class SettingsPanel {
             width: innerW
         ))
 
-        let rows: [(String, String, String)] = [
-            ("⌥⌘V", "Voice", "Start / stop Realtime Voice"),
+        let cfg = configProvider?() ?? AppConfig.load()
+        var rows: [(String, String, String)] = [
             ("⌘K", "Command Center", "Search agents and actions"),
             ("⌘,", "Settings", "Open this panel"),
         ]
+        if cfg.voiceInterfaceEnabled {
+            rows.insert(("⌥⌘V", "Voice", "Start / stop Grok Realtime Voice"), at: 0)
+        }
         for (key, title, detail) in rows {
             let row = shortcutRow(key: key, title: title, detail: detail, width: innerW)
             stack.addArrangedSubview(row)

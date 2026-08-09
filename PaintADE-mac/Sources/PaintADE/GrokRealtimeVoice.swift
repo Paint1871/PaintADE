@@ -1186,8 +1186,11 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
 }
 
 private final class GrokVoicePanelWindow: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    // Buddy is a workspace affordance, not an input window. Keeping it out of
+    // the key/main-window chain means a restored Voice surface cannot steal
+    // the terminal's keyboard focus or swallow global app shortcuts.
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
 }
 
 private final class VoiceSpeechBubbleView: NSView {
@@ -1653,7 +1656,9 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     private var dispatchStatusGeneration = 0
     private var currentStateText = "Ready"
     private var closeButton: NSButton!
+    private var hideButton: NSButton!
     var onToggle: (() -> Void)?
+    var onHide: (() -> Void)?
     var onDeleteImageArtifact: ((PaintADEImageArtifact) -> Void)?
 
     init(model: String, voice: String, screenProvider: (() -> NSScreen?)? = nil) {
@@ -1715,9 +1720,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
     func show() {
         reanchorWorkspace()
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        panel.orderFrontRegardless()
+        // Do not activate PaintADE or make this child key. The Buddy may be
+        // shown while restoring an existing workspace, but the user's last
+        // terminal/browser remains the active input surface.
+        panel.orderFront(nil)
     }
 
     func reanchorWorkspace() {
@@ -2021,6 +2027,17 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         root.addSubview(spriteView)
         root.addSubview(artifactTray)
 
+        hideButton = NSButton(title: "", target: self, action: #selector(hidePanelClicked))
+        hideButton.isBordered = false
+        hideButton.contentTintColor = Theme.text.withAlphaComponent(0.58)
+        hideButton.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "Hide Voice Buddy")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        hideButton.toolTip = "Hide Voice Buddy"
+        hideButton.setAccessibilityLabel("Hide Voice Buddy")
+        hideButton.setAccessibilityHelp("Hide the Buddy; Voice controls remain available in the Command Dock")
+        hideButton.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(hideButton)
+
         let title = NSTextField(labelWithString: "GROK VOICE")
         title.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
         title.textColor = Theme.cursor
@@ -2089,6 +2106,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             spriteView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -3),
             spriteView.widthAnchor.constraint(equalToConstant: 142),
             spriteView.heightAnchor.constraint(equalToConstant: 142),
+            hideButton.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            hideButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            hideButton.widthAnchor.constraint(equalToConstant: 24),
+            hideButton.heightAnchor.constraint(equalToConstant: 24),
             artifactTray.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             artifactTray.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             artifactTray.bottomAnchor.constraint(equalTo: spriteView.topAnchor, constant: 6),
@@ -2165,6 +2186,10 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
 
     @objc private func closeClicked() {
         hideSpeechBubble()
+    }
+
+    @objc private func hidePanelClicked() {
+        onHide?()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

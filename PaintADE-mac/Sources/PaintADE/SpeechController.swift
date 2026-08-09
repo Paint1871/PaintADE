@@ -151,6 +151,17 @@ final class SpeechController {
         }
     }
 
+    /// Cancel any active or permission-pending recording when the user
+    /// switches back to Text only. The generation bump also drops a stale
+    /// permission callback or transcript from the old Voice session.
+    func cancel() {
+        controlHeld = false
+        disarm()
+        let url = teardown()
+        if let url { try? FileManager.default.removeItem(at: url) }
+        transcriptGeneration += 1
+    }
+
     // MARK: - Hold to talk (Control key)
 
     private func installHoldToTalk() {
