@@ -511,7 +511,7 @@ enum AgentPermissionMode: String, CaseIterable {
 
     var menuTitle: String {
         switch self {
-        case .normal: return "Normal — CLI fragt selbst nach"
+        case .normal: return "Normal — the CLI asks when needed"
         case .automatic: return "Auto — when supported by the provider"
         case .yolo: return "YOLO — skip provider confirmations"
         }

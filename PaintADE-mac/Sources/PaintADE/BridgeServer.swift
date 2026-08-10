@@ -17,6 +17,15 @@ import Darwin
 /// the live registry, so a stale agent id from an earlier launch is rejected.
 enum BridgeProtocol {
     static let version = 1
+    /// File framing limits apply before JSON parsing. This keeps an
+    /// unauthenticated same-user process from making the bridge read arbitrary
+    /// amounts of data. Response payloads are encoded with a bounded writer
+    /// before they are wrapped in the final response envelope.
+    static let maximumRequestBytes = 128 * 1024
+    static let maximumResponseBytes = 512 * 1024
+    /// Leave headroom for the response envelope, request id, status and
+    /// message. The final encoder still applies the complete wire limit.
+    static let maximumResponsePayloadBytes = 480 * 1024
     /// Requests are one-shot: if the app crashes mid-handling the request is
     /// gone (already unlinked) and the CLI times out with a clear error.
     static let requestSuffix = ".req.json"
@@ -129,6 +138,54 @@ enum BridgeProtocol {
     }
 
     static func encodeResponse(_ response: Response) -> Data {
+        let payloadData: Data?
+        if let dataJSON = response.dataJSON {
+            guard dataJSON.utf8.count <= maximumResponsePayloadBytes,
+                  let candidate = dataJSON.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: candidate, options: [.fragmentsAllowed])) != nil else {
+                return encodeResponseBody(
+                    Response(
+                        requestID: response.requestID,
+                        ok: false,
+                        errorCode: .unavailable,
+                        message: "The response payload was invalid or exceeded the bridge size limit.",
+                        dataJSON: nil
+                    ),
+                    payloadData: nil
+                )
+            }
+            payloadData = candidate
+        } else {
+            payloadData = nil
+        }
+
+        let encoded = encodeResponseBody(response, payloadData: payloadData)
+        guard encoded.count <= maximumResponseBytes else {
+            return encodeResponseBody(
+                Response(
+                    requestID: response.requestID,
+                    ok: false,
+                    errorCode: .unavailable,
+                    message: "The response exceeded the bridge size limit.",
+                    dataJSON: nil
+                ),
+                payloadData: nil
+            )
+        }
+        return encoded
+    }
+
+    /// Converts an app-owned Foundation value to JSON without first asking
+    /// JSONSerialization to materialize the entire object graph. Once the
+    /// byte budget is exhausted the conversion stops and returns nil.
+    static func boundedJSONData(_ value: Any, maximumBytes: Int = maximumResponsePayloadBytes) -> Data? {
+        guard maximumBytes > 0 else { return nil }
+        var writer = BoundedJSONWriter(maximumBytes: maximumBytes)
+        guard writer.append(value), !writer.data.isEmpty else { return nil }
+        return writer.data
+    }
+
+    private static func encodeResponseBody(_ response: Response, payloadData: Data?) -> Data {
         var json: [String: Any] = [
             "v": version,
             "id": response.requestID,
@@ -136,11 +193,88 @@ enum BridgeProtocol {
         ]
         if let errorCode = response.errorCode { json["error"] = errorCode.rawValue }
         if let message = response.message { json["message"] = message }
-        if let dataJSON = response.dataJSON,
-           let payload = try? JSONSerialization.jsonObject(with: Data(dataJSON.utf8)) {
-            json["data"] = payload
+        guard var encoded = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]) else {
+            return Data()
         }
-        return (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data()
+        guard let payloadData else { return encoded }
+        guard encoded.last == UInt8(ascii: "}") else { return encoded }
+        encoded.removeLast()
+        encoded.append(contentsOf: Data(",\"data\":".utf8))
+        encoded.append(payloadData)
+        encoded.append(UInt8(ascii: "}"))
+        return encoded
+    }
+
+    private struct BoundedJSONWriter {
+        let maximumBytes: Int
+        var data = Data()
+
+        mutating func append(_ value: Any, depth: Int = 0) -> Bool {
+            guard depth <= 32 else { return false }
+
+            if let dictionary = value as? [String: Any] {
+                guard appendASCII("{") else { return false }
+                for (index, key) in dictionary.keys.sorted().enumerated() {
+                    if index > 0, !appendASCII(",") { return false }
+                    guard appendScalar(key), appendASCII(":"), let child = dictionary[key], append(child, depth: depth + 1) else {
+                        return false
+                    }
+                }
+                return appendASCII("}")
+            }
+
+            if let array = value as? [Any] {
+                guard appendASCII("[") else { return false }
+                for (index, child) in array.enumerated() {
+                    if index > 0, !appendASCII(",") { return false }
+                    guard append(child, depth: depth + 1) else { return false }
+                }
+                return appendASCII("]")
+            }
+
+            if value is NSNull {
+                return appendASCII("null")
+            }
+
+            return appendScalar(value)
+        }
+
+        private mutating func appendScalar(_ value: Any) -> Bool {
+            let scalar: Any
+            switch value {
+            case let value as String:
+                scalar = value
+            case let value as Bool:
+                scalar = NSNumber(value: value)
+            case let value as Int:
+                scalar = NSNumber(value: value)
+            case let value as Int64:
+                scalar = NSNumber(value: value)
+            case let value as UInt:
+                scalar = NSNumber(value: value)
+            case let value as Double:
+                scalar = NSNumber(value: value)
+            case let value as Float:
+                scalar = NSNumber(value: value)
+            case let value as NSNumber:
+                scalar = value
+            default:
+                return false
+            }
+            guard let encoded = try? JSONSerialization.data(withJSONObject: scalar, options: [.fragmentsAllowed]) else {
+                return false
+            }
+            guard data.count + encoded.count <= maximumBytes else { return false }
+            data.append(contentsOf: encoded)
+            return true
+        }
+
+        private mutating func appendASCII(_ value: String) -> Bool {
+            let encoded = Data(value.utf8)
+            guard data.count + encoded.count <= maximumBytes else { return false }
+            data.append(contentsOf: encoded)
+            return true
+        }
     }
 
     // MARK: Validation
@@ -283,10 +417,7 @@ enum BridgeFilePermissions {
             PaintADELog.failure("Bridge", "directory creation failed", error: error)
             return false
         }
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        guard !isSymbolicLink(url),
-              let type = attributes?[.type] as? FileAttributeType,
-              type == .typeDirectory else {
+        guard isNonSymlinkDirectory(url) else {
             PaintADELog.event("Bridge", "security rejection", fields: ["reason": "not-directory"])
             return false
         }
@@ -299,6 +430,47 @@ enum BridgeFilePermissions {
 
     static func isSymbolicLink(_ url: URL) -> Bool {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+    }
+
+    static func isNonSymlinkDirectory(_ url: URL) -> Bool {
+        guard !isSymbolicLink(url),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType else {
+            return false
+        }
+        return type == .typeDirectory
+    }
+
+    /// Read through an already-open, no-follow descriptor. The size is
+    /// checked again while reading so a growing regular file cannot bypass
+    /// the initial stat check. A request consumer can unlink the pathname
+    /// immediately after the safe open, preserving exactly-once file framing
+    /// without reopening the symlink/race window.
+    static func readRestricted(_ url: URL, maximumBytes: Int, unlinkAfterOpen: Bool = false) -> Data? {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { return nil }
+        if unlinkAfterOpen, unlink(url.path) != 0 {
+            PaintADELog.event("Bridge", "request consume rejected", fields: ["reason": "unlink-failed", "errno": String(errno)])
+            close(descriptor)
+            return nil
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0,
+              info.st_size <= off_t(maximumBytes) else {
+            close(descriptor)
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+            try handle.close()
+            return data.count <= maximumBytes ? data : nil
+        } catch {
+            try? handle.close()
+            return nil
+        }
     }
 
     /// Writes data to a file that is 0600 from the moment it exists and is
@@ -489,12 +661,20 @@ final class BridgeServer {
             return false
         }
         // Owner-only directories: the token and request traffic are nobody
-        // else's business. If ANY directory cannot be made 0700, the USER
-        // capability is not published into the under-restricted tree —
-        // external callers fail closed while env-token agent traffic (blast
-        // radius capped at one card) keeps working.
-        let directoriesRestricted = [directory, inbox, outbox]
-            .allSatisfy { BridgeFilePermissions.ensureRestrictedDirectory($0) }
+        // else's business. A regular directory with a mode-enforcement
+        // failure keeps the agent-only fallback alive, but a symlink or other
+        // path-type mismatch aborts startup before any watcher or cleanup can
+        // follow it.
+        let directoryRestricted = BridgeFilePermissions.ensureRestrictedDirectory(directory)
+        let inboxRestricted = BridgeFilePermissions.ensureRestrictedDirectory(inbox)
+        let outboxRestricted = BridgeFilePermissions.ensureRestrictedDirectory(outbox)
+        guard BridgeFilePermissions.isNonSymlinkDirectory(inbox),
+              BridgeFilePermissions.isNonSymlinkDirectory(outbox) else {
+            onStartFailure?("The bridge inbox and outbox must be regular directories, not symlinks or files.")
+            stop()
+            return false
+        }
+        let directoriesRestricted = directoryRestricted && inboxRestricted && outboxRestricted
 
         // Leftovers belong to earlier sessions whose token no longer exists.
         clearDirectory(inbox)
@@ -571,21 +751,26 @@ final class BridgeServer {
     private func handleRequestFile(_ url: URL) {
         let requestID = url.lastPathComponent
             .replacingOccurrences(of: BridgeProtocol.requestSuffix, with: "")
-        // Unlink FIRST: exactly-once execution even under duplicate events.
-        guard let data = try? Data(contentsOf: url) else {
+        // Open through the no-follow descriptor and unlink the pathname before
+        // reading. The descriptor-backed read closes the symlink/race window
+        // while preserving exactly-once processing if the app crashes later.
+        guard let data = BridgeFilePermissions.readRestricted(
+            url,
+            maximumBytes: BridgeProtocol.maximumRequestBytes,
+            unlinkAfterOpen: true
+        ) else {
             try? FileManager.default.removeItem(at: url)
             DispatchQueue.main.async { [weak self] in
                 self?.writeResponse(BridgeProtocol.Response(
                     requestID: requestID,
                     ok: false,
                     errorCode: .malformed,
-                    message: "The request could not be read.",
+                    message: "The request could not be read safely or exceeded the size limit.",
                     dataJSON: nil
                 ))
             }
             return
         }
-        try? FileManager.default.removeItem(at: url)
 
         // App state mutations belong on the main queue; the CLI just polls.
         DispatchQueue.main.async { [weak self] in
@@ -636,7 +821,20 @@ final class BridgeServer {
     private func writeResponse(_ response: BridgeProtocol.Response) {
         let outbox = directory.appendingPathComponent("outbox", isDirectory: true)
         let destination = outbox.appendingPathComponent(response.requestID + BridgeProtocol.responseSuffix)
-        atomicWrite(BridgeProtocol.encodeResponse(response), to: destination)
+        let encoded = BridgeProtocol.encodeResponse(response)
+        let data: Data
+        if encoded.count > BridgeProtocol.maximumResponseBytes {
+            data = BridgeProtocol.encodeResponse(BridgeProtocol.Response(
+                requestID: response.requestID,
+                ok: false,
+                errorCode: .unavailable,
+                message: "The response exceeded the bridge size limit.",
+                dataJSON: nil
+            ))
+        } else {
+            data = encoded
+        }
+        atomicWrite(data, to: destination)
     }
 
     private func writeSessionFile() -> Bool {

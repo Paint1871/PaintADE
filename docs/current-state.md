@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-09
+**Stand:** 2026-08-10
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -91,7 +91,10 @@ sind kein alternativer MCP-Peer-Vertrag und kein Happy-Path-Einstieg.
 Die frische SQLite-Struktur erzeugt keine alten Claim-/Run-Tabellen mehr.
 Vorhandene Datenbanken werden bei der Migration nicht gelöscht: alte Tabellen
 bleiben als nicht verwendete historische Daten liegen und werden von der
-aktuellen App weder gelesen noch geschrieben.
+aktuellen App weder gelesen noch geschrieben. Die Schema-Version wird vor
+jedem Schreibzugriff geprüft; Migrationen laufen in einer SQLite-Transaktion
+und werden bei einem Fehler vollständig zurückgerollt. Eine unsupported
+future-Version bleibt unverändert.
 
 ## Peer-Kommunikation und Memory
 
@@ -202,8 +205,8 @@ Accessibility-Text erreichbar. Die gemeinsame Projektion verwendet:
 - `TASK · CREATED`, `DELIVERED`, `IN PROGRESS`, `COMPLETE` und `ERROR` für
   den Peer-Auftrag;
 - konkrete Fehlerarten wie `CLI missing`, `Workspace unavailable`,
-  `Provider startup not confirmed`, `Peer channel unavailable` und
-  `Persistence error`.
+  `Provider startup not confirmed`, `Provider exited`,
+  `Peer channel unavailable` und `Persistence error`.
 
 `queued` wird für Menschen als `CREATED` angezeigt. `DELIVERED` erscheint
 erst, wenn der Agent seine Inbox tatsächlich abholt; ein PTY-Wecksignal ist
@@ -212,14 +215,35 @@ rot als `TASK · ERROR` erklärt, statt den Nutzer auf Terminal-Output zu
 verweisen. Dieselbe Statusprojektion wird in Agentenkarte, Aktivitätsübersicht,
 Fokusleiste und Command-Suche verwendet; Icon, Text und Farbe ergänzen sich
 und die Erklärung ist als Tooltip/Accessibility-Text verfügbar.
+Wenn ein Provider unerwartet beendet wird, bleibt die Karte als `AGENT · ERROR`
+mit Exit-Ursache sichtbar; Prozessende wird niemals als User-Close oder als
+erfolgreiche Zustellung behandelt.
 
 Die externe Laufzeit bleibt ebenfalls begrenzt: Die Bridge besitzt pro
 PaintADE-Prozess eine `flock`-basierte `instance.lock`; eine zweite App-Instanz
 beendet sich fail-closed, bevor sie Session-, Inbox- oder Outbox-Dateien leert.
 `session.json` wird beim geordneten Stop entfernt, und verwaiste Request-,
 Response- und temporäre Bridge-Dateien werden nach einer kurzen TTL bereinigt.
-CLI und MCP verwenden für einen einzelnen Bridge-Aufruf ein endliches Timeout
-und melden einen Timeout separat von einer bestätigten Zustellung.
+Bridge-Requests werden vor dem JSON-Parsing über einen owner-only,
+`O_NOFOLLOW`-Descriptor auf 128 KiB begrenzt; Responses sind auf 512 KiB
+begrenzt. App-seitige Response-Payloads werden bereits bei der JSON-Erzeugung
+mit einem 480-KiB-Budget abgebrochen; ein übergroßes oder ungültiges Payload
+wird als begrenzter `unavailable`-Response gemeldet. Inbox und Outbox müssen
+reguläre Verzeichnisse sein: Symlinks oder Dateien brechen den Bridge-Start
+ab, statt dass ein Watcher oder Cleanup ihnen folgt. Ein reiner
+Mode-Enforcement-Fehler veröffentlicht weiterhin keine User-Session und lässt
+nur den begrenzten Agent-Transport bestehen. Der newline-delimited MCP-stdio-Reader verwirft überlange
+Request-Zeilen streaming-basiert und synchronisiert sich danach auf die
+nächste Zeile, statt vor der Größenprüfung eine unbeschränkte Zeile zu
+allozieren. CLI und MCP verwenden für einen einzelnen Bridge-Aufruf ein
+endliches Timeout und melden einen Timeout separat von einer bestätigten
+Zustellung.
+
+Der getrennte Board-Kompatibilitätspfad unterscheidet beim PTY-Versuch
+`written`, `queued` und `rejected`. Bei einer Ablehnung wegen leerem/zu großem
+Input oder voller Eingabewarteschlange wird kein neues Board-Assignment als
+queued persistiert; die regulären Timeout-Callbacks bleiben ausschließlich
+für bereits persistierte, tatsächlich wartende Board-Einträge zuständig.
 
 Qwen verwendet `.qwen/settings.json` als session-lokale Lease. `.qwen` und
 `settings.json` müssen reguläre, nicht verlinkte Pfade sein; eine Recovery-Datei
@@ -276,6 +300,10 @@ Nachrichten für geschlossene oder ersetzte Karten sowie alte Board-Daten
 werden nicht als aktuelle Inbox-Aufträge ausgegeben. Die Ansicht
 markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
 über den normalen MCP-`paintade_inbox`-Pull.
+Die Voice-Zusammenfassung spricht dabei nur Absender, Ziel und stabile
+Nachrichten-ID aus; der dauerhafte Body wird nicht automatisch an Grok
+übergeben oder vorgelesen. Der Body bleibt ein bewusster
+`paintade_get_message`-Schritt.
 
 ## Voice: zwei bewusst getrennte Pfade
 
@@ -325,7 +353,8 @@ Tooltip/Accessibility-Text. Die absichtlich verborgene Buddy-Blase ist damit
 nicht mehr die einzige sichtbare Fehlerquelle. Der Buddy ist eine
 Workspace-Affordanz und wird weder zum Key- noch zum Main-Window; ein
 sichtbarer **Hide Voice Buddy**-Button blendet ihn aus, ohne die Voice-
-Einstellungen aus dem Dock oder Settings zu entfernen.
+Einstellungen aus dem Dock oder Settings zu entfernen. Das Ausblenden stoppt
+eine laufende Voice-Session nicht; nur der separate Voice-Stop beendet Audio.
 
 Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 
@@ -353,8 +382,11 @@ Der Realtime-Voice-Agent besitzt aktuell diese App-Tools:
 - `paintade_list_images` liefert gespeicherte Buddy-Bildartefakte nur als
   Metadaten mit stabiler ID und Anzeigename. `paintade_send` kann mit einer
   ausdrücklich gesetzten `image_id` genau ein solches Bild als Referenz in den
-  Ziel-Workspace kopieren und in den Voice-Auftrag aufnehmen. Ein manueller
-  Bild-Drop ist davon getrennt und darf keine Peer-Nachricht erzeugen.
+  Ziel-Workspace kopieren und als workspace-relativen Pfad in den Voice-
+  Auftrag aufnehmen; absolute lokale PaintADE-Pfade werden nicht dauerhaft
+  in Peer-Bodies geschrieben. Der Ziel-Agent benötigt dafür einen Workspace.
+  Ein manueller Bild-Drop ist davon getrennt und darf keine Peer-Nachricht
+  erzeugen.
 - `paintade_close_agent` plus `paintade_confirm_close` zum sicheren Schließen.
   Der Name ist optional: Bei „schließ den/ihn/diesen Agenten“ verwendet Grok
   den zuletzt fokussierten Agenten oder — wenn genau einer offen ist — diesen;
@@ -410,7 +442,9 @@ UI-Orientierung:
   `Workspace`, `Shortcuts`, `App safety`, and `Activity`. Each page shows a
   compact live status summary; `App safety` and `Agent rights` explicitly
   describe their separate scopes. Settings is reachable from the dock,
-  **View → Settings…**, and `⌘,`; reopening it returns to the Overview.
+  **View → Settings…**, and `⌘,`; reopening it returns to the Overview. The
+  read-only Activity overview is also directly reachable from
+  **View → Activity overview…**.
 - The Voice page separates interaction mode, TTS, Fusion, Grok Realtime and
   Buddy presentation. `Start Voice` is unavailable while Realtime is already
   running and `Stop` is unavailable while it is idle. Connections names the
@@ -418,6 +452,9 @@ UI-Orientierung:
 - Activity has inline counts for agent cards, open peer messages and research
   cards before the optional full read-only overview. Short pages use a shorter
   panel height so an empty Activity surface does not dominate the workspace.
+  The overview closes with `Esc` or an outside click; VoiceOver receives
+  labelled group rows for read-only entries and button rows for focusable
+  agent/compatibility entries.
 - Choice rows expose their selected state as radio-style controls, destructive
   actions are marked separately, and the panel remains accessible to VoiceOver.
 - Translucente Terminal-Karten mit leichtem Blur/Tint.
@@ -501,7 +538,8 @@ UI-Orientierung:
   260×210 und 900×760 Pixeln skalieren; Position und Größe bleiben während
   der Session erhalten.
 - Bildartefakte validieren beim Laden Manifest-Dateinamen als einzelne sichere
-  Komponenten, lehnen Symlink-Dateien ab und sanitizen Anzeigenamen vor einer
+  Komponenten, lehnen Symlink-Dateien ab, begrenzen Manifest auf 1 MiB,
+  Artefakte auf 25 MiB und 256 Einträge und sanitizen Anzeigenamen vor einer
   Workspace-Kopie. Ein Symlink am privaten Artefaktverzeichnis wird nicht
   verfolgt; Workspace-Kopien bleiben außerhalb der PaintADE-Retention.
 
@@ -518,6 +556,8 @@ App-YOLO (`confirmMode`) und Provider-/CLI-YOLO
 Textaufgaben fragen standardmäßig nach Bestätigung.
 Eine Preview-Anfrage ist keine Agentenaufgabe und benötigt keine Task-ID; bei
 lokalen Dateien begrenzt PaintADE den Zugriff auf den jeweiligen Workspace.
+Top-Level-Navigationen bleiben zusätzlich auf HTML-Dokumente beschränkt;
+HTTP/HTTPS-Navigation und lokale Ressourcen bleiben getrennte Pfade.
 
 Der SafetyGate klassifiziert den tatsächlich versendeten Text. Bei Voice wird
 ein optionaler Task-Rewrite zuerst abgeschlossen; erst danach wird der finale
@@ -584,7 +624,7 @@ Details und manuelle Live-Checks: [`docs/testing.md`](./testing.md). Die
 macOS-GitHub-Action (`.github/workflows/macos.yml`) führt Build, XCTest,
 beide Selftests und Bundle-Lint aus.
 
-### Selftest (2026-08-08)
+### Selftest (2026-08-10)
 
 Der Selftest prüft jetzt ausschließlich den aktuellen Peer-/Workspace-Vertrag,
 Bridge-Autorität, Provider-Readiness, Runtime-Grenzen (Lock, Capability, Audio-
@@ -597,7 +637,7 @@ Aktueller Stand: **`PaintADE --selftest` → 75 passed, 0 failed**;
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
 Phonetics, Canvas-Transform, Voice-Close-Targets und Legacy-Schema-Fail-soft
-ab (76 XCTest-Fälle; die finale Verifikation ist maßgeblich).
+ab (79 XCTest-Fälle; die finale Verifikation ist maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.

@@ -7,6 +7,7 @@ enum AgentFailureKind: String, CaseIterable, Equatable {
     case cliMissing = "cli-missing"
     case workspaceUnavailable = "workspace-unavailable"
     case launchTimeout = "launch-timeout"
+    case processExited = "process-exited"
     case peerChannelUnavailable = "peer-channel-unavailable"
     case persistence = "persistence"
     case unknown = "unknown"
@@ -16,6 +17,7 @@ enum AgentFailureKind: String, CaseIterable, Equatable {
         case .cliMissing: return "CLI missing"
         case .workspaceUnavailable: return "Workspace unavailable"
         case .launchTimeout: return "Provider startup not confirmed"
+        case .processExited: return "Provider exited"
         case .peerChannelUnavailable: return "Peer channel unavailable"
         case .persistence: return "Persistence error"
         case .unknown: return "Unknown error"
@@ -30,6 +32,8 @@ enum AgentFailureKind: String, CaseIterable, Equatable {
             return "The associated workspace is unavailable."
         case .launchTimeout:
             return "The provider did not confirm an interactive startup."
+        case .processExited:
+            return "The provider process exited unexpectedly."
         case .peerChannelUnavailable:
             return "Peer tasks cannot be delivered through this agent."
         case .persistence:

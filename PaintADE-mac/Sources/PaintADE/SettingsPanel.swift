@@ -534,6 +534,8 @@ final class SettingsPanel {
 
     private func makeSidebar(height: CGFloat) -> NSView {
         let box = NSView(frame: .zero)
+        let stackWidth = Self.sidebarW - 8
+        let paddedTextWidth = Self.sidebarW - 20
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -572,7 +574,7 @@ final class SettingsPanel {
                 group.textColor = Theme.text.withAlphaComponent(0.38)
                 group.translatesAutoresizingMaskIntoConstraints = false
                 stack.addArrangedSubview(group)
-                group.widthAnchor.constraint(equalToConstant: Self.sidebarW - 4).isActive = true
+                group.widthAnchor.constraint(equalToConstant: paddedTextWidth).isActive = true
                 group.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 12).isActive = true
                 lastGroup = cat.groupTitle
             }
@@ -587,7 +589,7 @@ final class SettingsPanel {
                 _ = self.rebuild()
             }
             stack.addArrangedSubview(item)
-            item.widthAnchor.constraint(equalToConstant: Self.sidebarW - 4).isActive = true
+            item.widthAnchor.constraint(equalToConstant: stackWidth).isActive = true
         }
 
         let flex = NSView(frame: .zero)
@@ -1254,17 +1256,21 @@ final class SettingsPanel {
         textStack.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(textStack)
 
+        let badgeContainer = NSView(frame: .zero)
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.cornerRadius = 5
+        badgeContainer.layer?.backgroundColor = color.withAlphaComponent(muted ? 0.08 : 0.13).cgColor
+        badgeContainer.layer?.borderWidth = 1
+        badgeContainer.layer?.borderColor = color.withAlphaComponent(muted ? 0.18 : 0.28).cgColor
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(badgeContainer)
+
         let badgeLabel = NSTextField(labelWithString: badge)
         badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 8, weight: .semibold)
         badgeLabel.textColor = color.withAlphaComponent(muted ? 0.78 : 0.92)
         badgeLabel.alignment = .center
-        badgeLabel.wantsLayer = true
-        badgeLabel.layer?.cornerRadius = 5
-        badgeLabel.layer?.backgroundColor = color.withAlphaComponent(muted ? 0.08 : 0.13).cgColor
-        badgeLabel.layer?.borderWidth = 1
-        badgeLabel.layer?.borderColor = color.withAlphaComponent(muted ? 0.18 : 0.28).cgColor
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        row.addSubview(badgeLabel)
+        badgeContainer.addSubview(badgeLabel)
 
         row.setAccessibilityElement(true)
         row.setAccessibilityRole(.group)
@@ -1277,12 +1283,14 @@ final class SettingsPanel {
             icon.heightAnchor.constraint(equalToConstant: 18),
             icon.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             textStack.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
-            textStack.trailingAnchor.constraint(equalTo: badgeLabel.leadingAnchor, constant: -8),
+            textStack.trailingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: -8),
             textStack.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-            badgeLabel.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
-            badgeLabel.widthAnchor.constraint(equalToConstant: 96),
-            badgeLabel.heightAnchor.constraint(equalToConstant: 20),
-            badgeLabel.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            badgeContainer.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
+            badgeContainer.widthAnchor.constraint(equalToConstant: 96),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 20),
+            badgeContainer.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+            badgeLabel.centerXAnchor.constraint(equalTo: badgeContainer.centerXAnchor),
+            badgeLabel.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor),
         ])
         return row
     }
@@ -2466,7 +2474,15 @@ final class SettingsPanel {
     private func installDismissMonitor() {
         if outsideClickMonitor == nil {
             outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                guard let self, self.isPresented, event.window !== self.panel else { return event }
+                guard let self, self.isPresented else { return event }
+                // Accessibility-generated clicks and child-window handoffs can
+                // report the workspace window instead of the Settings panel.
+                // The screen-space hit test keeps an actual click inside the
+                // panel from dismissing it before the control receives action.
+                let eventScreenPoint = event.window?.convertPoint(toScreen: event.locationInWindow)
+                    ?? NSEvent.mouseLocation
+                guard event.window !== self.panel,
+                      !self.panel.frame.contains(eventScreenPoint) else { return event }
                 self.hide()
                 return event
             }

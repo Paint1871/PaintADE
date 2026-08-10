@@ -612,12 +612,14 @@ final class WindowManager {
             if usesCanvasOverview { applyWorldFrames() }
             if autoArrangeMode == .automatic { arrangeWindows() }
         }
-        saveNow()
+        let layoutPersisted = saveNow()
         // Background delegation must not rewrite the target behind pronouns
         // such as "sag ihm …" or influence automatic lead selection.
         if CanvasPresentation.shouldReplaceFocus(sourceAgentID: sourceAgentID) { lastFocused = name }
         onActivityChanged?()
-        speech.speak("\(name) started")
+        speech.speak(layoutPersisted
+            ? "\(name) is starting."
+            : "\(name) is starting, but its layout could not be saved.")
 
         let result = AgentLaunchResult(
             agentID: controller.agentID,
@@ -2146,9 +2148,11 @@ final class WindowManager {
         guard store.isOperational else { throw PeerMessagingError.persistence }
         switch authority {
         case .user:
-            let messages = store.loadPeerMessages(limit: limit)
-            guard store.isOperational else { throw PeerMessagingError.persistence }
-            return messages
+            do {
+                return try store.loadPeerMessagesOrThrow(limit: limit)
+            } catch {
+                throw PeerMessagingError.persistence
+            }
         case .agent(let identity):
             do {
                 let messages = try store.pullPeerInbox(
@@ -2181,16 +2185,20 @@ final class WindowManager {
     /// current peer contract by limiting the view to unread, non-terminal
     /// messages addressed to currently open stable agent ids; old task rows
     /// and messages for closed/replaced cards never enter this surface.
-    func currentPeerInboxForVoice(limit: Int) -> [PeerMessage] {
-        guard store.isOperational else { return [] }
+    func currentPeerInboxForVoice(limit: Int) throws -> [PeerMessage] {
+        guard store.isOperational else { throw PeerMessagingError.persistence }
         let activeAgentIDs = Set(windows.map(\.agentID))
         guard !activeAgentIDs.isEmpty else { return [] }
-        let candidates = store.loadPeerMessages(
-            targetAgentIDs: activeAgentIDs,
-            limit: PeerMessaging.maxInboxLimit,
-            unreadOnly: true
-        )
-        guard store.isOperational else { return [] }
+        let candidates: [PeerMessage]
+        do {
+            candidates = try store.loadPeerMessagesOrThrow(
+                targetAgentIDs: activeAgentIDs,
+                limit: PeerMessaging.maxInboxLimit,
+                unreadOnly: true
+            )
+        } catch {
+            throw PeerMessagingError.persistence
+        }
         return PeerMessaging.currentVoiceInbox(
             from: candidates,
             activeAgentIDs: activeAgentIDs,
@@ -2650,6 +2658,23 @@ final class WindowManager {
     private func adoptProjectFolder(_ url: URL) {
         // Resolve symlinks (/tmp → /private/tmp) and NFD-normalize so
         // dedupe/matching/restore stay consistent.
+        let fileManager = FileManager.default
+        var isDirectory = ObjCBool(false)
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              !ProjectPathPolicy.isSymbolicLink(url, fileManager: fileManager),
+              fileManager.isReadableFile(atPath: url.path),
+              fileManager.isWritableFile(atPath: url.path) else {
+            speech.respond("The selected project folder is not a readable and writable directory.")
+            auditEvent?(AuditEvent(
+                action: "project.open_failed",
+                source: "user",
+                target: "",
+                outcome: "rejected",
+                detail: "folder-unavailable"
+            ))
+            return
+        }
         let resolved = url.resolvingSymlinksInPath()
         let path = resolved.path.precomposedStringWithCanonicalMapping
         if let existing = projects.first(where: { $0.path.caseInsensitiveCompare(path) == .orderedSame }) {
@@ -2657,7 +2682,11 @@ final class WindowManager {
             return
         }
         let project = Project(id: UUID().uuidString, name: resolved.lastPathComponent, path: path)
-        store.addProject(project)
+        guard store.addProject(project) else {
+            speech.respond("Project could not be stored.")
+            reportPersistenceFailure(message: "Project could not be stored.", detail: "project-registry")
+            return
+        }
         loadProjectsState()
         switchProject(to: project.id)
     }
@@ -2671,8 +2700,14 @@ final class WindowManager {
         if isFocusModeActive { _ = exitFocusMode() }
         // Preserve the old page's native/world frames before changing the
         // active-project filter. The PTYs and controllers remain untouched.
-        saveNow()
-        store.setCurrentProject(id: id)
+        guard saveNow() else {
+            speech.respond("Project switch cancelled because the current layout could not be saved.")
+            return
+        }
+        guard store.setCurrentProject(id: id) else {
+            reportPersistenceFailure(message: "Project could not be activated.", detail: "current-project")
+            return
+        }
         loadProjectsState()
         applyWorldFrames(animated: true)
         lastFocused = currentProjectWindows.last?.name
@@ -2687,7 +2722,10 @@ final class WindowManager {
     func forgetProject(id: String) {
         let wasCurrent = currentProject?.id == id
         if wasCurrent, isFocusModeActive { _ = exitFocusMode() }
-        store.forgetProject(id: id)
+        guard store.forgetProject(id: id) else {
+            reportPersistenceFailure(message: "Project could not be removed from PaintADE.", detail: "project-registry")
+            return
+        }
         loadProjectsState()
         if wasCurrent {
             applyWorldFrames(animated: true)

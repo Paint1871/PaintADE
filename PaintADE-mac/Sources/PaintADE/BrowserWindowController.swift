@@ -184,13 +184,13 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         back.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(back)
 
-        let forward = BrowserToolbarButton(symbol: "chevron.forward", label: "Vor")
+        let forward = BrowserToolbarButton(symbol: "chevron.forward", label: "Forward")
         forward.target = self
         forward.action = #selector(goForward)
         forward.translatesAutoresizingMaskIntoConstraints = false
         toolbar.addSubview(forward)
 
-        let reload = BrowserToolbarButton(symbol: "arrow.clockwise", label: "Neu laden")
+        let reload = BrowserToolbarButton(symbol: "arrow.clockwise", label: "Reload")
         reload.target = self
         reload.action = #selector(reloadPage)
         reload.translatesAutoresizingMaskIntoConstraints = false
@@ -365,7 +365,7 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     private func navigate(to url: URL) {
         if url.isFileURL {
             guard let root = localReadAccessURL,
-                  BrowserNavigation.isAllowedLocalPreviewURL(url, within: root) else { return }
+                  BrowserNavigation.isAllowedLocalPreviewDocumentURL(url, within: root) else { return }
             statusLabel = nil
             currentURL = url
             addressField.stringValue = url.path
@@ -391,9 +391,11 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
         }
         if BrowserNavigation.isWebURL(url) {
             decisionHandler(.allow)
-        } else if let root = localReadAccessURL,
-                  BrowserNavigation.isAllowedLocalPreviewURL(url, within: root) {
-            decisionHandler(.allow)
+        } else if let root = localReadAccessURL {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            let isInsidePreviewRoot = BrowserNavigation.isAllowedLocalPreviewURL(url, within: root)
+            let isAllowedDocument = BrowserNavigation.isAllowedLocalPreviewDocumentURL(url, within: root)
+            decisionHandler(isInsidePreviewRoot && (!isMainFrame || isAllowedDocument) ? .allow : .cancel)
         } else {
             // Keep mailto:, custom schemes and file escapes out of the card.
             decisionHandler(.cancel)

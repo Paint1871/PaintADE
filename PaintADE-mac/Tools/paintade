@@ -472,7 +472,7 @@ case "$command" in
       [ "$#" -eq 0 ] || { echo "assign --cancel takes no text." >&2; exit 2; }
       bridge_call assign "$(args_object "to=$to" "cancel=1")"
     else
-      [ "$#" -ge 1 ] || { echo "paintade assign <name|id> \"<assignment>\" oder --cancel" >&2; exit 2; }
+      [ "$#" -ge 1 ] || { echo "paintade assign <name|id> \"<assignment>\" or --cancel" >&2; exit 2; }
       bridge_call assign "$(args_object "to=$to" "text=$*")"
     fi
     ;;

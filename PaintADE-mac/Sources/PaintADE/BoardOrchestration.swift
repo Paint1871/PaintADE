@@ -140,11 +140,15 @@ extension WindowManager {
         if controller.isProviderMissing {
             throw BoardError.cliMissing(providerLabel: controller.provider.label)
         }
-        let written = controller.sendBoardInput(
+        let deliveryResult = controller.sendBoardInput(
             TerminalInput.submitting(envelope),
             boardAssignmentId: provisionalId,
             boardLeadWake: false
         )
+        guard deliveryResult != .rejected else {
+            throw BoardError.undelivered
+        }
+        let written = deliveryResult == .written
         let channel = written ? "pty" : "pty-queued"
         let delivery = BoardDeliveryMeta(ok: true, channel: channel, at: Date())
         let assignment = try boardCenter.commitAssignment(
@@ -224,19 +228,24 @@ extension WindowManager {
             return
         }
         boardCenter.incrementLeadWakeAttempts()
-        let written = controller.sendBoardInput(
+        let deliveryResult = controller.sendBoardInput(
             TerminalInput.submitting(BoardFormatting.leadWakePrompt),
             boardAssignmentId: nil,
             boardLeadWake: true
         )
-        if written {
+        switch deliveryResult {
+        case .written:
             boardCenter.setLeadWakeState(.written, wokenAt: Date())
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "written", detail: nil)
             speech.respond("Board compatibility briefing delivered to \(controller.name).")
-        } else {
+        case .queued:
             boardCenter.setLeadWakeState(.queued)
             auditBoard(action: "board.lead-wake", target: controller.name, outcome: "queued", detail: nil)
             speech.respond("Board compatibility briefing is still queued.")
+        case .rejected:
+            boardCenter.setLeadWakeState(.failed)
+            auditBoard(action: "board.lead-wake", target: controller.name, outcome: "rejected", detail: "input-limit")
+            speech.respond("Board compatibility briefing could not be sent — try again when the card is ready.")
         }
     }
 

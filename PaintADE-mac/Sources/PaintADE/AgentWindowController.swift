@@ -1,6 +1,14 @@
 import AppKit
 import SwiftTerm
 
+/// Result of an automatic terminal input attempt. Board compatibility needs a
+/// third state so a rejected line is not mistaken for a queued assignment.
+enum AgentInputSendResult: Equatable {
+    case written
+    case queued
+    case rejected
+}
+
 /// SwiftTerm's `terminate()` sends SIGTERM to its shell PID only. Provider
 /// CLIs and their stdio MCP children commonly remain descendants of that
 /// shell, so stopping the shell alone can leave a live CLI outside PaintADE.
@@ -205,8 +213,8 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private weak var workspaceAnchorWindow: NSWindow?
     var onClose: ((AgentWindowController) -> Void)?
     /// User-initiated close requests can be confirmed by the app shell before
-    /// they terminate the underlying CLI process. Process termination itself
-    /// still calls `close()` directly.
+    /// they terminate the underlying CLI process. Unexpected process exits
+    /// stay visible as a failed card instead of calling `close()`.
     var onCloseRequest: ((AgentWindowController) -> Void)?
     var onFrameChanged: ((AgentWindowController) -> Void)?
     /// Terminal output changes the visual card. WindowManager uses this only
@@ -591,6 +599,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             case .cliMissing: title = "CLI MISSING"
             case .workspaceUnavailable: title = "WORKSPACE UNAVAILABLE"
             case .launchTimeout: title = "STARTUP ERROR"
+            case .processExited: title = "PROVIDER EXITED"
             case .peerChannelUnavailable: title = "PEER ERROR"
             case .persistence: title = "PERSISTENCE ERROR"
             case .unknown, nil: title = "ERROR"
@@ -631,10 +640,15 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         guard !isClosed else { return false }
         let directory: String
         if let workspace {
+            let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
             var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir), isDir.boolValue else {
+            guard FileManager.default.fileExists(atPath: workspace, isDirectory: &isDir),
+                  isDir.boolValue,
+                  !ProjectPathPolicy.isSymbolicLink(workspaceURL),
+                  FileManager.default.isReadableFile(atPath: workspace),
+                  FileManager.default.isWritableFile(atPath: workspace) else {
                 failLaunch(
-                    reason: "The workspace is unavailable.",
+                    reason: "The workspace is unavailable or is not readable and writable.",
                     kind: .workspaceUnavailable,
                     notify: true
                 )
@@ -749,7 +763,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             boardAssignmentId: nil,
             boardLeadWake: false,
             peerMessageID: messageID
-        )
+        ) == .written
     }
 
     /// Write a compact control line into this agent's terminal. If the
@@ -785,21 +799,27 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private var pendingInputTimeout: DispatchWorkItem?
     private var pendingInputRetry: DispatchWorkItem?
     private let pendingInputTimeoutInterval: TimeInterval = 30
-    private let pendingInputRetryInterval: TimeInterval = 0.4
+    private let pendingInputRetryMinimum: TimeInterval = 0.4
+    private let pendingInputRetryMaximum: TimeInterval = 4.0
+    private var pendingInputRetryDelay: TimeInterval = 0.4
+    private let maximumPendingInputs = 32
+    private let maximumInputCharacters = 32_000
     /// Board envelopes must not share the silent 30s drop — 90s then failDelivery.
     private let boardPendingTimeoutInterval: TimeInterval = 90
     private var boardPendingTimeout: DispatchWorkItem?
 
     @discardableResult
     func sendInput(_ text: String) -> Bool {
-        enqueueOrSend(text: text, boardAssignmentId: nil, boardLeadWake: false)
+        enqueueOrSend(text: text, boardAssignmentId: nil, boardLeadWake: false) == .written
     }
 
     /// Board assign / lead-wake path: tagged so timeouts call board fail paths.
-    /// - Returns `true` if written immediately (`pty`).
-    /// - Returns `false` if queued (`pty-queued`) — still a live receipt.
+    /// - Returns `.written` if written immediately (`pty`).
+    /// - Returns `.queued` if queued (`pty-queued`) — still a live receipt.
+    /// - Returns `.rejected` if validation or the bounded input queue refused
+    ///   the line; callers must not persist a new Board assignment then.
     @discardableResult
-    func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> Bool {
+    func sendBoardInput(_ text: String, boardAssignmentId: String? = nil, boardLeadWake: Bool = false) -> AgentInputSendResult {
         enqueueOrSend(
             text: text,
             boardAssignmentId: boardAssignmentId,
@@ -828,7 +848,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         boardAssignmentId: String?,
         boardLeadWake: Bool,
         peerMessageID: String? = nil
-    ) -> Bool {
+    ) -> AgentInputSendResult {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              text.count <= maximumInputCharacters else {
+            if let peerMessageID {
+                onPeerDeliveryFlushed?(self, peerMessageID, false)
+            }
+            return .rejected
+        }
         let entry = PendingInput(
             boardAssignmentId: boardAssignmentId,
             boardLeadWake: boardLeadWake,
@@ -838,6 +865,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         )
         let isBoard = boardAssignmentId != nil || boardLeadWake
         let isPeer = peerMessageID != nil
+
+        // Wake-ups are idempotent. Do not let repeated callbacks create a
+        // second PTY line for the same durable message.
+        if let peerMessageID,
+           pendingInputs.contains(where: { $0.peerMessageID == peerMessageID }) {
+            return .queued
+        }
 
         // Prefer the strict one-permit path (safe for busy TUIs).
         if isReadyForInput, isProviderInputSafe, pendingInputs.isEmpty {
@@ -849,7 +883,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                 if let peerMessageID {
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
-                return true
+                return .written
             }
         }
 
@@ -866,7 +900,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
                 NSLog("[Delivery] board force-send to \(name) (\(provider.id))")
-                return true
+                return .written
             }
         }
 
@@ -885,17 +919,26 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
                     onPeerDeliveryFlushed?(self, peerMessageID, true)
                 }
                 NSLog("[Delivery] peer/direct force-wake to \(name) (\(provider.id))")
-                return true
+                return .written
             }
         }
 
+        guard pendingInputs.count < maximumPendingInputs else {
+            if let peerMessageID {
+                onPeerDeliveryFlushed?(self, peerMessageID, false)
+            }
+            // A Board assignment is persisted only by BoardOrchestration after
+            // this call. Do not fire its timeout callback synchronously here:
+            // that callback would run before a provisional assignment exists.
+            return .rejected
+        }
         pendingInputs.append(entry)
         schedulePendingInputTimeout()
         if isPeer { schedulePendingInputRetry() }
         if isBoard {
             scheduleBoardPendingTimeout()
         }
-        return false
+        return .queued
     }
 
     /// Board compatibility keeps an explicit lead marker; peer messaging
@@ -1013,6 +1056,13 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             // The queue head remains intact until a fresh, live input permit
             // exists. This is the final no-loss backstop for stale callbacks.
             schedulePendingInputTimeout()
+            if pending.peerMessageID != nil {
+                pendingInputRetryDelay = min(
+                    pendingInputRetryDelay * 2,
+                    pendingInputRetryMaximum
+                )
+                schedulePendingInputRetry()
+            }
             return
         }
         pendingInputs.removeFirst()
@@ -1029,8 +1079,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         if pendingInputs.isEmpty {
             pendingInputTimeout?.cancel()
             pendingInputTimeout = nil
+            pendingInputRetryDelay = pendingInputRetryMinimum
         }
         if pendingInputs.contains(where: { $0.peerMessageID != nil }) {
+            pendingInputRetryDelay = pendingInputRetryMinimum
             schedulePendingInputRetry()
         } else {
             pendingInputRetry?.cancel()
@@ -1049,13 +1101,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     private func schedulePendingInputRetry() {
         guard pendingInputRetry == nil,
               pendingInputs.contains(where: { $0.peerMessageID != nil }) else { return }
+        let delay = pendingInputRetryDelay
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingInputRetry = nil
             self.flushNextPendingInputIfSafe()
         }
         pendingInputRetry = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + pendingInputRetryInterval, execute: retry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
     }
 
     private func schedulePendingInputTimeout() {
@@ -1139,6 +1192,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         pendingInputTimeout = nil
         pendingInputRetry?.cancel()
         pendingInputRetry = nil
+        pendingInputRetryDelay = pendingInputRetryMinimum
         for messageID in peerMessageIDs {
             onPeerDeliveryFlushed?(self, messageID, false)
         }
@@ -1417,6 +1471,26 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
 
     func processTerminated(source: TerminalView, exitCode: Int32?) {
-        close()
+        guard !isClosed, !didReportLaunchFailure, !didReportMissingProviderCLI else { return }
+        isReadyForInput = false
+        isProviderInputSafe = false
+        pendingInputTimeout?.cancel()
+        pendingInputTimeout = nil
+        pendingInputRetry?.cancel()
+        pendingInputRetry = nil
+        abandonPendingInputs()
+        releaseWorkspaceMCPConfiguration()
+        let reason: String
+        if let exitCode {
+            reason = exitCode == 0
+                ? "The \(provider.label) provider exited before it could accept more work."
+                : "The \(provider.label) provider exited unexpectedly (code \(exitCode))."
+        } else {
+            reason = "The \(provider.label) provider exited unexpectedly."
+        }
+        // Keep the card alive so the user can see and recover from a provider
+        // crash. A process exit is not a user close and must not erase the
+        // agent registry or durable peer context.
+        failLaunch(reason: reason, kind: .processExited, notify: true)
     }
 }

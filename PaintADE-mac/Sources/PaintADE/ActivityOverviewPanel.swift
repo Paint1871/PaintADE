@@ -1,5 +1,9 @@
 import AppKit
 
+private final class ActivityOverviewWindow: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 private final class ActivityRowButton: NSButton {
     var agentName: String?
 }
@@ -13,6 +17,7 @@ final class ActivityOverviewPanel {
     private var isPresented = false
     private var wantsPresentation = false
     private var outsideClickMonitor: Any?
+    private var keyDownMonitor: Any?
     private var workspaceFrameResolver = WorkspaceFrameResolver()
     private weak var attachedParent: NSWindow?
 
@@ -28,7 +33,7 @@ final class ActivityOverviewPanel {
     private static let maxHeight: CGFloat = 520
 
     init() {
-        panel = NSPanel(
+        panel = ActivityOverviewWindow(
             contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 180),
             styleMask: [.borderless],
             backing: .buffered,
@@ -44,6 +49,9 @@ final class ActivityOverviewPanel {
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.setAccessibilityElement(true)
+        panel.setAccessibilityLabel("PaintADE activity overview")
 
         glass = Theme.makeGlass(cornerRadius: 12, tintAlpha: Theme.glassAlphaPopup)
         panel.contentView = glass
@@ -51,6 +59,7 @@ final class ActivityOverviewPanel {
 
     deinit {
         if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        if let keyDownMonitor { NSEvent.removeMonitor(keyDownMonitor) }
     }
 
     var isVisible: Bool { isPresented }
@@ -79,7 +88,20 @@ final class ActivityOverviewPanel {
 
     func show() {
         wantsPresentation = true
-        guard rebuild() else { return }
+        guard rebuild() else {
+            // Closing Settings can briefly leave AppKit without a published
+            // workspace screen. Keep the user's explicit request alive and
+            // retry on the next run-loop turn instead of silently consuming it.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.wantsPresentation, !self.isPresented else { return }
+                guard self.rebuild() else {
+                    self.wantsPresentation = false
+                    return
+                }
+                self.presentAnchored()
+            }
+            return
+        }
         presentAnchored()
     }
 
@@ -91,6 +113,10 @@ final class ActivityOverviewPanel {
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
+        }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+            self.keyDownMonitor = nil
         }
         panel.orderOut(nil)
         panel.alphaValue = 0
@@ -104,15 +130,41 @@ final class ActivityOverviewPanel {
     func reanchorWorkspace() {
         guard wantsPresentation, rebuild() else { return }
         if !isPresented { presentAnchored() }
+        else { bringToFront() }
+    }
+
+    /// Agent cards are siblings of this panel under the same PaintADE
+    /// background window. Re-adding the panel above those siblings keeps the
+    /// read-only overview interactive after a card becomes key or a Space
+    /// transition reorders the child-window stack.
+    func bringToFront() {
+        guard isPresented, panel.isVisible else { return }
+        let frame = panel.frame
+        if let parent = attachedParent {
+            parent.removeChildWindow(panel)
+            parent.addChildWindow(panel, ordered: .above)
+        }
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
     }
 
     private func presentAnchored() {
         isPresented = true
-        installDismissMonitor()
         panel.alphaValue = 0
-        panel.orderFront(nil)
+        // The panel is not visible yet, so `bringToFront()` cannot reorder it
+        // until AppKit has put it into the child-window stack once.
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        bringToFront()
         Theme.animate(duration: 0.12, timingFunction: CAMediaTimingFunction(name: .easeOut)) { [weak self] in
             self?.panel.animator().alphaValue = 1
+        }
+        // Do not let the click that opened the panel immediately count as an
+        // outside click. Settings uses the same deferred-install boundary.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPresented else { return }
+            self.installDismissMonitor()
         }
     }
 
@@ -202,7 +254,16 @@ final class ActivityOverviewPanel {
         }
         glass.layoutSubtreeIfNeeded()
         let targetHeight = min(Self.maxHeight, max(118, root.fittingSize.height))
-        guard let screen = workspaceFrameResolver.resolve(screenProvider?()?.visibleFrame) else { return false }
+        // The background window is the authoritative workspace anchor. During
+        // a child-panel handoff AppKit can transiently report no NSScreen even
+        // though that anchor still has a valid frame; using it avoids dropping
+        // an explicit overview request or jumping to the primary monitor.
+        let candidateFrame = screenProvider?()?.visibleFrame
+            ?? attachedParent?.screen?.visibleFrame
+            ?? attachedParent?.frame
+        guard let screen = workspaceFrameResolver.resolve(candidateFrame) else {
+            return false
+        }
         let x = screen.maxX - Self.width - 24
         let y = screen.maxY - targetHeight - 72
         panel.setFrame(NSRect(x: x, y: y, width: Self.width, height: targetHeight), display: false)
@@ -255,7 +316,8 @@ final class ActivityOverviewPanel {
             subtitle: "\(agent.provider.label.uppercased()) · \(agent.capability.rawValue) · \(status.title)",
             trailing: status.title,
             color: statusColor(for: status.tone),
-            symbol: agent.provider.symbol
+            symbol: agent.provider.symbol,
+            interactive: true
         )
         row.target = self
         row.action = #selector(focusAgent(_:))
@@ -331,7 +393,8 @@ final class ActivityOverviewPanel {
             subtitle: detail,
             trailing: trailing,
             color: stateColor,
-            symbol: "rectangle.split.3x1"
+            symbol: "rectangle.split.3x1",
+            interactive: true
         )
         row.target = self
         row.action = #selector(focusAgent(_:))
@@ -407,13 +470,17 @@ final class ActivityOverviewPanel {
         return label
     }
 
-    private func compactRow(title: String, subtitle: String, trailing: String, color: NSColor, symbol: String) -> ActivityRowButton {
+    private func compactRow(title: String, subtitle: String, trailing: String, color: NSColor, symbol: String, interactive: Bool = false) -> ActivityRowButton {
         let row = ActivityRowButton(title: "", target: nil, action: nil)
         row.isBordered = false
         row.bezelStyle = .regularSquare
         row.wantsLayer = true
         row.layer?.cornerRadius = 7
         row.contentTintColor = .clear
+        row.setAccessibilityElement(true)
+        row.setAccessibilityRole(interactive ? .button : .group)
+        row.setAccessibilityLabel(title)
+        row.setAccessibilityHelp("\(subtitle) · \(trailing)")
         row.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         let icon = NSImageView()
@@ -468,11 +535,24 @@ final class ActivityOverviewPanel {
     }
 
     private func installDismissMonitor() {
-        guard outsideClickMonitor == nil else { return }
-        outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            guard let self, self.isPresented, event.window !== self.panel else { return event }
-            self.hide()
-            return event
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                guard let self, self.isPresented else { return event }
+                let eventScreenPoint = event.window?.convertPoint(toScreen: event.locationInWindow)
+                    ?? NSEvent.mouseLocation
+                guard event.window !== self.panel,
+                      !self.panel.frame.contains(eventScreenPoint) else { return event }
+                self.hide()
+                return event
+            }
+        }
+        if keyDownMonitor == nil {
+            keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.isPresented else { return event }
+                guard event.keyCode == 53 else { return event }
+                self.hide()
+                return nil
+            }
         }
     }
 }

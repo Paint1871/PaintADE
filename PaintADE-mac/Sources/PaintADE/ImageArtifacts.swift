@@ -21,6 +21,9 @@ private struct PersistedImageArtifact: Codable {
 }
 
 final class PaintADEImageArtifactStore {
+    private static let maximumArtifactBytes = 25 * 1024 * 1024
+    private static let maximumManifestBytes = 1 * 1024 * 1024
+    private static let maximumArtifactCount = 256
     private(set) var artifacts: [PaintADEImageArtifact] = []
     var onChanged: (([PaintADEImageArtifact]) -> Void)?
 
@@ -52,13 +55,17 @@ final class PaintADEImageArtifactStore {
     @discardableResult
     func ingest(sourceURL: URL) -> PaintADEImageArtifact? {
         let source = sourceURL.standardizedFileURL
-        guard fileManager.fileExists(atPath: source.path), Self.isImage(source) else {
+        guard !Self.isSymbolicLink(source),
+              Self.isRegularFile(source),
+              Self.fileSize(source) <= Self.maximumArtifactBytes,
+              Self.isImage(source) else {
             return nil
         }
 
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-            guard Self.isRealDirectory(directory) else { return nil }
+            guard Self.isRealDirectory(directory),
+                  artifacts.count < Self.maximumArtifactCount else { return nil }
 
             let id = UUID().uuidString.lowercased()
             let name = Self.safeName(source.deletingPathExtension().lastPathComponent)
@@ -66,7 +73,9 @@ final class PaintADEImageArtifactStore {
             let storedFilename = "\(id)-\(name).\(extensionName)"
             let destination = directory.appendingPathComponent(storedFilename)
             try fileManager.copyItem(at: source, to: destination)
-            guard Self.isRegularFile(destination), !Self.isSymbolicLink(destination) else {
+            guard Self.isRegularFile(destination),
+                  !Self.isSymbolicLink(destination),
+                  Self.fileSize(destination) <= Self.maximumArtifactBytes else {
                 try? fileManager.removeItem(at: destination)
                 return nil
             }
@@ -108,6 +117,9 @@ final class PaintADEImageArtifactStore {
         }
 
         let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+        guard !Self.isSymbolicLink(workspaceURL), Self.isRealDirectory(workspaceURL) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
         let assetsDirectory = workspaceURL.appendingPathComponent("assets", isDirectory: true)
         let destinationDirectory = workspaceURL
             .appendingPathComponent("assets", isDirectory: true)
@@ -124,13 +136,24 @@ final class PaintADEImageArtifactStore {
         let safeID = Self.safePathComponent(String(artifact.id.prefix(16)))
         let safeDisplayName = Self.safeDisplayName(artifact.displayName)
         let destination = destinationDirectory.appendingPathComponent("\(safeID)-\(safeDisplayName)")
-        guard !Self.isSymbolicLink(destination) else {
+        guard Self.isContained(destination, in: workspaceURL),
+              !Self.isSymbolicLink(destination) else {
             throw CocoaError(.fileWriteNoPermission)
         }
+        var createdDestination = false
         if !fileManager.fileExists(atPath: destination.path) {
+            guard !Self.isSymbolicLink(artifact.storedURL),
+                  Self.isRegularFile(artifact.storedURL),
+                  Self.fileSize(artifact.storedURL) <= Self.maximumArtifactBytes else {
+                throw CocoaError(.fileReadNoPermission)
+            }
             try fileManager.copyItem(at: artifact.storedURL, to: destination)
+            createdDestination = true
         }
-        guard !Self.isSymbolicLink(destination), Self.isRegularFile(destination) else {
+        guard !Self.isSymbolicLink(destination),
+              Self.isRegularFile(destination),
+              Self.fileSize(destination) <= Self.maximumArtifactBytes else {
+            if createdDestination { try? fileManager.removeItem(at: destination) }
             throw CocoaError(.fileReadUnknown)
         }
         try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
@@ -157,17 +180,20 @@ final class PaintADEImageArtifactStore {
               Self.isRegularFile(manifestURL) else {
             return
         }
-        guard let data = try? Data(contentsOf: manifestURL),
+        guard Self.fileSize(manifestURL) <= Self.maximumManifestBytes,
+              let data = try? Data(contentsOf: manifestURL),
               let records = try? JSONDecoder().decode([PersistedImageArtifact].self, from: data) else {
             return
         }
+        guard records.count <= Self.maximumArtifactCount else { return }
 
         artifacts = records.compactMap { record in
             guard Self.isSafeStoredFilename(record.storedFilename) else { return nil }
             let storedURL = directory.appendingPathComponent(record.storedFilename)
             guard Self.isContained(storedURL, in: directory),
                   !Self.isSymbolicLink(storedURL),
-                  Self.isRegularFile(storedURL) else { return nil }
+                  Self.isRegularFile(storedURL),
+                  Self.fileSize(storedURL) <= Self.maximumArtifactBytes else { return nil }
             return PaintADEImageArtifact(
                 id: record.id,
                 displayName: Self.safeDisplayName(record.displayName),
@@ -236,6 +262,11 @@ final class PaintADEImageArtifactStore {
             return false
         }
         return type == .typeRegular
+    }
+
+    private static func fileSize(_ url: URL) -> Int {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.intValue ?? Int.max
     }
 
     private static func isContained(_ url: URL, in directory: URL) -> Bool {
@@ -445,11 +476,18 @@ final class PaintADEImageArtifactTrayView: NSView {
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(closeButton)
 
+        // The tray collapses to a zero-height constraint while hidden. Keep
+        // the internal padding constraints soft so AppKit does not emit a
+        // required-constraint conflict for an intentionally collapsed tray.
+        let scrollTop = scrollView.topAnchor.constraint(equalTo: topAnchor, constant: 8)
+        scrollTop.priority = .defaultHigh
+        let scrollBottom = scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8)
+        scrollBottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             scrollView.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -4),
-            scrollView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            scrollTop,
+            scrollBottom,
             stackView.heightAnchor.constraint(equalToConstant: 52),
             closeButton.topAnchor.constraint(equalTo: topAnchor, constant: 5),
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
@@ -663,7 +701,7 @@ final class PaintADEImagePreviewPanel: NSPanel, NSWindowDelegate {
         closeButton.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(closeButton)
 
-        configureZoomButton(zoomOutButton, title: "−", accessibilityLabel: "Zoom verkleinern", action: #selector(zoomOutClicked))
+        configureZoomButton(zoomOutButton, title: "−", accessibilityLabel: "Zoom out", action: #selector(zoomOutClicked))
         configureZoomButton(zoomResetButton, title: "100%", accessibilityLabel: "Reset zoom", action: #selector(zoomResetClicked))
         configureZoomButton(zoomInButton, title: "+", accessibilityLabel: "Zoom in", action: #selector(zoomInClicked))
         root.addSubview(zoomOutButton)

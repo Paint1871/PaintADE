@@ -60,7 +60,10 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   GPT-/API-Key-Realtime-Grenze. Jede Seite zeigt einen kompakten Live-Status;
   `App safety` und `Agent rights` bleiben ausdrücklich getrennte Scopes.
   Settings ist über den Dock, **View → Settings…** und `⌘,` erreichbar und
-  öffnet beim erneuten Anzeigen wieder die Overview.
+  öffnet beim erneuten Anzeigen wieder die Overview. Die read-only Activity-
+  Übersicht ist zusätzlich direkt über **View → Activity overview…** erreichbar.
+  Sie schließt per `Esc` oder Klick außerhalb; VoiceOver erhält beschriftete
+  Gruppen für reine Statuszeilen sowie fokussierbare Button-Zeilen für Agenten.
 - Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
   zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
   Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste
@@ -84,6 +87,8 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   `AGENT · STARTING/READY`, `TASK · CREATED/DELIVERED/IN PROGRESS/COMPLETE/ERROR`
   sowie konkrete CLI-, Workspace-, Timeout-, Peer- und Persistenzfehler. Die
   vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
+  Ein unerwarteter Provider-Exit bleibt als sichtbare `AGENT · ERROR`-Karte mit
+  Exit-Ursache bestehen und wird nicht als User-Close oder Erfolg projiziert.
   `DELIVERED` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
   Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
 - Namenlose Provider-Agenten erhalten aus einem gemeinsamen Pool kurzer,
@@ -156,16 +161,17 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
 - Providerkarten zeigen den expliziten MCP-Zustand `native-mcp`, `cli-fallback` oder `unavailable`; OpenCode wird nur nach einer strukturellen JSON/JSONC-Prüfung als nativ markiert, Details der gemeinsamen Matrix stehen in `docs/current-state.md`.
 - Die Bridge ist pro PaintADE-Prozess single-instance-gesperrt; CLI/MCP-Aufrufe haben endliche Timeouts, Gemini-/Qwen-Leases sind symlink- und crashfest, PTY-Starts prüfen Workspace/Prozessidentität, und Grok Realtime begrenzt Audio sowie Handshake. MacOS Voice Processing/AEC wird versucht und bei inkompatibler Audio-Route automatisch übersprungen; der lokale Output-Gate verhindert auch im Fallback, dass die eigene Antwort als neuer Voice-Auftrag zurückläuft.
+- Bridge-Requests werden vor dem JSON-Parsing owner-only und mit `O_NOFOLLOW` gelesen, auf 128 KiB begrenzt und bei Überschreitung verworfen; Responses sind auf 512 KiB begrenzt und werden bereits bei der app-seitigen JSON-Erzeugung mit einem 480-KiB-Payload-Budget abgebrochen. Symlink- oder dateiförmige Inbox-/Outbox-Pfade stoppen den Bridge-Start fail-closed; ein bloßer Mode-Enforcement-Fehler veröffentlicht keine User-Session. Der MCP-stdio-Reader begrenzt newline-delimited Request-Zeilen streaming-basiert, bevor eine überlange Zeile allokiert wird. Lokale Preview-Navigation bleibt auf den Workspace und HTML/HTM-Hauptdokumente beschränkt.
 - Keine Secrets in Nachrichten, Logs oder Auditdaten. Zugangsdaten bleiben in lokaler Konfiguration, Keychain oder dem vorgesehenen OAuth-Store.
 - Der SafetyGate klassifiziert nach einem optionalen Voice-Task-Rewrite den tatsächlich versendeten finalen Text; ein Rewrite ist keine Shell-Sandbox. Normale Logs bleiben content-free. Rohdiagnostik ist nur lokal über `PAINTADE_DEBUG_DIAGNOSTICS=1` erlaubt.
 - Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Der Store prüft Launch/Migration und danach alle 15 Minuten mit denselben `StorageRetention`-Konstanten. Peer-Bodies und Board-JSON sind dauerhafter Volltext; nur normale Logs/Auditdaten bleiben content-free. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
-- Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten.
+- Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten. Die Inbox-Antwort enthält zunächst nur Metadaten; Volltext braucht den expliziten Nachrichtenabruf.
 - Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche absichtlich verborgen. Buddy, Bild-Tray, Voice-Dock und `⌥⌘V` sind im neuen Text-only-Default ausgeblendet und erscheinen erst nach explizitem Voice-Opt-in; danach verwenden Buddy, Dock-Schalter und `⌥⌘V` denselben Start-/Stop-Toggle.
 - Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — `delivered` gilt erst nach dem durable Inbox-Pull des Ziel-Agenten.
 - Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Bestätigungsaktionen halten stabile IDs, verfallen nach 20 Sekunden und werden bei Realtime-Abbruch gelöscht. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
 - Grok Voice kann Browserkarten über `paintade_list_browsers` als Metadaten auflisten, über `paintade_focus_browser` fokussieren und über `paintade_close_browser` plus `paintade_confirm_close_browser` mit Bestätigung schließen. Seiteninhalt wird dabei nie an Voice übergeben; bei mehreren Karten braucht Voice eine stabile ID oder einen eindeutigen Titel.
-- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Bildreferenz nur vorbereiten und den manuellen Prompt nicht absenden; ein ausdrücklicher Voice-Auftrag kann über `paintade_list_images`/`image_id` eine PeerMessage mit Bildreferenz senden; Thumbnail-X → gespeichertes Artefakt löschen. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert.
+- Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Bildreferenz nur vorbereiten und den manuellen Prompt nicht absenden; ein ausdrücklicher Voice-Auftrag kann über `paintade_list_images`/`image_id` eine PeerMessage mit Bildreferenz senden; Thumbnail-X → gespeichertes Artefakt löschen. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert. Das Manifest ist auf 1 MiB/256 Einträge, ein Artefakt auf 25 MiB begrenzt; Voice-Aufträge schreiben nur workspace-relative Bildpfade.
 - Fullscreen-, Fensteranker- und Resize-Logik nicht nebenbei ändern. Diese Bereiche hängen zusammen und müssen nach Swift-Änderungen mit Build/App-Test geprüft werden.
 
 ## Typische Befehle

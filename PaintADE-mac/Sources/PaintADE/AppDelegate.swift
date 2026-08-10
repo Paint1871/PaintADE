@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var pendingGrokConfirmation: GrokPendingConfirmation?
     private var grokConfirmationHandle: ConfirmationCoordinator.Handle?
     private var grokOAuthLogin: Process?
+    private var grokOAuthLoginTimeout: DispatchWorkItem?
+    private var grokOAuthLoginTimedOut = false
     private var bridgeServer: BridgeServer?
     private var bridgeStartFailureReason: String?
     private var boardTickTimer: Timer?
@@ -496,7 +498,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
         }
         settingsPanel.onOpenActivityOverview = { [weak self] in
-            self?.activityOverview.toggle()
+            // This row is an explicit "Open" action. It must be idempotent
+            // even if a previous workspace-screen transition left the panel's
+            // presentation request pending.
+            self?.activityOverview.show()
         }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
@@ -711,6 +716,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         grokRealtimePanel = nil
         grokOAuthLogin?.terminate()
         grokOAuthLogin = nil
+        grokOAuthLoginTimeout?.cancel()
+        grokOAuthLoginTimeout = nil
         bridgeServer?.stop()
         bridgeServer = nil
         windowManager.shutdownForAppTermination()
@@ -1106,6 +1113,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let spawnDepth = authority.agentID == nil
                     ? 0
                     : authority.agentDepth(windowManager: windowManager) + 1
+                guard validOptionalArg(request.args, "task", max: PeerMessaging.maxMessageLength),
+                      validOptionalArg(request.args, "name", max: 80),
+                      validOptionalArg(request.args, "conversation_id", max: PeerMessaging.maxConversationIDLength) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Spawn optional arguments are invalid.", data: nil)
+                }
                 let task = cleanArg(request.args["task"], max: PeerMessaging.maxMessageLength)
                 let conversationID = cleanArg(request.args["conversation_id"], max: PeerMessaging.maxConversationIDLength)
                 guard !request.args.keys.contains("conversation_id") || conversationID != nil else {
@@ -1175,21 +1187,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             request,
                             ok: false,
                             error: .unavailable,
-                            message: "\(outcome.launch.name) started, but the safety confirmation could not be requested; the initial task was not sent.",
+                            message: "\(outcome.launch.name) is starting, but the safety confirmation could not be requested; the initial task was not sent.",
                             data: data
                         )
                     }
                     return bridgeResponse(
                         request,
-                        message: "\(outcome.launch.name) started — safety confirmation requested; the initial task is created only after approval.",
+                        message: "\(outcome.launch.name) is starting — safety confirmation requested; the initial task is created only after approval.",
                         data: data
                     )
                 }
-                return bridgeResponse(request, message: "\(outcome.launch.name) started — peer messages are ready.", data: data)
+                return bridgeResponse(request, message: "\(outcome.launch.name) is starting — peer delivery readiness is pending.", data: data)
 
             case .peerSend:
-                guard let target = cleanArg(request.args["to"], max: 80)
-                        ?? cleanArg(request.args["target"], max: 80),
+                guard validOptionalArg(request.args, "to", max: 80),
+                      validOptionalArg(request.args, "target", max: 80),
+                      validOptionalArg(request.args, "conversation_id", max: PeerMessaging.maxConversationIDLength),
+                      validOptionalArg(request.args, "reply_to", max: 160) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Peer send optional arguments are invalid.", data: nil)
+                }
+                let directTarget = cleanArg(request.args["to"], max: 80)
+                let aliasTarget = cleanArg(request.args["target"], max: 80)
+                guard directTarget == nil || aliasTarget == nil || directTarget == aliasTarget else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "to and target cannot name different agents.", data: nil)
+                }
+                guard let target = directTarget ?? aliasTarget,
                       let text = cleanArg(request.args["text"], max: PeerMessaging.maxMessageLength) else {
                     return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Target and message are required.", data: nil)
                 }
@@ -1268,6 +1290,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, message: "Message is \(status.rawValue).", data: PeerMessaging.messageData(message))
 
             case .memoryWrite:
+                guard validOptionalArg(request.args, "scope_id", max: 160),
+                      validOptionalArg(request.args, "conversation_id", max: 160) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Memory scope ids are invalid.", data: nil)
+                }
+                let scopeID = cleanArg(request.args["scope_id"], max: 160)
+                let conversationID = cleanArg(request.args["conversation_id"], max: 160)
+                guard scopeID == nil || conversationID == nil || scopeID == conversationID else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope_id and conversation_id cannot differ.", data: nil)
+                }
                 guard let scopeRaw = cleanArg(request.args["scope"], max: 20),
                       let scope = PeerMemoryScope(rawValue: scopeRaw),
                       let key = cleanArg(request.args["key"], max: PeerMessaging.maxKeyLength),
@@ -1276,7 +1307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 let entry = try windowManager.writePeerMemory(
                     scope: scope,
-                    scopeID: cleanArg(request.args["scope_id"] ?? request.args["conversation_id"], max: 160),
+                    scopeID: scopeID ?? conversationID,
                     key: key,
                     value: value,
                     authority: authority
@@ -1284,10 +1315,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return bridgeResponse(request, message: "Memory stored.", data: PeerMessaging.memoryData(entry))
 
             case .memoryRead, .memorySearch:
-                let scope = cleanArg(request.args["scope"], max: 20).flatMap(PeerMemoryScope.init(rawValue:))
+                guard validOptionalArg(request.args, "scope", max: 20),
+                      validOptionalArg(request.args, "scope_id", max: 160),
+                      validOptionalArg(request.args, "conversation_id", max: 160),
+                      validOptionalArg(request.args, "key", max: PeerMessaging.maxKeyLength),
+                      validOptionalArg(request.args, "query", max: 2_000) else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Memory arguments are invalid.", data: nil)
+                }
+                let scopeID = cleanArg(request.args["scope_id"], max: 160)
+                let conversationID = cleanArg(request.args["conversation_id"], max: 160)
+                guard scopeID == nil || conversationID == nil || scopeID == conversationID else {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope_id and conversation_id cannot differ.", data: nil)
+                }
+                let scopeRaw = cleanArg(request.args["scope"], max: 20)
+                if let scopeRaw, PeerMemoryScope(rawValue: scopeRaw) == nil {
+                    return bridgeResponse(request, ok: false, error: .invalidArgs, message: "scope must be shared, thread, or agent.", data: nil)
+                }
+                let scope = scopeRaw.flatMap(PeerMemoryScope.init(rawValue:))
                 let entries = try windowManager.readPeerMemory(
                     scope: scope,
-                    scopeID: cleanArg(request.args["scope_id"] ?? request.args["conversation_id"], max: 160),
+                    scopeID: scopeID ?? conversationID,
                     key: cleanArg(request.args["key"], max: PeerMessaging.maxKeyLength),
                     query: command == .memorySearch ? cleanArg(request.args["query"], max: 2_000) : nil,
                     limit: max(1, min(Int(request.args["limit"] ?? "50") ?? 50, 200)),
@@ -1627,6 +1674,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return trimmed
     }
 
+    private func validOptionalArg(_ args: [String: String], _ key: String, max: Int) -> Bool {
+        args[key] == nil || cleanArg(args[key], max: max) != nil
+    }
+
     private struct PreviewLaunch {
         let researchID: String
         let kind: String
@@ -1646,6 +1697,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// general-purpose bridge command.
     private func handlePreviewRequest(_ request: BridgeProtocol.Request, authority: CallerAuthority) -> BridgeProtocol.Response {
         guard didCreateWorkspace else { return workspaceStarting(request) }
+        guard validOptionalArg(request.args, "url", max: 12_000),
+              validOptionalArg(request.args, "path", max: 1_000),
+              validOptionalArg(request.args, "title", max: 160) else {
+            return bridgeResponse(request, ok: false, error: .invalidArgs, message: "Preview arguments are invalid.", data: nil)
+        }
 
         let rawURL = cleanArg(request.args["url"], max: 12_000)
         let relativePath = cleanArg(request.args["path"], max: 1_000)
@@ -1737,11 +1793,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func bridgeResponse(_ request: BridgeProtocol.Request, ok: Bool = true, error: BridgeProtocol.ErrorCode? = nil, message: String?, data: Any?) -> BridgeProtocol.Response {
-        var dataJSON: String?
-        if let data, let encoded = try? JSONSerialization.data(withJSONObject: data) {
-            dataJSON = String(data: encoded, encoding: .utf8)
+        if let data {
+            guard let encoded = BridgeProtocol.boundedJSONData(data),
+                  let dataJSON = String(data: encoded, encoding: .utf8) else {
+                return BridgeProtocol.Response(
+                    requestID: request.id,
+                    ok: false,
+                    errorCode: .unavailable,
+                    message: "The response payload was invalid or exceeded the bridge size limit.",
+                    dataJSON: nil
+                )
+            }
+            return BridgeProtocol.Response(
+                requestID: request.id,
+                ok: ok,
+                errorCode: error,
+                message: message,
+                dataJSON: dataJSON
+            )
         }
-        return BridgeProtocol.Response(requestID: request.id, ok: ok, errorCode: error, message: message, dataJSON: dataJSON)
+        return BridgeProtocol.Response(requestID: request.id, ok: ok, errorCode: error, message: message, dataJSON: nil)
     }
 
     private func agentLaunchData(_ result: AgentLaunchResult) -> [String: Any] {
@@ -1833,6 +1904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.reanchorWorkspace()
         activityOverview.attach(to: backgroundWindow)
         activityOverview.reanchorWorkspace()
+        activityOverview.bringToFront()
         settingsPanel.attach(to: backgroundWindow)
         settingsPanel.reanchorWorkspace()
         onboardingPanel.attach(to: backgroundWindow)
@@ -2033,9 +2105,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ensureGrokRealtimePanel(forceShow: true)
             grokRealtimePanel?.showSpeechBubble()
         } else {
-            if grokRealtimeVoice?.isActive == true {
-                stopGrokRealtimeVoice(showPanel: false)
-            }
+            // Hiding the Buddy is a presentation choice. Voice controls and
+            // an already-running Realtime session remain independent, so a
+            // user can keep working without a floating character.
             grokRealtimePanel?.hide()
         }
         updateVoiceInterfaceMenu()
@@ -2100,17 +2172,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         process.arguments = ["login", "--oauth"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in
+        grokOAuthLoginTimedOut = false
+        process.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
-                self?.grokOAuthLogin = nil
-                self?.settingsPanel.refreshIfVisible()
-                self?.onboardingCoordinator?.refresh()
-                self?.windowManager.speech.respond("Grok OAuth was updated.")
+                guard let self else { return }
+                self.grokOAuthLoginTimeout?.cancel()
+                self.grokOAuthLoginTimeout = nil
+                self.grokOAuthLogin = nil
+                self.settingsPanel.refreshIfVisible()
+                self.onboardingCoordinator?.refresh()
+                let state = GrokOAuthStore.shared.state()
+                let message: String
+                if self.grokOAuthLoginTimedOut {
+                    message = "Grok OAuth login timed out. Nothing was changed."
+                } else if process.terminationStatus == 0,
+                          case .connected = state {
+                    message = "Grok OAuth is connected."
+                } else {
+                    message = "Grok OAuth login did not complete. Check the Grok CLI and try again."
+                }
+                self.windowManager.speech.respond(message)
             }
         }
         do {
             try process.run()
             grokOAuthLogin = process
+            let timeout = DispatchWorkItem { [weak self, weak process] in
+                guard let self, let process, process.isRunning else { return }
+                self.grokOAuthLoginTimedOut = true
+                process.terminate()
+            }
+            grokOAuthLoginTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
             windowManager.speech.respond("Grok OAuth login opened in the browser.")
         } catch {
             showGrokAlert(title: "Grok OAuth could not start", message: error.localizedDescription)
@@ -2861,11 +2954,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let requestedLimit = (arguments["limit"] as? Int) ?? PeerMessaging.defaultInboxLimit
             let limit = max(1, min(requestedLimit, PeerMessaging.maxInboxLimit))
-            let messages = windowManager.currentPeerInboxForVoice(limit: limit)
+            let messages: [PeerMessage]
+            do {
+                messages = try windowManager.currentPeerInboxForVoice(limit: limit)
+            } catch {
+                return [
+                    "ok": false,
+                    "error": "The peer inbox could not be read safely because persistence is unavailable.",
+                ]
+            }
             let summary = messages.isEmpty
                 ? "No new peer messages for currently open agents."
                 : String(messages.map {
-                    "New peer message to \($0.targetName) from \($0.senderName): \($0.body)"
+                    "New peer message to \($0.targetName) from \($0.senderName). Message ID: \($0.id)."
                 }.joined(separator: "\n").prefix(8_000))
 
             return [
@@ -3069,12 +3170,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let artifact = imageArtifacts.artifact(id: imageID) else {
                 return ["ok": false, "error": "The saved image is no longer available."]
             }
+            guard let workspace = targetRecord.workspace,
+                  !workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return [
+                    "ok": false,
+                    "error": "Image references require the target agent to have a workspace.",
+                ]
+            }
             do {
                 let materializedURL = try imageArtifacts.materializedURL(
                     for: artifact,
-                    workspace: targetRecord.workspace
+                    workspace: workspace
                 )
-                finalText += "\n\nImage reference from PaintADE:\nFile: \(materializedURL.path)\nDisplay name: \(artifact.displayName)\n\nUse this image file as a reference for the task."
+                let workspaceURL = URL(fileURLWithPath: workspace, isDirectory: true)
+                    .standardizedFileURL
+                let workspacePrefix = workspaceURL.path.hasSuffix("/")
+                    ? workspaceURL.path
+                    : workspaceURL.path + "/"
+                guard materializedURL.path.hasPrefix(workspacePrefix) else {
+                    return ["ok": false, "error": "The image reference escaped the agent workspace."]
+                }
+                let relativePath = String(materializedURL.path.dropFirst(workspacePrefix.count))
+                finalText += "\n\nImage reference from PaintADE:\nArtifact ID: \(artifact.id)\nRelative file: \(relativePath)\nDisplay name: \(artifact.displayName)\n\nUse this workspace-relative image file as a reference for the task."
                 imageName = artifact.displayName
             } catch {
                 return ["ok": false, "error": "The image reference could not be prepared in the agent workspace."]
@@ -3170,6 +3287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openSettingsMenu(_ sender: Any?) {
         settingsPanel.show()
+    }
+
+    @objc private func openActivityOverviewMenu(_ sender: Any?) {
+        activityOverview.show()
     }
 
     @objc private func arrangeWindows(_ sender: Any?) {
@@ -3320,6 +3441,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         commandCenterItem.target = self
         viewMenu.addItem(commandCenterItem)
         self.commandCenterItem = commandCenterItem
+        let activityOverviewItem = NSMenuItem(
+            title: "Activity overview…",
+            action: #selector(openActivityOverviewMenu(_:)),
+            keyEquivalent: ""
+        )
+        activityOverviewItem.target = self
+        viewMenu.addItem(activityOverviewItem)
         let settingsItem = NSMenuItem(
             title: "Settings…",
             action: #selector(openSettingsMenu(_:)),

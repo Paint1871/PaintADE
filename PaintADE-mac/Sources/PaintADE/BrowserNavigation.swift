@@ -69,6 +69,14 @@ enum BrowserNavigation {
         return isWithin(resolvedURL, root: resolvedRoot)
     }
 
+    static func isAllowedLocalPreviewDocumentURL(_ url: URL, within root: URL) -> Bool {
+        guard isAllowedLocalPreviewURL(url, within: root),
+              ["html", "htm"].contains(url.pathExtension.lowercased()) else {
+            return false
+        }
+        return true
+    }
+
     private static func isWithin(_ url: URL, root: URL) -> Bool {
         let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
         return url.path == root.path || url.path.hasPrefix(rootPath)

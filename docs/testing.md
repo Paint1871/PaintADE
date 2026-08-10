@@ -1,6 +1,6 @@
 # PaintADE – Test- und Privacy-Runbook
 
-**Stand:** 2026-08-09. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
+**Stand:** 2026-08-10. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
 
 ## Automatische Prüfung
 
@@ -16,14 +16,15 @@ swift run PaintADEMCP --selftest
 PaintADE.app/Contents/MacOS/PaintADE --selftest
 ```
 
-Erwartung (2026-08-09):
+Erwartung (2026-08-10):
 
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (76 Fälle; inklusive Provider-Readiness, Board-/Peer-CAS, Intent-/Canvas-Pure-Tests, Agent-Namenspool, Voice-Close-Targets und Legacy-Schema-Fail-soft) |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (82 Fälle; zusätzlich Provider-Exit-Projektion, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start und lokale Preview-Grenzen) |
 | `PaintADE --selftest` | **75 passed, 0 failed** |
-| `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
+| `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, bounded stdio-Request-Reader, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
+| `swift build -Xswiftc -warn-concurrency` | grün; bekannte Swift-6-Migrationswarnungen in bestehenden AppKit-/Formatter-Stellen bleiben separat offen |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
 
 Die macOS-GitHub-Action (`.github/workflows/macos.yml`) führt dieselben Schritte
@@ -43,7 +44,8 @@ Bridge-Helfer.
   echte OAuth/Mic-Session.
 - **XCTest:** u. a. SafetyGate nach Rewrite, Audit-Rotation und Dateirechte,
   Peer-/Memory-Retention (nur terminale/alte Zeilen), Bridge zweite Instanz /
-  CLI-Timeout, Qwen-Symlink- und Qwen/Gemini-Recovery-Leases, OpenCode-JSONC-
+  CLI-Timeout, bounded Bridge-Responses, fehlgeschlagenen Request-Konsum,
+  symlink-sicheren Inbox-/Outbox-Start, Qwen-Symlink- und Qwen/Gemini-Recovery-Leases, OpenCode-JSONC-
   Probe, Projektpfad-Symlinkgrenzen, Bildmanifest-Traversal/Symlinkschutz,
   PersistenceCoordinator-Debounce, atomarer Layout-Snapshot und die gemeinsame
   Command-Feedback-Zustandsfolge für Text, Fusion Voice und Bestätigungen.
@@ -97,7 +99,9 @@ Systemrechte und werden manuell als Bundle geprüft:
    beim Restaurieren nicht den Terminal-Fokus übernehmen; **Hide Voice Buddy**
    muss ihn ausblenden, während Voice controls in Dock und Settings erhalten
    bleiben. **Activity** muss Inline-Zählungen zeigen, bevor die vollständige
-   read-only Übersicht geöffnet wird.
+   read-only Übersicht geöffnet wird; die Übersicht muss sich mit `Esc` oder
+   einem Klick außerhalb schließen lassen und ihre Zeilen in VoiceOver
+   beschriftet ausgeben.
 4. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
 5. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im

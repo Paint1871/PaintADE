@@ -140,6 +140,34 @@ final class SessionStore {
             initializationError = .unavailable
             return false
         }
+        // Read the version before touching the schema. An unsupported future
+        // database must remain byte-for-byte untouched so a newer build can
+        // still open it after this process exits.
+        var version: Int32 = 0
+        var versionStatement: OpaquePointer?
+        guard let db,
+              sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &versionStatement, nil) == SQLITE_OK,
+              sqlite3_step(versionStatement) == SQLITE_ROW else {
+            sqlite3_finalize(versionStatement)
+            log("could not read database schema version")
+            return failMigration()
+        }
+        version = sqlite3_column_int(versionStatement, 0)
+        sqlite3_finalize(versionStatement)
+        guard version <= Self.currentSchemaVersion else {
+            log("unsupported database schema version \(version)")
+            return failMigration()
+        }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not begin schema migration transaction")
+            return failMigration()
+        }
+        var migrationCommitted = false
+        defer {
+            if !migrationCommitted {
+                sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
+            }
+        }
         guard execute("""
             CREATE TABLE IF NOT EXISTS windows (
                 sort_order INTEGER PRIMARY KEY,
@@ -188,23 +216,6 @@ final class SessionStore {
                 sort_order INTEGER NOT NULL
             );
             """, operation: "create browser cards") else { return failMigration() }
-
-        var version: Int32 = 0
-        var stmt: OpaquePointer?
-        guard let db,
-              sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK,
-              sqlite3_step(stmt) == SQLITE_ROW else {
-            sqlite3_finalize(stmt)
-            log("could not read database schema version")
-            return failMigration()
-        }
-        version = sqlite3_column_int(stmt, 0)
-        sqlite3_finalize(stmt)
-
-        guard version <= Self.currentSchemaVersion else {
-            log("unsupported database schema version \(version)")
-            return failMigration()
-        }
 
         if version == 0 {
             // Gate the version bump on ALTER success: a failed ALTER leaves
@@ -362,6 +373,11 @@ final class SessionStore {
                 return failMigration()
             }
         }
+        guard sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            log("could not commit schema migration transaction")
+            return failMigration()
+        }
+        migrationCommitted = true
         _ = pruneExpiredData()
         return true
     }
@@ -789,6 +805,29 @@ final class SessionStore {
         }
     }
 
+    /// Safety-critical callers must distinguish an empty inbox from an
+    /// unavailable/corrupt store. The legacy array facade remains for
+    /// non-critical UI caches, while peer delivery and voice use this path.
+    func loadPeerMessagesOrThrow(
+        targetAgentID: String? = nil,
+        senderAgentID: String? = nil,
+        status: PeerMessageStatus? = nil,
+        targetAgentIDs: Set<String>? = nil,
+        limit: Int = PeerMessaging.defaultInboxLimit,
+        unreadOnly: Bool = false,
+        nonTerminalOnly: Bool = false
+    ) throws -> [PeerMessage] {
+        try loadPeerMessagesThrowing(
+            targetAgentID: targetAgentID,
+            senderAgentID: senderAgentID,
+            status: status,
+            targetAgentIDs: targetAgentIDs,
+            limit: limit,
+            unreadOnly: unreadOnly,
+            nonTerminalOnly: nonTerminalOnly
+        )
+    }
+
     private func loadPeerMessagesThrowing(
         targetAgentID: String? = nil,
         senderAgentID: String? = nil,
@@ -1145,11 +1184,12 @@ final class SessionStore {
 
     /// Removes the registry entry (and clears the current pointer when it
     /// points at this project) in ONE transaction. Never touches the folder.
-    func forgetProject(id: String) {
-        guard isOperational, let db else { return }
+    @discardableResult
+    func forgetProject(id: String) -> Bool {
+        guard isOperational, let db else { return false }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin forget-project transaction")
-            return
+            return false
         }
         var stmt: OpaquePointer?
         var ok = sqlite3_prepare_v2(db, "DELETE FROM projects WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK
@@ -1165,10 +1205,11 @@ final class SessionStore {
         }
         sqlite3_finalize(stmt)
         if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
-            return
+            return true
         }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("forget project failed")
+        return false
     }
 
     func currentProjectID() -> String? {
@@ -1189,11 +1230,12 @@ final class SessionStore {
         return value
     }
 
-    func setCurrentProject(id: String?) {
-        guard isOperational, let db else { return }
+    @discardableResult
+    func setCurrentProject(id: String?) -> Bool {
+        guard isOperational, let db else { return false }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin set-current transaction")
-            return
+            return false
         }
         var ok = sqlite3_exec(db, "DELETE FROM meta WHERE key = 'current_project';", nil, nil, nil) == SQLITE_OK
         if ok, let id {
@@ -1205,9 +1247,10 @@ final class SessionStore {
             sqlite3_finalize(stmt)
         }
         if ok, sqlite3_exec(db, "COMMIT TRANSACTION;", nil, nil, nil) == SQLITE_OK {
-            return
+            return true
         }
         sqlite3_exec(db, "ROLLBACK TRANSACTION;", nil, nil, nil)
         log("set current project failed")
+        return false
     }
 }

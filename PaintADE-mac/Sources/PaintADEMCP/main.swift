@@ -17,6 +17,7 @@ enum PaintADEMCP {
     static let preferredProtocolVersion = "2026-07-28"
     static let supportedProtocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
     static let peerProviderIDs: Set<String> = ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
+    private static let maximumRequestLineBytes = 128 * 1024
 
     static func negotiatedProtocolVersion(for clientVersion: String?) -> String {
         guard let clientVersion,
@@ -27,20 +28,109 @@ enum PaintADEMCP {
     }
 
     static func run() {
-        while let line = readLine() {
-            guard let data = line.data(using: .utf8),
-                  let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                respond(id: nil, error: ["code": -32700, "message": "Parse error"])
-                continue
+        let reader = BoundedLineReader(handle: .standardInput, maximumBytes: maximumRequestLineBytes)
+        while true {
+            switch reader.next() {
+            case .line(let line):
+                guard let data = line.data(using: .utf8),
+                      let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    respondInvalidRequest(error: ["code": -32700, "message": "Parse error"])
+                    continue
+                }
+                handle(request)
+            case .oversized:
+                respondInvalidRequest(error: ["code": -32600, "message": "Request line is too large"])
+            case .invalidEncoding:
+                respondInvalidRequest(error: ["code": -32700, "message": "Parse error"])
+            case .endOfFile:
+                return
             }
-            handle(request)
+        }
+    }
+
+    /// Reads newline-delimited MCP messages without ever accumulating an
+    /// unbounded line. `readLine()` allocates the complete attacker-controlled
+    /// line before the old length check could run, so a peer could exhaust the
+    /// MCP host before the request was rejected. Oversized lines are drained
+    /// through their newline so the next request remains usable.
+    private final class BoundedLineReader {
+        enum Result {
+            case line(String)
+            case oversized
+            case invalidEncoding
+            case endOfFile
+        }
+
+        private let maximumBytes: Int
+        private let readChunk: () -> Data
+        private var buffer = Data()
+        private var discardingOversizedLine = false
+
+        init(handle: FileHandle, maximumBytes: Int) {
+            self.maximumBytes = maximumBytes
+            self.readChunk = { handle.readData(ofLength: 16 * 1024) }
+        }
+
+        init(maximumBytes: Int, readChunk: @escaping () -> Data) {
+            self.maximumBytes = maximumBytes
+            self.readChunk = readChunk
+        }
+
+        func next() -> Result {
+            while true {
+                if let newline = buffer.firstIndex(of: 0x0A) {
+                    var lineData = Data(buffer[..<newline])
+                    buffer.removeSubrange(buffer.startIndex...newline)
+                    if discardingOversizedLine {
+                        discardingOversizedLine = false
+                        return .oversized
+                    }
+                    if lineData.last == 0x0D { lineData.removeLast() }
+                    guard lineData.count <= maximumBytes else { return .oversized }
+                    guard let line = String(data: lineData, encoding: .utf8) else {
+                        return .invalidEncoding
+                    }
+                    return .line(line)
+                }
+
+                if discardingOversizedLine {
+                    buffer.removeAll(keepingCapacity: true)
+                } else if buffer.count > maximumBytes {
+                    discardingOversizedLine = true
+                    buffer.removeAll(keepingCapacity: true)
+                }
+
+                let chunk = readChunk()
+                if chunk.isEmpty {
+                    if discardingOversizedLine {
+                        discardingOversizedLine = false
+                        buffer.removeAll(keepingCapacity: true)
+                        return .oversized
+                    }
+                    guard !buffer.isEmpty else { return .endOfFile }
+                    var lineData = buffer
+                    buffer.removeAll(keepingCapacity: true)
+                    if lineData.last == 0x0D { lineData.removeLast() }
+                    guard lineData.count <= maximumBytes else { return .oversized }
+                    guard let line = String(data: lineData, encoding: .utf8) else {
+                        return .invalidEncoding
+                    }
+                    return .line(line)
+                }
+                buffer.append(chunk)
+            }
         }
     }
 
     private static func handle(_ request: [String: Any]) {
         let id = request["id"]
         guard let method = request["method"] as? String else {
-            respond(id: id, error: ["code": -32600, "message": "Invalid request"]); return
+            if id == nil {
+                respondInvalidRequest(error: ["code": -32600, "message": "Invalid request"])
+            } else {
+                respond(id: id, error: ["code": -32600, "message": "Invalid request"])
+            }
+            return
         }
         let params = request["params"] as? [String: Any] ?? [:]
         switch method {
@@ -71,6 +161,11 @@ enum PaintADEMCP {
         case "paintade_list_agents":
             command = "agents"
         case "paintade_preview":
+            guard validOptionalString(input, "url"),
+                  validOptionalString(input, "path", max: 1_000),
+                  validOptionalString(input, "title", max: 160) else {
+                toolResult(id, "Preview arguments must be non-empty strings within their limits", true); return
+            }
             let rawURL = string(input, "url")
             let relativePath = string(input, "path", max: 1_000)
             guard (rawURL != nil) != (relativePath != nil) else {
@@ -90,6 +185,11 @@ enum PaintADEMCP {
                   peerProviderIDs.contains(provider) else {
                 toolResult(id, "provider is required and must be a supported peer provider", true); return
             }
+            guard validOptionalString(input, "name", max: 80),
+                  validOptionalString(input, "task", max: 12_000),
+                  validOptionalString(input, "conversation_id", max: 160) else {
+                toolResult(id, "Spawn arguments contain an invalid optional string", true); return
+            }
             let conversationID = string(input, "conversation_id", max: 160)
             guard input["conversation_id"] == nil || conversationID != nil else {
                 toolResult(id, "conversation_id is invalid", true); return
@@ -102,7 +202,18 @@ enum PaintADEMCP {
                 conversationID: conversationID
             )
         case "paintade_send":
-            guard let target = string(input, "to", max: 80) ?? string(input, "target", max: 80),
+            guard validOptionalString(input, "to", max: 80),
+                  validOptionalString(input, "target", max: 80),
+                  validOptionalString(input, "conversation_id", max: 160),
+                  validOptionalString(input, "reply_to", max: 160) else {
+                toolResult(id, "Send arguments contain an invalid optional string", true); return
+            }
+            let directTarget = string(input, "to", max: 80)
+            let aliasTarget = string(input, "target", max: 80)
+            guard directTarget == nil || aliasTarget == nil || directTarget == aliasTarget else {
+                toolResult(id, "to and target cannot name different agents", true); return
+            }
+            guard let target = directTarget ?? aliasTarget,
                   let text = string(input, "text", max: 12_000) else {
                 toolResult(id, "to and text are required", true); return
             }
@@ -117,13 +228,33 @@ enum PaintADEMCP {
             }
             if let limit = integer(input, "limit", min: 1, max: 50) { arguments = ["--limit", String(limit)] }
         case "paintade_get_message":
-            guard let messageID = string(input, "message_id", max: 160) ?? string(input, "id", max: 160) else {
+            guard validOptionalString(input, "message_id", max: 160),
+                  validOptionalString(input, "id", max: 160) else {
+                toolResult(id, "Message id aliases must be valid strings", true); return
+            }
+            let messageID = string(input, "message_id", max: 160)
+            let aliasID = string(input, "id", max: 160)
+            guard messageID == nil || aliasID == nil || messageID == aliasID else {
+                toolResult(id, "message_id and id cannot differ", true); return
+            }
+            guard let messageID = messageID ?? aliasID else {
                 toolResult(id, "message_id is required", true); return
             }
             command = "peer_get"
             arguments = [messageID]
         case "paintade_complete_message":
-            guard let messageID = string(input, "message_id", max: 160) ?? string(input, "id", max: 160),
+            guard validOptionalString(input, "message_id", max: 160),
+                  validOptionalString(input, "id", max: 160),
+                  validOptionalString(input, "status", max: 20),
+                  validOptionalString(input, "error", max: 2_000) else {
+                toolResult(id, "Completion arguments contain an invalid string", true); return
+            }
+            let messageID = string(input, "message_id", max: 160)
+            let aliasID = string(input, "id", max: 160)
+            guard messageID == nil || aliasID == nil || messageID == aliasID else {
+                toolResult(id, "message_id and id cannot differ", true); return
+            }
+            guard let messageID = messageID ?? aliasID,
                   let status = string(input, "status", max: 20),
                   ["processing", "complete", "failed"].contains(status) else {
                 toolResult(id, "message_id and status (processing|complete|failed) are required", true); return
@@ -132,6 +263,11 @@ enum PaintADEMCP {
             arguments = [messageID, status]
             if let error = string(input, "error", max: 2_000) { arguments.append(error) }
         case "paintade_memory_write":
+            guard validOptionalString(input, "scope", max: 20),
+                  validOptionalString(input, "scope_id", max: 160),
+                  validOptionalString(input, "conversation_id", max: 160) else {
+                toolResult(id, "Memory scope arguments must be valid strings", true); return
+            }
             guard let scope = string(input, "scope", max: 20),
                   ["shared", "thread", "agent"].contains(scope),
                   let key = string(input, "key", max: 160),
@@ -140,22 +276,41 @@ enum PaintADEMCP {
             }
             command = "memory_write"
             arguments = [scope, key, value]
-            if let scopeID = string(input, "scope_id", max: 160) ?? string(input, "conversation_id", max: 160) { arguments += ["--scope-id", scopeID] }
+            let scopeID = string(input, "scope_id", max: 160)
+            let conversationID = string(input, "conversation_id", max: 160)
+            guard scopeID == nil || conversationID == nil || scopeID == conversationID else {
+                toolResult(id, "scope_id and conversation_id cannot differ", true); return
+            }
+            if let scopeID = scopeID ?? conversationID { arguments += ["--scope-id", scopeID] }
         case "paintade_memory_read":
             command = "memory_read"
+            guard validOptionalString(input, "scope", max: 20),
+                  validOptionalString(input, "scope_id", max: 160),
+                  validOptionalString(input, "conversation_id", max: 160),
+                  validOptionalString(input, "key", max: 160) else {
+                toolResult(id, "Memory scope ids must be valid strings", true); return
+            }
             if input["scope"] != nil {
                 guard let scope = string(input, "scope", max: 20), ["shared", "thread", "agent"].contains(scope) else {
                     toolResult(id, "scope must be shared, thread, or agent", true); return
                 }
                 arguments += ["--scope", scope]
             }
-            if let scopeID = string(input, "scope_id", max: 160) ?? string(input, "conversation_id", max: 160) { arguments += ["--scope-id", scopeID] }
+            let scopeID = string(input, "scope_id", max: 160)
+            let conversationID = string(input, "conversation_id", max: 160)
+            guard scopeID == nil || conversationID == nil || scopeID == conversationID else {
+                toolResult(id, "scope_id and conversation_id cannot differ", true); return
+            }
+            if let scopeID = scopeID ?? conversationID { arguments += ["--scope-id", scopeID] }
             if let key = string(input, "key", max: 160) { arguments += ["--key", key] }
             guard input["limit"] == nil || integer(input, "limit", min: 1, max: 200) != nil else {
                 toolResult(id, "limit must be an integer from 1 to 200", true); return
             }
             if let limit = integer(input, "limit", min: 1, max: 200) { arguments += ["--limit", String(limit)] }
         case "paintade_memory_search":
+            guard validOptionalString(input, "scope", max: 20) else {
+                toolResult(id, "scope must be a valid string", true); return
+            }
             guard let query = string(input, "query", max: 2_000) else {
                 toolResult(id, "query is required", true); return
             }
@@ -184,6 +339,10 @@ enum PaintADEMCP {
         return !value.isEmpty && value.count <= max ? value : nil
     }
 
+    private static func validOptionalString(_ input: [String: Any], _ key: String, max: Int = 12_000) -> Bool {
+        input[key] == nil || string(input, key, max: max) != nil
+    }
+
     static func spawnCLIArguments(
         provider: String,
         name: String?,
@@ -200,6 +359,14 @@ enum PaintADEMCP {
     private static func integer(_ input: [String: Any], _ key: String, min: Int, max: Int) -> Int? {
         let value: Int?
         if let number = input[key] as? NSNumber {
+            let type = String(cString: number.objCType)
+            let doubleValue = number.doubleValue
+            guard type != "c", type != "B",
+                  doubleValue.isFinite,
+                  doubleValue.rounded() == doubleValue,
+                  doubleValue >= Double(min), doubleValue <= Double(max) else {
+                return nil
+            }
             value = number.intValue
         } else if let text = input[key] as? String {
             value = Int(text)
@@ -213,6 +380,39 @@ enum PaintADEMCP {
     /// Hard cap so a stalled bridge / hung `paintade` cannot freeze the host
     /// CLI's MCP tool call forever (stdio server is single-threaded).
     private static let invokeTimeoutSeconds: TimeInterval = 30
+    private static let maximumChildOutputBytes = 512 * 1024
+
+    private static func readCapped(_ handle: FileHandle) -> Data {
+        var result = Data()
+        while true {
+            let chunk = handle.readData(ofLength: 16 * 1024)
+            guard !chunk.isEmpty else { break }
+            if result.count < maximumChildOutputBytes {
+                result.append(chunk.prefix(maximumChildOutputBytes - result.count))
+            }
+        }
+        return result
+    }
+
+    /// The MCP facade drains stdout/stderr on two utility queues. Keep the
+    /// compiler's Sendable model honest instead of mutating captured locals;
+    /// the lock is the synchronization boundary for the small result box.
+    private final class LockedData: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func store(_ value: Data) {
+            lock.lock()
+            data = value
+            lock.unlock()
+        }
+
+        var value: Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
 
     private static func invoke(_ command: String, _ arguments: [String]) -> (output: String, status: Int32) {
         let environment = ProcessInfo.processInfo.environment
@@ -240,23 +440,18 @@ enum PaintADEMCP {
         // before reading can deadlock when an inbox/memory response fills the
         // OS pipe buffer.
         let outputGroup = DispatchGroup()
-        var stdoutData = Data()
-        var stderrData = Data()
-        let outputLock = NSLock()
+        let stdoutData = LockedData()
+        let stderrData = LockedData()
         outputGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            outputLock.lock()
-            stdoutData = data
-            outputLock.unlock()
+            let data = readCapped(stdout.fileHandleForReading)
+            stdoutData.store(data)
             outputGroup.leave()
         }
         outputGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let data = stderr.fileHandleForReading.readDataToEndOfFile()
-            outputLock.lock()
-            stderrData = data
-            outputLock.unlock()
+            let data = readCapped(stderr.fileHandleForReading)
+            stderrData.store(data)
             outputGroup.leave()
         }
         let waitResult = group.wait(timeout: .now() + invokeTimeoutSeconds)
@@ -277,10 +472,8 @@ enum PaintADEMCP {
             )
         }
         outputGroup.wait()
-        outputLock.lock()
-        let capturedStdout = stdoutData
-        let capturedStderr = stderrData
-        outputLock.unlock()
+        let capturedStdout = stdoutData.value
+        let capturedStderr = stderrData.value
         let output = String(decoding: capturedStdout, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let error = String(decoding: capturedStderr, as: UTF8.self)
@@ -306,34 +499,53 @@ enum PaintADEMCP {
         }
         respond(id: id, result: result)
     }
+
+    /// JSON-RPC can only identify a malformed request with a null id. Keep
+    /// this separate from `respond(id: nil, ...)`, which intentionally emits
+    /// nothing for valid notifications and notification-like tool calls.
+    private static func respondInvalidRequest(error: [String: Any]) {
+        respond(id: NSNull(), error: error)
+    }
+
     private static func respond(id: Any?, result: [String: Any]? = nil, error: [String: Any]? = nil) {
         guard let id else { return }
         var value: [String: Any] = ["jsonrpc": "2.0", "id": id]
         if let result { value["result"] = result }; if let error { value["error"] = error }
         guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return }
+        guard data.count <= maximumChildOutputBytes else {
+            let fallback: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": ["code": -32000, "message": "Response is too large"],
+            ]
+            guard let fallbackData = try? JSONSerialization.data(withJSONObject: fallback, options: [.sortedKeys]) else { return }
+            FileHandle.standardOutput.write(fallbackData)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+            return
+        }
         FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data("\n".utf8))
     }
 
-    private static let text: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 12_000]
-    private static let optionalText: [String: Any] = ["type": "string", "maxLength": 12_000]
-    private static let messageID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
-    private static let agentName: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 80]
-    private static let conversationID: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
-    private static let memoryKey: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 160]
-    private static let searchQuery: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 2_000]
-    private static let errorText: [String: Any] = ["type": "string", "maxLength": 2_000]
-    private static let peerProviders: [String: Any] = [
+    private static var text: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 12_000] }
+    private static var optionalText: [String: Any] { ["type": "string", "maxLength": 12_000] }
+    private static var messageID: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 160] }
+    private static var agentName: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 80] }
+    private static var conversationID: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 160] }
+    private static var memoryKey: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 160] }
+    private static var searchQuery: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 2_000] }
+    private static var errorText: [String: Any] { ["type": "string", "maxLength": 2_000] }
+    private static var peerProviders: [String: Any] { [
         "type": "string",
         "enum": ["claude", "codex", "gemini", "opencode", "qwen", "grok"],
-    ]
-    private static let previewPath: [String: Any] = ["type": "string", "minLength": 1, "maxLength": 1_000]
-    private static let previewTitle: [String: Any] = ["type": "string", "maxLength": 160]
+    ] }
+    private static var previewPath: [String: Any] { ["type": "string", "minLength": 1, "maxLength": 1_000] }
+    private static var previewTitle: [String: Any] { ["type": "string", "maxLength": 160] }
     private static func tool(_ name: String, _ description: String, _ properties: [String: Any] = [:], _ required: [String] = []) -> [String: Any] {
         ["name": name, "description": description, "inputSchema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false]]
     }
 
     /// Peer-first tool list. Every agent gets the same surface.
-    private static let tools: [[String: Any]] = [
+    private static var tools: [[String: Any]] { [
         tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
         tool(
             "paintade_preview",
@@ -389,12 +601,31 @@ enum PaintADEMCP {
             ["query": searchQuery, "scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
             ["query"]
         ),
-    ]
+    ] }
 
     /// Pins the peer MCP contract so a future tools-list edit cannot silently
     /// reintroduce the removed Claim/Heavy-Run protocol.
     static func runSelfTest() -> Bool {
         var ok = true
+        var readerChunks = [
+            Data(repeating: 0x61, count: maximumRequestLineBytes + 1) + Data([0x0A]),
+            Data("ping\r\n".utf8),
+        ]
+        let reader = BoundedLineReader(maximumBytes: maximumRequestLineBytes) {
+            guard !readerChunks.isEmpty else { return Data() }
+            return readerChunks.removeFirst()
+        }
+        let readerFirst = reader.next()
+        let readerSecond = reader.next()
+        let readerThird = reader.next()
+        if case .oversized = readerFirst,
+           case .line("ping") = readerSecond,
+           case .endOfFile = readerThird {
+            print("PASS  MCP bounded request reader")
+        } else {
+            print("FAIL  MCP bounded request reader")
+            ok = false
+        }
         if negotiatedProtocolVersion(for: "2026-07-28") == "2026-07-28",
            negotiatedProtocolVersion(for: "2025-11-25") == "2025-11-25",
            negotiatedProtocolVersion(for: "2025-06-18") == "2025-06-18",
@@ -485,7 +716,9 @@ enum PaintADEMCP {
         }
         print("PASS  MCP paintade_send peer contract")
         if integer(["limit": 1], "limit", min: 1, max: 50) != 1 ||
-           integer(["limit": "20"], "limit", min: 1, max: 50) != 20 {
+           integer(["limit": "20"], "limit", min: 1, max: 50) != 20 ||
+           integer(["limit": true], "limit", min: 1, max: 50) != nil ||
+           integer(["limit": 1.5], "limit", min: 1, max: 50) != nil {
             print("FAIL  MCP numeric limit normalization")
             ok = false
         } else {

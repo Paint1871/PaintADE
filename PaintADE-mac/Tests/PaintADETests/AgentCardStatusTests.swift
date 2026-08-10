@@ -74,4 +74,20 @@ final class AgentCardStatusTests: XCTestCase {
         XCTAssertEqual(status.primary.detail, "The Codex CLI is missing")
         XCTAssertEqual(status.primary.tone, .failed)
     }
+
+    func testProviderExitRemainsVisibleAsRecoverableCardError() {
+        let status = AgentCardStatus(
+            launchState: .failed,
+            launchFailureKind: .processExited,
+            launchFailureReason: "The Codex provider exited unexpectedly (code 1).",
+            capability: .unavailable,
+            capabilityFailureReason: nil,
+            task: nil,
+            queuedTaskCount: 0
+        )
+
+        XCTAssertEqual(status.primary.title, "AGENT · ERROR")
+        XCTAssertEqual(status.primary.detail, "The Codex provider exited unexpectedly (code 1).")
+        XCTAssertTrue(status.primary.detail.contains("exited"))
+    }
 }

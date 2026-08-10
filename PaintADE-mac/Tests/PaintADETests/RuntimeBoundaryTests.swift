@@ -324,9 +324,11 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertEqual(sqlite3_open(unsupportedURL.path, &database), SQLITE_OK)
         XCTAssertEqual(sqlite3_exec(database, "PRAGMA user_version = 999;", nil, nil, nil), SQLITE_OK)
         sqlite3_close(database)
+        let unsupportedBytesBefore = try Data(contentsOf: unsupportedURL)
         let unsupported = SessionStore(databaseURL: unsupportedURL)
         XCTAssertFalse(unsupported.isOperational)
         XCTAssertEqual(unsupported.initializationError, .migration)
+        XCTAssertEqual(try Data(contentsOf: unsupportedURL), unsupportedBytesBefore)
 
         let damagedURL = root.appendingPathComponent("damaged.db")
         let damaged = SessionStore(databaseURL: damagedURL)
@@ -339,6 +341,105 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertTrue(damaged.loadWindows().isEmpty)
         XCTAssertFalse(damaged.isOperational)
         XCTAssertFalse(damaged.saveLayout(windows: [], browsers: []))
+    }
+
+    func testBridgeRequestReaderRejectsSymlinksAndOversizedFiles() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let regular = root.appendingPathComponent("request.req.json")
+        let payload = Data("{\"ok\":true}".utf8)
+        try payload.write(to: regular)
+        XCTAssertEqual(
+            BridgeFilePermissions.readRestricted(
+                regular,
+                maximumBytes: BridgeProtocol.maximumRequestBytes
+            ),
+            payload
+        )
+
+        let consumed = root.appendingPathComponent("consumed.req.json")
+        try payload.write(to: consumed)
+        XCTAssertEqual(
+            BridgeFilePermissions.readRestricted(
+                consumed,
+                maximumBytes: BridgeProtocol.maximumRequestBytes,
+                unlinkAfterOpen: true
+            ),
+            payload
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: consumed.path))
+
+        let oversized = root.appendingPathComponent("oversized.req.json")
+        try Data(repeating: 0x41, count: 128).write(to: oversized)
+        XCTAssertNil(BridgeFilePermissions.readRestricted(oversized, maximumBytes: 64))
+
+        let outside = root.appendingPathComponent("outside.json")
+        try Data("secret".utf8).write(to: outside)
+        let link = root.appendingPathComponent("linked.req.json")
+        XCTAssertEqual(symlink(outside.path, link.path), 0)
+        XCTAssertNil(
+            BridgeFilePermissions.readRestricted(
+                link,
+                maximumBytes: BridgeProtocol.maximumRequestBytes
+            )
+        )
+    }
+
+    func testBridgeRequestConsumeFailsClosedWhenUnlinkCannotComplete() throws {
+        guard geteuid() != 0 else {
+            throw XCTSkip("A root test process can unlink through a read-only directory.")
+        }
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let protectedDirectory = root.appendingPathComponent("protected", isDirectory: true)
+        try FileManager.default.createDirectory(at: protectedDirectory, withIntermediateDirectories: true)
+        let request = protectedDirectory.appendingPathComponent("request.req.json")
+        try Data("{}".utf8).write(to: request)
+
+        XCTAssertEqual(chmod(protectedDirectory.path, 0o500), 0)
+        defer { _ = chmod(protectedDirectory.path, 0o700) }
+        XCTAssertNil(
+            BridgeFilePermissions.readRestricted(
+                request,
+                maximumBytes: BridgeProtocol.maximumRequestBytes,
+                unlinkAfterOpen: true
+            )
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: request.path))
+    }
+
+    func testBridgeResponseEncoderBoundsPayloadBeforePublication() throws {
+        let largeEntries: [[String: Any]] = Array(repeating: [
+            "value": String(repeating: "x", count: 20_000)
+        ], count: 64)
+        XCTAssertNil(
+            BridgeProtocol.boundedJSONData(
+                largeEntries,
+                maximumBytes: BridgeProtocol.maximumResponsePayloadBytes
+            )
+        )
+        XCTAssertNotNil(
+            BridgeProtocol.boundedJSONData(
+                ["ok": true, "count": 2],
+                maximumBytes: BridgeProtocol.maximumResponsePayloadBytes
+            )
+        )
+
+        let oversizedJSON = "{\"value\":\"" +
+            String(repeating: "x", count: BridgeProtocol.maximumResponsePayloadBytes) +
+            "\"}"
+        let response = BridgeProtocol.Response(
+            requestID: "oversized",
+            ok: true,
+            errorCode: nil,
+            message: nil,
+            dataJSON: oversizedJSON
+        )
+        let encoded = BridgeProtocol.encodeResponse(response)
+        XCTAssertLessThanOrEqual(encoded.count, BridgeProtocol.maximumResponseBytes)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object["ok"] as? Bool, false)
+        XCTAssertEqual(object["error"] as? String, BridgeProtocol.ErrorCode.unavailable.rawValue)
     }
 
     func testLegacyRetiredTablesRemainUntouchedDuringUpgrade() throws {
@@ -442,6 +543,37 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
     }
 
+    func testBridgeDoesNotStartWithSymlinkedInboxOrOutbox() throws {
+        for child in ["inbox", "outbox"] {
+            let root = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let outside = root.appendingPathComponent("outside-\(child)", isDirectory: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+            let sentinel = outside.appendingPathComponent("sentinel.txt")
+            try Data("keep".utf8).write(to: sentinel)
+            let linked = root.appendingPathComponent(child, isDirectory: true)
+            try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: outside)
+
+            let server = BridgeServer(
+                directory: root,
+                userToken: String(repeating: "d", count: 64),
+                resolveAuthority: { _ in .user },
+                handler: { request, _ in
+                    BridgeProtocol.Response(
+                        requestID: request.id,
+                        ok: true,
+                        errorCode: nil,
+                        message: nil,
+                        dataJSON: nil
+                    )
+                }
+            )
+            XCTAssertFalse(server.start(), "symlinked \(child) must abort bridge startup")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sentinel.path))
+            server.stop()
+        }
+    }
+
     func testProjectPathRejectsSymlinkBoundariesAndUnsafeNames() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -482,11 +614,17 @@ final class RuntimeBoundaryTests: XCTestCase {
         try Data([3, 4, 5]).write(to: outside)
         let linked = artifactDirectory.appendingPathComponent("linked.png")
         try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: outside)
+        let oversized = artifactDirectory.appendingPathComponent("oversized.png")
+        XCTAssertTrue(FileManager.default.createFile(atPath: oversized.path, contents: nil))
+        let oversizedHandle = try FileHandle(forWritingTo: oversized)
+        try oversizedHandle.truncate(atOffset: 26 * 1024 * 1024)
+        try oversizedHandle.close()
 
         let records = [
             Record(id: "good", displayName: "../../escape.png", storedFilename: "good.png", createdAt: Date()),
             Record(id: "traversal", displayName: "traversal.png", storedFilename: "../outside.png", createdAt: Date()),
             Record(id: "symlink", displayName: "linked.png", storedFilename: "linked.png", createdAt: Date()),
+            Record(id: "oversized", displayName: "oversized.png", storedFilename: "oversized.png", createdAt: Date()),
         ]
         try JSONEncoder().encode(records)
             .write(to: artifactDirectory.appendingPathComponent("manifest.json"))
@@ -501,6 +639,9 @@ final class RuntimeBoundaryTests: XCTestCase {
 
         let workspace = root.appendingPathComponent("workspace", isDirectory: true)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let workspaceLink = root.appendingPathComponent("workspace-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: workspaceLink, withDestinationURL: workspace)
+        XCTAssertThrowsError(try store.materializedURL(for: artifact, workspace: workspaceLink.path))
         let materialized = try store.materializedURL(for: artifact, workspace: workspace.path)
         XCTAssertTrue(materialized.path.hasPrefix(workspace.path + "/assets/paintade-images/"))
         XCTAssertFalse(materialized.lastPathComponent.contains(".."))
@@ -509,6 +650,26 @@ final class RuntimeBoundaryTests: XCTestCase {
         // manual terminal drops must not consume it.
         XCTAssertEqual(store.artifacts.count, 1)
         XCTAssertEqual(store.artifact(id: "good")?.storedURL, artifact.storedURL)
+    }
+
+    func testLocalPreviewNavigationStaysInsideWorkspaceAndKeepsMainDocumentHTMLOnly() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let entry = root.appendingPathComponent("index.html")
+        let asset = root.appendingPathComponent("image.png")
+        let outside = root.deletingLastPathComponent().appendingPathComponent("outside-\(UUID().uuidString).html")
+        try Data("<html></html>".utf8).write(to: entry)
+        try Data([0, 1, 2]).write(to: asset)
+        try Data("<html>outside</html>".utf8).write(to: outside)
+        let linked = root.appendingPathComponent("linked.html")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+
+        XCTAssertTrue(BrowserNavigation.isAllowedLocalPreviewDocumentURL(entry, within: root))
+        XCTAssertTrue(BrowserNavigation.isAllowedLocalPreviewURL(asset, within: root))
+        XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(asset, within: root))
+        XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(outside, within: root))
+        XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(linked, within: root))
     }
 
     func testGrokServerErrorIncludesProviderMessage() {
