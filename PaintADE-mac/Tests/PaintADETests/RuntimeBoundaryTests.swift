@@ -752,11 +752,13 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertFalse(AppDelegate.imageStageSucceeded(afterManualInsertion: false))
     }
 
-    func testOpenCodeCapabilityIgnoresCommentsAndRequiresStructuredServerEntry() {
+    func testOpenCodeCapabilityAcceptsStructuredStringOrArgvServerEntry() {
         let helper = URL(fileURLWithPath: "/tmp/paintade-mcp")
         let valid = Data(#"{"mcp":{"paintade":{"command":"/tmp/paintade-mcp",},},/* helper */}"#.utf8)
+        let currentOpenCodeShape = Data(#"{"mcp":{"paintade":{"type":"local","command":["/tmp/paintade-mcp"],"enabled":true}}}"#.utf8)
         let commentOnly = Data(#"{"mcp":{}/* "paintade" { "command": "/tmp/paintade-mcp" } */}"#.utf8)
         XCTAssertTrue(OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(data: valid, helper: helper))
+        XCTAssertTrue(OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(data: currentOpenCodeShape, helper: helper))
         XCTAssertFalse(OpenCodeMCPConfiguration.hasCompatiblePaintADEServer(data: commentOnly, helper: helper))
     }
 }

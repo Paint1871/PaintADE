@@ -79,10 +79,28 @@ struct ProviderLaunchReadiness: Equatable {
 
     private static func visibleText(_ raw: String) -> String {
         raw.replacingOccurrences(
-            of: "\\u{001B}\\[[0-?]*[ -/]*[@-~]",
+            of: "\u{001B}\\[[0-?]*[ -/]*[@-~]",
             with: "",
             options: .regularExpression
         )
+    }
+
+    /// Cursor-addressed TUIs often draw a screen without emitting line
+    /// breaks. After ANSI controls are removed, adjacent cells can therefore
+    /// become `tab agentsctrl+p commands`. Collapse the remaining control
+    /// whitespace for provider-owned chrome checks while keeping the stricter
+    /// line-based checks below for ordinary prompts and prose.
+    private static func compactVisibleText(_ raw: String) -> String {
+        visibleText(raw)
+            .replacingOccurrences(of: "\u{0008}", with: "")
+            .replacingOccurrences(of: "\u{0007}", with: "")
+            .replacingOccurrences(
+                of: "\\s+",
+                with: " ",
+                options: .regularExpression
+            )
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
     }
 
     /// Deliberately conservative prompt detector shared by launch and later
@@ -90,6 +108,7 @@ struct ProviderLaunchReadiness: Equatable {
     /// observed prompt; arbitrary banner/prose output must never unlock it.
     static func hasInteractivePrompt(_ output: String) -> Bool {
         let lower = visibleText(output).lowercased()
+        let compact = compactVisibleText(output)
         // Footer labels count only when they occupy a recent terminal line;
         // a model repeating the same phrase in prose must not unlock input.
         let recentLines = lower
@@ -139,16 +158,34 @@ struct ProviderLaunchReadiness: Equatable {
         }) {
             return true
         }
+        // Qwen Code 0.21 keeps a stable composer hint in the idle screen.
+        // Pair it with Qwen-owned startup chrome so a model mentioning the
+        // hint in ordinary output cannot unlock the terminal by itself.
+        let qwenInput = compact.contains("type your message or @path/to/file")
+            && (compact.contains("qwen code")
+                || compact.contains("qwen3.")
+                || compact.contains("shift + tab to cycle"))
+        if qwenInput { return true }
         // OpenCode 1.18's OpenTUI input field has no line-leading prompt.
         // Its placeholder and footer are rendered independently, so require
         // BOTH stable pieces of chrome. A model merely discussing the phrase
         // "ask anything" must never unlock programmatic terminal input.
-        let openCodeInput = recentLines.contains(where: {
-            $0 == "ask anything..." || $0 == "ask anything…"
-        }) && recentLines.contains(where: {
-            $0.hasPrefix("tab agents") || ($0.hasPrefix("ctrl+p") && $0.contains("commands"))
-        })
+        // OpenTUI positions each fragment with CSI cursor coordinates, so
+        // the raw stream may contain `tab agentsctrl+p commands` instead of
+        // the visually separate footer lines.
+        let openCodeInput = (compact.contains("ask anything...") || compact.contains("ask anything…"))
+            && compact.contains("tab agents")
+            && compact.contains("ctrl+p")
+            && compact.contains("commands")
         if openCodeInput { return true }
+        // Antigravity's Gemini surface prints its banner and then exposes a
+        // bare `>` composer. The banner anchors the marker to the provider;
+        // matching a naked `>` in arbitrary output remains intentionally
+        // disallowed by the generic detector below.
+        let antigravityInput = compact.contains("antigravity cli")
+            && compact.contains("gemini")
+            && compact.contains(">")
+        if antigravityInput { return true }
         return lower.range(
             of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
             options: .regularExpression

@@ -631,7 +631,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         didReportLaunchFailure = true
         launchFailureReason = reason
         launchFailureKind = kind
-        updateDeliveryCapability(.unavailable)
+        // Startup failure and peer-channel availability are separate facts.
+        // A provider can time out or exit after a valid native/fallback
+        // channel was prepared; keep that capability visible instead of
+        // reporting the unrelated MCP channel as unavailable. A workspace
+        // refusal is different: no safe provider session exists for it.
+        if kind == .workspaceUnavailable {
+            updateDeliveryCapability(.unavailable)
+        }
         onLaunchStateChanged?(.failed)
         if notify { onLaunchFailure?(self, reason) }
     }

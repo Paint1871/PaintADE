@@ -61,6 +61,35 @@ final class ProviderReadinessTests: XCTestCase {
         XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt("ask anything...\nTab agents · Ctrl+P commands"))
     }
 
+    func testOpenCodeCursorAddressedChromeUnlocksPrompt() {
+        let output = """
+        \u{001B}[13;7HAsk anything... \"Fix a TODO in the codebase\"
+        \u{001B}[17;4Htab \u{001B}[17;8Hagents\u{001B}[17;16Hctrl+p \u{001B}[17;23Hcommands
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+    }
+
+    func testQwenComposerChromeUnlocksPrompt() {
+        let output = """
+        \u{001B}[2J│ >_ Qwen Code (v0.21.4) │
+        *   Type your message or @path/to/file
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+    }
+
+    func testAntigravityGeminiComposerChromeUnlocksPrompt() {
+        let output = """
+        Antigravity CLI 1.1.12
+        stierlennox@gmail.com (Antigravity Starter Quota)
+        Gemini 3.6 Flash (High)
+        >
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+    }
+
     func testPromptEvidenceCombinesChunksAndPermitIsConsumable() {
         var evidence = ProviderPromptEvidence()
         XCTAssertFalse(evidence.observe("ask anything..."))

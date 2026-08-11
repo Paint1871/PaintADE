@@ -201,7 +201,7 @@ enum OpenCodeMCPConfiguration {
     private static func containsPaintADEServer(in value: Any, helper: URL) -> Bool {
         if let dictionary = value as? [String: Any] {
             if let server = dictionary["paintade"] as? [String: Any],
-               let command = server["command"] as? String,
+               let command = commandPath(in: server["command"]),
                URL(fileURLWithPath: command).standardizedFileURL == helper.standardizedFileURL {
                 return true
             }
@@ -211,6 +211,22 @@ enum OpenCodeMCPConfiguration {
             return array.contains { containsPaintADEServer(in: $0, helper: helper) }
         }
         return false
+    }
+
+    /// OpenCode's current local-server schema stores the executable as an
+    /// argv array (`command: ["/path/to/helper"]`). Older configs and the
+    /// compatibility probe use a scalar string, so accept both without
+    /// treating an arbitrary command list as PaintADE's helper.
+    private static func commandPath(in value: Any?) -> String? {
+        if let command = value as? String, !command.isEmpty {
+            return command
+        }
+        if let command = value as? [Any],
+           let executable = command.first as? String,
+           !executable.isEmpty {
+            return executable
+        }
+        return nil
     }
 
     private static func isRegularFile(_ url: URL) -> Bool {

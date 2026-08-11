@@ -959,7 +959,7 @@ final class WindowManager {
         if state == .failed {
             record.failureKind = controller.launchFailureKind ?? .unknown
             record.failureReason = controller.launchFailureReason ?? "The \(controller.provider.label) CLI is missing"
-            if controller.isProviderMissing || controller.launchFailureReason != nil {
+            if controller.isProviderMissing || controller.launchFailureKind == .workspaceUnavailable {
                 record.capability = .unavailable
             }
         }
