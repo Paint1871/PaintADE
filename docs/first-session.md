@@ -36,7 +36,7 @@ oder `collect` sind dort keine Voraussetzung für normale Peer-Kommunikation.
    PaintADE-Konfiguration.
 
 PaintADE selbst hat kein Abo. Wer die günstigste Betriebsart möchte, bleibt
-bei **Text only** und stellt unter **Settings → Voice → Local TTS** zusätzlich
+bei **Text only** und stellt unter **Settings → Voice → Text to speech** zusätzlich
 `Off` ein; der jeweilige Agent-Provider kann davon unabhängig eigene Nutzung
 oder Kosten haben. **Overview** zeigt diese Wege zusammengefasst. Ein
 OpenAI-/GPT-Realtime-API-Key kann aktuell nicht hinterlegt werden, weil dieser

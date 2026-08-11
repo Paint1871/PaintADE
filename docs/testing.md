@@ -16,12 +16,12 @@ swift run PaintADEMCP --selftest
 PaintADE.app/Contents/MacOS/PaintADE --selftest
 ```
 
-Erwartung (2026-08-10):
+Erwartung (2026-08-11):
 
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (82 Fälle; zusätzlich Provider-Exit-Projektion, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start und lokale Preview-Grenzen) |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (84 Fälle; zusätzlich Provider-Exit-Projektion, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen und Speech-Input-Optionen) |
 | `PaintADE --selftest` | **75 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, bounded stdio-Request-Reader, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | `swift build -Xswiftc -warn-concurrency` | grün; bekannte Swift-6-Migrationswarnungen in bestehenden AppKit-/Formatter-Stellen bleiben separat offen |
@@ -102,6 +102,12 @@ Systemrechte und werden manuell als Bundle geprüft:
    read-only Übersicht geöffnet wird; die Übersicht muss sich mit `Esc` oder
    einem Klick außerhalb schließen lassen und ihre Zeilen in VoiceOver
    beschriftet ausgeben.
+   Unter **Voice → Speech to text** müssen `Auto`, `Grok STT`, `Groq Whisper`
+   und `On-device` als getrennte Auswahl erscheinen. Mit einer verbundenen
+   Grok-OAuth-Sitzung `Grok STT` wählen und einen ungefährlichen Fusion-Befehl
+   sprechen; nach einem absichtlichen Transport-/Sessionfehler muss der
+   dokumentierte Groq-/macOS-Fallback greifen. Die Auswahl `Groq Whisper`
+   darf dadurch nicht verschwinden.
 4. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
 5. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im

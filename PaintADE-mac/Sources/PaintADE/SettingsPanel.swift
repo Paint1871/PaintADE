@@ -260,6 +260,7 @@ final class SettingsPanel {
 
     var configProvider: (() -> AppConfig)?
     var onSaveAPIKeys: ((_ groq: String?, _ dashscope: String?) -> Void)?
+    var onSelectSTTEngine: ((String) -> Void)?
     var onSelectTTSEngine: ((String) -> Void)?
     var onTestVoice: (() -> Void)?
     var voiceInterfaceEnabledProvider: (() -> Bool)?
@@ -796,6 +797,7 @@ final class SettingsPanel {
                 color
             )
         case .voice:
+            let stt = sttTitle(cfg.sttEngine)
             let tts = ttsTitle(cfg.ttsEngine)
             let enabled = voiceInterfaceEnabledProvider?() ?? cfg.voiceInterfaceEnabled
             let realtime = enabled
@@ -805,7 +807,7 @@ final class SettingsPanel {
             return (
                 "waveform",
                 enabled ? "Voice controls on" : (cfg.ttsEngine == "off" ? "Text only" : "Voice controls off"),
-                "Speech output: \(tts) · Realtime: \(realtime) · \(buddy)",
+                "Speech input: \(stt) · Output: \(tts) · Realtime: \(realtime) · \(buddy)",
                 Accent.cyan.color
             )
         case .agents:
@@ -868,6 +870,23 @@ final class SettingsPanel {
         }
     }
 
+    private func sttTitle(_ engine: String) -> String {
+        SpeechInputEngine(rawValue: engine)?.title ?? SpeechInputEngine.automatic.title
+    }
+
+    private func sttUsageDetail(_ engine: String) -> String {
+        switch SpeechInputEngine(rawValue: engine) ?? .automatic {
+        case .automatic:
+            return "Groq when configured, otherwise local"
+        case .grok:
+            return "Grok OAuth · fallback enabled"
+        case .groq:
+            return "Groq API key · fallback enabled"
+        case .onDevice:
+            return "local macOS speech"
+        }
+    }
+
     private func agentPermissionTitle(_ mode: AgentPermissionMode) -> String {
         switch mode {
         case .normal: return "Normal"
@@ -922,8 +941,14 @@ final class SettingsPanel {
                 rows: voiceInterfaceRows()
             ))
             stack.addArrangedSubview(sectionCard(
-                title: "Local TTS",
-                subtitle: "Speech output for acknowledgements and status",
+                title: "Speech to text",
+                subtitle: "Choose the transcription path for Fusion push-to-talk",
+                width: width,
+                rows: sttRows()
+            ))
+            stack.addArrangedSubview(sectionCard(
+                title: "Text to speech",
+                subtitle: "Choose the speech output path for acknowledgements and status",
                 width: width,
                 rows: ttsRows()
             ))
@@ -1119,7 +1144,7 @@ final class SettingsPanel {
         ))
         stack.addArrangedSubview(pathOptionRow(
             title: "Optional cloud speech",
-            detail: "Groq Whisper and Qwen TTS; provider quota or billing may apply.",
+            detail: "Grok STT, Groq Whisper, and Qwen TTS; provider quota or billing may apply.",
             badge: "OPTIONAL CLOUD",
             symbol: "cloud",
             color: Accent.amber.color,
@@ -1391,6 +1416,25 @@ final class SettingsPanel {
     // MARK: Row data
 
     private typealias RowSpec = (title: String, detail: String, selected: Bool, destructive: Bool, action: () -> Void)
+
+    private func sttRows() -> [RowSpec] {
+        let cfg = configProvider?() ?? AppConfig.load()
+        let current = cfg.speechInputEngine
+        return SpeechInputEngine.allCases.map { engine in
+            (
+                engine.title,
+                engine == .grok
+                    ? "\(engine.detail) · current Grok OAuth session"
+                    : engine.detail,
+                current == engine,
+                false,
+                { [weak self] in
+                    self?.onSelectSTTEngine?(engine.rawValue)
+                    self?.refreshIfVisible()
+                }
+            )
+        }
+    }
 
     private func ttsRows() -> [RowSpec] {
         let cfg = configProvider?() ?? AppConfig.load()
@@ -2000,7 +2044,7 @@ final class SettingsPanel {
         ))
         stack.addArrangedSubview(infoRow(
             title: "Fusion push-to-talk",
-            detail: "On-device speech recognition works without a cloud key. Optional Groq Whisper may use provider quota.",
+            detail: "Choose Grok STT, Groq Whisper, or on-device macOS recognition. Cloud paths fall back when unavailable.",
             symbol: "mic",
             color: Accent.mint.color,
             width: innerW
@@ -2013,9 +2057,7 @@ final class SettingsPanel {
             width: innerW
         ))
 
-        let stt = cfg.usesGroq
-            ? "STT: Groq Whisper · cloud transcription enabled"
-            : "STT: On-device · no cloud transcription key"
+        let stt = "STT: \(sttTitle(cfg.sttEngine)) · \(sttUsageDetail(cfg.sttEngine))"
         let note = NSTextField(labelWithString: stt)
         note.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         note.textColor = Theme.text.withAlphaComponent(0.66)
@@ -2168,7 +2210,7 @@ final class SettingsPanel {
         title.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(title)
 
-        let subtitle = NSTextField(wrappingLabelWithString: "Connect your existing Grok/SuperGrok session for Realtime Voice and TTS. PaintADE does not store an xAI token in config.json.")
+        let subtitle = NSTextField(wrappingLabelWithString: "Connect your existing Grok/SuperGrok session for Realtime Voice, Grok TTS, and optional Grok STT. PaintADE does not store an xAI token in config.json.")
         subtitle.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = Theme.text.withAlphaComponent(0.58)
         subtitle.preferredMaxLayoutWidth = width - 24

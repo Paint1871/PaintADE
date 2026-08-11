@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-10
+**Stand:** 2026-08-11
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -305,7 +305,7 @@ Nachrichten-ID aus; der dauerhafte Body wird nicht automatisch an Grok
 übergeben oder vorgelesen. Der Body bleibt ein bewusster
 `paintade_get_message`-Schritt.
 
-## Voice: zwei bewusst getrennte Pfade
+## Voice: zwei bewusst getrennte Pfade mit auswählbarem STT
 
 Voice ist eine Opt-in-Oberfläche. Neue Installationen starten im Modus
 **Text only**: Der Command-Dock bleibt vollständig nutzbar, der linke Bereich
@@ -314,9 +314,11 @@ Feedback bleibt die Quelle der Wahrheit). Unter **Settings → Voice** lässt
 sich die Voice-Oberfläche ausdrücklich einschalten und TTS unabhängig davon
 als `Off`, `System`, `Piper`, `Qwen` oder `Grok TTS` wählen. Ein neuer Groq-
 oder DashScope-Key verändert den ausgewählten Sprachmodus nicht automatisch;
-Cloud-Nutzung bleibt eine bewusste Auswahl. `Text only` verhindert Mikrofon-
-und Realtime-Nutzung; wer auch Sprachprovider-Nutzung vermeiden möchte, lässt
-die separate TTS-Auswahl auf `Off`.
+Cloud-Nutzung bleibt eine bewusste Auswahl. Unter **Settings → Voice → Speech
+to text** stehen `Auto`, `Grok STT`, `Groq Whisper` und `On-device` getrennt
+zur Auswahl. `Text only` verhindert Mikrofon- und Realtime-Nutzung; wer auch
+Sprachprovider-Nutzung vermeiden möchte, lässt die separate TTS-Auswahl auf
+`Off`.
 
 1. **Grok Realtime Voice:** native xAI-Realtime-WebSocket-Verbindung über die
    bestehende Grok-/SuperGrok-OAuth-Sitzung in `~/.grok/auth.json`. Standard:
@@ -327,10 +329,16 @@ die separate TTS-Auswahl auf `Off`.
    mint = active, rot = error. Dock-Klick, Buddy-Klick und `⌥⌘V` verwenden
    denselben Start-/Stop-Toggle. Der Transport ist aktuell Grok-only und
    verwendet OAuth; ein generischer Realtime-API-Key-/OpenAI-Transport ist
-   noch nicht verdrahtet und PaintADE fragt dafür bewusst keinen Key ab.
-2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste
-   (Groq Whisper, lokaler macOS-Fallback, Parser/LLM-Router, SafetyGate).
-   Dieser Pfad ist für kurze Sprachbefehle und Diktat gedacht.
+   noch nicht verdrahtet und PaintADE fragt dafür bewusst keinen Key ab. Die
+   Session fordert für die sichtbare Eingabe-Transkription xAIs natives
+   `grok-transcribe` samt PaintADE-Keyterms an.
+2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste.
+   Der STT-Pfad ist auswählbar: `Grok STT` nutzt die bestehende Grok-/SuperGrok-
+   OAuth-Sitzung und xAIs Speech-to-Text-Endpunkt, `Groq Whisper` nutzt den
+   separaten Groq-Key, `On-device` nutzt macOS; `Auto` bewahrt die historische
+   Groq-dann-macOS-Reihenfolge. Grok- und Groq-Anfragen fallen bei einem
+   Transport-/Providerfehler auf den jeweils nächsten verfügbaren Pfad zurück.
+   Parser/LLM-Router und SafetyGate bleiben unverändert.
 
 Wenn Grok Realtime aktiv ist, unterdrückt PaintADE seine normalen TTS-
 Bestätigungen, damit nicht zwei Stimmen gleichzeitig sprechen. Außerhalb der
@@ -338,7 +346,9 @@ Realtime-Session kann Grok TTS mit derselben Stimme als normale
 Bestätigungsstimme verwendet werden; danach greifen Qwen, Piper oder die
 macOS-Systemstimme als Fallbacks. Fusion kann ohne Groq-Key die lokale
 macOS-Spracherkennung verwenden. Groq ist optionales Cloud-STT plus Intent-
-Routing und Voice-Task-Rewrite; DashScope ist optionales Cloud-Qwen-TTS.
+Routing und Voice-Task-Rewrite; xAI/Grok-STT und Grok-TTS verwenden denselben
+lokalen OAuth-Store wie die Realtime-Verbindung; DashScope ist optionales
+Cloud-Qwen-TTS.
 
 Eine über `paintade_send` angenommene Grok-Voice-Aufgabe wird visuell als
 blau-lilaner Neonpunkt mit kurzer Nachziehspur vom Buddy zum Ziel dargestellt.
@@ -404,6 +414,10 @@ Agent-Karten, Browserkarten und der Buddy werden als Child Windows daran
 befestigt. Ein delegierter Spawn oder eine Research-Preview soll dadurch im
 PaintADE-Space erscheinen, auch wenn der Aufruf aus einem Agenten kommt,
 während der Benutzer gerade auf einem anderen Monitor oder Desktop arbeitet.
+Beim Kaltstart darf ein fehlendes `NSScreen.main` PaintADE nicht headless
+zurücklassen: Der Hintergrund verwendet dann zuerst den Displayrahmen unter
+dem Mauszeiger und anschließend den ersten verfügbaren Screen, bevor der
+Workspace restauriert oder ein Provider gestartet wird.
 
 Fullscreen und Fenstermodus sind ein serialisierter AppKit-Übergang. Vor dem
 Eintritt wird der aktuelle normale Hintergrund-Frame als Rückkehrziel gehalten;
@@ -624,7 +638,7 @@ Details und manuelle Live-Checks: [`docs/testing.md`](./testing.md). Die
 macOS-GitHub-Action (`.github/workflows/macos.yml`) führt Build, XCTest,
 beide Selftests und Bundle-Lint aus.
 
-### Selftest (2026-08-10)
+### Selftest (2026-08-11)
 
 Der Selftest prüft jetzt ausschließlich den aktuellen Peer-/Workspace-Vertrag,
 Bridge-Autorität, Provider-Readiness, Runtime-Grenzen (Lock, Capability, Audio-
@@ -636,8 +650,9 @@ Aktueller Stand: **`PaintADE --selftest` → 75 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
-Phonetics, Canvas-Transform, Voice-Close-Targets und Legacy-Schema-Fail-soft
-ab (79 XCTest-Fälle; die finale Verifikation ist maßgeblich).
+Phonetics, Canvas-Transform, Voice-Close-Targets, Speech-Input-Optionen und
+Legacy-Schema-Fail-soft ab (84 XCTest-Fälle; die finale Verifikation ist
+maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
@@ -651,6 +666,10 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
   Projektauswahl und erster Peer-Handoff.
 - `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` — Realtime-Client,
   Tool-Schemas, Buddy und Infoblase; Audio-Backpressure und Handshake-Timeouts.
+- `PaintADE-mac/Sources/PaintADE/GrokTranscriber.swift` — optionaler xAI/Grok-
+  STT-Adapter über die bestehende OAuth-Sitzung.
+- `PaintADE-mac/Sources/PaintADE/GroqTranscriber.swift` — separater Groq-
+  Whisper-STT-Adapter.
 - `PaintADE-mac/Sources/PaintADE/BrowserNavigation.swift` und
   `BrowserWindowController.swift` — URL-/Workspace-Prüfung und Browserkarten.
 - `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift` — Peer-Statusmaschine,

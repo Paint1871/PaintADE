@@ -31,7 +31,7 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Feedback-Streifen ist im Command-Bar-Modul verdrahtet.
 - `PaintADE-mac/Sources/PaintADE/CommandCenterPopup.swift` – integrierte Agent-/Command-Suche.
 - `PaintADE-mac/Sources/PaintADE/HotKeyController.swift` – globale Tastenkürzel.
-- `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` – Grok Realtime, Buddy, Voice-Oberfläche, Bild-Tray und Vorschau.
+- `PaintADE-mac/Sources/PaintADE/GrokRealtimeVoice.swift` und `GrokTranscriber.swift` – Grok Realtime, Buddy, Voice-Oberfläche, Bild-Tray, Vorschau und den optionalen OAuth-STT-Pfad.
 - `PaintADE-mac/Sources/PaintADE/ImageArtifacts.swift` – Bildannahme, Thumbnails, Drag-and-drop und feste Bildvorschau.
 - `PaintADE-mac/Sources/PaintADE/PeerMessaging.swift`, `MCPIntegration.swift`, `BridgeServer.swift` und `BridgeAuthority.swift` – Peer-, MCP- und Bridge-Kommunikation.
 - `PaintADE-mac/Sources/PaintADE/IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift` und `VoiceCoordinator.swift` – Voice-Eingabe, Intent-Erkennung und Weiterleitung.
@@ -78,9 +78,12 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Text-only ist eine echte Erststart-Betriebsart: Neue Installationen starten
   ohne sichtbare Mikrofon-/Grok-Bedienelemente, Buddy und Sprachrückmeldungen;
   der Command-Dock bleibt vollständig typed nutzbar. Unter `Settings → Voice`
-  werden Voice controls und TTS unabhängig voneinander aktiviert. `Off` ist
-  ein gültiger TTS-Modus und ein neu gespeicherter Groq-/DashScope-Key schaltet
-  keinen Cloud-Sprachdienst automatisch um.
+  werden Voice controls, Speech-to-Text-Pfad und TTS unabhängig voneinander
+  aktiviert. Der STT-Pfad bietet `Auto`, `Grok STT` über die bestehende
+  Grok-/SuperGrok-OAuth-Sitzung, `Groq Whisper` und `On-device`; die anderen
+  Pfade bleiben erhalten. `Off` ist ein gültiger TTS-Modus und ein neu
+  gespeicherter Groq-/DashScope-Key schaltet keinen Cloud-Sprachdienst
+  automatisch um.
 - Agentenkarten zeigen dauerhaft den erklärten Lifecycle und den letzten
   Peer-Auftrag als leisen, einzeiligen Metadatenlauf im Kartenkopf, direkt
   neben Provider, Capability und Berechtigungsmodus:
@@ -130,7 +133,8 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Der native Realtime-Transport ist aktuell Grok-only und nutzt Grok-/SuperGrok-
   OAuth. Es gibt noch keinen generischen Realtime-API-Key- oder OpenAI-
   Transport; die Oberfläche benennt diese Grenze ausdrücklich. Fusion kann
-  ohne Groq-Key über lokale macOS-Spracherkennung arbeiten.
+  Grok STT über denselben OAuth-Store, Groq Whisper oder ohne Cloud-Key über
+  lokale macOS-Spracherkennung verwenden.
 - Grok-Realtime-Audio darf nur aus der aktuellen Laufzeitgeneration in eine
   laufende AVAudio-Engine eingeplant werden; beim Stop werden Player-Puffer
   synchron verworfen. Function-Call-Ausgaben werden als Batch gesammelt und
@@ -157,6 +161,9 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   projiziert. Schnelle Toggles werden koalesziert; ein abgelaufener Übergang
   fällt auf den tatsächlich beobachteten Modus zurück und darf keine alte
   Startup-Absicht wieder aktivieren.
+  Beim Kaltstart fällt die Hintergrundfenster-Erzeugung bei fehlendem
+  `NSScreen.main` auf den Mauszeiger-Screen bzw. den ersten verfügbaren Screen
+  zurück, damit der Workspace nicht headless ohne Kartenrestaurierung bleibt.
 - „Fokussiere <Agent>“ aktiviert den temporären Spotlight-Fokus: Das ausgewählte echte Terminal wird groß links gezeigt, die übrigen Agenten erscheinen rechts in einer schmalen, scrollbaren Namens-/Statusleiste ohne Terminal-Snapshots. Darunter stehen Browserkarten mit dezenter Abschnittstrennung in denselben klickbaren Zeilen; ein Klick wechselt die große Primärkarte zwischen Agent und Browser. `paintade_exit_focus` bzw. „Zeig wieder alle Agenten“ stellt das vorherige Layout wieder her.
 - Nur nachweisbare Zustellung bzw. Ausführung als abgeschlossen melden; bei Unsicherheit Status und Beleg getrennt ausgeben.
 - Providerkarten zeigen den expliziten MCP-Zustand `native-mcp`, `cli-fallback` oder `unavailable`; OpenCode wird nur nach einer strukturellen JSON/JSONC-Prüfung als nativ markiert, Details der gemeinsamen Matrix stehen in `docs/current-state.md`.
@@ -198,7 +205,7 @@ Nach Swift-Änderungen mindestens Build, `swift test` und beide Selftests ausfü
 ## Suchkarte nach Aufgabe
 
 - MCP, Peer-Zustellung, Inbox und Bridges: `docs/current-state.md`, der aktuelle Anfang von `HANDOFF.md`, `PeerMessaging.swift`, `MCPIntegration.swift`, `BridgeServer.swift`, `BridgeAuthority.swift`, `ProviderDelivery.swift` (historisches Audit: `docs/mcp-voice-audit-2026-08-01.md`).
-- Grok Voice, OAuth, STT und TTS: `docs/grok-realtime-voice.md`, `PaintADE-mac/VOICE-SETUP.md`, `GrokRealtimeVoice.swift`, `VoiceCoordinator.swift`, `GrokTTS.swift`; die Grok-App-Tools enthalten außerdem `paintade_preview`.
+- Grok Voice, OAuth, STT und TTS: `docs/grok-realtime-voice.md`, `PaintADE-mac/VOICE-SETUP.md`, `GrokRealtimeVoice.swift`, `GrokTranscriber.swift`, `VoiceCoordinator.swift`, `GrokTTS.swift`; die Grok-App-Tools enthalten außerdem `paintade_preview`.
 - Visuals, Fullscreen und Fenster: `DesktopBackground.swift`, `CanvasViewport.swift`, `Theme.swift`, `AgentWindowController.swift`, `Windows.swift`, `WindowManager.swift` (`FocusLayout`), `FocusAgentRail.swift`, `CanvasOverviewProxy.swift`, `CommandBarController.swift`, `CommandCenterPopup.swift`, `SettingsPanel.swift`, `GrokRealtimeVoice.swift`, `Assets/`.
 - Peer-Kommunikation, Board-Kompatibilität und Handoffs: `docs/current-state.md`, `PeerMessaging.swift`, `BridgeServer.swift`, `BoardCenter.swift`, `BoardModel.swift`, `BoardOrchestration.swift`.
 - Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`, `ConfirmationCoordinator.swift`, `SafeLogging.swift`.

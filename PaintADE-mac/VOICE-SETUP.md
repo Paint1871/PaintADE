@@ -4,10 +4,13 @@ The current PaintADE voice and UI surface is English-only. German speech
 aliases may still be recognized for backward compatibility, but new prompts,
 confirmations, TTS defaults and documentation use English.
 
-PaintADE hat zwei getrennte Voice-Pfade:
+PaintADE hat zwei getrennte Voice-Pfade mit auswählbarem Fusion-STT:
 
-1. **Fusion Voice** — Groq Whisper mit `SFSpeechRecognizer`-Fallback, Parser /
-   LLM-Router, SafetyGate und konfigurierbare TTS-Kaskade.
+1. **Fusion Voice** — Push-to-talk mit wählbarem `Grok STT` (bestehende
+   Grok-/SuperGrok-OAuth-Sitzung), `Groq Whisper` oder `On-device`-
+   `SFSpeechRecognizer`, anschließend Parser / LLM-Router, SafetyGate und
+   konfigurierbare TTS-Kaskade. `Auto` bewahrt die historische Groq-dann-
+   macOS-Reihenfolge.
 2. **Grok Realtime Voice** — native xAI-Realtime-Verbindung über die bestehende
    Grok-/SuperGrok-OAuth-Sitzung. Dieser Pfad ist ein Voice-to-Voice-Agent mit
    App-Tools und Pixel-Buddy.
@@ -80,6 +83,18 @@ Details: [`docs/grok-realtime-voice.md`](../docs/grok-realtime-voice.md).
 
 Normale Logs bleiben content-free. Rohdiagnostik (Transkripte/Tasks) nur lokal
 über `PAINTADE_DEBUG_DIAGNOSTICS=1` und nicht teilen.
+
+## Grok STT in Fusion Voice
+
+Unter **Settings → Voice → Speech to text** kann `Grok STT` ausgewählt werden.
+PaintADE sendet die kurze WAV-Aufnahme an xAIs Speech-to-Text-Endpunkt und
+verwendet dafür dieselbe OAuth-Sitzung aus `~/.grok/auth.json` wie Grok TTS und
+Grok Realtime. Die PaintADE-Sprachbegriffe werden als Keyterms mitgegeben.
+
+Wenn die OAuth-Sitzung oder der STT-Transport nicht verfügbar ist, fällt die
+Aufnahme zuerst auf Groq Whisper zurück, sofern ein Groq-Key vorhanden ist,
+und danach auf macOS Speech Recognition. Die Auswahl `Groq Whisper` und
+`On-device` bleibt unabhängig davon verfügbar.
 
 ## 1. Config-Datei
 
@@ -177,9 +192,22 @@ So bleibt eine Safety-Bestätigung nie stumm, wenn Qwen kurz offline ist.
 ```json
 {
   "groqApiKey": "gsk_DEIN_KEY",
+  "sttEngine": "groq",
   "ttsEngine": "system"
 }
 ```
+
+### Grok OAuth für STT, TTS und Realtime
+
+```json
+{
+  "sttEngine": "grok",
+  "ttsEngine": "grok"
+}
+```
+
+Einmal **Connections → Grok OAuth** verbinden; Realtime bleibt separat über
+`⌥⌘V` bzw. den Waveform-Schalter startbar.
 
 ### Optional: Piper (lokal, offline)
 
@@ -232,8 +260,10 @@ Antwort per Stimme: “Yes, do it.” / “No.” (20 s TTL).
 
 PaintADE hat zwei absichtlich getrennte Bedienmodelle:
 
-- **Fusion Voice:** `Control` halten = sprechen, loslassen = senden. Das ist
-  der kurze STT-/Intent-/SafetyGate-Pfad für Diktat und Desktop-Befehle.
+- **Fusion Voice:** `Control` halten = sprechen, loslassen = senden. Der
+  STT-Pfad wird unter **Voice → Speech to text** als `Auto`, `Grok STT`,
+  `Groq Whisper` oder `On-device` gewählt; danach folgen Intent-/SafetyGate-
+  Verarbeitung und Diktat bzw. Desktop-Befehle.
 - **Grok Realtime Voice:** `⌥⌘V`, den Pixel-Buddy oder den Waveform-Schalter im
   unteren Command-Dock anklicken = Verbindung starten/stoppen. Das ist der
   längere Voice-to-Voice-Pfad mit den aktuellen Peer- und Memory-Tools; der
@@ -255,6 +285,7 @@ PaintADE hat zwei absichtlich getrennte Bedienmodelle:
 |---------|--------|
 | Robotische Stimme | `ttsEngine` ist `system` oder kein `dashscopeApiKey` |
 | `[TTS] Qwen failed` | Key/Region, Netz, Kontingent; Cascade greift |
+| `[Speech] Grok transcription failed` | OAuth/session, Netz oder xAI-STT; Groq/macOS fallback greift |
 | Kein Mic | Bundle starten (`./build_app.sh` + `open PaintADE.app`), nicht nur `swift run` |
 | Router stumm | `llmRouting` + `groqApiKey` |
 
@@ -263,13 +294,16 @@ PaintADE hat zwei absichtlich getrennte Bedienmodelle:
 Grok Realtime ist in PaintADE nativ implementiert: OAuth-/OIDC-Sitzung aus
 `~/.grok/auth.json`, kurzlebiges Realtime-Secret, native macOS-Audioengine und
 WebSocket. `grok-voice-latest` und `eve` sind die Defaults. Der Pfad unterstützt
+für die sichtbare Eingabe-Transkription xAIs natives `grok-transcribe` und
+PaintADE-Keyterms; Fusion-STT nutzt dieselbe OAuth-Quelle als separaten
+Push-to-talk-Adapter. Der Pfad unterstützt
 Agent-Liste, Peer-Spawn, Peer-Send, HTML-Previews, Browserkarten-Metadaten mit
 Fokus/Bestätigungs-Schließen, gespeicherte Bildreferenzen über
 `paintade_list_images`/`image_id`, den nicht-konsumierenden Peer-Posteingang
 und Shared Memory.
 
 `qwen3.5-omni-flash-realtime` ist **nicht** der aktuelle Realtime-Pfad. Die
-Fusion-Pipeline (Whisper → Parser/LLM-Router → SafetyGate) bleibt als separater
+Fusion-Pipeline (ausgewähltes STT → Parser/LLM-Router → SafetyGate) bleibt als separater
 kurzer Command-/Diktatpfad bestehen. Normale TTS-Ausgabe bleibt der Fallback,
 wenn Grok Realtime nicht aktiv ist; sie darf während einer laufenden Realtime-
 Session nicht parallel sprechen.

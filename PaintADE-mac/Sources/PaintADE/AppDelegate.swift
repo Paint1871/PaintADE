@@ -411,6 +411,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         settingsPanel.onSaveAPIKeys = { [weak self] groq, dashscope in
             self?.saveAPIKeys(groq: groq, dashscope: dashscope)
         }
+        settingsPanel.onSelectSTTEngine = { [weak self] engine in
+            self?.selectSTTEngine(engine)
+        }
         settingsPanel.onSelectTTSEngine = { [weak self] engine in
             self?.selectTTSEngine(engine)
         }
@@ -1842,7 +1845,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setupBackground() {
-        guard let screen = NSScreen.main else { return }
+        // `NSScreen.main` is nil on a cold launch when AppKit has not created
+        // a key window yet. Starting from Finder/open(1) can hit that path;
+        // without a fallback PaintADE keeps running headless and never reaches
+        // the workspace restore or provider launch.
+        let screen = NSScreen.main
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.screens.first
+        guard let screen else {
+            NSLog("[Workspace] no display available; background window was not created")
+            return
+        }
         let windowedFrame = screen.visibleFrame
         let background = DesktopBackgroundWindow(
             contentRect: windowedFrame,
@@ -3240,6 +3253,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         default: label = "System"
         }
         windowManager.speech.respond("Voice: \(label).")
+        settingsPanel.refreshIfVisible()
+    }
+
+    private func selectSTTEngine(_ engine: String) {
+        guard AppConfig.sttEngines.contains(engine) else { return }
+        AppConfig.write { $0["sttEngine"] = engine }
+        reloadVoiceConfigFromDisk()
+        let label = SpeechInputEngine(rawValue: engine)?.title ?? SpeechInputEngine.automatic.title
+        windowManager.speech.respond("Speech input: \(label).")
         settingsPanel.refreshIfVisible()
     }
 

@@ -16,9 +16,10 @@ import Speech
 /// alternative — it is immune to modifier/key release, only the menu item
 /// itself or Esc ends it.
 ///
-/// Transcription goes through Groq's Whisper API when an API key is configured
-/// (prompt-conditioned on the agent names and command vocabulary), falling back
-/// to the on-device SFSpeechRecognizer if the network call fails.
+/// Transcription follows the selected SpeechInputEngine. The historical Auto
+/// mode uses Groq's Whisper API when an API key is configured and otherwise
+/// uses the on-device SFSpeechRecognizer. Grok STT and Groq Whisper both fall
+/// back to the next available path if their network request fails.
 ///
 /// Hold-to-talk works while PaintADE is the frontmost app (the normal case on
 /// the agent desktop); switching away cancels an in-progress hold session,
@@ -111,6 +112,7 @@ final class SpeechController {
             self.controlHeld = false
         }
         PaintADELog.event("Speech", "initialized", fields: [
+            "sttEngine": config.speechInputEngine.rawValue,
             "groqConfigured": String(config.usesGroq),
             "localRecognizerAvailable": String(localRecognizer?.isAvailable ?? false),
         ])
@@ -126,13 +128,27 @@ final class SpeechController {
     }
 
     var available: Bool {
-        config.usesGroq || (localRecognizer?.isAvailable ?? false)
+        switch config.speechInputEngine {
+        case .grok:
+            // OAuth validity is checked when the request starts. Keep the
+            // control available so a missing/expired session is visible.
+            return true
+        case .groq:
+            return config.usesGroq || (localRecognizer?.isAvailable ?? false)
+        case .onDevice:
+            return localRecognizer?.isAvailable ?? false
+        case .automatic:
+            return config.usesGroq || (localRecognizer?.isAvailable ?? false)
+        }
     }
 
-    /// Settings saved mid-session (Groq key) — next transcription uses the new config.
+    /// Settings saved mid-session — the next transcription uses the new config.
     func applyConfig(_ config: AppConfig) {
         self.config = config
-        PaintADELog.event("Speech", "configuration reloaded", fields: ["groqConfigured": String(config.usesGroq)])
+        PaintADELog.event("Speech", "configuration reloaded", fields: [
+            "sttEngine": config.speechInputEngine.rawValue,
+            "groqConfigured": String(config.usesGroq),
+        ])
     }
 
     /// Voice menu: start a hands-free session, or send a running menu session.
@@ -415,19 +431,56 @@ final class SpeechController {
     // MARK: - Transcription
 
     private func transcribe(_ url: URL, generation: Int) {
-        if config.usesGroq {
-            transcribeWithGroq(url, generation: generation)
-        } else {
+        switch config.speechInputEngine {
+        case .grok:
+            transcribeWithGrok(url, generation: generation)
+        case .groq:
+            if config.usesGroq {
+                transcribeWithGroq(url, generation: generation)
+            } else {
+                transcribeLocally(url, generation: generation)
+            }
+        case .onDevice:
             transcribeLocally(url, generation: generation)
+        case .automatic:
+            if config.usesGroq {
+                transcribeWithGroq(url, generation: generation)
+            } else {
+                transcribeLocally(url, generation: generation)
+            }
         }
     }
 
-    /// Whisper prompt conditioning: glossary + declarative examples, with
-    /// explicit Qwen/provider phonetics. Never lead with command verbs —
-    /// Whisper sometimes echoes the prompt on noise, and an echoed
-    /// imperative would execute.
-    private var recognitionPrompt: String {
-        SpeechVocabulary.recognitionPrompt()
+    /// xAI's STT endpoint accepts repeated keyterm fields. Keep this list
+    /// bounded and use the same product vocabulary as the other recognizers.
+    private var recognitionKeyTerms: [String] {
+        SpeechVocabulary.contextualStrings()
+    }
+
+    private func transcribeWithGrok(_ url: URL, generation: Int) {
+        Task { @MainActor in
+            do {
+                let text = try await GrokTranscriber.transcribe(
+                    fileURL: url,
+                    keyTerms: self.recognitionKeyTerms
+                )
+                try? FileManager.default.removeItem(at: url)
+                guard generation == self.transcriptGeneration else {
+                    PaintADELog.event("Speech", "dropping stale Grok transcript")
+                    return
+                }
+                self.deliver(text, source: "Grok")
+            } catch {
+                PaintADELog.failure("Speech", "Grok transcription failed; falling back", error: error)
+                if self.config.usesGroq {
+                    // Groq remains an independent user-selectable provider and
+                    // is also the next cloud fallback for a failed Grok call.
+                    self.transcribeWithGroq(url, generation: generation)
+                } else {
+                    self.transcribeLocally(url, generation: generation)
+                }
+            }
+        }
     }
 
     private func transcribeWithGroq(_ url: URL, generation: Int) {
@@ -462,6 +515,14 @@ final class SpeechController {
                 }
             }
         }
+    }
+
+    /// Whisper prompt conditioning: glossary + declarative examples, with
+    /// explicit Qwen/provider phonetics. Never lead with command verbs —
+    /// Whisper sometimes echoes the prompt on noise, and an echoed
+    /// imperative would execute.
+    private var recognitionPrompt: String {
+        SpeechVocabulary.recognitionPrompt()
     }
 
     private func transcribeLocally(_ url: URL, generation: Int) {

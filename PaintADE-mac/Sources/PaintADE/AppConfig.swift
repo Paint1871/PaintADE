@@ -1,5 +1,34 @@
 import Foundation
 
+enum SpeechInputEngine: String, CaseIterable {
+    case automatic = "auto"
+    case grok = "grok"
+    case groq = "groq"
+    case onDevice = "local"
+
+    var title: String {
+        switch self {
+        case .automatic: return "Auto"
+        case .grok: return "Grok STT"
+        case .groq: return "Groq Whisper"
+        case .onDevice: return "On-device"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .automatic:
+            return "Groq Whisper when configured; otherwise macOS speech recognition"
+        case .grok:
+            return "Grok OAuth · xAI Speech-to-Text; falls back if unavailable"
+        case .groq:
+            return "Groq API key · Whisper transcription; falls back if unavailable"
+        case .onDevice:
+            return "macOS SFSpeechRecognizer · no cloud transcription"
+        }
+    }
+}
+
 /// User configuration, read from ~/Library/Application Support/PaintADE/config.json.
 ///
 /// Example:
@@ -13,6 +42,10 @@ import Foundation
 /// }
 struct AppConfig {
     var groqApiKey: String?
+    /// Speech-to-text input path: `auto`, `grok`, `groq`, or `local`.
+    /// Auto preserves the historical behavior: Groq when configured, then
+    /// the on-device macOS recognizer.
+    var sttEngine: String
     /// Alibaba DashScope / Model Studio key — used for Qwen TTS (and later
     /// optional Omni Realtime on the converse lane only).
     var dashscopeApiKey: String?
@@ -112,6 +145,10 @@ struct AppConfig {
         !(groqApiKey ?? "").isEmpty
     }
 
+    var speechInputEngine: SpeechInputEngine {
+        SpeechInputEngine(rawValue: sttEngine) ?? .automatic
+    }
+
     var usesDashScope: Bool {
         !(dashscopeApiKey ?? "").isEmpty
     }
@@ -130,6 +167,7 @@ struct AppConfig {
     }
 
     static let confirmationModes: Set<String> = ["dangerous", "always", "never", "yolo"]
+    static let sttEngines: Set<String> = Set(SpeechInputEngine.allCases.map(\.rawValue))
     static let ttsEngines: Set<String> = ["off", "grok", "qwen", "piper", "system"]
     static let grokRealtimeVoices: Set<String> = ["ara", "eve", "leo", "rex", "sal"]
 
@@ -142,6 +180,7 @@ struct AppConfig {
     static func load() -> AppConfig {
         var config = AppConfig(
             groqApiKey: nil,
+            sttEngine: SpeechInputEngine.automatic.rawValue,
             dashscopeApiKey: nil,
             ttsEngine: "off",
             piperBinary: nil,
@@ -182,6 +221,10 @@ struct AppConfig {
         if let data = try? Data(contentsOf: configURL()),
            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
             config.groqApiKey = json["groqApiKey"] as? String
+            if let engine = json["sttEngine"] as? String,
+               sttEngines.contains(engine) {
+                config.sttEngine = engine
+            }
             config.dashscopeApiKey = json["dashscopeApiKey"] as? String
             let explicitEngine = json["ttsEngine"] as? String
             if let engine = explicitEngine, ttsEngines.contains(engine) {

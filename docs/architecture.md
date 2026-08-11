@@ -88,7 +88,9 @@ confirmation gates, but they are not the same transport:
 The short command/dictation pipeline has four stages:
 
 1. Capture audio (push-to-talk).
-2. Transcribe speech to text (Groq Whisper, on-device fallback).
+2. Transcribe speech to text through the selected input engine: Auto,
+   Grok STT via the existing OAuth session, Groq Whisper, or on-device macOS.
+   Grok and Groq cloud failures fall back to the next available path.
 3. Route into a **Fusion lane** — command / dictate / converse / clarify  
    (keyword parser first, LLM intent router on miss).
 4. Execute only through app tools + SafetyGate, then speak through the
@@ -108,9 +110,10 @@ recognized text into terminals.
 
 Grok Realtime is the native voice-to-voice path. It uses the existing OAuth
 session in `~/.grok/auth.json`, the `grok-voice-latest` model alias and `eve`
-voice by default. It is started/stopped with `⌥⌘V` or the Pixel-Buddy and uses
-native macOS audio plus a WebSocket; no browser/WebView is part of the current
-voice transport. Its app tools remain app-owned and gated: list/spawn agents,
+voice by default. Its input transcription requests xAIs native
+`grok-transcribe` path. It is started/stopped with `⌥⌘V` or the Pixel-Buddy and
+uses native macOS audio plus a WebSocket; no browser/WebView is part of the
+current voice transport. Its app tools remain app-owned and gated: list/spawn agents,
 present previews, inspect/focus/close browser cards by metadata, send peer
 messages, list stored image metadata and explicitly send an image reference,
 confirmed close, unread peer summary, and scoped memory read/write. A manual

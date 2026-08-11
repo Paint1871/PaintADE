@@ -68,7 +68,18 @@ enum PaintADEMCP {
 
         init(handle: FileHandle, maximumBytes: Int) {
             self.maximumBytes = maximumBytes
-            self.readChunk = { handle.readData(ofLength: 16 * 1024) }
+            let descriptor = handle.fileDescriptor
+            self.readChunk = {
+                var bytes = [UInt8](repeating: 0, count: 16 * 1024)
+                while true {
+                    let count = bytes.withUnsafeMutableBytes { buffer in
+                        Darwin.read(descriptor, buffer.baseAddress, buffer.count)
+                    }
+                    if count > 0 { return Data(bytes.prefix(count)) }
+                    if count == 0 { return Data() }
+                    if errno != EINTR { return Data() }
+                }
+            }
         }
 
         init(maximumBytes: Int, readChunk: @escaping () -> Data) {
