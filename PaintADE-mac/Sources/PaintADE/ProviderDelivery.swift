@@ -38,7 +38,15 @@ enum ProviderDelivery {
         case "claude", "codex":
             return .nativeMCP
         case "gemini", "qwen":
-            return workspace?.isEmpty == false ? .nativeMCP : .cliFallback
+            // A workspace path alone is not evidence that the provider will
+            // discover PaintADE. Gemini/Qwen become native only after a
+            // compatible project config is observed (or a lease has just
+            // published one); otherwise the explicit CLI bridge remains the
+            // honest capability.
+            guard workspace?.isEmpty == false, nativeConfigured == true else {
+                return cliFallbackAvailable ? .cliFallback : .unavailable
+            }
+            return .nativeMCP
         case "opencode":
             // OpenCode is user-configured and PaintADE never writes that
             // global file. An omitted probe must therefore be treated as
@@ -53,7 +61,7 @@ enum ProviderDelivery {
     }
 
     static func capability(providerID: String, workspace: String? = nil) -> Capability {
-        let nativeConfigured: Bool? = providerID == "opencode"
+        let nativeConfigured: Bool? = ["gemini", "qwen", "opencode"].contains(providerID)
             ? isMCPConfigured(providerID: providerID, workspace: workspace)
             : nil
         return capability(
@@ -107,5 +115,17 @@ enum ProviderDelivery {
     /// body or role prompt is embedded in the provider command.
     static func launchCommand(base: String?, providerID: String) -> String? {
         PaintADEMCPSession.command(base: base, providerID: providerID)
+    }
+
+    /// Replace the bootstrap shell with the provider once the shell has
+    /// handed off the PTY. Keeping the provider as the PTY root means an
+    /// unexpected provider exit reaches LocalProcessTerminalView's
+    /// termination delegate instead of leaving a live shell behind that can
+    /// look like a healthy agent card.
+    static func commandForPTY(_ command: String?) -> String? {
+        guard let command, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return command
+        }
+        return "exec \(command)"
     }
 }

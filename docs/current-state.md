@@ -180,11 +180,12 @@ dass keiner der beiden Pfade sicher vorbereitet werden konnte. Die Matrix ist:
 | --- | --- | --- |
 | Claude, Codex | gebündelter Helper und session-lokale Provider-Konfiguration | `cli-fallback` |
 | OpenCode | reguläre JSON/JSONC-Konfiguration enthält einen strukturierten `paintade`-Server mit dem gebündelten Helper | `cli-fallback` |
-| Gemini, Qwen | gültiger Workspace und temporäre Workspace-Lease | `cli-fallback` |
+| Gemini, Qwen | verifizierte native Konfiguration, gültiger Workspace und temporäre Workspace-Lease | `cli-fallback` |
 | Grok und sonstige Provider | `cli-fallback` | `unavailable` |
 
-Fehlt zusätzlich die CLI-Fallback-Installation, wird jede Zeile zu
-`unavailable`. Die Karte zeigt diese Capability direkt im Titel; ein
+Fehlt bei Gemini oder Qwen die verifizierte native Konfiguration, fällt die
+Karte trotz gültigem Workspace bewusst auf `cli-fallback` zurück. Fehlt
+zusätzlich die CLI-Fallback-Installation, wird jede Zeile zu `unavailable`. Die Karte zeigt diese Capability direkt im Titel; ein
 fehlgeschlagener MCP-Setup-Versuch wird nicht als erfolgreicher Native-Pfad
 ausgegeben.
 Bei `cli-fallback` bzw. `unavailable` zeigt die Karte zusätzlich eine konkrete
@@ -253,7 +254,13 @@ Recovery prüft zusätzlich die Prozess-Startidentität. Gemini verwendet diesel
 Vorveröffentlichungs- und Identitätsregel. OpenCode wird nur lesend und
 strukturell aus JSON/JSONC geprüft; ein unvollständiger Probe darf nie
 `native-mcp` vortäuschen. Provider-PTYs starten nicht mehr in einem gelöschten
-Workspace und werden über eine identitätsgeprüfte Prozesswurzel beendet.
+Workspace und werden über eine identitätsgeprüfte Prozesswurzel beendet. Der
+Provider-Handoff ersetzt die Bootstrap-Shell durch `exec`, damit ein
+unerwarteter CLI-Exit die echte Prozesswurzel erreicht und als sichtbarer
+Kartenfehler projiziert wird; die für interaktive macOS-Provider benötigte
+`TMPDIR`-Umgebung wird dabei an den PTY weitergereicht. Die Readiness-Prüfung
+akzeptiert nur provider-eigenes Chrome; Grok benötigt neben dem Composer den
+stabilen Build-Footer, damit eine bloße Shell-Ausgabe nicht als `READY` gilt.
 Grok Realtime begrenzt die Audio-Pufferung auf den neuesten Frame, trennt
 Control-Nachrichten vom Audio-Versand und beendet Start/Handshake mit festen
 Timeouts. Die native AVAudio-Eingabe versucht macOS Voice Processing/AEC;
@@ -547,7 +554,10 @@ UI-Orientierung:
   kopiert die Datei in den Ziel-Workspace und fügt nur eine nicht absendende
   `Bildreferenz` in den aktuellen Composer ein; der Nutzer schreibt und sendet
   den Prompt selbst. Dabei entsteht weder eine `PeerMessage` noch ein
-  Peer-Wakeup, und das Artefakt bleibt für spätere Nutzung gespeichert. Nur
+  Peer-Wakeup, und das Artefakt bleibt für spätere Nutzung gespeichert. Wenn
+  der Composer die Referenz wegen eines nicht verfügbaren Terminals nicht
+  einfügen kann, meldet der Drop-Pfad den Fehlschlag statt einen erfolgreichen
+  Drop zu behaupten. Nur
   ein ausdrücklicher Voice-Auftrag mit `paintade_list_images` und `image_id`
   materialisiert die Referenz gemeinsam mit einer neuen PeerMessage.
 - Der Image Inspector öffnet sich zunächst neben dem Buddy, lässt sich am
@@ -654,7 +664,7 @@ Aktueller Stand: **`PaintADE --selftest` → 75 passed, 0 failed**;
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
 Phonetics, Canvas-Transform, Voice-Close-Targets, Speech-Input-Optionen und
-Legacy-Schema-Fail-soft ab (84 XCTest-Fälle; die finale Verifikation ist
+Legacy-Schema-Fail-soft ab (93 XCTest-Fälle; die finale Verifikation ist
 maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner

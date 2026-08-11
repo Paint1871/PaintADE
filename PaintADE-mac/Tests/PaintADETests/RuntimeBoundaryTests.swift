@@ -142,6 +142,16 @@ final class RuntimeBoundaryTests: XCTestCase {
                 helperAvailable: true,
                 cliFallbackAvailable: true
             ),
+            .cliFallback
+        )
+        XCTAssertEqual(
+            ProviderDelivery.capability(
+                providerID: "qwen",
+                workspace: "/tmp/project",
+                helperAvailable: true,
+                cliFallbackAvailable: true,
+                nativeConfigured: true
+            ),
             .nativeMCP
         )
         XCTAssertEqual(
@@ -341,6 +351,66 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertTrue(damaged.loadWindows().isEmpty)
         XCTAssertFalse(damaged.isOperational)
         XCTAssertFalse(damaged.saveLayout(windows: [], browsers: []))
+    }
+
+    func testCurrentSchemaMissingActiveTablesOrColumnsFailsClosed() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let activeTables = ["windows", "projects", "meta", "browser_cards", "peer_messages", "peer_memory"]
+        for (index, table) in activeTables.enumerated() {
+            let databaseURL = root.appendingPathComponent("missing-\(index).db")
+            do {
+                let store = SessionStore(databaseURL: databaseURL)
+                XCTAssertTrue(store.isOperational)
+            }
+
+            var database: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(databaseURL.path, &database), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(database, "DROP TABLE \(table); PRAGMA user_version = 12;", nil, nil, nil), SQLITE_OK)
+            sqlite3_close(database)
+            let malformedBytes = try Data(contentsOf: databaseURL)
+
+            let rejected = SessionStore(databaseURL: databaseURL)
+            XCTAssertFalse(rejected.isOperational, table)
+            XCTAssertEqual(rejected.initializationError, .migration, table)
+            XCTAssertEqual(try Data(contentsOf: databaseURL), malformedBytes, table)
+        }
+
+        let missingColumnURL = root.appendingPathComponent("missing-column.db")
+        do {
+            let store = SessionStore(databaseURL: missingColumnURL)
+            XCTAssertTrue(store.isOperational)
+        }
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(missingColumnURL.path, &database), SQLITE_OK)
+        let replacementWindows = """
+            ALTER TABLE windows RENAME TO windows_backup;
+            CREATE TABLE windows (
+                sort_order INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL,
+                name TEXT NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL,
+                workspace TEXT,
+                world_x REAL,
+                world_y REAL,
+                world_width REAL,
+                id TEXT
+            );
+            DROP TABLE windows_backup;
+            PRAGMA user_version = 12;
+            """
+        XCTAssertEqual(sqlite3_exec(database, replacementWindows, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(database)
+        let malformedColumnBytes = try Data(contentsOf: missingColumnURL)
+
+        let rejectedColumn = SessionStore(databaseURL: missingColumnURL)
+        XCTAssertFalse(rejectedColumn.isOperational)
+        XCTAssertEqual(rejectedColumn.initializationError, .migration)
+        XCTAssertEqual(try Data(contentsOf: missingColumnURL), malformedColumnBytes)
     }
 
     func testBridgeRequestReaderRejectsSymlinksAndOversizedFiles() throws {
@@ -675,6 +745,11 @@ final class RuntimeBoundaryTests: XCTestCase {
     func testGrokServerErrorIncludesProviderMessage() {
         let error = GrokRealtimeVoiceController.VoiceError.server("provider rejected request")
         XCTAssertTrue(error.localizedDescription.contains("provider rejected request"))
+    }
+
+    func testImageStageReportsManualInsertionFailure() {
+        XCTAssertTrue(AppDelegate.imageStageSucceeded(afterManualInsertion: true))
+        XCTAssertFalse(AppDelegate.imageStageSucceeded(afterManualInsertion: false))
     }
 
     func testOpenCodeCapabilityIgnoresCommentsAndRequiresStructuredServerEntry() {

@@ -158,6 +158,20 @@ final class SessionStore {
             log("unsupported database schema version \(version)")
             return failMigration()
         }
+        // A database that already claims the current schema must never be
+        // "repaired" by the CREATE TABLE IF NOT EXISTS statements below.
+        // Recreating a missing active table would turn corruption into a
+        // plausible empty workspace and silently discard the user's view.
+        // Validate the complete active shape before opening a migration
+        // transaction so a malformed current-version file remains untouched.
+        if version == Self.currentSchemaVersion {
+            guard validateCurrentSchema() else {
+                log("current database schema is missing an active table or column")
+                return failMigration()
+            }
+            _ = pruneExpiredData()
+            return true
+        }
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             log("could not begin schema migration transaction")
             return failMigration()
@@ -395,6 +409,104 @@ final class SessionStore {
     private func failMigration() -> Bool {
         initializationError = .migration
         return false
+    }
+
+    /// Verifies the shape of a database that already advertises the current
+    /// schema version. This intentionally checks only the active tables: old
+    /// compatibility tables may remain untouched, while missing active
+    /// structures must fail closed instead of being recreated as empty data.
+    private func validateCurrentSchema() -> Bool {
+        let required: [(table: String, columns: Set<String>)] = [
+            (
+                "windows",
+                [
+                    "sort_order", "provider", "name", "x", "y", "width", "height",
+                    "workspace", "world_x", "world_y", "world_width", "world_height", "id",
+                ]
+            ),
+            ("projects", ["id", "name", "path", "sort_order"]),
+            ("meta", ["key", "value"]),
+            (
+                "browser_cards",
+                [
+                    "id", "url", "title", "source_name", "x", "y", "width", "height",
+                    "world_x", "world_y", "world_width", "world_height", "sort_order",
+                ]
+            ),
+            (
+                "peer_messages",
+                [
+                    "id", "sender_agent_id", "sender_name", "target_agent_id", "target_name",
+                    "body", "conversation_id", "reply_to_id", "status", "created_at",
+                    "delivered_at", "inbox_read_at", "completed_at", "error",
+                ]
+            ),
+            (
+                "peer_memory",
+                [
+                    "id", "scope", "scope_id", "memory_key", "value", "author_agent_id",
+                    "author_name", "created_at", "updated_at",
+                ]
+            ),
+        ]
+
+        for entry in required {
+            guard tableExists(entry.table),
+                  let columns = tableColumns(entry.table),
+                  columns.isSuperset(of: entry.columns) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func tableExists(_ table: String) -> Bool {
+        guard let db else { return false }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "SELECT type FROM sqlite_master WHERE name = ? LIMIT 1;",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK else {
+            return false
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, (table as NSString).utf8String, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              let type = sqlite3_column_text(statement, 0) else {
+            return false
+        }
+        return String(cString: type) == "table"
+    }
+
+    private func tableColumns(_ table: String) -> Set<String>? {
+        guard let db else { return nil }
+        let quotedTable = table.replacingOccurrences(of: "\"", with: "\"\"")
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db,
+            "PRAGMA table_info(\"\(quotedTable)\");",
+            -1,
+            &statement,
+            nil
+        ) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        var columns = Set<String>()
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                guard let name = sqlite3_column_text(statement, 1) else { return nil }
+                columns.insert(String(cString: name))
+            case SQLITE_DONE:
+                return columns
+            default:
+                return nil
+            }
+        }
     }
 
     /// Remove only data that is explicitly past the documented retention

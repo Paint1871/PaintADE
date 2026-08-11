@@ -222,9 +222,16 @@ enum IntentRouter {
             return .answer("I cannot find an agent\(named). Open agents: \(openList).")
 
         case "open":
-            let provider = decoded.provider?.lowercased()
-            let valid = provider != nil && providerIDs.contains(provider!)
-            return .intent(.open(providerID: valid ? provider : nil, name: decoded.target))
+            guard let provider = decoded.provider?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+                providerIDs.contains(provider) else {
+                // A malformed router answer must never become the first
+                // provider in VoiceCoordinator's local array. Make the
+                // missing choice explicit so the user can clarify safely.
+                return .answer("Which provider should I open? Choose Codex, Claude, Gemini, Grok, Qwen, OpenCode, or Terminal.")
+            }
+            return .intent(.open(providerID: provider, name: decoded.target))
 
         case "close":
             if let target = resolve(decoded.target) {

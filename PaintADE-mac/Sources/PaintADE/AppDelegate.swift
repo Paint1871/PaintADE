@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Finder / shell URL events can arrive before the full-screen workspace
     /// exists. Keep them until WindowManager and VoiceCoordinator are ready.
     private var pendingDesktopURLs: [URL] = []
+    private var pendingWorkspaceRestoreResult: WorkspaceRestoreResult?
     private var deferredOverlayReanchor: DispatchWorkItem?
 
     private var backgroundView: DesktopBackgroundView? {
@@ -777,9 +778,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         startupFullscreenWatchdog = nil
         // Create (or re-show) the workspace now that we are on the full-screen
         // Space, so the windows are born on the same Space as the background.
-        popup.attach(to: commandBar.panel)
-        ensureWorkspace()
+        // The transition gate is still active here: ensureWorkspace records
+        // state and launches/restores cards, but does not run a second canvas
+        // projection before the single settled completion pass below.
+        ensureWorkspace(presentOverlays: false)
         completeFullscreenTransition(actual: .fullscreen)
+        presentWorkspaceOverlays()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
@@ -819,11 +823,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fullscreenTransitionWatchdog = nil
         let followUp = fullscreenGate.complete(actual: actual)
         windowManager.completeWorkspaceTransition()
-        reanchorWorkspaceOverlays()
+        // completeWorkspaceTransition performs the one card/browser/proxy
+        // projection for this physical transition. Overlay anchoring must not
+        // call back into WindowManager and project the canvas a second time.
+        reanchorWorkspaceOverlays(projectWorkspace: false)
         // AppKit can deliver the completion notification just before the new
-        // Space has finished publishing screen/frame metadata. A deferred,
-        // idempotent pass settles cards and overlays after that boundary.
-        scheduleWorkspaceOverlayReanchor()
+        // Space has finished publishing overlay metadata. A deferred pass
+        // therefore settles child-window ownership and overlays only.
+        scheduleWorkspaceOverlayReanchor(projectWorkspace: false)
 
         guard let followUp else {
             return
@@ -853,7 +860,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             startupFullscreenAttempts = 0
             startupFullscreenRequested = false
             ensureWorkspace()
-            reanchorWorkspaceOverlays()
         } else if target == .fullscreen,
                   startupFullscreenRequested,
                   startupFullscreenAttempts < 2 {
@@ -861,7 +867,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             startupFullscreenRequested = false
             ensureWorkspace()
-            reanchorWorkspaceOverlays()
         }
 
         if let followUp, followUp != actual {
@@ -949,27 +954,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: retry)
     }
 
-    private func ensureWorkspace() {
+    private func ensureWorkspace(presentOverlays: Bool = true) {
+        let mayProjectWorkspace = !fullscreenGate.isTransitioning
         if !didCreateWorkspace {
             didCreateWorkspace = true
-            commandBar.show()
-            let restoreResult = windowManager.restoreOrCreateDefaults(createDefaults: false)
-            // The Buddy is another child window and normally becomes key when
-            // it is first shown. Create it before the first-run panel so the
-            // onboarding can make the final focus/order decision.
-            ensureGrokRealtimePanel()
-            onboardingCoordinator?.showIfNeeded(workspace: restoreResult)
-            let queued = pendingDesktopURLs
-            pendingDesktopURLs.removeAll()
-            queued.forEach(handleDesktopURL)
-        } else {
-            // Restore cards first, then put workspace overlays (especially
-            // the modal onboarding) back above all canvas children.
-            ensureGrokRealtimePanel()
-            windowManager.bringAllToFront()
-            reanchorWorkspaceOverlays()
+            let restoreResult = windowManager.restoreOrCreateDefaults(
+                createDefaults: false,
+                deferPresentation: fullscreenGate.isTransitioning
+            )
+            pendingWorkspaceRestoreResult = restoreResult
         }
-        scheduleWorkspaceOverlayReanchor()
+        if presentOverlays && mayProjectWorkspace {
+            presentWorkspaceOverlays()
+        }
+    }
+
+    /// Present workspace-owned overlays only after a physical Space/fullscreen
+    /// transition has settled. The card/browser projection is owned by the
+    /// transition completion path; this method only attaches and orders the
+    /// overlays, so opening onboarding cannot trigger a second canvas pass.
+    private func presentWorkspaceOverlays() {
+        guard didCreateWorkspace else { return }
+        commandBar.show()
+        ensureGrokRealtimePanel()
+        if let restoreResult = pendingWorkspaceRestoreResult {
+            pendingWorkspaceRestoreResult = nil
+            onboardingCoordinator?.showIfNeeded(workspace: restoreResult)
+        }
+        let queued = pendingDesktopURLs
+        pendingDesktopURLs.removeAll()
+        queued.forEach(handleDesktopURL)
+        reanchorWorkspaceOverlays(projectWorkspace: false)
+        scheduleWorkspaceOverlayReanchor(projectWorkspace: false)
     }
 
     /// Throttle state for the spoken URL refusal (every attempt is audited;
@@ -1907,8 +1923,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scheduleWorkspaceOverlayReanchor()
     }
 
-    private func reanchorWorkspaceOverlays() {
-        windowManager.reanchorWorkspacePresentation()
+    private func reanchorWorkspaceOverlays(projectWorkspace: Bool = true) {
+        if projectWorkspace {
+            windowManager.reanchorWorkspacePresentation()
+        }
         commandBar.attach(to: backgroundWindow)
         _ = commandBar.reanchorWorkspace()
         commandFeedbackPanel.attach(to: backgroundWindow)
@@ -1931,15 +1949,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         onboardingPanel.bringToFront()
     }
 
-    private func scheduleWorkspaceOverlayReanchor() {
+    private func scheduleWorkspaceOverlayReanchor(projectWorkspace: Bool = true) {
         deferredOverlayReanchor?.cancel()
         let retry = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.reanchorWorkspaceOverlays()
+            self.reanchorWorkspaceOverlays(projectWorkspace: projectWorkspace)
             // AppKit can finish detaching/re-attaching auxiliary windows one
             // run-loop turn after the fullscreen notification. Repeat the
             // child-window ownership/order pass after that boundary too.
-            self.windowManager.bringAllToFront()
+            if projectWorkspace {
+                self.windowManager.bringAllToFront()
+            }
             self.settingsPanel.bringToFront()
             self.onboardingPanel.bringToFront()
         }
@@ -2474,10 +2494,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     inserted: inserted
                 )
             }
-            return true
+            // AppKit's drop callback must reflect the actual insertion. The
+            // artifact remains safely stored when a busy or unavailable
+            // terminal rejects the non-submitting reference.
+            return Self.imageStageSucceeded(afterManualInsertion: inserted)
         } catch {
             return false
         }
+    }
+
+    static func imageStageSucceeded(afterManualInsertion inserted: Bool) -> Bool {
+        inserted
     }
 
     private func toggleGrokRealtimeVoice() {

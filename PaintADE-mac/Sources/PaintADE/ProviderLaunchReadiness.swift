@@ -130,6 +130,15 @@ struct ProviderLaunchReadiness: Equatable {
         }) {
             return true
         }
+        // Grok CLI keeps its prompt inside a bordered composer and exposes
+        // the stable build footer instead of a line-leading `>` marker.
+        // The footer is provider-owned chrome; require both its version label
+        // and stable-channel marker so ordinary prose cannot unlock input.
+        if recentLines.contains(where: {
+            $0.contains("grok build") && $0.contains("[stable]")
+        }) {
+            return true
+        }
         // OpenCode 1.18's OpenTUI input field has no line-leading prompt.
         // Its placeholder and footer are rendered independently, so require
         // BOTH stable pieces of chrome. A model merely discussing the phrase
@@ -144,6 +153,26 @@ struct ProviderLaunchReadiness: Equatable {
             of: "(?m)(^|[\\r\\n])\\s*(?:>|›|❯)\\s*$",
             options: .regularExpression
         ) != nil
+    }
+
+    /// Shells phrase a missing executable differently (`command not found`
+    /// versus `exec: <name>: not found`). Keep this detector narrow so a
+    /// provider's ordinary startup prose cannot be mistaken for a launch
+    /// failure, while still handling the shells PaintADE can use for a PTY.
+    static func isMissingProviderCommandOutput(_ output: String, command: String) -> Bool {
+        let lower = visibleText(output).lowercased()
+        let token = command
+            .split(whereSeparator: \.isWhitespace)
+            .first
+            .map(String.init) ?? ""
+        guard !token.isEmpty else { return false }
+        if lower.contains("command not found") && lower.contains(token) {
+            return true
+        }
+        if lower.contains("\(token): not found") {
+            return true
+        }
+        return lower.contains("no such file or directory") && lower.contains(token)
     }
 }
 

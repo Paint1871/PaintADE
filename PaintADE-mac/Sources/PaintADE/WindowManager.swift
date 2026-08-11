@@ -353,6 +353,26 @@ final class WindowManager {
     /// layout edits. Freeze the canonical Canvas projection until the parent
     /// has reached its target mode, then re-project all cards once.
     private var isWorkspaceTransitioning = false
+    /// Startup restore can run from windowDidEnterFullScreen while AppKit is
+    /// still finishing the Space handoff. Keep durable world frames and
+    /// controller identities now, but defer showing PTYs/WebViews until the
+    /// one settled completion projection owns the workspace again.
+    private struct DeferredRestoredWindow {
+        let controller: AgentWindowController
+        let worldFrame: NSRect
+        let activate: Bool
+    }
+
+    private struct DeferredRestoredBrowser {
+        let id: String
+        let url: URL
+        let title: String
+        let sourceName: String?
+        let worldFrame: NSRect
+    }
+
+    private var deferredRestoredWindows: [DeferredRestoredWindow] = []
+    private var deferredRestoredBrowsers: [DeferredRestoredBrowser] = []
     /// Lets the lightweight activity overview refresh while it is visible.
     var onActivityChanged: (() -> Void)?
     /// Lightweight lifecycle snapshot for workspace overlays such as the
@@ -424,11 +444,16 @@ final class WindowManager {
     /// for explicit legacy callers; the current app startup passes
     /// `createDefaults: false` and lets onboarding guide the first spawn.
     @discardableResult
-    func restoreOrCreateDefaults(createDefaults: Bool = true) -> WorkspaceRestoreResult {
+    func restoreOrCreateDefaults(
+        createDefaults: Bool = true,
+        deferPresentation: Bool = false
+    ) -> WorkspaceRestoreResult {
         guard store.isOperational else {
             reportPersistenceFailure(message: "Persistence could not be loaded.", detail: "store-unavailable")
             return .unavailable
         }
+        deferredRestoredWindows.removeAll(keepingCapacity: true)
+        deferredRestoredBrowsers.removeAll(keepingCapacity: true)
         let stored = store.loadWindows()
         guard store.isOperational else {
             reportPersistenceFailure(message: "Persistence could not be loaded.", detail: "store-query")
@@ -437,7 +462,7 @@ final class WindowManager {
         if stored.isEmpty {
             // Read all persisted card tables before creating default agents;
             // a browser-query failure must never look like a clean first run.
-            let restoredBrowsers = restoreBrowsers()
+            let restoredBrowsers = restoreBrowsers(deferPresentation: deferPresentation)
             guard store.isOperational else { return .unavailable }
             let hasPersistedWorkspace = restoredBrowsers || !projects.isEmpty
             guard createDefaults else { return hasPersistedWorkspace ? .restored : .empty }
@@ -475,6 +500,14 @@ final class WindowManager {
             let world = worldFrame(from: sw, legacyFrame: legacyFrame)
             agentWorldFrames[ObjectIdentifier(controller)] = world
             let belongsToCurrentProject = isInCurrentProject(controller)
+            if deferPresentation {
+                deferredRestoredWindows.append(DeferredRestoredWindow(
+                    controller: controller,
+                    worldFrame: world,
+                    activate: belongsToCurrentProject
+                ))
+                continue
+            }
             guard controller.show(
                 frame: displayFrame(for: world),
                 activate: belongsToCurrentProject
@@ -497,13 +530,18 @@ final class WindowManager {
             persistOrchestratorName()
         }
         // F3: restored crown badge must rebind board lead + wake (session was archived).
-        rebindBoardLeadAfterRestore()
-        _ = restoreBrowsers()
+        // Deferred startup restores wait until their controllers own a live PTY.
+        if !deferPresentation {
+            rebindBoardLeadAfterRestore()
+        }
+        _ = restoreBrowsers(deferPresentation: deferPresentation)
         guard store.isOperational else { return .unavailable }
         // A session can contain cards from several projects. Restore their
         // PTYs all at once, but only present the selected project's cards.
-        applyWorldFrames()
-        if removedInvalidRestores { _ = saveNow() }
+        if !deferPresentation {
+            applyWorldFrames()
+        }
+        if removedInvalidRestores && !deferPresentation { _ = saveNow() }
         // The last-restored window is the key window — a sensible default
         // target for pronoun commands ("sag ihm …") right after launch.
         lastFocused = currentProjectWindows.last?.name
@@ -1079,6 +1117,52 @@ final class WindowManager {
         isWorkspaceTransitioning = true
     }
 
+    /// Materialize controllers and browser WebViews that were registered
+    /// during a deferred startup restore. Registration/world-frame capture is
+    /// safe during the AppKit handoff; actual PTY/WebView presentation belongs
+    /// to the settled completion path only.
+    @discardableResult
+    private func materializeDeferredRestores() -> Bool {
+        let restoredWindows = deferredRestoredWindows
+        let restoredBrowsers = deferredRestoredBrowsers
+        deferredRestoredWindows.removeAll(keepingCapacity: true)
+        deferredRestoredBrowsers.removeAll(keepingCapacity: true)
+        guard !restoredWindows.isEmpty || !restoredBrowsers.isEmpty else { return false }
+
+        for entry in restoredWindows {
+            guard entry.controller.show(
+                frame: displayFrame(for: entry.worldFrame),
+                activate: entry.activate
+            ) else {
+                windows.removeAll { $0 === entry.controller }
+                agentWorldFrames.removeValue(forKey: ObjectIdentifier(entry.controller))
+                agentRegistry.removeValue(forKey: entry.controller.agentID)
+                discardUnshownController(entry.controller)
+                continue
+            }
+            if !entry.activate {
+                entry.controller.window.orderOut(nil)
+            }
+        }
+
+        for entry in restoredBrowsers {
+            _ = openBrowser(
+                url: entry.url,
+                id: entry.id,
+                title: entry.title,
+                sourceName: entry.sourceName,
+                frame: displayFrame(for: entry.worldFrame),
+                automaticallyArrange: false,
+                deferCanvasProjection: true
+            )
+            if let restored = browserWindows.first(where: { $0.id == entry.id }) {
+                browserWorldFrames[ObjectIdentifier(restored)] = entry.worldFrame
+            }
+        }
+        rebindBoardLeadAfterRestore()
+        return true
+    }
+
     /// Complete an AppKit fullscreen/Space transition. The background window
     /// is now the authoritative anchor again, so project the untouched world
     /// frames into the new workspace and persist only that settled geometry.
@@ -1088,8 +1172,14 @@ final class WindowManager {
             return
         }
         isWorkspaceTransitioning = false
+        let restoredDeferredCards = materializeDeferredRestores()
         if isFocusModeActive {
             applyFocusPresentation()
+        } else if restoredDeferredCards && autoArrangeMode == .automatic {
+            // Automatic mode is a persisted policy. Its one shared layout
+            // pass is the settled projection for this restore; do not apply
+            // the stored frames once and then arrange them a second time.
+            arrangeWindows()
         } else {
             applyWorldFrames()
             // AppKit may detach auxiliary child windows while moving the
@@ -1339,7 +1429,8 @@ final class WindowManager {
         sourceName: String? = nil,
         frame: NSRect? = nil,
         localReadAccessURL: URL? = nil,
-        automaticallyArrange: Bool = true
+        automaticallyArrange: Bool = true,
+        deferCanvasProjection: Bool = false
     ) -> String? {
         guard BrowserNavigation.isWebURL(url)
                 || (url.isFileURL && localReadAccessURL.map { BrowserNavigation.isAllowedLocalPreviewURL(url, within: $0) } ?? false) else {
@@ -1421,11 +1512,15 @@ final class WindowManager {
         browserWorldFrames[ObjectIdentifier(controller)] = worldFrame(for: initialFrame)
         if isFocusModeActive {
             controller.window.orderOut(nil)
-            applyFocusPresentation(animated: true)
+            if !deferCanvasProjection {
+                applyFocusPresentation(animated: true)
+            }
         } else {
             controller.show(frame: displayFrame(for: worldFrame(for: initialFrame)), activate: CanvasPresentation.shouldActivate(sourceName: sourceName))
-            if usesCanvasOverview { applyWorldFrames() }
-            if automaticallyArrange && autoArrangeMode == .automatic { arrangeWindows() }
+            if usesCanvasOverview && !deferCanvasProjection { applyWorldFrames() }
+            if automaticallyArrange && autoArrangeMode == .automatic && !deferCanvasProjection {
+                arrangeWindows()
+            }
         }
         if sourceName == nil {
             lastFocusedBrowserID = controller.id
@@ -1467,7 +1562,7 @@ final class WindowManager {
     }
 
     @discardableResult
-    private func restoreBrowsers() -> Bool {
+    private func restoreBrowsers(deferPresentation: Bool = false) -> Bool {
         guard store.isOperational else { return false }
         let storedBrowsers = store.loadBrowsers()
         guard store.isOperational else {
@@ -1483,6 +1578,16 @@ final class WindowManager {
                 height: max(canvasMinimumWindowSize.height, browser.height)
             )
             let world = worldFrame(from: browser, legacyFrame: legacyFrame)
+            if deferPresentation {
+                deferredRestoredBrowsers.append(DeferredRestoredBrowser(
+                    id: browser.id,
+                    url: url,
+                    title: browser.title,
+                    sourceName: browser.sourceName,
+                    worldFrame: world
+                ))
+                continue
+            }
             openBrowser(url: url, id: browser.id, title: browser.title, sourceName: browser.sourceName, frame: displayFrame(for: world), automaticallyArrange: false)
             if let restored = browserWindows.last {
                 browserWorldFrames[ObjectIdentifier(restored)] = world
@@ -1492,7 +1597,7 @@ final class WindowManager {
         // Automatic mode is also a persisted workspace policy: after all
         // saved cards are back, give browsers the same shared layout pass as
         // agents instead of leaving an old browser frame on top of the team.
-        if autoArrangeMode == .automatic { arrangeWindows() }
+        if autoArrangeMode == .automatic && !deferPresentation { arrangeWindows() }
         return !storedBrowsers.isEmpty
     }
 

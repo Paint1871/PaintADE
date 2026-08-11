@@ -42,6 +42,14 @@ enum PaintADETooling {
             let parts = entry.split(separator: "=", maxSplits: 1).map(String.init)
             if parts.count == 2 { values[parts[0]] = parts[1] }
         }
+        // SwiftTerm intentionally mirrors only a small portable environment.
+        // Current macOS Codex builds also need TMPDIR while bringing up their
+        // local TUI/MCP session; without it they can stay alive without ever
+        // publishing an interactive prompt in a Finder-launched app.
+        if let temporaryDirectory = ProcessInfo.processInfo.environment["TMPDIR"],
+           !temporaryDirectory.isEmpty {
+            values["TMPDIR"] = temporaryDirectory
+        }
         let inheritedPath = ProcessInfo.processInfo.environment["PATH"]
             ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         values["PATH"] = helperDirectory.map { $0.path + ":" + inheritedPath } ?? inheritedPath

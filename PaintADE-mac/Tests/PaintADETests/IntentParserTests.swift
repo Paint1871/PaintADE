@@ -46,4 +46,31 @@ final class IntentParserTests: XCTestCase {
         XCTAssertTrue(BoardCompatibility.leadVoiceRefusal.contains("Peer mode"))
         XCTAssertTrue(BoardCompatibility.statusVoiceRefusal.contains("compatibility-only"))
     }
+
+    func testRouterRefusesMissingOrUnknownProviderInsteadOfChoosingFirst() {
+        let missing = IntentRouter.normalize(
+            #"{"action":"open","target":"Piko","provider":null}"#,
+            openNames: [],
+            lastFocused: nil
+        )
+        let unknown = IntentRouter.normalize(
+            #"{"action":"open","target":"Piko","provider":"imaginary"}"#,
+            openNames: [],
+            lastFocused: nil
+        )
+        let clarification = "Which provider should I open? Choose Codex, Claude, Gemini, Grok, Qwen, OpenCode, or Terminal."
+        XCTAssertEqual(missing, .answer(clarification))
+        XCTAssertEqual(unknown, .answer(clarification))
+    }
+
+    func testRouterNormalizesKnownProviderWithoutChangingTarget() {
+        XCTAssertEqual(
+            IntentRouter.normalize(
+                #"{"action":"open","target":"Piko","provider":" CODEX "}"#,
+                openNames: [],
+                lastFocused: nil
+            ),
+            .intent(.open(providerID: "codex", name: "Piko"))
+        )
+    }
 }

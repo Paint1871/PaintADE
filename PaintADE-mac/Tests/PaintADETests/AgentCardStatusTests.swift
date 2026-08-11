@@ -59,6 +59,25 @@ final class AgentCardStatusTests: XCTestCase {
         XCTAssertTrue(status.primary.detail.contains("Peer wake-up"))
     }
 
+    func testFailedPeerTaskUsesErrorLabelAcrossTheSharedProjection() {
+        let status = AgentCardStatus(
+            launchState: .ready,
+            launchFailureKind: nil,
+            launchFailureReason: nil,
+            capability: .nativeMCP,
+            capabilityFailureReason: nil,
+            task: AgentTaskStatus(message: message(
+                status: .failed,
+                error: "The agent could not complete the task."
+            )),
+            queuedTaskCount: 1
+        )
+
+        XCTAssertEqual(status.primary.title, "TASK · ERROR")
+        XCTAssertEqual(status.primary.detail, "The agent could not complete the task.")
+        XCTAssertEqual(status.primary.tone, .failed)
+    }
+
     func testCLIFailureOutranksTaskAndCapabilityStates() {
         let status = AgentCardStatus(
             launchState: .failed,

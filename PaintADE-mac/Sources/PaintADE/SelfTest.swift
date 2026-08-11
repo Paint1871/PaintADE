@@ -278,7 +278,7 @@ enum SelfTest {
             check("bridge artifacts have bounded retention", BridgeServer.artifactRetention >= 60 && BridgeServer.artifactRetention <= 300)
             check(
                 "provider capability matrix includes native Qwen and fallback",
-                ProviderDelivery.capability(providerID: "qwen", workspace: runtimeRoot.path, helperAvailable: true, cliFallbackAvailable: true) == .nativeMCP
+                ProviderDelivery.capability(providerID: "qwen", workspace: runtimeRoot.path, helperAvailable: true, cliFallbackAvailable: true, nativeConfigured: true) == .nativeMCP
                     && ProviderDelivery.capability(providerID: "qwen", workspace: nil, helperAvailable: true, cliFallbackAvailable: true) == .cliFallback
                     && ProviderDelivery.capability(providerID: "grok", workspace: nil, helperAvailable: false, cliFallbackAvailable: false) == .unavailable
             )

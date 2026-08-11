@@ -117,9 +117,11 @@ struct CodexANSIBackgroundRewriter {
     }
 }
 
-/// A terminal view that launches a provider CLI inside its shell once the shell is
-/// alive and has started drawing its prompt. For provider CLIs we then wait for
-/// the provider's *own* first output before releasing queued work. A shell
+/// A terminal view that launches a provider CLI through a bootstrap shell once
+/// the shell is alive and has started drawing its prompt. The handoff uses
+/// `exec`, so the provider becomes the PTY root and an unexpected provider exit
+/// cannot leave a healthy-looking shell behind. For provider CLIs we then wait
+/// for the provider's *own* first output before releasing queued work. A shell
 /// prompt proves only that zsh is ready, not that `codex`, `agy`, etc. is.
 final class AgentTerminalView: LocalProcessTerminalView {
     private var launchCommand: String?
@@ -338,8 +340,14 @@ final class AgentTerminalView: LocalProcessTerminalView {
             // ProviderLaunchReadiness until the command is physically sent.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                 guard let self, let command = self.launchCommand, !command.isEmpty else { return }
-                self.process.send(data: ArraySlice(Array((command + "\n").utf8)))
+                let ptyCommand = ProviderDelivery.commandForPTY(command) ?? command
+                // Move the readiness state first: `exec` can produce the
+                // provider's first prompt immediately, before `send` returns
+                // on a fast local CLI.  Any output observed in that window
+                // must be evaluated as provider output, not discarded while
+                // the state still says `waitingToSendProvider`.
                 self.readiness.providerCommandDidSend()
+                self.process.send(data: ArraySlice(Array((ptyCommand + "\n").utf8)))
             }
         }
     }

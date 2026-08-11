@@ -70,7 +70,7 @@ enum AgentTaskState: String, CaseIterable, Equatable {
         case .delivered: return "DELIVERED"
         case .processing: return "IN PROGRESS"
         case .complete: return "COMPLETE"
-        case .failed: return "FAILED"
+        case .failed: return "ERROR"
         }
     }
 }

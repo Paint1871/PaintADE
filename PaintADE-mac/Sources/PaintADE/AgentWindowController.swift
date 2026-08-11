@@ -1423,8 +1423,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
               let command = provider.command?.lowercased() else { return }
         let chunk = String(decoding: slice, as: UTF8.self).lowercased()
         recentLaunchOutput = String((recentLaunchOutput + chunk).suffix(600))
-        guard recentLaunchOutput.contains(command),
-              recentLaunchOutput.contains("command not found") else { return }
+        guard ProviderLaunchReadiness.isMissingProviderCommandOutput(
+            recentLaunchOutput,
+            command: command
+        ) else { return }
         didReportMissingProviderCLI = true
         deliveryCapability = .unavailable
         launchFailureKind = .cliMissing

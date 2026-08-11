@@ -22,6 +22,38 @@ final class ProviderReadinessTests: XCTestCase {
         XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
     }
 
+    func testGrokStableBuildFooterUnlocksBorderedComposer() {
+        let output = """
+        New worktree
+        Coming from Codex? Resume your session
+        Grok Build 1.0.0 [stable]
+        """
+
+        XCTAssertTrue(ProviderLaunchReadiness.hasInteractivePrompt(output))
+        XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("The Grok build is stable in this example."))
+    }
+
+    func testMissingProviderOutputRecognizesZshAndShForms() {
+        XCTAssertTrue(
+            ProviderLaunchReadiness.isMissingProviderCommandOutput(
+                "zsh: command not found: agy",
+                command: "agy"
+            )
+        )
+        XCTAssertTrue(
+            ProviderLaunchReadiness.isMissingProviderCommandOutput(
+                "sh: exec: agy: not found",
+                command: "agy"
+            )
+        )
+        XCTAssertFalse(
+            ProviderLaunchReadiness.isMissingProviderCommandOutput(
+                "The provider explains that agy was not found in the workspace.",
+                command: "agy"
+            )
+        )
+    }
+
     func testOpenCodeRequiresBothInputChromePieces() {
         XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("The guide says to ask anything…"))
         XCTAssertFalse(ProviderLaunchReadiness.hasInteractivePrompt("> ask anything..."))
@@ -52,6 +84,15 @@ final class ProviderReadinessTests: XCTestCase {
             readiness.receivedOutput("Tip: use /skills for more tools.\r\ngpt-5.6 high · ~/Documents/PaintADE"),
             .ready
         )
+    }
+
+    func testProviderHandoffReplacesBootstrapShellWithExec() {
+        XCTAssertEqual(
+            ProviderDelivery.commandForPTY("codex --help"),
+            "exec codex --help"
+        )
+        XCTAssertNil(ProviderDelivery.commandForPTY(nil))
+        XCTAssertEqual(ProviderDelivery.commandForPTY("  "), "  ")
     }
 
     func testCapabilityGuidanceNamesOpenCodeStructuredServerRequirement() {

@@ -1,6 +1,6 @@
 # PaintADE – Test- und Privacy-Runbook
 
-**Stand:** 2026-08-10. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
+**Stand:** 2026-08-11. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
 
 ## Automatische Prüfung
 
@@ -21,7 +21,7 @@ Erwartung (2026-08-11):
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (84 Fälle; zusätzlich Provider-Exit-Projektion, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen und Speech-Input-Optionen) |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (93 Fälle; zusätzlich Provider-Exit-Projektion, Grok-Readiness, Missing-CLI-Erkennung, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen und Speech-Input-Optionen) |
 | `PaintADE --selftest` | **75 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, bounded stdio-Request-Reader, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | `swift build -Xswiftc -warn-concurrency` | grün; bekannte Swift-6-Migrationswarnungen in bestehenden AppKit-/Formatter-Stellen bleiben separat offen |
@@ -59,7 +59,7 @@ Bridge-Helfer.
   siebenstufige Navigation mit Berechtigungs-/Voice-/Abschluss-Schritt,
   rückwärts kompatible Setup-Defaults, den versionierten Navigationszustand
   und den direkten Provider-PATH-Check ohne Shell-Aufruf.
-  `ProviderReadinessTests` halten realistische Codex-/Claude-/OpenCode-Chrome
+  `ProviderReadinessTests` halten realistische Codex-/Claude-/Grok-/OpenCode-Chrome
   sowie negative Prosa-/Markdown-Fälle fest. `BoardCompatibilityTests` prüfen
   Result-CAS, Delivery-Abandon, Close-Abandon und die Lead-Wake-Cap; Board
   bleibt dabei ausdrücklich Compatibility-only. `PeerMessagingTests` prüfen

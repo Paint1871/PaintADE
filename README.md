@@ -70,7 +70,7 @@ The native desktop is working:
 - Session persistence: the desktop layout (open windows incl. stable agent ids, positions, sizes) and peer state are saved to SQLite (schema v12) and restored on launch. Terminal peer messages older than 90 days and memory entries older than 180 days are retained only according to the documented cleanup policy; active/non-terminal messages are not removed
 - Bridge single-instance lock, fail-closed SQLite, transactional peer inbox with SQL-CAS, spawn rollback/`partial` on first-message failure, project-path policy under `~/Documents/PaintADE-Projekte`, content-free logs (`PAINTADE_DEBUG_DIAGNOSTICS=1` local only), and documented retention (audit / peer / memory / image permissions)
 - SafetyGate re-classifies the **final** text after an optional Voice rewrite; a rewrite is not a shell sandbox
-  - The former Claim-/Heavy-Run-/Orchestrator stack is removed. Headless verification: `swift test` (**84 XCTest cases**), `swift run PaintADE --selftest` (**75** current-contract checks), `swift run PaintADEMCP --selftest`; CI in `.github/workflows/macos.yml`. Live provider/OAuth/mic remain manual (`docs/testing.md`)
+  - The former Claim-/Heavy-Run-/Orchestrator stack is removed. Headless verification: `swift test` (**93 XCTest cases**), `swift run PaintADE --selftest` (**75** current-contract checks), `swift run PaintADEMCP --selftest`; CI in `.github/workflows/macos.yml`. Live provider/OAuth/mic remain manual (`docs/testing.md`)
 
 The Swift app lives in `PaintADE-mac/`.
 
