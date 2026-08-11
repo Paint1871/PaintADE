@@ -622,12 +622,11 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                     "format": ["type": "audio/pcm", "rate": 24_000],
                     "transcription": [
                         // Keep the user's visible Realtime transcript on the
-                        // same native xAI STT path as the standalone Grok
-                        // option. xAI emits the input transcript events when
-                        // this model is selected.
+                        // native xAI STT path. Keyterms are intentionally
+                        // omitted: they are optional, and the current
+                        // OAuth-backed service rejects the larger glossary.
                         "model": "grok-transcribe",
                         "language_hint": AppLanguage.speechLanguageCode,
-                        "keyterms": Array(SpeechVocabulary.contextualStrings().prefix(100)),
                     ],
                 ],
                 "output": [

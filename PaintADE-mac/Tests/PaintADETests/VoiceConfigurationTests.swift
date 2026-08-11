@@ -18,4 +18,15 @@ final class VoiceConfigurationTests: XCTestCase {
             .automatic
         )
     }
+
+    func testGrokSTTKeytermsStayWithinBudget() {
+        XCTAssertLessThanOrEqual(
+            SpeechVocabulary.grokSTTKeyTerms.count,
+            SpeechVocabulary.grokSTTKeytermLimit
+        )
+        XCTAssertEqual(
+            SpeechVocabulary.grokSTTKeyTerms,
+            Array((namePool + providers.map(\.label)).prefix(SpeechVocabulary.grokSTTKeytermLimit))
+        )
+    }
 }

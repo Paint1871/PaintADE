@@ -4,6 +4,11 @@ import Foundation
 /// Proper nouns (agent names, provider CLIs) are Whisper's weakest spot in
 /// speech recognition — especially "Qwen", which is often heard as a phonetic variant.
 enum SpeechVocabulary {
+    /// Keep the standalone xAI STT vocabulary bounded. Realtime deliberately
+    /// omits optional keyterms because the current OAuth-backed service rejects
+    /// the larger glossary during session.update.
+    static let grokSTTKeytermLimit = 30
+
     /// Stable provider labels Whisper should prefer (canonical spelling).
     static let providerLabels: [String] = providers.map(\.label)
 
@@ -38,6 +43,13 @@ enum SpeechVocabulary {
         set.formUnion(["Qwen", "Kwen", "Quen", "Codex", "Claude", "Gemini", "Grok", "OpenCode", "PaintADE"])
         return Array(set)
     }
+
+    /// Deterministic, compact vocabulary for standalone xAI STT.
+    /// Keep canonical callsigns and provider labels; phonetic aliases and
+    /// generic product words are handled by the transcript/local recognizers.
+    static let grokSTTKeyTerms: [String] = Array(
+        (agentNames + providerLabels).prefix(grokSTTKeytermLimit)
+    )
 
     /// Whole-word replacements after STT. Keys are lowercase.
     /// Values keep the canonical casing we want downstream parsers to see.

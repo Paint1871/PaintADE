@@ -36,7 +36,10 @@ enum GrokTranscriber {
         // xAI requires the file to be the last multipart field.
         body.appendMultipartField(boundary: boundary, name: "format", value: "true")
         body.appendMultipartField(boundary: boundary, name: "language", value: language)
-        for term in keyTerms.map(Self.sanitizedKeyTerm).compactMap({ $0 }).prefix(100) {
+        for term in keyTerms
+            .map(Self.sanitizedKeyTerm)
+            .compactMap({ $0 })
+            .prefix(SpeechVocabulary.grokSTTKeytermLimit) {
             body.appendMultipartField(boundary: boundary, name: "keyterm", value: term)
         }
         body.appendMultipartFile(

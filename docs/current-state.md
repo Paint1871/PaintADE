@@ -331,7 +331,10 @@ Sprachprovider-Nutzung vermeiden möchte, lässt die separate TTS-Auswahl auf
    verwendet OAuth; ein generischer Realtime-API-Key-/OpenAI-Transport ist
    noch nicht verdrahtet und PaintADE fragt dafür bewusst keinen Key ab. Die
    Session fordert für die sichtbare Eingabe-Transkription xAIs natives
-   `grok-transcribe` samt PaintADE-Keyterms an.
+   `grok-transcribe` an. Realtime sendet bewusst keine optionalen Keyterms,
+   weil der aktuelle OAuth-Backendpfad einen größeren Payload schon beim
+   Session-Update ablehnt; der separate Grok-STT-Pfad sendet höchstens 30
+   deterministische Kernbegriffe. Das größere Glossar bleibt lokal.
 2. **Fusion Voice:** klassisches Push-to-talk mit gedrückter Control-Taste.
    Der STT-Pfad ist auswählbar: `Grok STT` nutzt die bestehende Grok-/SuperGrok-
    OAuth-Sitzung und xAIs Speech-to-Text-Endpunkt, `Groq Whisper` nutzt den

@@ -454,7 +454,7 @@ final class SpeechController {
     /// xAI's STT endpoint accepts repeated keyterm fields. Keep this list
     /// bounded and use the same product vocabulary as the other recognizers.
     private var recognitionKeyTerms: [String] {
-        SpeechVocabulary.contextualStrings()
+        SpeechVocabulary.grokSTTKeyTerms
     }
 
     private func transcribeWithGrok(_ url: URL, generation: Int) {

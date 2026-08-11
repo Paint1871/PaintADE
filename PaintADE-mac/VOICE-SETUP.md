@@ -89,7 +89,11 @@ Normale Logs bleiben content-free. Rohdiagnostik (Transkripte/Tasks) nur lokal
 Unter **Settings → Voice → Speech to text** kann `Grok STT` ausgewählt werden.
 PaintADE sendet die kurze WAV-Aufnahme an xAIs Speech-to-Text-Endpunkt und
 verwendet dafür dieselbe OAuth-Sitzung aus `~/.grok/auth.json` wie Grok TTS und
-Grok Realtime. Die PaintADE-Sprachbegriffe werden als Keyterms mitgegeben.
+Grok Realtime. Der separate Grok-STT-Pfad gibt höchstens 30 kanonische
+Agenten-/Providerbegriffe als Keyterms mit; zusätzliche Aussprachevarianten
+bleiben in der lokalen Transcript-Reparatur. Der Realtime-Handshake lässt
+optionale Keyterms bewusst weg, damit die Verbindung nicht an der
+Backend-Validierung scheitert.
 
 Wenn die OAuth-Sitzung oder der STT-Transport nicht verfügbar ist, fällt die
 Aufnahme zuerst auf Groq Whisper zurück, sofern ein Groq-Key vorhanden ist,
@@ -295,7 +299,7 @@ Grok Realtime ist in PaintADE nativ implementiert: OAuth-/OIDC-Sitzung aus
 `~/.grok/auth.json`, kurzlebiges Realtime-Secret, native macOS-Audioengine und
 WebSocket. `grok-voice-latest` und `eve` sind die Defaults. Der Pfad unterstützt
 für die sichtbare Eingabe-Transkription xAIs natives `grok-transcribe` und
-PaintADE-Keyterms; Fusion-STT nutzt dieselbe OAuth-Quelle als separaten
+keine optionalen Keyterms; Fusion-STT nutzt dieselbe OAuth-Quelle als separaten
 Push-to-talk-Adapter. Der Pfad unterstützt
 Agent-Liste, Peer-Spawn, Peer-Send, HTML-Previews, Browserkarten-Metadaten mit
 Fokus/Bestätigungs-Schließen, gespeicherte Bildreferenzen über

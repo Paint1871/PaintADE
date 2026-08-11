@@ -140,6 +140,11 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   synchron verworfen. Function-Call-Ausgaben werden als Batch gesammelt und
   erst nach dem weitgehenden Ablauf bereits eingeplanten Audios mit genau
   einem anschließenden `response.create` fortgesetzt.
+- Grok Realtime sendet keine optionalen Keyterms im Session-Handshake, weil
+  der aktuelle OAuth-Backendpfad größere Keyterm-Payloads ablehnt. Der
+  separate Grok-STT-Pfad bleibt auf höchstens 30 kanonische Agenten-/Provider-
+  begriffe begrenzt; das größere lokale Sprachglossar mit Aussprachevarianten
+  bleibt auf lokale Erkennung und Transcript-Reparaturen beschränkt.
 - Delegierte Agent-Fenster und Browserkarten gehören zum PaintADE-Workspace und müssen an dessen Space/Canvas gebunden bleiben, nicht an den normalen Hauptbildschirm.
 - Der Voice-Buddy ist eine Workspace-Affordanz und darf weder Key- noch
   Main-Window werden; ein sichtbarer Hide-Schalter blendet ihn aus, ohne Voice-
