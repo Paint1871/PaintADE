@@ -319,7 +319,7 @@ final class VoiceCoordinator {
         }
 
         // (2) Parser (shared) — Fusion command / smalltalk fast path.
-        let knownNames = windowManager.agents().map { $0.name }
+        let knownNames = windowManager.visibleAgents().map { $0.name }
         switch IntentParser.parseResult(trimmed, knownNames: knownNames) {
         case .intent(let intent):
             lastIncomplete = nil
@@ -376,7 +376,7 @@ final class VoiceCoordinator {
             feedback.respond("No confirmation is pending.")
             return
         }
-        let agents = windowManager.agents()
+        let agents = windowManager.visibleAgents()
         var target: String? = windowManager.lastFocused
         if let focused = target, !agents.contains(where: { $0.name == focused }) {
             target = nil
@@ -393,10 +393,12 @@ final class VoiceCoordinator {
     }
 
     /// Resolve a spoken/typed name to an open window (exact, then fuzzy). If
-    /// nothing matches and exactly one agent is open, assume that one.
+    /// nothing matches and exactly one agent is visible on this project page,
+    /// assume that one. Named agents on other project pages still resolve
+    /// through `resolveAgentName` and may switch the project on focus.
     private func resolve(_ name: String) -> String? {
         if let match = windowManager.resolveAgentName(name) { return match }
-        let agents = windowManager.agents()
+        let agents = windowManager.visibleAgents()
         return agents.count == 1 ? agents[0].name : nil
     }
 
@@ -449,7 +451,7 @@ final class VoiceCoordinator {
             }
 
         case .sendTaskToFocused(let text):
-            let agents = windowManager.agents()
+            let agents = windowManager.visibleAgents()
             var target: String? = windowManager.lastFocused
             if let focused = target, !agents.contains(where: { $0.name == focused }) {
                 target = nil
@@ -800,7 +802,7 @@ final class VoiceCoordinator {
     // MARK: Status + router
 
     private func reportStatus(name: String?, feedback: FeedbackChannel) {
-        let agents = windowManager.agents()
+        let agents = windowManager.visibleAgents()
         if let name {
             if let resolved = windowManager.resolveAgentName(name) {
                 let info = windowManager.statusInfo(name: resolved)
@@ -819,11 +821,14 @@ final class VoiceCoordinator {
                         feedback.respond("\(resolved) is still working\(suffix).")
                     }
                 case .waiting:
-                    feedback.commandComplete("\(resolved) is complete and waiting for your reply\(suffix).", targetName: resolved)
-                    feedback.respond("\(resolved) is complete and waiting for your reply\(suffix).")
+                    // Terminal silence + a prompt-like last line is not a
+                    // peer-task completion. Only durable PeerMessage status
+                    // proves "complete"; this path only reports readiness.
+                    feedback.commandComplete("\(resolved) is waiting for input\(suffix).", targetName: resolved)
+                    feedback.respond("\(resolved) is waiting for input\(suffix).")
                 case .idle, nil:
-                    feedback.commandComplete("\(resolved) is active\(suffix).", targetName: resolved)
-                    feedback.respond("\(resolved) is active\(suffix).")
+                    feedback.commandComplete("\(resolved) is idle\(suffix).", targetName: resolved)
+                    feedback.respond("\(resolved) is idle\(suffix).")
                 }
             } else {
                 feedback.commandFailed("No agent named \(name) found")
@@ -837,8 +842,8 @@ final class VoiceCoordinator {
                 guard let info = windowManager.statusInfo(name: agent.name) else { return agent.name }
                 switch info.activity {
                 case .busy: return "\(agent.name) working"
-                case .waiting: return "\(agent.name) waiting"
-                case .idle: return "\(agent.name) active"
+                case .waiting: return "\(agent.name) waiting for input"
+                case .idle: return "\(agent.name) idle"
                 }
             }
             let message = "Active: " + parts.joined(separator: ", ") + "."
@@ -863,7 +868,7 @@ final class VoiceCoordinator {
 
     private func routeAsync(_ transcript: String, source: InputSource, feedback: FeedbackChannel) {
         let generation = routeGeneration
-        let agents = windowManager.agents()
+        let agents = windowManager.visibleAgents()
         let states: [AgentStateSnapshot] = agents.compactMap { agent in
             guard let info = windowManager.statusInfo(name: agent.name) else {
                 return AgentStateSnapshot(name: agent.name, activity: "idle", project: nil)
@@ -920,7 +925,7 @@ final class VoiceCoordinator {
     /// SafetyGate-protected). Voice dictation still gets optional rewrite;
     /// typed dictation is left intact.
     private func handleDictate(target: String?, text: String, source: InputSource, feedback: FeedbackChannel) {
-        let agents = windowManager.agents()
+        let agents = windowManager.visibleAgents()
         var resolved = target.flatMap { resolve($0) }
         if resolved == nil {
             var focus = windowManager.lastFocused

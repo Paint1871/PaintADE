@@ -129,7 +129,7 @@ enum IntentRouter {
         - converse: A question, small talk, or status explanation — use action=status/show_all when live status is needed, otherwise smalltalk with answer.
         - clarify: Unclear — action=none with a short English question in answer.
 
-        Regeln:
+        Rules:
         - "target" is EXACTLY the name of an open agent from the list (choose the closest match if needed), otherwise null.
         - "text" copies the task/dictation text VERBATIM from the utterance. Remove only polite fillers at the beginning (please, just, can you). Do not rewrite it.
         - Use "send_task" only with non-empty "text". The Voice message goes to the target agent as a peer message. Without "target", send it to the most recently focused agent.

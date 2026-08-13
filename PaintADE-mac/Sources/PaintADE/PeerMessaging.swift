@@ -111,6 +111,63 @@ enum PeerMessagingError: Error, Equatable {
     case persistence
 }
 
+/// Maps store outcomes onto the peer API surface. Callers share this so a
+/// transient SQLite failure cannot be reported as a missing message, and a
+/// concurrent CAS miss cannot be reported as persistence loss.
+enum PeerMessagingStoreOutcome {
+    /// `loadPeerMessage` returned nil: distinguish absence from a failed query.
+    static func loadMiss(storeOperational: Bool) -> PeerMessagingError {
+        storeOperational ? .notFound : .persistence
+    }
+
+    /// `updatePeerMessage` returned false after a CAS or write attempt.
+    /// When the row still exists at the requested status the complete is
+    /// treated as idempotent; a different status is a conflict; a vanished
+    /// or broken store is persistence/notFound.
+    static func updateMiss(
+        storeOperational: Bool,
+        current: PeerMessage?,
+        requestedStatus: PeerMessageStatus
+    ) -> Result<PeerMessage, PeerMessagingError> {
+        guard storeOperational else { return .failure(.persistence) }
+        guard let current else { return .failure(.notFound) }
+        if current.status == requestedStatus {
+            return .success(current)
+        }
+        return .failure(.conflict(
+            "Peer message status changed concurrently (now \(current.status.rawValue); wanted \(requestedStatus.rawValue))."
+        ))
+    }
+}
+
+/// Pure policy for peer wake force-send. The permit path is always preferred;
+/// force only runs when the provider looks idle at a prompt, never during a
+/// silent thinking stretch that merely aged past the busy window.
+enum PeerWakeForcePolicy {
+    static func shouldForceWake(
+        hasProviderLaunched: Bool,
+        isReadyForInput: Bool,
+        activity: AgentActivity
+    ) -> Bool {
+        guard hasProviderLaunched, activity != .busy else { return false }
+        // Ready flag = launch path already saw a prompt. Waiting = recorder
+        // still sees a prompt-like last line. Idle silence alone is not enough
+        // (long model thinking often looks idle after 5s without output).
+        return isReadyForInput || activity == .waiting
+    }
+
+    /// Board envelopes are still more aggressive (compatibility strip), but
+    /// never force into a card that is actively emitting output.
+    static func shouldForceBoard(
+        hasProviderLaunched: Bool,
+        isReadyForInput: Bool,
+        activity: AgentActivity
+    ) -> Bool {
+        guard activity != .busy else { return false }
+        return isReadyForInput || hasProviderLaunched
+    }
+}
+
 enum PeerMessaging {
     static let maxMessageLength = 12_000
     static let maxMemoryValueLength = 20_000

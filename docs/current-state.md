@@ -169,6 +169,10 @@ Datei- oder Custom-Scheme-URLs.
 - Ein nicht-operationaler SQLite-Store wird auch in den lesenden Peer-/Memory-
   Fassaden als Persistenzfehler gemeldet; ein leerer Query-Rückgabewert darf
   keinen scheinbar leeren Inbox- oder Memory-Zustand vortäuschen.
+  `peer_get` mappt Query-Fehler auf Persistenz und nicht auf `notFound`. Ein
+  CAS-Miss beim Complete ist `conflict` (idempotent bei gleichem Endstatus).
+  Activity-Overview und Settings melden eine nicht lesbare Peer-Historie
+  explizit statt „0 Nachrichten“.
 
 Die sichtbare Provider-Capability beschreibt ausschließlich den MCP-Zugang der
 jeweiligen Karte: `native-mcp` bedeutet, dass der provider-eigene, session-lokale

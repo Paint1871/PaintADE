@@ -525,7 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildProjektMenu()
 
         // Spotlight-style launcher + global hotkey (⌥Space).
-        popup.agentsProvider = { [weak self] in self?.windowManager.agents() ?? [] }
+        popup.agentsProvider = { [weak self] in self?.windowManager.visibleAgents() ?? [] }
         popup.onFocusAgent = { [weak self] name in
             guard let self else { return }
             self.completeCommandAction("Focus \(name)") { feedback in

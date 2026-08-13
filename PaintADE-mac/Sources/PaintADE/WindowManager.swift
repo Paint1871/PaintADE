@@ -765,10 +765,16 @@ final class WindowManager {
 
     private func refreshPeerMessageCache(for agentID: String) {
         guard store.isOperational else { return }
-        peerMessagesByTarget[agentID] = store.loadPeerMessages(
-            targetAgentID: agentID,
-            limit: PeerMessaging.maxInboxLimit
-        )
+        // On query failure keep the previous cache instead of wiping it to []
+        // and pretending the agent has no messages.
+        do {
+            peerMessagesByTarget[agentID] = try store.loadPeerMessagesOrThrow(
+                targetAgentID: agentID,
+                limit: PeerMessaging.maxInboxLimit
+            )
+        } catch {
+            return
+        }
     }
 
     private func cachePeerMessage(_ message: PeerMessage) {
@@ -1063,7 +1069,7 @@ final class WindowManager {
         }
         if wasFocused {
             focusedTarget = firstFocusTarget()
-            lastFocused = windows.first?.name
+            lastFocused = currentProjectWindows.first?.name
         }
         if isFocusModeActive {
             applyFocusPresentation(animated: true)
@@ -1459,7 +1465,7 @@ final class WindowManager {
             }
             if wasFocused {
                 self.focusedTarget = self.firstFocusTarget()
-                self.lastFocused = self.windows.first?.name
+                self.lastFocused = self.currentProjectWindows.first?.name
             }
             if self.isFocusModeActive {
                 self.applyFocusPresentation(animated: true)
@@ -1920,18 +1926,29 @@ final class WindowManager {
         let cardStatus: AgentCardStatus
     }
 
+    /// Full registry of open agent cards, including cards on other project
+    /// pages. Bridge/MCP listing and peer addressing use this so a target on
+    /// a background page remains reachable by stable id/name.
     func agents() -> [AgentInfo] {
-        windows.map {
-            AgentInfo(
-                id: $0.agentID,
-                name: $0.name,
-                provider: $0.provider,
-                workspace: $0.workspace,
-                isOrchestrator: $0.isOrchestrator,
-                capability: agentRegistry[$0.agentID]?.capability ?? $0.deliveryCapability,
-                cardStatus: cardStatus(for: $0)
-            )
-        }
+        windows.map { agentInfo(for: $0) }
+    }
+
+    /// Cards visible on the active project page. Voice status, command search
+    /// and "who is here" use this so they match what the user can see.
+    func visibleAgents() -> [AgentInfo] {
+        currentProjectWindows.map { agentInfo(for: $0) }
+    }
+
+    private func agentInfo(for controller: AgentWindowController) -> AgentInfo {
+        AgentInfo(
+            id: controller.agentID,
+            name: controller.name,
+            provider: controller.provider,
+            workspace: controller.workspace,
+            isOrchestrator: controller.isOrchestrator,
+            capability: agentRegistry[controller.agentID]?.capability ?? controller.deliveryCapability,
+            cardStatus: cardStatus(for: controller)
+        )
     }
 
     /// Precise readiness per agent NAME (panel/briefing display; advisory,
@@ -2317,8 +2334,11 @@ final class WindowManager {
 
     func peerMessage(id: String, for authority: CallerAuthority) throws -> PeerMessage {
         guard store.isOperational else { throw PeerMessagingError.persistence }
-        guard let message = store.loadPeerMessage(id: id) else { throw PeerMessagingError.notFound }
-        guard store.isOperational else { throw PeerMessagingError.persistence }
+        guard let message = store.loadPeerMessage(id: id) else {
+            // loadPeerMessage marks the store non-operational on query errors;
+            // inspect that before treating absence as notFound.
+            throw PeerMessagingStoreOutcome.loadMiss(storeOperational: store.isOperational)
+        }
         switch authority {
         case .user:
             return message
@@ -2356,17 +2376,32 @@ final class WindowManager {
         let now = Date()
         let completedAt = status.isTerminal ? now : nil
         let cleanError = error.flatMap { PeerMessaging.clean($0, max: 2_000) }
-        guard store.updatePeerMessage(
+        if store.updatePeerMessage(
             id: id,
             status: status,
             completedAt: completedAt,
             error: cleanError,
             expectedStatus: message.status
-        ) else { throw PeerMessagingError.persistence }
-        let updated = store.loadPeerMessage(id: id) ?? message
-        publishPeerMessage(updated)
-        onActivityChanged?()
-        return updated
+        ) {
+            let updated = store.loadPeerMessage(id: id) ?? message
+            publishPeerMessage(updated)
+            onActivityChanged?()
+            return updated
+        }
+        // CAS miss (concurrent status change) vs real store failure.
+        let current = store.loadPeerMessage(id: id)
+        switch PeerMessagingStoreOutcome.updateMiss(
+            storeOperational: store.isOperational,
+            current: current,
+            requestedStatus: status
+        ) {
+        case .success(let already):
+            publishPeerMessage(already)
+            onActivityChanged?()
+            return already
+        case .failure(let error):
+            throw error
+        }
     }
 
     func writePeerMemory(
@@ -2483,7 +2518,21 @@ final class WindowManager {
     }
 
     func activityOverview() -> WorkspaceActivityOverview {
-        WorkspaceActivityOverview(
+        let messages: [PeerMessage]
+        let messagesUnavailable: Bool
+        if !store.isOperational {
+            messages = []
+            messagesUnavailable = true
+        } else {
+            do {
+                messages = try store.loadPeerMessagesOrThrow(limit: 6)
+                messagesUnavailable = false
+            } catch {
+                messages = []
+                messagesUnavailable = true
+            }
+        }
+        return WorkspaceActivityOverview(
             agents: windows.map { controller in
                 WorkspaceActivityOverview.Agent(
                     name: controller.name,
@@ -2497,7 +2546,7 @@ final class WindowManager {
                     cardStatus: cardStatus(for: controller)
                 )
             },
-            messages: store.loadPeerMessages(limit: 6),
+            messages: messages,
             browsers: browserWindows.map { browser in
                 WorkspaceActivityOverview.Browser(
                     id: browser.id,
@@ -2505,7 +2554,8 @@ final class WindowManager {
                     url: browser.currentURL,
                     sourceName: browser.sourceName
                 )
-            }
+            },
+            messagesUnavailable: messagesUnavailable
         )
     }
 

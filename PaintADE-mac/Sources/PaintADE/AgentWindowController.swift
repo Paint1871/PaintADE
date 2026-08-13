@@ -896,9 +896,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
 
         // Board/lead-wake: if the provider is up but the permit never re-arms
         // (Codex/Claude footer repaint), force the envelope into the PTY so the
-        // strip and the terminal cannot diverge. Also try when launch-ready
-        // even if the safety flag is stale-false.
-        if isBoard, pendingInputs.isEmpty, (isReadyForInput || terminal.hasProviderLaunched) {
+        // strip and the terminal cannot diverge. Never force while the card is
+        // actively emitting output.
+        let activityNow = recorder.activity(now: Date())
+        if isBoard,
+           pendingInputs.isEmpty,
+           PeerWakeForcePolicy.shouldForceBoard(
+               hasProviderLaunched: terminal.hasProviderLaunched,
+               isReadyForInput: isReadyForInput,
+               activity: activityNow
+           ) {
             isProviderInputSafe = false
             if terminal.forceSendInput(text) {
                 if !isReadyForInput { isReadyForInput = true }
@@ -912,13 +919,16 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
 
         // A peer wake-up contains no user task content — only the instruction
-        // to pull the durable inbox. If Codex/Claude is already launched but
-        // its prompt detector missed an idle prompt, do not let the message
-        // sit behind a stale permit until it is reported as failed.
+        // to pull the durable inbox. Force only when the provider looks ready
+        // or still sits at a prompt; silent "thinking" gaps must queue + retry
+        // instead of injecting into a mid-turn TUI.
         if isPeer,
            pendingInputs.isEmpty,
-           terminal.hasProviderLaunched,
-           recorder.activity(now: Date()) != .busy {
+           PeerWakeForcePolicy.shouldForceWake(
+               hasProviderLaunched: terminal.hasProviderLaunched,
+               isReadyForInput: isReadyForInput,
+               activity: activityNow
+           ) {
             isProviderInputSafe = false
             if terminal.forceSendInput(text) {
                 if !isReadyForInput { isReadyForInput = true }
@@ -1042,7 +1052,14 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             wrote = terminal.sendAutomaticInput(pending.text)
         }
         // Re-arm path for board/peer lines stuck behind a dead permit.
-        if !wrote, isBoard, terminal.hasProviderLaunched {
+        let activityNow = recorder.activity(now: Date())
+        if !wrote,
+           isBoard,
+           PeerWakeForcePolicy.shouldForceBoard(
+               hasProviderLaunched: terminal.hasProviderLaunched,
+               isReadyForInput: isReadyForInput,
+               activity: activityNow
+           ) {
             isProviderInputSafe = false
             wrote = terminal.forceSendInput(pending.text)
             if wrote {
@@ -1051,8 +1068,11 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         }
         if !wrote,
            pending.peerMessageID != nil,
-           terminal.hasProviderLaunched,
-           recorder.activity(now: Date()) != .busy {
+           PeerWakeForcePolicy.shouldForceWake(
+               hasProviderLaunched: terminal.hasProviderLaunched,
+               isReadyForInput: isReadyForInput,
+               activity: activityNow
+           ) {
             isProviderInputSafe = false
             wrote = terminal.forceSendInput(pending.text)
             if wrote {

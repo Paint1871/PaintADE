@@ -25,4 +25,19 @@ struct WorkspaceActivityOverview {
     let agents: [Agent]
     let messages: [PeerMessage]
     let browsers: [Browser]
+    /// True when the peer-message slice could not be loaded. Callers must not
+    /// treat an empty `messages` array as "no activity" in that case.
+    let messagesUnavailable: Bool
+
+    init(
+        agents: [Agent],
+        messages: [PeerMessage],
+        browsers: [Browser],
+        messagesUnavailable: Bool = false
+    ) {
+        self.agents = agents
+        self.messages = messages
+        self.browsers = browsers
+        self.messagesUnavailable = messagesUnavailable
+    }
 }

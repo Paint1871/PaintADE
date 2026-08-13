@@ -105,4 +105,86 @@ final class PeerMessagingTests: XCTestCase {
         XCTAssertEqual(processingResult.status, .processing)
         XCTAssertNil(PeerMessageStatusMachine.afterInboxPull(complete, at: date))
     }
+
+    func testStoreOutcomeMapsLoadMissAndCASMissCorrectly() {
+        XCTAssertEqual(PeerMessagingStoreOutcome.loadMiss(storeOperational: true), .notFound)
+        XCTAssertEqual(PeerMessagingStoreOutcome.loadMiss(storeOperational: false), .persistence)
+
+        let delivered = message(id: "cas", status: .delivered)
+        switch PeerMessagingStoreOutcome.updateMiss(
+            storeOperational: true,
+            current: delivered,
+            requestedStatus: .complete
+        ) {
+        case .failure(.conflict):
+            break
+        default:
+            XCTFail("concurrent status change should be conflict")
+        }
+
+        var complete = message(id: "cas", status: .complete)
+        complete.inboxReadAt = Date()
+        switch PeerMessagingStoreOutcome.updateMiss(
+            storeOperational: true,
+            current: complete,
+            requestedStatus: .complete
+        ) {
+        case .success(let current):
+            XCTAssertEqual(current.status, .complete)
+        default:
+            XCTFail("idempotent complete should succeed")
+        }
+
+        switch PeerMessagingStoreOutcome.updateMiss(
+            storeOperational: false,
+            current: delivered,
+            requestedStatus: .complete
+        ) {
+        case .failure(.persistence):
+            break
+        default:
+            XCTFail("broken store must surface as persistence")
+        }
+    }
+
+    func testPeerWakeForcePolicyDoesNotInjectDuringSilentThinking() {
+        XCTAssertFalse(PeerWakeForcePolicy.shouldForceWake(
+            hasProviderLaunched: true,
+            isReadyForInput: false,
+            activity: .idle
+        ))
+        XCTAssertFalse(PeerWakeForcePolicy.shouldForceWake(
+            hasProviderLaunched: true,
+            isReadyForInput: true,
+            activity: .busy
+        ))
+        XCTAssertTrue(PeerWakeForcePolicy.shouldForceWake(
+            hasProviderLaunched: true,
+            isReadyForInput: true,
+            activity: .idle
+        ))
+        XCTAssertTrue(PeerWakeForcePolicy.shouldForceWake(
+            hasProviderLaunched: true,
+            isReadyForInput: false,
+            activity: .waiting
+        ))
+        XCTAssertFalse(PeerWakeForcePolicy.shouldForceBoard(
+            hasProviderLaunched: true,
+            isReadyForInput: true,
+            activity: .busy
+        ))
+        XCTAssertTrue(PeerWakeForcePolicy.shouldForceBoard(
+            hasProviderLaunched: true,
+            isReadyForInput: false,
+            activity: .idle
+        ))
+    }
+
+    func testLooksLikePromptRejectsBareColonAndBoxDrawing() {
+        XCTAssertFalse(TerminalRecorder.looksLikePrompt("Error:"))
+        XCTAssertFalse(TerminalRecorder.looksLikePrompt("────────"))
+        XCTAssertTrue(TerminalRecorder.looksLikePrompt("codex >"))
+        XCTAssertTrue(TerminalRecorder.looksLikePrompt("❯"))
+        XCTAssertTrue(TerminalRecorder.looksLikePrompt("Overwrite file? (Y/n)"))
+    }
 }

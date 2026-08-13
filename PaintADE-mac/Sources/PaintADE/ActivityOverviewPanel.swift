@@ -180,7 +180,11 @@ final class ActivityOverviewPanel {
         root.translatesAutoresizingMaskIntoConstraints = false
         glass.addSubview(root)
 
-        let header = makeHeader(agentCount: overview.agents.count, messageCount: overview.messages.filter { !$0.status.isTerminal }.count)
+        let header = makeHeader(
+            agentCount: overview.agents.count,
+            messageCount: overview.messages.filter { !$0.status.isTerminal }.count,
+            messagesUnavailable: overview.messagesUnavailable
+        )
         root.addArrangedSubview(header)
         root.addArrangedSubview(divider())
 
@@ -197,11 +201,16 @@ final class ActivityOverviewPanel {
             }
         }
 
-        let recentMessages = Array(overview.messages.prefix(6))
-        if !recentMessages.isEmpty {
+        if overview.messagesUnavailable {
             root.addArrangedSubview(sectionLabel("RECENT PEER MESSAGES"))
-            for message in recentMessages {
-                root.addArrangedSubview(makePeerMessageRow(message))
+            root.addArrangedSubview(makeEmptyRow("Peer message history is temporarily unavailable."))
+        } else {
+            let recentMessages = Array(overview.messages.prefix(6))
+            if !recentMessages.isEmpty {
+                root.addArrangedSubview(sectionLabel("RECENT PEER MESSAGES"))
+                for message in recentMessages {
+                    root.addArrangedSubview(makePeerMessageRow(message))
+                }
             }
         }
 
@@ -270,14 +279,15 @@ final class ActivityOverviewPanel {
         return true
     }
 
-    private func makeHeader(agentCount: Int, messageCount: Int) -> NSView {
+    private func makeHeader(agentCount: Int, messageCount: Int, messagesUnavailable: Bool) -> NSView {
         let row = NSView(frame: .zero)
         let title = NSTextField(labelWithString: "Activity overview")
         title.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         title.textColor = Theme.text
         title.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(title)
-        let summary = NSTextField(labelWithString: "\(agentCount) agents · \(messageCount) open")
+        let openLabel = messagesUnavailable ? "peer history unavailable" : "\(messageCount) open"
+        let summary = NSTextField(labelWithString: "\(agentCount) agents · \(openLabel)")
         summary.font = Theme.mono(10)
         summary.textColor = Theme.textDim
         summary.alignment = .right

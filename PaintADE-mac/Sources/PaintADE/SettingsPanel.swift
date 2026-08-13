@@ -1704,11 +1704,23 @@ final class SettingsPanel {
             color: Accent.cyan.color,
             width: innerW
         ))
+        let peerDetail: String
+        let peerColor: NSColor
+        if overview.messagesUnavailable {
+            peerDetail = "Peer history unavailable"
+            peerColor = Accent.amber.color
+        } else if openMessages == 0 {
+            peerDetail = "No open peer messages"
+            peerColor = Accent.cyan.color
+        } else {
+            peerDetail = "\(openMessages) open peer message\(openMessages == 1 ? "" : "s")"
+            peerColor = Accent.mint.color
+        }
         stack.addArrangedSubview(infoRow(
             title: "Peer activity",
-            detail: openMessages == 0 ? "No open peer messages" : "\(openMessages) open peer message\(openMessages == 1 ? "" : "s")",
+            detail: peerDetail,
             symbol: "arrow.triangle.2.circlepath",
-            color: openMessages == 0 ? Accent.cyan.color : Accent.mint.color,
+            color: peerColor,
             width: innerW
         ))
         stack.addArrangedSubview(infoRow(

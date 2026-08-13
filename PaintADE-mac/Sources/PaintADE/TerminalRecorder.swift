@@ -50,11 +50,15 @@ final class TerminalRecorder {
         return .idle
     }
 
+    /// Conservative prompt detection for activity / peer-wake policy.
+    /// Bare `:` and box-drawing footers alone are not treated as prompts —
+    /// they fire on banners, errors and status chrome and made agents look
+    /// "ready" while still thinking.
     static func looksLikePrompt(_ line: String?) -> Bool {
         guard let line, !line.isEmpty, line.count < 80 else { return false }
-        let suffixMarkers = ["❯", "›", ">", "?", "Y/n", "y/n", "─", "$", "#", ":"]
+        if line.contains("(Y/n)") || line.contains("(y/n)") { return true }
+        let suffixMarkers = ["❯", "›", ">", "?", "Y/n", "y/n", "$", "#"]
         return suffixMarkers.contains(where: { line.hasSuffix($0) })
-            || line.contains("(Y/n)") || line.contains("(y/n)")
     }
 
     /// Strip ANSI escape sequences (CSI, OSC, keypad modes) so status answers
