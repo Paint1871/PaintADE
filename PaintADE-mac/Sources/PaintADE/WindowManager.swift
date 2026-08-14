@@ -605,8 +605,6 @@ final class WindowManager {
         let controller = makeController(provider: provider, name: name, agentID: UUID().uuidString, workspace: workspace)
         registerAgent(controller, state: .created, depth: spawnDepth)
         windows.append(controller)
-        // After a board session exists, voice/UI opens auto-register idle workers.
-        autoRegisterBoardWorkerIfNeeded(controller)
 
         let currentCardCount = currentCanvasCards.count
         let initialFrame: NSRect
@@ -699,7 +697,13 @@ final class WindowManager {
         ) else {
             return nil
         }
-        guard let task else {
+        let firstTask: String?
+        if let task, PeerMessaging.shouldDropInventedStartupTask(task) {
+            firstTask = nil
+        } else {
+            firstTask = task
+        }
+        guard let firstTask else {
             return AgentPeerSpawnOutcome(
                 launch: launch,
                 message: nil,
@@ -711,7 +715,7 @@ final class WindowManager {
         do {
             let message = try sendPeerMessage(
                 toIDOrName: launch.agentID,
-                body: task,
+                body: firstTask,
                 conversationID: conversationID,
                 replyToID: nil,
                 authority: authority
@@ -766,12 +770,24 @@ final class WindowManager {
     private func refreshPeerMessageCache(for agentID: String) {
         guard store.isOperational else { return }
         // On query failure keep the previous cache instead of wiping it to []
-        // and pretending the agent has no messages.
+        // and pretending the agent has no messages. Prefer live work over the
+        // oldest historical rows so a long session cannot hide the current task.
         do {
-            peerMessagesByTarget[agentID] = try store.loadPeerMessagesOrThrow(
+            let active = try store.loadPeerMessagesOrThrow(
                 targetAgentID: agentID,
-                limit: PeerMessaging.maxInboxLimit
+                limit: PeerMessaging.maxInboxLimit,
+                nonTerminalOnly: true,
+                newestFirst: true
             )
+            if active.isEmpty {
+                peerMessagesByTarget[agentID] = try store.loadPeerMessagesOrThrow(
+                    targetAgentID: agentID,
+                    limit: 1,
+                    newestFirst: true
+                )
+            } else {
+                peerMessagesByTarget[agentID] = active.reversed()
+            }
         } catch {
             return
         }
@@ -815,9 +831,19 @@ final class WindowManager {
     private func cardStatus(for controller: AgentWindowController) -> AgentCardStatus {
         let record = agentRegistry[controller.agentID]
         let messages = peerMessagesByTarget[controller.agentID] ?? []
-        // Keep active work visible until it settles. Otherwise a newer
-        // completed receipt could hide an older task that is still running.
-        let taskMessage = messages.last(where: { !$0.status.isTerminal }) ?? messages.last
+        // Keep active work visible until it settles. Prefer the newest
+        // non-terminal row so a restored cache cannot hide current work
+        // behind an older completed receipt.
+        let taskMessage = messages
+            .filter { !$0.status.isTerminal }
+            .max { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
+            ?? messages.max { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+                return lhs.id < rhs.id
+            }
         let queuedTaskCount = messages.filter { !$0.status.isTerminal }.count
         return AgentCardStatus(
             launchState: record?.state ?? .created,
@@ -877,7 +903,8 @@ final class WindowManager {
         controller.onDidBecomeKey = { [weak self] c in
             self?.lastFocused = c.name
         }
-        controller.onLaunchStateChanged = { [weak self] state in
+        controller.onLaunchStateChanged = { [weak self, weak controller] state in
+            guard let controller else { return }
             self?.agentBecame(controller, state: state)
         }
         controller.onProviderUnavailable = { [weak self] c in
@@ -1011,13 +1038,35 @@ final class WindowManager {
             return true
         }
         let wasFocused = focusedTarget == .agent(controller.agentID)
+        let originalIndex = windows.firstIndex(where: { $0 === controller }) ?? windows.count
+        let world = agentWorldFrames[ObjectIdentifier(controller)]
+        // Persist the layout without this card first. Only tear the live PTY
+        // down after that save succeeds — otherwise the documented partial
+        // state is a still-open card the caller can peer_send to.
+        windows.removeAll { $0 === controller }
+        agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
+        let persisted = saveNow()
+        if !persisted {
+            windows.insert(controller, at: min(originalIndex, windows.count))
+            if let world {
+                agentWorldFrames[ObjectIdentifier(controller)] = world
+            }
+            onActivityChanged?()
+            auditEvent?(AuditEvent(
+                action: "agent.spawn_rollback",
+                source: "app",
+                target: controller.name,
+                outcome: "partial",
+                detail: "layout-save-failed"
+            ))
+            return false
+        }
+
         if boardCenter.hasActiveSession {
             boardCenter.markClosed(agentID: controller.agentID)
         }
         controller.terminateForAppShutdown()
-        windows.removeAll { $0 === controller }
         agentOverviewRefreshes.removeValue(forKey: ObjectIdentifier(controller))?.cancel()
-        agentWorldFrames.removeValue(forKey: ObjectIdentifier(controller))
         agentOverviewProxies.removeValue(forKey: ObjectIdentifier(controller))?.hide()
         agentRegistry.removeValue(forKey: controller.agentID)
         peerMessagesByTarget.removeValue(forKey: controller.agentID)
@@ -1035,16 +1084,15 @@ final class WindowManager {
         } else if autoArrangeMode == .automatic {
             arrangeWindows()
         }
-        let persisted = saveNow()
         onActivityChanged?()
         auditEvent?(AuditEvent(
             action: "agent.spawn_rollback",
             source: "app",
             target: controller.name,
-            outcome: persisted ? "rolled-back" : "partial",
+            outcome: "rolled-back",
             detail: "initial-peer-message"
         ))
-        return persisted
+        return true
     }
 
     private func remove(_ controller: AgentWindowController) {
@@ -1816,9 +1864,11 @@ final class WindowManager {
         for browser in browserWindows { browser.window.orderOut(nil) }
 
         if let focusedAgent {
+            focusedAgent.attachToWorkspaceAnchor(workspaceWindowProvider?())
             focusedAgent.window.setFrame(metrics.primary, display: true, animate: animated)
             focusedAgent.window.orderFront(nil)
         } else if let focusedBrowser {
+            focusedBrowser.attachToWorkspaceAnchor(workspaceWindowProvider?())
             focusedBrowser.window.setFrame(metrics.primary, display: true, animate: animated)
             focusedBrowser.window.orderFront(nil)
         }
@@ -2080,6 +2130,14 @@ final class WindowManager {
         guard let controller = controller(named: idOrName) ?? windows.first(where: { $0.agentID == idOrName }) else {
             return nil
         }
+        if isFocusModeActive {
+            if case .agent(let id) = focusedTarget, id == controller.agentID {
+                return controller.window.frame
+            }
+            if let railFrame = focusAgentRail?.frame(for: .agent(controller.agentID)) {
+                return railFrame
+            }
+        }
         return controller.window.frame
     }
 
@@ -2103,6 +2161,21 @@ final class WindowManager {
         controller.window.makeKeyAndOrderFront(nil)
         activateApp()
         lastFocused = controller.name
+        return true
+    }
+
+    /// Return keyboard focus to the last agent without entering spotlight
+    /// Focus mode. The dock uses this after Esc/commit.
+    @discardableResult
+    func activateLastFocusedAgent() -> Bool {
+        let preferred = lastFocused.flatMap { controller(named: $0) }
+        let target = preferred.flatMap { isInCurrentProject($0) ? $0 : nil }
+            ?? currentProjectWindows.first
+        guard let target else { return false }
+        target.attachToWorkspaceAnchor(workspaceWindowProvider?())
+        target.window.makeKeyAndOrderFront(nil)
+        activateApp()
+        lastFocused = target.name
         return true
     }
 
@@ -2162,6 +2235,16 @@ final class WindowManager {
         case .none:
             throw PeerMessagingError.unauthorized
         }
+        if PeerMessaging.isSelfSend(
+            senderAgentID: senderAgentID,
+            senderName: senderName,
+            targetID: targetRecord.id,
+            targetName: targetRecord.name
+        ) {
+            throw PeerMessagingError.invalidArgs(
+                "You cannot send a peer message to yourself. The text already in this terminal is your work — do that."
+            )
+        }
         guard let targetController = controller(named: targetRecord.name) else {
             throw PeerMessagingError.notFound
         }
@@ -2183,7 +2266,11 @@ final class WindowManager {
             error: nil
         )
         guard store.savePeerMessage(message) else { throw PeerMessagingError.persistence }
-        _ = targetController.wakeForPeerMessage(messageID: message.id)
+        let delivery = PeerMessaging.terminalDelivery(userOriginated: authority == .user)
+        _ = targetController.deliverPeerToTerminal(
+            text: PeerMessaging.terminalText(for: message, delivery: delivery),
+            messageID: message.id
+        )
         let stored = store.loadPeerMessage(id: message.id) ?? message
         guard store.isOperational else { throw PeerMessagingError.persistence }
         publishPeerMessage(stored)
@@ -2195,8 +2282,8 @@ final class WindowManager {
     }
 
     /// User-facing peer facade used by the typed dock, Fusion and Grok Voice.
-    /// It deliberately shares the exact same persistence and wake-up path as
-    /// agent-originated peer messages; only the resolved authority differs.
+    /// The task body is typed into the target terminal. Agent-to-agent still
+    /// uses the inbox wake-up.
     @discardableResult
     func sendPeerMessageFromUser(
         toName: String,
@@ -2231,10 +2318,25 @@ final class WindowManager {
     private func handlePeerDeliveryReceipt(messageID: String, delivered: Bool) {
         guard let message = store.loadPeerMessage(id: messageID), !message.status.isTerminal else { return }
         if delivered {
-            // The PTY/control write only delivered the wake-up. The message
-            // becomes delivered when the agent actually reads its inbox.
-            // Keeping it unread prevents a fast wake-up from consuming the
-            // durable message before MCP/CLI can pull it.
+            if let updated = PeerMessageStatusMachine.afterUserDirectDelivery(message, at: Date()) {
+                _ = store.updatePeerMessage(
+                    id: messageID,
+                    status: .delivered,
+                    deliveredAt: updated.deliveredAt,
+                    inboxReadAt: updated.inboxReadAt,
+                    error: nil,
+                    expectedStatus: .queued,
+                    requireUnread: true
+                )
+                if let current = store.loadPeerMessage(id: messageID) {
+                    publishPeerMessage(current)
+                    onUserPeerMessageDeliveryChanged?(current, true)
+                    onActivityChanged?()
+                }
+                return
+            }
+            // Agent-to-agent: the PTY write is only the inbox pointer.
+            // Delivery stays on the durable inbox pull.
         } else {
             // A failed wake-up is retryable only while the message is still
             // queued and unread. A late callback must not move a delivered,
@@ -2271,7 +2373,7 @@ final class WindowManager {
         switch authority {
         case .user:
             do {
-                return try store.loadPeerMessagesOrThrow(limit: limit)
+                return try store.loadPeerMessagesOrThrow(limit: limit, newestFirst: true)
             } catch {
                 throw PeerMessagingError.persistence
             }
@@ -2525,7 +2627,7 @@ final class WindowManager {
             messagesUnavailable = true
         } else {
             do {
-                messages = try store.loadPeerMessagesOrThrow(limit: 6)
+                messages = try store.loadPeerMessagesOrThrow(limit: 6, newestFirst: true)
                 messagesUnavailable = false
             } catch {
                 messages = []

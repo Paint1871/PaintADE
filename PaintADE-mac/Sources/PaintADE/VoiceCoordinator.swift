@@ -30,6 +30,10 @@ final class VoiceCoordinator {
     /// AppDelegate owns the shared visual/audio feedback session. Keeping the
     /// hook here preserves the coordinator's testable voice preprocessing.
     var onVoiceCommand: ((String) -> Void)?
+    /// Grok Realtime owns its own pending slot. Typed Yes/No in the dock
+    /// reaches that slot through this hook instead of being rejected as a
+    /// foreign confirmation.
+    var onExternalConfirmationAnswer: ((GrokConfirmationDecision) -> Bool)?
 
     // MARK: Pending confirmation (spec Sicherheitsmodell)
 
@@ -102,6 +106,7 @@ final class VoiceCoordinator {
         speechController.onStateChange = { [weak self] listening in
             self?.onListeningChanged?(listening)
         }
+        speechController.voiceInputEnabled = config.voiceInterfaceEnabled
 
         // Barge-in: pressing Control immediately stops the app's speaking and
         // drops any in-flight router verdict or pending confirmation, so the
@@ -148,21 +153,36 @@ final class VoiceCoordinator {
     func applyConfig(_ config: AppConfig) {
         self.config = config
         speechController.applyConfig(config)
+        speechController.voiceInputEnabled = config.voiceInterfaceEnabled
+        if !config.voiceInterfaceEnabled {
+            speechController.cancel()
+        }
+    }
+
+    /// Fusion capture is independent of the Voice settings page once Voice
+    /// is on. Realtime still turns this off so Control cannot start a second
+    /// microphone next to the WebSocket session.
+    func setVoiceCaptureEnabled(_ enabled: Bool) {
+        speechController.voiceInputEnabled = enabled && config.voiceInterfaceEnabled
+        if !speechController.voiceInputEnabled {
+            speechController.cancel()
+        }
     }
 
     /// Board-path SafetyGate for the explicit compatibility commands.
     /// Does not deliver until the user confirms (same singular confirmation slot).
-    func dispatchBridgedBoardAssign(targetName: String, text: String) {
+    @discardableResult
+    func dispatchBridgedBoardAssign(targetName: String, text: String) -> Bool {
         let feedback = windowManager.speech
         guard !hasPendingConfirmation else {
             feedback.commandFailed("A security-sensitive action is already being processed or confirmed.")
             feedback.respond("A security-sensitive action is already being processed or confirmed.")
-            return
+            return false
         }
         guard let target = windowManager.agentRecord(idOrName: targetName) else {
             feedback.commandFailed("The target agent is no longer open.")
             feedback.respond("The target agent is no longer open.")
-            return
+            return false
         }
         guard !config.bypassesConfirmations else {
             do {
@@ -174,14 +194,15 @@ final class VoiceCoordinator {
                 )
                 feedback.commandComplete("Sent task to \(target.name)", targetName: target.name)
                 feedback.respond("Sent task to \(target.name)")
+                return true
             } catch {
                 feedback.commandFailed("Could not deliver task to \(target.name).", targetName: target.name)
                 feedback.respond("Could not deliver task to \(target.name).")
+                return false
             }
-            return
         }
         let quoted = "«\(text)»"
-        ask(
+        return ask(
             PendingAction(kind: .boardAssign(id: target.id, name: target.name, text: text), source: .typed),
             question: "This would send \(quoted) as a board task to \(target.name). Should I send it?",
             feedback: feedback
@@ -313,6 +334,10 @@ final class VoiceCoordinator {
         }
 
         if confirmationCoordinator.hasPending {
+            let decision = GrokConfirmationGate.decisionFromTypedUtterance(trimmed)
+            if onExternalConfirmationAnswer?(decision) == true {
+                return
+            }
             feedback.commandFailed("Another safety confirmation is already pending.")
             feedback.respond("Another safety confirmation is already pending. Please wait for it to finish.")
             return
@@ -396,8 +421,9 @@ final class VoiceCoordinator {
     /// nothing matches and exactly one agent is visible on this project page,
     /// assume that one. Named agents on other project pages still resolve
     /// through `resolveAgentName` and may switch the project on focus.
-    private func resolve(_ name: String) -> String? {
+    private func resolve(_ name: String, allowSoleVisibleFallback: Bool = true) -> String? {
         if let match = windowManager.resolveAgentName(name) { return match }
+        guard allowSoleVisibleFallback else { return nil }
         let agents = windowManager.visibleAgents()
         return agents.count == 1 ? agents[0].name : nil
     }
@@ -473,7 +499,7 @@ final class VoiceCoordinator {
             if isNegated(transcript) {
                 feedback.commandCancelled("Agent not closed")
                 feedback.respond("Okay, I won’t do that.")
-            } else if let target = resolve(name) {
+            } else if let target = resolve(name, allowSoleVisibleFallback: false) {
                 if config.bypassesConfirmations {
                     let closed = windowManager.closeAgent(named: target)
                     feedback.commandState(
@@ -942,7 +968,7 @@ final class VoiceCoordinator {
             feedback.respond("Which agent should receive the dictation? Name an agent.")
             return
         }
-        lastExchange = (text, "Diktat an \(resolved)")
+        lastExchange = (text, "Dictation to \(resolved)")
         sendWithGate(target: resolved, text: text, source: source, feedback: feedback)
     }
 }

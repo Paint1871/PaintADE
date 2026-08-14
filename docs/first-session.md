@@ -86,10 +86,10 @@ Wenn du den geführten Ablauf überspringst:
    Tell Keno: Research the current architecture and send me a short summary.
    ```
 
-2. Die Nachricht liegt als Peer-Nachricht in der Inbox des Ziels (ein PTY-
-   Wakeup ist nur ein Hinweis). Der Agent holt sie mit `paintade peer_inbox`
-   bzw. dem MCP-Äquivalent. Die Kommunikation ist kein Claim-/Heavy-Run-
-   Workflow.
+2. Die Nachricht wird als Klartext ins Zielterminal geschrieben. Gleichzeitig
+   bleibt sie als Peer-Nachricht gespeichert, damit die Karte Status zeigen
+   kann. Der Agent soll die Zeile im Terminal bearbeiten, nicht erst
+   `paintade peer_inbox` ziehen. Agent-zu-Agent bleibt der Inbox-Pfad.
 
 ## Peer-CLI-Test
 
@@ -114,6 +114,9 @@ Die MCP-Namen sind die entsprechenden `paintade_*`-Tools:
 
 Bei `peer_spawn` bzw. `paintade_spawn` ist der Name optional. Ohne Namen
 vergibt PaintADE einen eindeutigen Namen; `provider` bleibt verpflichtend.
+Ein Agent mit einem User-/Voice-Auftrag im eigenen Terminal darf Peers
+öffnen, wenn die Arbeit das braucht; er bleibt für das Gesamtergebnis
+verantwortlich.
 Die Agentenkarte zeigt zusätzlich ihre MCP-Capability (`native-mcp`,
 `cli-fallback` oder `unavailable`); eine nicht verfügbare Native-Konfiguration
 wird nicht als erfolgreicher MCP-Pfad behandelt.
@@ -126,9 +129,10 @@ wird nicht als erfolgreicher MCP-Pfad behandelt.
   beobachteten Status). Bei Fehler wird vollständig zurückgerollt.
 - Eine autorisierte Plain-User-Shell verwendet dagegen die User-Ansicht des
   Bridge-Vertrags und bewegt nicht den Inbox-Cursor eines Agenten.
-- Ein PTY-Wakeup ist nur ein Hinweis und verbraucht keine Nachricht. Ein
-  verspäteter Wake-Fehler setzt gelesene, laufende oder terminale Nachrichten
-  nicht auf `queued` zurück.
+- User/Voice tippen den Auftrag direkt ins Terminal und markieren die Zeile
+  damit zugestellt. Ein Agent-zu-Agent-PTY-Wakeup ist nur ein Hinweis und
+  verbraucht keine Nachricht. Ein verspäteter Wake-Fehler setzt gelesene,
+  laufende oder terminale Nachrichten nicht auf `queued` zurück.
 - Bereits gelesene Inhalte werden mit `peer_get` über die Message-ID geladen.
 - Die Grok-Realtime-Voice-Ansicht ist absichtlich nicht-konsumierend: Sie zeigt
   nur ungelesene, nicht-terminale Peer-Nachrichten an aktuell geöffnete Agenten;
@@ -174,7 +178,7 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 | Capability `cli-fallback` (OpenCode) | Strukturierter `paintade`-Server in der OpenCode-JSON/JSONC-Config; sonst CLI-Fallback |
 | Realtime startet nicht | OAuth in `~/.grok/auth.json`, Settings → Connections und Mic-Rechte prüfen; **Bundle**, nicht nur `swift run` |
 | Realtime endet nach ~2 Min | Idle-Timeout (Default 120 s ohne Sprache) — erwartet, kein Crash |
-| Nachricht scheint nicht anzukommen | Im Ziel-Agent `paintade peer_inbox` ausführen; Wakeups markieren nichts als gelesen; Karte zeigt `TASK · CREATED` bis zum Pull |
+| Nachricht scheint nicht anzukommen | User/Voice: Auftragstext im Terminal der Zielkarte; Karte wird `TASK · DELIVERED` nach dem PTY-Write. Agent-zu-Agent: `paintade peer_inbox`; Wakeups markieren nichts als gelesen |
 | User-`peer_inbox` zeigt „alles“ | User-Shell = nicht-konsumierender **workspace dump**; Agent-MCP-Pull ist die echte Inbox |
 | Historische Nachricht gesucht | `paintade peer_get <message-id>` statt erneutem Inbox-Poll |
 | Dangerous task hängt | Eine Confirmation gleichzeitig (Fusion/Grok/Bridge teilen den Slot, 20 s TTL); Yes/No im Command-Dock |
@@ -186,10 +190,10 @@ Sekunden ohne Sprache endet die Verbindung automatisch; die Einstellung heißt
 
 ### Sharp edges (kurz, Gate B)
 
-- **Supported product path:** peer spawn → send → agent inbox pull → complete/reply → optional preview. Board is optional compatibility.
+- **Supported product path:** peer spawn → user/voice send types the task into the terminal → optional preview. Agent-to-agent still uses inbox pull. Board is optional compatibility.
 - **Providers are not equal:** Claude/Codex often `native-mcp`; OpenCode/Gemini/Qwen/Grok frequently `cli-fallback` unless leases/config probe succeed.
 - **Mic/OAuth need the signed bundle.** `swift run` is for selftests, not Realtime permissions.
-- **Delivered ≠ wake.** Only the durable inbox pull advances to `DELIVERED`.
+- **Delivered for user/voice is the PTY write of the task.** Inbox pull remains delivery only for agent-to-agent.
 - **App YOLO ≠ CLI YOLO.** App safety skips PaintADE confirmations; Agent rights set provider flags for new cards only.
 - **Durable peer bodies contain task text** in SQLite; only audit/logs are content-free.
 

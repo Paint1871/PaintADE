@@ -17,6 +17,11 @@ enum PaintADEMCP {
     static let preferredProtocolVersion = "2026-07-28"
     static let supportedProtocolVersions = ["2026-07-28", "2025-11-25", "2025-06-18"]
     static let peerProviderIDs: Set<String> = ["claude", "codex", "gemini", "opencode", "qwen", "grok"]
+    /// Capability text only. Providers treat initialize.instructions as a
+    /// first turn, so this must not tell the agent to call tools at startup.
+    /// After a user/Voice task arrives, spawn is allowed for parts — not as a
+    /// way to dump the whole job and go idle.
+    static let initializeInstructions = "PaintADE peer tools are available on demand. Opening this card is not a task. Stay idle until a user task appears in this terminal or a PaintADE inbox wake-up arrives. A user or Voice task in this terminal is already your responsibility: keep owning the result. Do the work yourself when you can. If the task needs other providers, parallel peers, or the user asked for more agents, call paintade_spawn and send those peers only their part. Do not dump the whole task and go idle, never send a message to yourself, and do not call paintade_inbox, memory, list_agents, spawn, send, or preview at startup or in a polling loop. When an inbox wake-up arrives from another agent, pull paintade_inbox once, do that work, then wait again. Use paintade_send only to a different open peer. For paintade_preview provide exactly one of url or a relative .html/.htm path."
     private static let maximumRequestLineBytes = 128 * 1024
 
     static func negotiatedProtocolVersion(for clientVersion: String?) -> String {
@@ -151,9 +156,7 @@ enum PaintADEMCP {
                 "protocolVersion": protocolVersion,
                 "capabilities": ["tools": ["listChanged": false]],
                 "serverInfo": ["name": "paintade", "version": "1.1.0"],
-                "instructions": """
-                PaintADE peer workspace. Agents are equal peers: use paintade_send for direct messages, paintade_inbox to read incoming messages, paintade_memory_read/search for shared context, and paintade_preview to present an HTML result or local dev server. For paintade_preview provide exactly one of url or a relative path to an .html/.htm file. Reply with paintade_send using reply_to when useful. No lead or orchestrator role is required.
-                """,
+                "instructions": initializeInstructions,
             ])
         case "notifications/initialized", "notifications/cancelled": break
         case "ping": respond(id: id, result: [:])
@@ -557,7 +560,7 @@ enum PaintADEMCP {
 
     /// Peer-first tool list. Every agent gets the same surface.
     private static var tools: [[String: Any]] { [
-        tool("paintade_list_agents", "List live PaintADE agents and their IDs."),
+        tool("paintade_list_agents", "List other live PaintADE agents when you need to address a different peer. Do not call this at startup."),
         tool(
             "paintade_preview",
             "Open a result preview in the PaintADE workspace. Provide exactly one of url (http/https, including a local dev server) or path (a relative .html/.htm file in the agent workspace).",
@@ -566,19 +569,19 @@ enum PaintADEMCP {
         ),
         tool(
             "paintade_spawn",
-            "Spawn another equal peer. No lead or orchestrator role is assigned.",
+            "Spawn an equal peer when this user task needs another provider, parallel help, or the user asked for more agents. No lead role is assigned; you still own the user result. Give task only the part that peer should do. Omit task to open an idle card.",
             ["provider": peerProviders, "name": agentName, "task": optionalText, "conversation_id": conversationID],
             ["provider"]
         ),
         tool(
             "paintade_send",
-            "Send a direct peer message. The receiver pulls it from its inbox and may reply with reply_to.",
+            "Send a message to a different open peer. Never send to yourself. Use this to give a spawned or open peer its part; do not forward the entire user task and stop. The other agent pulls agent-to-agent mail from its inbox.",
             ["to": agentName, "text": text, "conversation_id": conversationID, "reply_to": messageID],
             ["to", "text"]
         ),
         tool(
             "paintade_inbox",
-            "Read new durable peer messages only. Reading marks them delivered; use paintade_get_message for history.",
+            "Read new durable peer messages only after a PaintADE inbox wake-up or an explicit user request in this terminal. Reading marks them delivered. Do not poll at startup or after an empty inbox. Use paintade_get_message for history.",
             ["limit": ["type": "integer", "minimum": 1, "maximum": 50]],
             []
         ),
@@ -645,6 +648,47 @@ enum PaintADEMCP {
             print("PASS  MCP protocol negotiation")
         } else {
             print("FAIL  MCP protocol negotiation")
+            ok = false
+        }
+        let startupInstructions = initializeInstructions.lowercased()
+        if startupInstructions.contains("opening this card is not a task"),
+           startupInstructions.contains("stay idle"),
+           startupInstructions.contains("never send a message to yourself"),
+           startupInstructions.contains("already your responsibility"),
+           startupInstructions.contains("keep owning the result"),
+           startupInstructions.contains("call paintade_spawn"),
+           startupInstructions.contains("do not dump the whole task"),
+           !startupInstructions.contains("do not call paintade_list_agents, paintade_spawn"),
+           !startupInstructions.contains("use paintade_inbox to read incoming") {
+            print("PASS  MCP initialize stays idle at startup")
+        } else {
+            print("FAIL  MCP initialize stays idle at startup")
+            ok = false
+        }
+        if let spawn = tools.first(where: { ($0["name"] as? String) == "paintade_spawn" }),
+           let description = (spawn["description"] as? String)?.lowercased(),
+           description.contains("you still own the user result"),
+           description.contains("another provider") {
+            print("PASS  MCP spawn description allows peer help")
+        } else {
+            print("FAIL  MCP spawn description allows peer help")
+            ok = false
+        }
+        if let send = tools.first(where: { ($0["name"] as? String) == "paintade_send" }),
+           let description = (send["description"] as? String)?.lowercased(),
+           description.contains("never send to yourself"),
+           description.contains("do not forward the entire user task") {
+            print("PASS  MCP send description keeps ownership")
+        } else {
+            print("FAIL  MCP send description keeps ownership")
+            ok = false
+        }
+        if let inbox = tools.first(where: { ($0["name"] as? String) == "paintade_inbox" }),
+           let description = inbox["description"] as? String,
+           description.lowercased().contains("do not poll") {
+            print("PASS  MCP inbox description forbids startup polling")
+        } else {
+            print("FAIL  MCP inbox description forbids startup polling")
             ok = false
         }
         if invokeTimeoutSeconds < 5 || invokeTimeoutSeconds > 120 {

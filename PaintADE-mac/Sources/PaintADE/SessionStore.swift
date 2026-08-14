@@ -897,7 +897,8 @@ final class SessionStore {
         targetAgentIDs: Set<String>? = nil,
         limit: Int = PeerMessaging.defaultInboxLimit,
         unreadOnly: Bool = false,
-        nonTerminalOnly: Bool = false
+        nonTerminalOnly: Bool = false,
+        newestFirst: Bool = false
     ) -> [PeerMessage] {
         do {
             return try loadPeerMessagesThrowing(
@@ -907,7 +908,8 @@ final class SessionStore {
                 targetAgentIDs: targetAgentIDs,
                 limit: limit,
                 unreadOnly: unreadOnly,
-                nonTerminalOnly: nonTerminalOnly
+                nonTerminalOnly: nonTerminalOnly,
+                newestFirst: newestFirst
             )
         } catch {
             if let storeError = error as? SessionStoreError, storeError == .query {
@@ -927,7 +929,8 @@ final class SessionStore {
         targetAgentIDs: Set<String>? = nil,
         limit: Int = PeerMessaging.defaultInboxLimit,
         unreadOnly: Bool = false,
-        nonTerminalOnly: Bool = false
+        nonTerminalOnly: Bool = false,
+        newestFirst: Bool = false
     ) throws -> [PeerMessage] {
         try loadPeerMessagesThrowing(
             targetAgentID: targetAgentID,
@@ -936,7 +939,8 @@ final class SessionStore {
             targetAgentIDs: targetAgentIDs,
             limit: limit,
             unreadOnly: unreadOnly,
-            nonTerminalOnly: nonTerminalOnly
+            nonTerminalOnly: nonTerminalOnly,
+            newestFirst: newestFirst
         )
     }
 
@@ -947,7 +951,8 @@ final class SessionStore {
         targetAgentIDs: Set<String>? = nil,
         limit: Int = PeerMessaging.defaultInboxLimit,
         unreadOnly: Bool = false,
-        nonTerminalOnly: Bool = false
+        nonTerminalOnly: Bool = false,
+        newestFirst: Bool = false
     ) throws -> [PeerMessage] {
         guard isOperational, let db else { throw SessionStoreError.unavailable }
         guard targetAgentID == nil || targetAgentIDs == nil else { return [] }
@@ -974,7 +979,9 @@ final class SessionStore {
             FROM peer_messages
         """
         if !filters.isEmpty { sql += " WHERE " + filters.joined(separator: " AND ") }
-        sql += " ORDER BY created_at ASC, id ASC LIMIT ?;"
+        sql += newestFirst
+            ? " ORDER BY created_at DESC, id DESC LIMIT ?;"
+            : " ORDER BY created_at ASC, id ASC LIMIT ?;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             markQueryFailure("could not prepare peer-message query")

@@ -1,6 +1,6 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-11
+**Stand:** 2026-08-15
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
@@ -63,9 +63,9 @@ Es führt durch:
 7. einen echten Abschlussbildschirm, bevor die Fläche wieder freigegeben wird.
 
 Die Beispielaufgabe nutzt denselben User-Peer-Versand und dasselbe flüchtige
-Command-Feedback wie der normale Command-Dock. Ihr Zustandsnachweis bleibt die
-durable PeerMessage (`queued` → `delivered` → `processing` → `complete|failed`),
-nicht der PTY-Wakeup. Der Onboarding-Zustand speichert nur Navigation,
+Command-Feedback wie der normale Command-Dock. Der Auftragstext wird ins
+Terminal geschrieben; die PeerMessage speichert den Status
+(`queued` → `delivered` nach dem PTY-Write). Der Onboarding-Zustand speichert nur Navigation,
 Provider-ID, Setup-Auswahl und stabile Session-Referenzen; Eingabetext und
 Verlauf werden nicht darin abgelegt. Ein unterbrochener Ablauf wird beim nächsten App-Start nicht
 automatisch erneut eingeblendet; **View → Open onboarding again…** ist der
@@ -117,20 +117,31 @@ Die gleichwertigen CLI-Verben sind `preview`, `peer_spawn`, `peer_send`, `peer_i
 capability-geschützte `paintade`-CLI; er ist keine zweite Autorität und kein
 Reasoning-Orchestrator.
 
-Beim Spawn ist nur `provider` verpflichtend. `name` und `task` sind optional;
-ohne Namen vergibt PaintADE aus einem gemeinsamen Pool kurzer, englisch gut
+Beim Spawn ist nur `provider` verpflichtend. `name` und `task` sind optional.
+Ein Öffnen ohne ausdrücklichen Auftrag bleibt idle: keine Peer-Nachricht und
+kein PTY-Wake-up, bis jemand wirklich Arbeit zuteilt. Voice darf dafür keinen
+Welcome-, Inbox-Check- oder Initialize-Text erfinden. Die MCP-
+`initialize.instructions` beschreiben nur Fähigkeiten und dürfen den Provider
+nicht zum Tool-Polling beim Start bewegen. Ein User-/Voice-Auftrag im eigenen
+Terminal bleibt Verantwortung des empfangenden Agents: kleine Arbeit selbst
+erledigen; bei anderem Provider, paralleler Hilfe oder einem ausdrücklichen
+Nutzerwunsch nach weiteren Agents `paintade_spawn` nutzen und nur den
+Teilauftrag senden. Den ganzen Auftrag abgeben und stillstehen bleibt
+verboten. Kein Agent muss dafür Orchestrator sein. Ohne Namen vergibt PaintADE aus einem
+gemeinsamen Pool kurzer, englisch gut
 sprechbarer PaintADE-Callsigns (`Piko`, `Keno`, `Tavi`, `Rumi`, `Zeno`, `Nemi`,
 `Lumo`, `Bimo`, `Arlo`, `Nova`, `Cleo`, `Otis`, `Piper`, `Atlas`, `Rowan`,
 `Vega`, `Pixel`, `Sable`, `Echo`, `Hazel`, `Jasper`, `Willow`, `Clover`,
 `Indigo`) zunächst immer einen noch freien Basisnamen. Erst wenn alle
 Basisnamen gleichzeitig belegt sind, wird eine nummerierte Variante wie
-`Keno 2` verwendet. Ein Erstauftrag wird als normale Peer-Nachricht in der
-neuen Inbox gespeichert. CLI und MCP
+`Keno 2` verwendet. Ein User-/Voice-Erstauftrag wird gespeichert und als
+Klartext ins neue Terminal geschrieben. Ein Agent-zu-Agent-Erstauftrag bleibt
+eine Inbox-Nachricht mit Wake-up. CLI und MCP
 verwenden denselben Vertrag: `paintade peer_spawn codex --task "…" --thread
 <conversation_id>` ist gültig, ebenso `paintade_spawn` mit nur `provider` oder
 mit `conversation_id`. Ein gefährlicher User-/Voice-Erstauftrag wird zunächst
 als idle Agent geöffnet und erst nach derselben SafetyGate-Bestätigung wie ein
-Peer-Send in die Inbox geschrieben; Agent-zu-Agent-Spawns bleiben intern
+Peer-Send ins Terminal geschrieben; Agent-zu-Agent-Spawns bleiben intern
 ungegated.
 
 `paintade_preview` ist die kleine Präsentationsfläche für Agent-Ergebnisse:
@@ -140,7 +151,8 @@ Workspace des aufrufenden Agents geprüft und die Browserkarte mit dessen Namen
 attribuiert; eine alte Task-ID ist dafür nicht nötig. Lokale Datei-Previews
 bleiben auf die laufende Sitzung beschränkt und werden nicht als Browserkarten
 persistiert. Die Karte extrahiert keinen DOM-Inhalt und öffnet keine beliebigen
-Datei- oder Custom-Scheme-URLs.
+Datei- oder Custom-Scheme-URLs. Aus einer lokalen HTML-Preview heraus sind
+nur Loopback-`http`/`https`-Adressen erlaubt, kein öffentliches Netz.
 
 `peer_inbox` ist im Agent-/MCP-Kontext ein Pull-Kanal:
 
@@ -213,9 +225,11 @@ Accessibility-Text erreichbar. Die gemeinsame Projektion verwendet:
   `Provider startup not confirmed`, `Provider exited`,
   `Peer channel unavailable` und `Persistence error`.
 
-`queued` wird für Menschen als `CREATED` angezeigt. `DELIVERED` erscheint
-erst, wenn der Agent seine Inbox tatsächlich abholt; ein PTY-Wecksignal ist
-kein Zustellbeleg. Auch ein queued-Auftrag mit fehlgeschlagenem Wake-up wird
+`queued` wird für Menschen als `CREATED` angezeigt. Ein User- oder Voice-
+Auftrag wird als Klartext ins Zielterminal geschrieben; `DELIVERED` gilt dort
+nach dem erfolgreichen PTY-Write, nicht nach einem Inbox-Pull. Agent-zu-Agent
+bleibt beim Inbox-Vertrag: ein PTY-Wecksignal ist kein Zustellbeleg, `DELIVERED`
+kommt erst nach `paintade_inbox`. Auch ein queued-Auftrag mit fehlgeschlagenem Wake-up wird
 rot als `TASK · ERROR` erklärt, statt den Nutzer auf Terminal-Output zu
 verweisen. Dieselbe Statusprojektion wird in Agentenkarte, Aktivitätsübersicht,
 Fokusleiste und Command-Suche verwendet; Icon, Text und Farbe ergänzen sich
@@ -282,26 +296,37 @@ lokales Audio weitgehend abgespielt ist. Ein nicht behebbarer Audio-Startfehler
 zeigt den betroffenen Startschritt und den OSStatus im flüchtigen Feedback an.
 
 Die nativen Grok-Realtime-Tools folgen demselben Peer-Vertrag: `paintade_send`
-legt eine normale `PeerMessage` in die Ziel-Inbox, und ein optionaler Erstauftrag
-bei `paintade_spawn_agent` wird nach dem Öffnen der Karte ebenfalls als
-Peer-Nachricht angelegt. Schlägt diese Erstnachricht fehl, nimmt PaintADE die
-neue Karte vor der Fehlermeldung zurück; falls auch das Persistieren des
-Rollbacks scheitert, wird stattdessen ein explizites `partial`-Ergebnis mit
-stabiler Agent-ID und Retry-Hinweis geliefert. Der Realtime-Handler verwendet
-dafür ausschließlich den Peer-Bus.
+legt eine normale `PeerMessage` an und schreibt den Auftragstext direkt ins
+Zielterminal. Die Sternschnuppe ist der sichtbare Hand-off — vom Buddy, wenn
+er sichtbar ist, sonst vom Command-Dock zur Karte. Der Agent soll die Zeile
+im Terminal bearbeiten und nicht erst
+`paintade_inbox` ziehen. `paintade_spawn_agent` öffnet zuerst eine idle Karte;
+ein Erstauftrag wird nur dann angelegt und eingetippt, wenn der Nutzer in
+derselben Äußerung tatsächlich Arbeit vergeben hat. Voice pollt Inbox, Memory
+oder Agentenlisten nicht beim Session-Start und erfindet keinen Welcome- oder
+Inbox-Check. Agent-zu-Agent bleibt beim Inbox-Wake. Schlägt eine echte Erstnachricht
+fehl, nimmt PaintADE die neue Karte vor der Fehlermeldung zurück; falls auch
+das Persistieren des Rollbacks scheitert, wird stattdessen ein explizites
+`partial`-Ergebnis mit stabiler Agent-ID und Retry-Hinweis geliefert. Der
+Realtime-Handler verwendet dafür ausschließlich den Peer-Bus.
 
 Bestätigungen für Voice-Sends, gefährliche Erstaufträge und Close-Aktionen halten stabile Agent-/Browser-
 IDs statt flüchtiger Namen und verfallen nach 20 Sekunden. Beim asynchronen
 Voice-Rewrite wird der einzelne Confirmation-Slot bereits während der
 Vorbereitung reserviert, sodass ein zweiter Auftrag die wartende Aktion nicht
 ersetzen kann. Ein Realtime-Verbindungsfehler löscht diesen Zustand ebenfalls.
+Ja-/Nein-Phrasen gelten nur als ganze Äußerung: „I will do it tomorrow“
+bestätigt nichts.
 
 Fusion Voice, Grok Realtime und User-Bridge-Mutationen teilen einen globalen
 `ConfirmationCoordinator` mit genau einem Pending-Slot und 20 Sekunden TTL.
 Eine zweite gated Action wird abgelehnt; `Yes`/`No` bzw. ein Ablauf aktualisiert
 die ursprüngliche flüchtige `CommandFeedbackEntry` (`cancelled`/`expired`).
-Grok-Send, gefährliche Erstaufträge und Agent-/Browser-Schließen verwenden
-denselben Slot. Agent-zu-Agent-Peer-Sends und -Spawns über die Bridge bleiben
+Grok-Send, Bild-Sends, gefährliche Erstaufträge und Agent-/Browser-Schließen
+verwenden denselben Slot. Ein Grok-`paintade_confirm_*` mit `approved: true`
+ist kein User-Ja: Freigabe kommt nur über eine klassifizierte Nutzeräußerung
+(Dock oder abgeschlossenes Realtime-Transcript). `approved: false` darf die
+Aktion abbrechen. Agent-zu-Agent-Peer-Sends und -Spawns über die Bridge bleiben
 bewusst ungegated.
 
 `paintade_inbox` in der Voice-Oberfläche ist eine nicht-konsumierende
@@ -313,8 +338,9 @@ markiert nichts als gelesen; der jeweilige Agent holt seine Nachrichten weiter
 über den normalen MCP-`paintade_inbox`-Pull.
 Die Voice-Zusammenfassung spricht dabei nur Absender, Ziel und stabile
 Nachrichten-ID aus; der dauerhafte Body wird nicht automatisch an Grok
-übergeben oder vorgelesen. Der Body bleibt ein bewusster
-`paintade_get_message`-Schritt.
+übergeben oder vorgelesen. Das JSON der Voice-Inbox und der Voice-Send-
+Ergebnisse enthält ebenfalls keinen `body`. Der Body bleibt ein bewusster
+`paintade_get_message`-Schritt auf dem Agent-/MCP-Pfad.
 
 ## Voice: zwei bewusst getrennte Pfade mit auswählbarem STT
 
@@ -327,7 +353,8 @@ als `Off`, `System`, `Piper`, `Qwen` oder `Grok TTS` wählen. Ein neuer Groq-
 oder DashScope-Key verändert den ausgewählten Sprachmodus nicht automatisch;
 Cloud-Nutzung bleibt eine bewusste Auswahl. Unter **Settings → Voice → Speech
 to text** stehen `Auto`, `Grok STT`, `Groq Whisper` und `On-device` getrennt
-zur Auswahl. `Text only` verhindert Mikrofon- und Realtime-Nutzung; wer auch
+zur Auswahl. `Text only` verhindert Mikrofon- und Realtime-Nutzung, einschließlich
+Fusion-Hold-to-Talk auf der Control-Taste; wer auch
 Sprachprovider-Nutzung vermeiden möchte, lässt die separate TTS-Auswahl auf
 `Off`.
 
@@ -365,11 +392,11 @@ lokalen OAuth-Store wie die Realtime-Verbindung; DashScope ist optionales
 Cloud-Qwen-TTS.
 
 Eine über `paintade_send` angenommene Grok-Voice-Aufgabe wird visuell als
-blau-lilaner Neonpunkt mit kurzer Nachziehspur vom Buddy zum Ziel dargestellt.
-Der Zielpunkt ist im normalen Canvas die Agentenkarte und im Fokusmodus die
-sichtbare Agentenzeile im Rail. Die Sternschnuppe ist eine Präsentations-
-Bestätigung des App-seitigen Hand-offs; der tatsächliche Zustellstatus bleibt
-separat und wird erst durch den durable Inbox-Pull zu `delivered` bestätigt.
+blau-lilaner Neonpunkt mit kurzer Nachziehspur dargestellt. Start ist der
+Buddy, wenn er sichtbar ist, sonst das Command-Dock. Der Zielpunkt ist im
+normalen Canvas die Agentenkarte und im Fokusmodus die sichtbare Agentenzeile
+im Rail. Die Sternschnuppe ist die Präsentation des Hand-offs; `delivered`
+gilt nach dem PTY-Write des Auftragstexts.
 
 Fehler der Grok-Realtime-Verbindung erscheinen zusätzlich als rote `ERROR`-
 Zeile im flüchtigen Command-Verlauf und mit der konkreten Ursache im Dock-
@@ -510,7 +537,9 @@ UI-Orientierung:
   result, `Tab` autocompletes it, `⌘Return` sends the raw text through the
   normal command ingress, and `Esc` closes the suggestions. The suggestion
   panel is attached to the command bar and uses the active workspace frame,
-  so hiding it cannot hide or strand the dock.
+  so hiding it cannot hide or strand the dock. Esc and a raw command commit
+  return keyboard focus to the last agent card; they do not enter spotlight
+  Focus mode.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden
   Terminal-Controller und PTYs erhalten, aber nur Terminalkarten aus dem
   aktiven Projekt werden angezeigt und angeordnet; Browserkarten bleiben als
@@ -663,12 +692,13 @@ Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
 und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Aktueller Stand: **`PaintADE --selftest` → 75 passed, 0 failed**;
+Aktueller Stand: **`PaintADE --selftest` → 79 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
-Phonetics, Canvas-Transform, Voice-Close-Targets, Speech-Input-Optionen und
-Legacy-Schema-Fail-soft ab (93 XCTest-Fälle; die finale Verifikation ist
+Phonetics, Canvas-Transform, Voice-Close-Targets, Speech-Input-Optionen,
+Grok-Confirm-User-Attestation, Voice-Inbox ohne Body und
+Legacy-Schema-Fail-soft ab (108 XCTest-Fälle; die finale Verifikation ist
 maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner

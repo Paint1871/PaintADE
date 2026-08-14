@@ -77,7 +77,8 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   nicht.
 - Text-only ist eine echte Erststart-Betriebsart: Neue Installationen starten
   ohne sichtbare Mikrofon-/Grok-Bedienelemente, Buddy und Sprachrückmeldungen;
-  der Command-Dock bleibt vollständig typed nutzbar. Unter `Settings → Voice`
+  Control-Hold-to-Talk bleibt aus, bis Voice ausdrücklich eingeschaltet ist.
+  Der Command-Dock bleibt vollständig typed nutzbar. Unter `Settings → Voice`
   werden Voice controls, Speech-to-Text-Pfad und TTS unabhängig voneinander
   aktiviert. Der STT-Pfad bietet `Auto`, `Grok STT` über die bestehende
   Grok-/SuperGrok-OAuth-Sitzung, `Groq Whisper` und `On-device`; die anderen
@@ -92,7 +93,8 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   vollständige Ursache bleibt als Tooltip/Accessibility-Text verfügbar.
   Ein unerwarteter Provider-Exit bleibt als sichtbare `AGENT · ERROR`-Karte mit
   Exit-Ursache bestehen und wird nicht als User-Close oder Erfolg projiziert.
-  `DELIVERED` gilt erst nach Inbox-Pull; ein PTY-Wakeup ist kein Zustellbeleg.
+  `DELIVERED` gilt bei User/Voice nach dem PTY-Write des Auftragstexts;
+  Agent-zu-Agent erst nach Inbox-Pull. Ein Inbox-Wakeup ist kein User-Auftrag.
   Übersicht, Fokus-Rail und Command-Suche verwenden dieselbe Statusprojektion.
   Der Provider-Handoff verwendet `exec`, reicht `TMPDIR` für interaktive CLIs
   weiter und erkennt provider-eigenes Readiness-Chrome; bei Grok gehört der
@@ -107,7 +109,7 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Die automatische Canvas-Anordnung behandelt Agenten- und Browserkarten gemeinsam. „Nur neue Karten“ vergibt für beide den nächsten Layout-Slot; „Automatisch“ ordnet beide beim Öffnen, Schließen und Wiederherstellen neu an. Der explizite Befehl „Fenster automatisch anordnen“ bleibt immer verfügbar.
 - Projekte sind getrennte Canvas-Seiten: Beim Wechsel bleiben die laufenden Terminal-Controller und PTYs erhalten, sichtbar und anordnbar sind aber nur Terminalkarten des aktiven Projekts; Browserkarten bleiben als globale Workspace-Researchkarten erhalten. Benutzerseitig neue Terminals gehören zur aktuellen Projektmappe; delegierte Spawns behalten den Workspace ihres Quell-Agenten. Beim Zurückwechseln werden die vorherigen Karten und ihre Positionen wiederhergestellt. Karten ohne Workspace-Zuordnung gehören nur zur projektlosen Standardseite und werden auf ausgewählten Projektseiten ausgeblendet.
 - Aufwecken und Zustellen sind getrennte Vorgänge. Für Nachrichten immer den aktuellen Inbox-/History-Vertrag aus `docs/current-state.md` verwenden.
-- Der Peer-Spawn-Vertrag verlangt nur den Provider: Name und Erstauftrag sind optional (`paintade peer_spawn codex --task "…" --thread <conversation_id>`); MCP, CLI und Grok verwenden denselben Vertrag. Gefährliche User-/Voice-Erstaufträge werden erst nach Confirmation zugestellt; Agent-zu-Agent-Spawns bleiben ungegated.
+- Der Peer-Spawn-Vertrag verlangt nur den Provider: Name und Erstauftrag sind optional (`paintade peer_spawn codex --task "…" --thread <conversation_id>`); MCP, CLI und Grok verwenden denselben Vertrag. Ein Öffnen ohne ausdrücklichen Auftrag bleibt idle — keine Peer-Nachricht und kein Wake-up, bis jemand wirklich Arbeit zuteilt. Voice darf keinen Welcome- oder Inbox-Check erfinden. Ein Agent mit User-/Voice-Auftrag im eigenen Terminal bleibt für das Ergebnis verantwortlich, darf aber Peers holen, wenn die Arbeit einen anderen Provider, parallele Hilfe oder ausdrücklich weitere Agents braucht; den ganzen Auftrag abgeben und stillstehen bleibt verboten. Gefährliche User-/Voice-Erstaufträge werden erst nach Confirmation zugestellt; Agent-zu-Agent-Spawns bleiben ungegated.
 - `peer_inbox` markiert einen Batch transaktional; ein verspäteter Wake-Fehler darf gelesene, laufende oder terminale Nachrichten nicht auf `queued` zurücksetzen. Statusänderungen werden per SQL-CAS gegen den beobachteten Status gesichert. Die User-CLI ist dabei ein nicht-konsumierender Workspace-Message-Dump; nur ein identitätsgebundener Agent-Pull bewegt seinen Inbox-Cursor.
 - Ein Spawn mit Erstnachricht wird bei einem Persistenzfehler zurückgerollt. Nur wenn auch der Rollback nicht persistiert werden kann, wird ein expliziter Teilzustand mit stabiler Agent-ID und Retry-Hinweis ausgegeben.
 - Projektordner werden als einzelne, validierte Komponenten unter `~/Documents/PaintADE-Projekte` angelegt. `.`, `..`, leere Namen, Separatoren und Control Characters werden abgelehnt; Basis- und Zielpfad-Symlinks werden nicht verfolgt, der real aufgelöste Pfad muss unter der Basis bleiben, und ein leerer neu erzeugter Ordner wird bei einem nachgelagerten Fehler sicher bereinigt.
@@ -120,16 +122,23 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Kanal und dieselbe ursprüngliche Zeile für Bestätigungen. Der aufgeklappte
   Verlauf nutzt eine zurückhaltende Pixel-Glass-Fläche; Eingabetext und Verlauf
   bleiben session-only und werden weder persistiert noch auditiert.
+- User-, Dock- und Voice-Aufträge werden als Klartext ins Zielterminal
+  geschrieben; die Sternschnuppe ist nur der sichtbare Hand-off. Die Inbox
+  bleibt der Agent-zu-Agent-Pfad und ist kein Umweg für eine Aufgabe, die
+  der Nutzer schon formuliert hat. Ein Agent darf sich nicht selbst
+  `paintade_send`en — der Terminaltext ist bereits seine Arbeit.
 - Fusion Voice, Grok Realtime und User-Bridge-Mutationen teilen einen einzigen
   20-Sekunden-Confirmation-Slot. Eine zweite gated Action wird abgelehnt;
   `Yes`/`No` und Ablauf aktualisieren dieselbe ursprüngliche Feedback-Zeile.
-  Agent-zu-Agent-Peer-Sends und -Spawns über die Bridge bleiben bewusst
-  ungegated.
+  Grok-`approved: true` ist kein User-Ja; Freigabe kommt nur über Dock oder
+  abgeschlossenes Realtime-Transcript. Agent-zu-Agent-Peer-Sends und -Spawns
+  über die Bridge bleiben bewusst ungegated.
 - The bottom command field is also the single keyboard surface for command
   search: the dock search button and `⌥Space` focus it, suggestions grow
   upward from the dock, `Return` opens the selected result, `Tab` autocompletes,
-  `⌘Return` sends raw text, and `Esc` closes suggestions. The suggestion panel
-  remains attached to the dock and uses the active PaintADE workspace frame.
+  `⌘Return` sends raw text, and `Esc` closes suggestions and returns keyboard
+  focus to the last agent without entering spotlight Focus mode. The suggestion
+  panel remains attached to the dock and uses the active PaintADE workspace frame.
 - Grok-Realtime-Transportfehler erscheinen zusätzlich als rote ERROR-Zeile im
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
@@ -181,9 +190,9 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
 - Der SafetyGate klassifiziert nach einem optionalen Voice-Task-Rewrite den tatsächlich versendeten finalen Text; ein Rewrite ist keine Shell-Sandbox. Normale Logs bleiben content-free. Rohdiagnostik ist nur lokal über `PAINTADE_DEBUG_DIAGNOSTICS=1` erlaubt.
 - Lokale Retention: `audit.jsonl` rotiert bei 1 MiB oder 30 Tagen und behält zwei Archive; terminale Peer-Nachrichten werden nach 90 Tagen, Memory nach 180 Tagen bereinigt. Der Store prüft Launch/Migration und danach alle 15 Minuten mit denselben `StorageRetention`-Konstanten. Peer-Bodies und Board-JSON sind dauerhafter Volltext; nur normale Logs/Auditdaten bleiben content-free. Bildartefakte liegen in einem `0700`-Verzeichnis mit `0600`-Dateien; Workspace-Kopien werden nicht aufgeräumt.
 - Peer ist der aktuelle Kommunikationsvertrag. Der frühere Claim-/Heavy-Run-/Orchestrator-Stack ist entfernt; der explizite Board-Pfad bleibt nur als getrennte UI-/Workspace-Kompatibilität bestehen und ist kein MCP-Peer-Vertrag.
-- Grok Realtime folgt beim Senden, beim optionalen Erstauftrag eines Spawns und bei der Voice-Inbox dem aktuellen Peer-first-MCP-Vertrag: Nachrichten laufen als `PeerMessage`; die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten. Die Inbox-Antwort enthält zunächst nur Metadaten; Volltext braucht den expliziten Nachrichtenabruf.
+- Grok Realtime folgt beim Senden dem User-Direktpfad: die Aufgabe wird als `PeerMessage` gespeichert und als Klartext ins Terminal geschrieben. Die Voice-Inbox zeigt nur ungelesene, nicht-terminale Nachrichten an aktuell geöffnete Agent-IDs und liest keine Board-Kompatibilitätsdaten. Die Inbox-Antwort enthält zunächst nur Metadaten; Volltext braucht den expliziten Nachrichtenabruf.
 - Die Voice-Speech-Bubble bleibt im Code vorhanden, ist in der aktuellen Oberfläche absichtlich verborgen. Buddy, Bild-Tray, Voice-Dock und `⌥⌘V` sind im neuen Text-only-Default ausgeblendet und erscheinen erst nach explizitem Voice-Opt-in; danach verwenden Buddy, Dock-Schalter und `⌥⌘V` denselben Start-/Stop-Toggle.
-- Eine angenommene Grok-Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur vom Buddy zum Ziel; im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Das ist kein Zustellbeleg — `delivered` gilt erst nach dem durable Inbox-Pull des Ziel-Agenten.
+- Eine angenommene User-/Voice-Aufgabe zeigt als Präsentationsmoment einen blau-lilanen Neonpunkt mit leichter Sternschnuppen-Nachziehspur. Start ist der Buddy, wenn er sichtbar ist, sonst das Command-Dock. Im Fokusmodus führt die Spur zur sichtbaren Agentenzeile. Der Auftragstext steht danach im Terminal; `delivered` gilt nach diesem PTY-Write. Die Spur hängt nicht daran, dass der Buddy eingeblendet ist.
 - Grok Voice kann Agents über `paintade_close_agent` schließen. Bei „schließ den/ihn/diesen Agenten“ darf der Name fehlen; dann gilt der zuletzt fokussierte bzw. der einzige offene Agent. Bestätigungsaktionen halten stabile IDs, verfallen nach 20 Sekunden und werden bei Realtime-Abbruch gelöscht. Im Standardmodus bleibt die explizite Bestätigung über `paintade_confirm_close` Pflicht.
 - Grok Voice kann Browserkarten über `paintade_list_browsers` als Metadaten auflisten, über `paintade_focus_browser` fokussieren und über `paintade_close_browser` plus `paintade_confirm_close_browser` mit Bestätigung schließen. Seiteninhalt wird dabei nie an Voice übergeben; bei mehreren Karten braucht Voice eine stabile ID oder einen eindeutigen Titel.
 - Bildfluss: Bild auf die PaintADE-Fläche ziehen → Buddy-Inventar; Thumbnail anklicken → Tray; doppelt klicken → feste Vorschau; Thumbnail in ein Agent-Terminal ziehen → Bildreferenz nur vorbereiten und den manuellen Prompt nicht absenden; ein ausdrücklicher Voice-Auftrag kann über `paintade_list_images`/`image_id` eine PeerMessage mit Bildreferenz senden; Thumbnail-X → gespeichertes Artefakt löschen. Kann der Terminal die manuelle Referenz nicht einfügen, meldet der Drop-Pfad den Fehler und nicht Erfolg. Manifest-Dateinamen werden als sichere Einzelkomponenten geprüft, Symlinks verworfen und Anzeigenamen vor Workspace-Kopien sanitisiert. Das Manifest ist auf 1 MiB/256 Einträge, ein Artefakt auf 25 MiB begrenzt; Voice-Aufträge schreiben nur workspace-relative Bildpfade.

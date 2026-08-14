@@ -121,21 +121,60 @@ enum SafetyGate {
         "tu es nicht", "tue es nicht",
     ]
 
+    /// Short politeness left around an otherwise complete yes/no phrase.
+    /// Extra content such as "I will do it tomorrow" must stay unclear.
+    private static let confirmationFillers: Set<String> = [
+        "please", "just", "really", "then",
+    ]
+
     /// Whole-utterance matching only — "James Bond suchen" must never confirm
-    /// a pending destructive action.
+    /// a pending destructive action. Phrase hits are also whole-utterance:
+    /// leftover words may only be yes/no words or a short filler.
     static func classifyConfirmation(_ rawText: String) -> Confirmation {
         let trimmed = rawText
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?-–\"'"))
-        if noPhrases.contains(where: { trimmed.contains($0) }) { return .no }
-        if yesPhrases.contains(where: { trimmed.contains($0) }) { return .yes }
-        let words = trimmed
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
+        if matchesConfirmationPhrase(trimmed, phrases: noPhrases, allowedExtra: noWords) {
+            return .no
+        }
+        if matchesConfirmationPhrase(trimmed, phrases: yesPhrases, allowedExtra: yesWords) {
+            return .yes
+        }
+        let words = wordsOf(trimmed)
         guard !words.isEmpty, words.count <= 3 else { return .unclear }
         if words.allSatisfy({ yesWords.contains($0) }) { return .yes }
         if words.allSatisfy({ noWords.contains($0) }) { return .no }
         return .unclear
+    }
+
+    private static func wordsOf(_ text: String) -> [String] {
+        text
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+    }
+
+    private static func matchesConfirmationPhrase(
+        _ text: String,
+        phrases: [String],
+        allowedExtra: Set<String>
+    ) -> Bool {
+        for phrase in phrases {
+            guard let range = phraseRange(of: phrase, in: text) else { continue }
+            var remainder = text
+            remainder.removeSubrange(range)
+            let leftover = wordsOf(remainder)
+            let permitted = allowedExtra.union(confirmationFillers)
+            if leftover.allSatisfy({ permitted.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func phraseRange(of phrase: String, in text: String) -> Range<String.Index>? {
+        let escaped = NSRegularExpression.escapedPattern(for: phrase)
+        let pattern = "(?<![a-z0-9])\(escaped)(?![a-z0-9])"
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive])
     }
 }

@@ -51,6 +51,40 @@ enum SelfTest {
         check("peer lifecycle permits delivery and completion", PeerMessageStatus.allowsTransition(from: .delivered, to: .processing) && PeerMessageStatus.allowsTransition(from: .processing, to: .complete))
         check("peer lifecycle keeps terminal messages closed", !PeerMessageStatus.allowsTransition(from: .complete, to: .processing))
         check("peer inbox wakeup contains only the inbox pointer", PeerMessaging.inboxWakeup.contains("paintade_inbox") && !PeerMessaging.inboxWakeup.contains(message.body))
+        check(
+            "an agent cannot send a peer message to itself",
+            PeerMessaging.isSelfSend(senderAgentID: "worker-id", senderName: "Worker", targetID: "worker-id", targetName: "Worker")
+                && PeerMessaging.isSelfSend(senderAgentID: "worker-id", senderName: "Nemi", targetID: "other-id", targetName: "nemi")
+                && !PeerMessaging.isSelfSend(senderAgentID: nil, senderName: "user", targetID: "worker-id", targetName: "Nemi")
+        )
+        check(
+            "user and voice type the real task into the terminal",
+            PeerMessaging.terminalDelivery(userOriginated: true) == .directBody
+                && PeerMessaging.terminalText(for: message, delivery: .directBody) == message.body
+                && PeerMessaging.terminalText(for: message, delivery: .inboxWake) == PeerMessaging.inboxWakeup
+        )
+        let userMessage = PeerMessage(
+            id: "msg-user-selftest",
+            senderAgentID: nil,
+            senderName: "user",
+            targetAgentID: "worker-id",
+            targetName: "Worker",
+            body: message.body,
+            conversationID: nil,
+            replyToID: nil,
+            status: .queued,
+            createdAt: created,
+            deliveredAt: nil,
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        check(
+            "user direct PTY write is delivery and consumes the inbox row",
+            PeerMessageStatusMachine.afterUserDirectDelivery(userMessage, at: created)?.status == .delivered
+                && PeerMessageStatusMachine.afterUserDirectDelivery(userMessage, at: created)?.inboxReadAt != nil
+                && PeerMessageStatusMachine.afterUserDirectDelivery(message, at: created) == nil
+        )
         var alreadyRead = message
         alreadyRead.status = .delivered
         alreadyRead.inboxReadAt = created.addingTimeInterval(1)
@@ -60,6 +94,39 @@ enum SelfTest {
             PeerMessaging.currentVoiceInbox(from: [message], activeAgentIDs: ["worker-id"]).map(\.id) == ["msg-selftest"]
         )
         check("peer data omits no addressing identity", PeerMessaging.messageData(message)["targetAgentID"] as? String == "worker-id")
+        check(
+            "voice metadata omits the durable peer body",
+            PeerMessaging.voiceMessageMetadata(message)["body"] == nil
+                && PeerMessaging.messageData(message)["body"] as? String == message.body
+        )
+        check(
+            "confirmation phrases stay whole-utterance",
+            SafetyGate.classifyConfirmation("I will do it tomorrow") == .unclear
+                && SafetyGate.classifyConfirmation("yes, do it") == .yes
+        )
+        check(
+            "Grok confirm tools cannot self-approve",
+            GrokConfirmationGate.decisionFromTool(approved: true) == .ignore
+                && GrokConfirmationGate.decisionFromSpokenUtterance("yes") == .approve
+        )
+        check(
+            "Voice open stays idle unless the user assigned work",
+            GrokRealtimeVoiceController.sessionInstructions.contains("idle card")
+                && GrokRealtimeVoiceController.sessionInstructions.contains("Omit task")
+                && !GrokRealtimeVoiceController.sessionInstructions.contains("start it with a peer message")
+                && GrokRealtimeVoiceController.spawnAgentToolDescription.contains("Omit task")
+        )
+        check(
+            "invented PaintADE bootstrap text is not a first task",
+            PeerMessaging.shouldDropInventedStartupTask(PeerMessaging.inboxWakeup)
+                && PeerMessaging.shouldDropInventedStartupTask("PaintADE peer workspace. Use paintade_inbox or paintade peer_inbox.")
+                && !PeerMessaging.shouldDropInventedStartupTask("Review the README and summarize the setup steps.")
+        )
+        check(
+            "local HTML previews cannot trampoline to the public web",
+            BrowserNavigation.isLocalWebURL(URL(string: "http://127.0.0.1:4173/")!)
+                && !BrowserNavigation.isLocalWebURL(URL(string: "https://example.com/")!)
+        )
 
         print("\nSafety and privacy:")
         check(

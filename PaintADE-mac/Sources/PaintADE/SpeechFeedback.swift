@@ -60,6 +60,9 @@ final class SpeechFeedback {
     /// guard so the mic picking up the app's own voice cannot trigger commands.
     private(set) var lastUtterance: String?
     private(set) var lastSpokeAt: Date?
+    /// Cloud TTS has no `isSpeaking` hook. Estimate playback so the echo
+    /// guard covers Grok/Qwen/Piper instead of only the first second.
+    private var estimatedSpeechEnd: Date?
 
     init(config: AppConfig, language: String = AppLanguage.localeIdentifier) {
         systemVoice = SystemSpeechProfile.preferredVoice(language: language)
@@ -149,6 +152,7 @@ final class SpeechFeedback {
         }
         lastUtterance = trimmed
         lastSpokeAt = Date()
+        estimatedSpeechEnd = Date().addingTimeInterval(Self.estimatedDuration(for: trimmed))
 
         // Prefer the configured primary engine, then cascade.
         switch primaryEngine {
@@ -186,14 +190,24 @@ final class SpeechFeedback {
         grok?.stopPlayback()
         qwen?.stopPlayback()
         piper?.stopPlayback()
+        estimatedSpeechEnd = Date()
     }
 
     /// True while an utterance is playing (or finished within `window`
     /// seconds — room echo lingers briefly after playback stops).
     func wasSpeakingRecently(within window: TimeInterval) -> Bool {
         if synthesizer.isSpeaking { return true }
+        let now = Date()
+        if let estimatedSpeechEnd, now < estimatedSpeechEnd.addingTimeInterval(window) {
+            return true
+        }
         guard let lastSpokeAt else { return false }
-        return Date().timeIntervalSince(lastSpokeAt) < window
+        return now.timeIntervalSince(lastSpokeAt) < window
+    }
+
+    private static func estimatedDuration(for text: String) -> TimeInterval {
+        let characters = Double(max(1, text.count))
+        return min(15, max(1.2, characters / 14.0))
     }
 
     // MARK: - Engines

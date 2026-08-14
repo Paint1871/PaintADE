@@ -215,11 +215,8 @@ final class PaintADEImageArtifactStore {
         if let data = try? JSONEncoder().encode(records),
            Self.isRealDirectory(directory),
            !Self.isSymbolicLink(manifestURL) {
-            do {
-                try data.write(to: manifestURL, options: .atomic)
-                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL.path)
-            } catch {
-                PaintADELog.failure("Images", "artifact manifest unavailable", error: error)
+            if !BridgeFilePermissions.atomicWriteRestricted(data, to: manifestURL) {
+                PaintADELog.event("Images", "artifact manifest unavailable", fields: ["reason": "atomic-write"])
             }
         }
         hardenPermissions()

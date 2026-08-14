@@ -82,6 +82,11 @@ final class SpeechController {
     /// checkmark and the on-screen listening indicator).
     var onStateChange: ((Bool) -> Void)?
 
+    /// Text-only and an active Grok Realtime session must not start Fusion
+    /// capture. Hold-to-talk monitors stay installed so enabling Voice later
+    /// does not need a restart; they no-op while this is false.
+    var voiceInputEnabled = false
+
     /// How long Control must be held before the recording is committed (beep +
     /// indicator). Releases before that are silent no-ops — quick Ctrl+C-style
     /// taps never trigger the microphone visibly or audibly. Audio is captured
@@ -154,6 +159,7 @@ final class SpeechController {
     /// Voice menu: start a hands-free session, or send a running menu session.
     /// Ignored while a hold-to-talk session is active.
     func toggle() {
+        guard voiceInputEnabled else { return }
         switch session {
         case .none:
             // The beep/indicator fire once the microphone is actually live
@@ -207,7 +213,7 @@ final class SpeechController {
             // (e.g. a menu dictation) or other modifiers are already down
             // (that is a shortcut chord, not dictation).
             controlHeld = true
-            guard session == .none, controlOnly else { return }
+            guard voiceInputEnabled, session == .none, controlOnly else { return }
             startSession(.preRoll)
         } else if !controlDown && controlHeld {
             // Control released.
@@ -292,7 +298,7 @@ final class SpeechController {
     // MARK: - Session lifecycle
 
     private func startSession(_ kind: Session) {
-        guard session == .none else { return }
+        guard voiceInputEnabled, session == .none else { return }
         session = kind
         sessionGeneration += 1
         startRecording()

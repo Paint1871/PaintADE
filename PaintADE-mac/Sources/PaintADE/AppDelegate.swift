@@ -255,6 +255,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         voice.onVoiceCommand = { [weak self] transcript in
             self?.submitCommand(transcript, source: .voice)
         }
+        voice.onExternalConfirmationAnswer = { [weak self] decision in
+            self?.resolveGrokConfirmation(decision) ?? false
+        }
         self.voice = voice
 
         windowManager.auditEvent = { [weak self] event in
@@ -262,13 +265,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onUserPeerMessageDispatched = { [weak self] message in
             guard let self else { return }
-            guard self.config.voiceInterfaceEnabled && self.config.grokRealtimeBuddyEnabled else { return }
+            // The shooting star is the hand-off for every user/voice send.
+            // It must not depend on the Buddy being visible: text-only and
+            // "hide Buddy" still dispatch from the command dock.
             self.ensureGrokRealtimePanel()
             let targetFrame = self.windowManager.agentFrame(idOrName: message.targetAgentID)
             self.grokRealtimePanel?.showDispatch(
                 to: message.targetName,
                 taskText: message.body,
-                targetFrame: targetFrame
+                targetFrame: targetFrame,
+                fallbackSource: NSPoint(
+                    x: self.commandBar.panel.frame.midX,
+                    y: self.commandBar.panel.frame.maxY
+                ),
+                revealBuddy: UserDispatchPresentation.revealBuddy(
+                    voiceEnabled: self.config.voiceInterfaceEnabled,
+                    buddyEnabled: self.config.grokRealtimeBuddyEnabled
+                )
             )
         }
         windowManager.onUserPeerMessageDeliveryChanged = { [weak self] message, delivered in
@@ -367,8 +380,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.windowManager.arrangeWindowsNow()
         }
         commandBar.onRequestKeyReturn = { [weak self] in
-            guard let self, NSApp.isActive, let name = self.windowManager.lastFocused else { return }
-            _ = self.windowManager.focus(name: name)
+            guard let self, NSApp.isActive else { return }
+            _ = self.windowManager.activateLastFocusedAgent()
         }
         commandBar.onNewProject = { [weak self] in self?.showNewProjectDialog() }
         commandBar.onOpenProject = { [weak self] in self?.windowManager.presentOpenProjectPanel() }
@@ -1455,7 +1468,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             ]
                         )
                     }
-                    voice?.dispatchBridgedBoardAssign(targetName: launched.name, text: task)
+                    guard voice?.dispatchBridgedBoardAssign(targetName: launched.name, text: task) == true else {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .unavailable,
+                            message: "\(launched.name) started, but the safety confirmation could not be requested; the task was not sent.",
+                            data: [
+                                "name": launched.name,
+                                "agentID": launched.agentID,
+                                "providerID": provider.id,
+                                "state": "idle",
+                            ]
+                        )
+                    }
                     return bridgeResponse(
                         request,
                         message: "\(launched.name) started — safety confirmation requested; the task is created only after approval.",
@@ -1533,7 +1559,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             data: nil
                         )
                     }
-                    voice?.dispatchBridgedBoardAssign(targetName: target, text: text)
+                    guard voice?.dispatchBridgedBoardAssign(targetName: target, text: text) == true else {
+                        return bridgeResponse(
+                            request,
+                            ok: false,
+                            error: .unavailable,
+                            message: "The safety confirmation could not be requested; the task was not sent.",
+                            data: nil
+                        )
+                    }
                     return bridgeResponse(
                         request,
                         message: "Safety confirmation requested for the task to \(target) — the task is created only after approval.",
@@ -2243,6 +2277,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func resolveGrokConfirmTool(
+        approved: Bool,
+        expected: (GrokPendingConfirmation) -> Bool,
+        missing: String
+    ) -> [String: Any] {
+        guard let pending = pendingGrokConfirmation, expected(pending) else {
+            return ["ok": false, "error": missing]
+        }
+        switch GrokConfirmationGate.decisionFromTool(approved: approved) {
+        case .ignore:
+            return [
+                "ok": false,
+                "confirmationRequired": true,
+                "error": "Wait for the user to say yes or no. Do not approve this yourself.",
+            ]
+        case .decline:
+            _ = resolveGrokConfirmation(.decline)
+            return ["ok": true, "cancelled": true, "message": "Action cancelled."]
+        case .approve:
+            return ["ok": false, "error": missing]
+        }
+    }
+
+    @discardableResult
+    private func resolveGrokConfirmation(_ decision: GrokConfirmationDecision) -> Bool {
+        guard let pending = pendingGrokConfirmation else { return false }
+        switch decision {
+        case .ignore:
+            return false
+        case .decline:
+            clearGrokConfirmation(
+                state: .cancelled,
+                detail: "Confirmation declined"
+            )
+            return true
+        case .approve:
+            return executeGrokConfirmation(pending)
+        }
+    }
+
+    @discardableResult
+    private func executeGrokConfirmation(_ pending: GrokPendingConfirmation) -> Bool {
+        switch pending {
+        case let .peerSend(toID, _, text, conversationID, replyToID, imageID, pendingFeedback):
+            clearGrokConfirmation()
+            _ = deliverGrokPeerMessage(
+                to: toID,
+                text: text,
+                conversationID: conversationID,
+                replyToID: replyToID,
+                imageID: imageID,
+                feedback: pendingFeedback
+            )
+            return true
+        case let .spawn(providerID, name, task, conversationID, pendingFeedback):
+            clearGrokConfirmation()
+            guard let provider = Provider.resolve(id: providerID), !provider.isPlainShell else {
+                pendingFeedback.commandFailed("The requested agent provider is no longer available.")
+                return true
+            }
+            _ = spawnGrokAgent(
+                provider: provider,
+                name: name,
+                task: task,
+                conversationID: conversationID,
+                feedback: pendingFeedback
+            )
+            return true
+        case let .closeAgent(targetID, targetName, pendingFeedback):
+            clearGrokConfirmation()
+            let closed = windowManager.closeAgent(idOrName: targetID)
+            if closed {
+                pendingFeedback.commandComplete("\(targetName) was closed.", targetName: targetName)
+            } else {
+                pendingFeedback.commandFailed("\(targetName) could not be closed.", targetName: targetName)
+            }
+            return true
+        case let .closeBrowser(targetID, pendingFeedback):
+            clearGrokConfirmation()
+            if let target = windowManager.browserCards().first(where: { $0.id == targetID }),
+               windowManager.closeBrowser(id: target.id) {
+                pendingFeedback.commandComplete("\(target.title) was closed.")
+            } else {
+                pendingFeedback.commandFailed("The requested browser card is no longer open.")
+            }
+            return true
+        }
+    }
+
     @discardableResult
     private func armGrokConfirmation(_ confirmation: GrokPendingConfirmation) -> Bool {
         guard let handle = confirmationCoordinator.arm(
@@ -2350,6 +2473,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self, self.grokRealtimeVoice === controller else { return }
             panel?.updateTranscript(transcript)
         }
+        controller.onUserTranscriptCompleted = { [weak self, weak controller] transcript in
+            guard let self, self.grokRealtimeVoice === controller else { return }
+            _ = self.resolveGrokConfirmation(
+                GrokConfirmationGate.decisionFromSpokenUtterance(transcript)
+            )
+        }
+        voice?.setVoiceCaptureEnabled(false)
         controller.onError = { [weak self, weak panel, weak controller] message in
             guard let self, self.grokRealtimeVoice === controller else { return }
             let hadPendingGrokConfirmation = self.pendingGrokConfirmation != nil
@@ -2405,6 +2535,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         grokRealtimeError = nil
         grokRealtimeVoice?.stop()
         grokRealtimeVoice = nil
+        voice?.setVoiceCaptureEnabled(config.voiceInterfaceEnabled)
         updateGrokRealtimeDockState()
         windowManager.speech.setSuppressed(false)
         clearGrokConfirmation(
@@ -2640,7 +2771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let records = Dictionary(uniqueKeysWithValues: windowManager.agentRecords().map { ($0.id, $0) })
             let focusedName = windowManager.lastFocused
             let rows = windowManager.agents().map { agent -> [String: Any] in
-                var row: [String: Any] = [
+                let row: [String: Any] = [
                     "id": agent.id,
                     "name": agent.name,
                     "provider": agent.provider.id,
@@ -2649,7 +2780,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "capability": records[agent.id]?.capability.rawValue ?? agent.capability.rawValue,
                     "focused": agent.name.caseInsensitiveCompare(focusedName ?? "") == .orderedSame,
                 ]
-                if let workspace = agent.workspace { row["workspace"] = workspace }
                 return row
             }
             var result: [String: Any] = ["ok": true, "agents": rows]
@@ -2922,67 +3052,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return ["ok": true, "message": "\(target) was closed.", "agent": target]
 
         case "paintade_confirm_close":
-            guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "No agent-close confirmation is pending."]
-            }
-            guard case let .closeAgent(targetID, targetName, _) = pending else {
-                return ["ok": false, "error": "No agent-close confirmation is pending."]
-            }
-            clearGrokConfirmation()
-            let approved = arguments["approved"] as? Bool ?? false
-            guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Closing \(targetName) was cancelled."]
-            }
-            guard windowManager.closeAgent(idOrName: targetID) else {
-                return ["ok": false, "error": "\(targetName) could not be closed."]
-            }
-            return ["ok": true, "message": "\(targetName) was closed.", "agent": targetName]
+            return resolveGrokConfirmTool(
+                approved: arguments["approved"] as? Bool ?? false,
+                expected: { if case .closeAgent = $0 { return true }; return false },
+                missing: "No agent-close confirmation is pending."
+            )
 
         case "paintade_confirm_close_browser":
-            guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "No browser-card close confirmation is pending."]
-            }
-            guard case let .closeBrowser(targetID, _) = pending else {
-                return ["ok": false, "error": "No browser-card close confirmation is pending."]
-            }
-            clearGrokConfirmation()
-            let approved = arguments["approved"] as? Bool ?? false
-            guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Closing the browser card was cancelled."]
-            }
-            guard let target = windowManager.browserCards().first(where: { $0.id == targetID }) else {
-                return ["ok": false, "error": "The requested browser card is no longer open."]
-            }
-            guard windowManager.closeBrowser(id: target.id) else {
-                return ["ok": false, "error": "\(target.title) could not be closed."]
-            }
-            return [
-                "ok": true,
-                "message": "\(target.title) was closed.",
-                "browserID": target.id,
-            ]
+            return resolveGrokConfirmTool(
+                approved: arguments["approved"] as? Bool ?? false,
+                expected: { if case .closeBrowser = $0 { return true }; return false },
+                missing: "No browser-card close confirmation is pending."
+            )
 
         case "paintade_confirm_spawn":
-            guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "No agent-spawn confirmation is pending."]
-            }
-            guard case let .spawn(providerID, name, task, conversationID, pendingFeedback) = pending else {
-                return ["ok": false, "error": "No agent-spawn confirmation is pending."]
-            }
-            let approved = arguments["approved"] as? Bool ?? false
-            clearGrokConfirmation()
-            guard approved else {
-                return ["ok": true, "cancelled": true, "message": "The agent spawn was cancelled."]
-            }
-            guard let provider = Provider.resolve(id: providerID), !provider.isPlainShell else {
-                return ["ok": false, "error": "The requested agent provider is no longer available."]
-            }
-            return spawnGrokAgent(
-                provider: provider,
-                name: name,
-                task: task,
-                conversationID: conversationID,
-                feedback: pendingFeedback
+            return resolveGrokConfirmTool(
+                approved: arguments["approved"] as? Bool ?? false,
+                expected: { if case .spawn = $0 { return true }; return false },
+                missing: "No agent-spawn confirmation is pending."
             )
 
         case "paintade_inbox":
@@ -3012,7 +3099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return [
                 "ok": true,
                 "summary": summary,
-                "messages": messages.map { PeerMessaging.messageData($0, fullBody: false) },
+                "messages": messages.map { PeerMessaging.voiceMessageMetadata($0) },
             ]
 
         case "paintade_memory_read":
@@ -3072,11 +3159,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let targetRecord = windowManager.agentRecord(idOrName: to) else {
                 return ["ok": false, "error": "No open PaintADE agent named \(to) was found.", "availableAgents": windowManager.agents().map(\.name)]
             }
-            let needsConfirmation = SafetyGate.requiresConfirmationForUserMutation(
-                text: text,
-                confirmationMode: config.confirmMode,
-                bypassesConfirmations: config.bypassesConfirmations
-            )
+            let needsConfirmation = imageID != nil
+                || SafetyGate.requiresConfirmationForUserMutation(
+                    text: text,
+                    confirmationMode: config.confirmMode,
+                    bypassesConfirmations: config.bypassesConfirmations
+                )
             if needsConfirmation {
                 guard armGrokConfirmation(.peerSend(
                     toID: targetRecord.id,
@@ -3105,24 +3193,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
 
         case "paintade_confirm_send":
-            guard let pending = pendingGrokConfirmation else {
-                return ["ok": false, "error": "No peer message is awaiting confirmation."]
-            }
-            guard case let .peerSend(toID, _, text, conversationID, replyToID, imageID, pendingFeedback) = pending else {
-                return ["ok": false, "error": "No peer message is awaiting confirmation."]
-            }
-            let approved = arguments["approved"] as? Bool ?? false
-            clearGrokConfirmation()
-            guard approved else {
-                return ["ok": true, "cancelled": true, "message": "Peer message cancelled."]
-            }
-            return deliverGrokPeerMessage(
-                to: toID,
-                text: text,
-                conversationID: conversationID,
-                replyToID: replyToID,
-                imageID: imageID,
-                feedback: pendingFeedback
+            return resolveGrokConfirmTool(
+                approved: arguments["approved"] as? Bool ?? false,
+                expected: { if case .peerSend = $0 { return true }; return false },
+                missing: "No peer message is awaiting confirmation."
             )
 
         default:
@@ -3182,7 +3256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 "ok": true,
                 "message": "\(outcome.launch.name) was opened; the initial task is in its inbox as a peer message.",
                 "agent": agent,
-                "peerMessage": PeerMessaging.messageData(message, fullBody: false),
+                "peerMessage": PeerMessaging.voiceMessageMetadata(message),
             ]
         }
         return [
@@ -3258,7 +3332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return [
             "ok": true,
             "message": "Peer message to \(message.targetName) was placed in the inbox.",
-            "peerMessage": PeerMessaging.messageData(message, fullBody: false),
+            "peerMessage": PeerMessaging.voiceMessageMetadata(message),
         ]
     }
 
@@ -3295,6 +3369,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func reloadVoiceConfigFromDisk() {
         config = AppConfig.load()
         voice?.applyConfig(config)
+        voice?.setVoiceCaptureEnabled(
+            config.voiceInterfaceEnabled && grokRealtimeVoice?.isActive != true
+        )
         windowManager.applySpeechConfig(config)
     }
 

@@ -25,8 +25,10 @@ native client exposes only the capabilities needed by the voice session:
 - list open agents;
 - present an HTML result preview from the current workspace or a local dev
   server;
-- spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent, with an
-  optional first task and `conversation_id` — no orchestrator role is required;
+- spawn a new Codex, Claude, Gemini, Grok, Qwen, or OpenCode agent as an idle
+  card; a first task and `conversation_id` are optional and must be omitted
+  unless the user assigned work in the same request — no orchestrator role is
+  required; Voice must not invent a welcome, inbox-check, or initialize task;
   dangerous first tasks ask for the same confirmation as peer sends;
 - list open browser cards with metadata only (id, title, URL, source and
   local-preview/focus status), focus a card by id/title, and close it with an explicit
@@ -41,12 +43,19 @@ The Realtime inbox view follows the current peer contract without consuming an
 agent's cursor: it only shows unread, non-terminal `PeerMessage` records whose
 stable target ID belongs to an agent card that is currently open. Messages for
 closed or replaced cards and Board compatibility data are excluded. An agent's
-MCP `paintade_inbox` remains the consuming pull (default
-20, hard cap 50), while historical bodies are read explicitly with
-`paintade_get_message`; a PTY wake-up never consumes a message.
+MCP `paintade_inbox` remains the consuming pull for agent-to-agent mail
+(default 20, hard cap 50), while historical bodies are read explicitly with
+`paintade_get_message` on the agent/MCP path. The Realtime inbox JSON has no
+`body` field. A user or Voice send types the task into the target terminal
+and marks that row delivered; an agent-to-agent PTY wake-up never consumes a
+message. When a Grok tool returns
+`confirmationRequired`, PaintADE waits for a classified user yes/no (spoken
+completed turn or typed dock answer). A model `approved: true` is ignored.
 
 Optional first tasks on `paintade_spawn_agent` use the same peer-spawn path as
-CLI/MCP (rollback or explicit `partial` on first-message failure). User/Voice
+CLI/MCP (rollback or explicit `partial` on first-message failure). Opening a
+card without explicit work stays idle: no PeerMessage and no PTY wake-up.
+Voice must not poll inbox, memory, or agent lists at session start. User/Voice
 send, dangerous first-task, agent-close and browser-close confirmations share
 one 20-second slot and keep the original Command Dock feedback entry. A second
 gated action is rejected; agent-to-agent bridge sends remain intentionally

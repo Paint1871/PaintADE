@@ -125,7 +125,10 @@ final class CanvasOverviewProxy {
     /// windows of the physical background anchor instead of letting
     /// `.moveToActiveSpace` place a miniature on an unrelated Space.
     func attach(to parent: NSWindow?) {
-        guard attachedParent !== parent else { return }
+        if attachedParent === parent,
+           parent?.childWindows?.contains(where: { $0 === window }) == true {
+            return
+        }
         attachedParent?.removeChildWindow(window)
         attachedParent = parent
         parent?.addChildWindow(window, ordered: .above)

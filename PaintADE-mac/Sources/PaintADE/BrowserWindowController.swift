@@ -326,7 +326,10 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
     /// monitor.
     func attachToWorkspaceAnchor(_ anchor: NSWindow?) {
         guard let anchor, anchor !== window else { return }
-        guard workspaceAnchorWindow !== anchor else { return }
+        if workspaceAnchorWindow === anchor,
+           anchor.childWindows?.contains(where: { $0 === window }) == true {
+            return
+        }
         workspaceAnchorWindow?.removeChildWindow(window)
         workspaceAnchorWindow = anchor
         anchor.addChildWindow(window, ordered: .above)
@@ -390,7 +393,11 @@ final class BrowserWindowController: NSObject, WKNavigationDelegate, NSWindowDel
             return
         }
         if BrowserNavigation.isWebURL(url) {
-            decisionHandler(.allow)
+            if localReadAccessURL != nil {
+                decisionHandler(BrowserNavigation.isLocalWebURL(url) ? .allow : .cancel)
+            } else {
+                decisionHandler(.allow)
+            }
         } else if let root = localReadAccessURL {
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
             let isInsidePreviewRoot = BrowserNavigation.isAllowedLocalPreviewURL(url, within: root)

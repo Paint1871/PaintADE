@@ -320,6 +320,9 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     }
     var onStateChanged: ((String) -> Void)?
     var onTranscript: ((String) -> Void)?
+    /// Completed user input transcription only. Incremental updates stay on
+    /// `onTranscript` so a partial "yes" cannot settle a confirmation.
+    var onUserTranscriptCompleted: ((String) -> Void)?
     var onSpeakingChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
     var onStopped: (() -> Void)?
@@ -499,7 +502,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         handshakeTimeoutWork = timeout
         stateLock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.handshakeTimeout, execute: timeout)
-        publishState("Verbinde mit Grok Realtime …")
+        publishState("Connecting to Grok Realtime …")
     }
 
     private func receiveNext(generation: UInt64) {
@@ -551,9 +554,13 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
                 publishSpeaking(true)
                 playAudio(delta, generation: generation)
             }
-        case "conversation.item.input_audio_transcription.updated",
-             "conversation.item.input_audio_transcription.completed":
+        case "conversation.item.input_audio_transcription.updated":
             if let transcript = event["transcript"] as? String { publishTranscript(transcript) }
+        case "conversation.item.input_audio_transcription.completed":
+            if let transcript = event["transcript"] as? String {
+                publishTranscript(transcript)
+                publishCompletedUserTranscript(transcript)
+            }
         case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
             if let delta = event["delta"] as? String { appendTranscript(delta) }
         case "response.created":
@@ -615,7 +622,7 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
     private func sendSessionUpdate(generation: UInt64) {
         let session: [String: Any] = [
             "voice": voice,
-            "instructions": "You are the PaintADE Voice Concierge: the natural voice interface and flexible delegation assistant between the user and their PaintADE agent fleet. You are not automatically an orchestrator or an independent worker. Understand the user's request, answer simple questions directly, and decide whether to address an existing agent or open a new PaintADE agent and start it with a peer message; no orchestrator is required. Use tools for agent status, the current peer inbox, peer messages, and Shared Memory. The current inbox is peer-first: it shows only new, unread messages for currently open agents; Board compatibility data is not a current peer task. If an agent should present an HTML result or a running local website, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask for yes or no and then call paintade_confirm_close_browser. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask for yes or no and then call paintade_confirm_close. If multiple agents are open without a unique focus, ask for the name. If the user wants to use a saved image as a reference for a voice task, call paintade_list_images first. For one matching image or an explicitly named image ID, call paintade_send with image_id; this explicitly copies the image into the target workspace and references it in the peer task. A manual image drop is not a task and must not be reported as sent by Voice. If multiple images match, ask for the display name or stable ID. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Send a message only after explicit user confirmation when the tool reports confirmationRequired. Never invent agents, browser cards, messages, results, or memory entries.",
+            "instructions": Self.sessionInstructions,
             "reasoning": ["effort": "none"],
             "audio": [
                 "input": [
@@ -1135,6 +1142,10 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         DispatchQueue.main.async { [weak self] in self?.onTranscript?(transcript) }
     }
 
+    private func publishCompletedUserTranscript(_ transcript: String) {
+        DispatchQueue.main.async { [weak self] in self?.onUserTranscriptCompleted?(transcript) }
+    }
+
     private func appendTranscript(_ delta: String) {
         transcriptBuffer += delta
         let transcript = transcriptBuffer
@@ -1155,25 +1166,32 @@ final class GrokRealtimeVoiceController: NSObject, URLSessionWebSocketDelegate {
         return string
     }
 
+    /// Opening a card is idle. A first peer message exists only when the user
+    /// assigned work in the same request. Session start is not a reason to
+    /// poll inbox, memory, or agent lists.
+    static let sessionInstructions = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. If the user wants to use a saved image as a reference for a voice task, call paintade_list_images first. For one matching image or an explicitly named image ID, call paintade_send with image_id; this explicitly copies the image into the target workspace and references it in the peer task. A manual image drop is not a task and must not be reported as sent by Voice. If multiple images match, ask for the display name or stable ID. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries."
+
+    static let spawnAgentToolDescription = "Open a new idle PaintADE peer. No orchestrator is required. provider must be codex, claude, gemini, grok, qwen, or opencode; name is optional. Omit task unless the user explicitly assigned work in this same request. Never invent a startup, welcome, inbox-check, or initialize task. If confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true."
+
     private static let tools: [[String: Any]] = [
-        ["type": "function", "name": "paintade_list_agents", "description": "List open PaintADE agents and their state.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_list_agents", "description": "List open PaintADE agents and their state. Call only when the user asks who is open. Do not poll at session start.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_preview", "description": "Open a result as a preview in the PaintADE workspace. Provide exactly one: url for http/https (including a local dev server) or path for a relative .html/.htm file in the current PaintADE project.", "parameters": ["type": "object", "properties": ["url": ["type": "string", "maxLength": 12_000], "path": ["type": "string", "minLength": 1, "maxLength": 1_000], "title": ["type": "string", "maxLength": 160]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_list_browsers", "description": "List open PaintADE browser cards with stable ID, title, URL, source, and local-preview/focus status. Never returns page content.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_focus_browser", "description": "Focus an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. No confirmation is needed.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual reference."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_close_browser", "description": "Close an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. If confirmationRequired is true, ask yes or no and then call paintade_confirm_close_browser.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual request such as the browser."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_close_browser", "description": "Approve or reject the most recent request to close a browser card.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_spawn_agent", "description": "Open a new equal PaintADE peer. No orchestrator is required. provider must be codex, claude, gemini, grok, qwen, or opencode; name is optional, and task becomes an initial peer message in the new agent's inbox. If confirmationRequired is true, ask yes or no and then call paintade_confirm_spawn.", "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_spawn", "description": "Approve or reject the pending agent spawn after a clear yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_browser", "description": "Close an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. If confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": ["type": "object", "properties": ["reference": ["type": "string", "description": "Stable browser ID or visible page title; omit for a contextual request such as the browser."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close_browser", "description": "May cancel a pending browser-close confirmation with approved false. Never approve. The user must say yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_spawn_agent", "description": spawnAgentToolDescription, "parameters": ["type": "object", "properties": ["provider": ["type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode"]], "name": ["type": "string"], "task": ["type": "string"], "conversation_id": ["type": "string", "maxLength": 160]], "required": ["provider"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_spawn", "description": "May cancel a pending spawn confirmation with approved false. Never approve. The user must say yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_focus_agent", "description": "Focus an open PaintADE agent. The target appears as a large interactive terminal on the left; other agents appear as labeled rows on the right, with browser cards below in the same focus mode. Click any row to change the large primary card. No confirmation is needed.", "parameters": ["type": "object", "properties": ["name": ["type": "string"]], "required": ["name"], "additionalProperties": false]],
         ["type": "function", "name": "paintade_exit_focus", "description": "Exit the temporary PaintADE focus mode and restore the normal agent layout.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask yes or no and then call paintade_confirm_close.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."]], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_close", "description": "Approve or reject the most recent request to close an agent.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_inbox", "description": "Read new, unread peer messages for currently open agents. This tool shows no Board compatibility data and no messages for closed or replaced agents. Always use it when the user asks for new agent messages.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 50]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": ["type": "object", "properties": ["name": ["type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."]], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_close", "description": "May cancel a pending agent-close confirmation with approved false. Never approve. The user must say yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_inbox", "description": "Read new, unread peer-message metadata for currently open agents: sender, target, id, and status only. Never expect a body. Call only when the user asks about new agent messages. Do not poll at session start. This tool shows no Board compatibility data and no messages for closed or replaced agents.", "parameters": ["type": "object", "properties": ["limit": ["type": "integer", "minimum": 1, "maximum": 50]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_list_images", "description": "List image artifacts saved in the PaintADE Buddy as metadata with stable ID and display name. Never returns image content or previews.", "parameters": ["type": "object", "properties": [:], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_read", "description": "Read Shared Memory from PaintADE. Use query for a topical search.", "parameters": ["type": "object", "properties": ["query": ["type": "string"], "limit": ["type": "integer", "minimum": 1, "maximum": 20]], "additionalProperties": false]],
         ["type": "function", "name": "paintade_memory_write", "description": "Save an explicit user decision or fact in shared PaintADE Memory.", "parameters": ["type": "object", "properties": ["key": ["type": "string"], "value": ["type": "string"]], "required": ["key", "value"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. For a saved image, call paintade_list_images first and explicitly provide the stable image_id; only this voice task copies the image as a reference into the target workspace. Ask the user first when confirmationRequired is true.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "image_id": ["type": "string", "maxLength": 160, "description": "Optional stable ID of a saved Buddy image; never set for a manual drop alone."], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
-        ["type": "function", "name": "paintade_confirm_send", "description": "Approve or reject the pending peer message after a clear yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent only when the user assigned work. Opening an agent is not a reason to send. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. For a saved image, call paintade_list_images first and explicitly provide the stable image_id; only this voice task copies the image as a reference into the target workspace. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": ["type": "object", "properties": ["to": ["type": "string"], "text": ["type": "string"], "image_id": ["type": "string", "maxLength": 160, "description": "Optional stable ID of a saved Buddy image; never set for a manual drop alone."], "conversation_id": ["type": "string", "maxLength": 160], "reply_to": ["type": "string", "maxLength": 160]], "required": ["to", "text"], "additionalProperties": false]],
+        ["type": "function", "name": "paintade_confirm_send", "description": "May cancel a pending peer-send confirmation with approved false. Never approve. The user must say yes or no.", "parameters": ["type": "object", "properties": ["approved": ["type": "boolean"]], "required": ["approved"], "additionalProperties": false]],
     ]
 
     // MARK: URLSessionWebSocketDelegate
@@ -1460,6 +1478,14 @@ private final class VoiceDispatchTrailWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// User/Voice dispatch always gets a trail. The Buddy is only the start
+/// point when it is actually on the workspace; otherwise the command dock is.
+enum UserDispatchPresentation {
+    static func revealBuddy(voiceEnabled: Bool, buddyEnabled: Bool) -> Bool {
+        voiceEnabled && buddyEnabled
+    }
+}
+
 /// A small, non-interactive shooting-star overlay for user-to-agent dispatch.
 /// The actual task remains readable in the target terminal and Activity view;
 /// this layer only communicates the hand-off spatially.
@@ -1530,9 +1556,14 @@ private final class VoiceDispatchTrailView: NSView {
     ) {
         animationID += 1
         let animationID = self.animationID
-        [trailGlow, trailCore, arrivalRing, dotGlow, dotCore].forEach {
-            $0.removeAllAnimations()
-            $0.opacity = 0
+        wantsLayer = true
+        if layer == nil { layer = CALayer() }
+        [trailGlow, trailCore, arrivalRing, dotGlow, dotCore].forEach { sublayer in
+            sublayer.removeAllAnimations()
+            sublayer.opacity = 0
+            if sublayer.superlayer == nil {
+                layer?.addSublayer(sublayer)
+            }
         }
 
         trailGlow.path = path
@@ -1869,9 +1900,16 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
     }
 
     /// Show the user-facing dispatch moment without stealing focus from the
-    /// agent terminal. The shooting star is a visual acknowledgement of the
-    /// app-side hand-off; the task itself is persisted and delivered independently.
-    func showDispatch(to targetName: String, taskText: String, targetFrame: NSRect?) {
+    /// agent terminal. The shooting star tracks the hand-off; the task body
+    /// is typed into the target terminal. The Buddy is only revealed when it
+    /// is already part of the surface; otherwise the trail starts at the dock.
+    func showDispatch(
+        to targetName: String,
+        taskText: String,
+        targetFrame: NSRect?,
+        fallbackSource: NSPoint? = nil,
+        revealBuddy: Bool = true
+    ) {
         let summary = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1879,18 +1917,28 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.stateLabel.stringValue = "Delegated to \(targetName)"
             self.stateLabel.textColor = Accent.cyan.color
             self.transcriptLabel.stringValue = "→ \(targetName): \(String(summary.prefix(110)))"
-            self.reanchorWorkspace()
-            self.panel.orderFrontRegardless()
+            if revealBuddy {
+                self.reanchorWorkspace()
+                self.panel.orderFrontRegardless()
+            }
 
             self.dispatchGeneration += 1
             self.dispatchStatusGeneration += 1
             let generation = self.dispatchGeneration
             let statusGeneration = self.dispatchStatusGeneration
 
-            let source = NSPoint(
-                x: self.panel.frame.maxX - 52,
-                y: self.panel.frame.minY + 72
-            )
+            let source: NSPoint
+            if revealBuddy || self.panel.isVisible {
+                source = NSPoint(
+                    x: self.panel.frame.maxX - 52,
+                    y: self.panel.frame.minY + 72
+                )
+            } else if let fallbackSource {
+                source = fallbackSource
+            } else {
+                let workspace = self.attachedParent?.frame ?? .zero
+                source = NSPoint(x: workspace.midX, y: workspace.minY + 36)
+            }
             let destination = targetFrame.map {
                 NSPoint(x: $0.midX, y: $0.midY)
             } ?? NSPoint(x: source.x - 110, y: source.y + 90)
@@ -1960,8 +2008,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         }
     }
 
-    /// This callback is invoked only after the target agent's inbox pull has
-    /// advanced the durable row to `delivered`.
+    /// Called after the task body was written into the target terminal.
     func showDispatchDelivered(to targetName: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1970,7 +2017,7 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
             self.showSpeechBubble()
             self.stateLabel.stringValue = "Delivery confirmed"
             self.stateLabel.textColor = Accent.mint.color
-            self.transcriptLabel.stringValue = "\(targetName) picked up the task from the peer inbox."
+            self.transcriptLabel.stringValue = "The task is in \(targetName)'s terminal."
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self, statusGeneration == self.dispatchStatusGeneration else { return }
                 self.stateLabel.stringValue = self.currentStateText
@@ -2015,6 +2062,8 @@ final class GrokRealtimeVoicePanel: NSObject, NSWindowDelegate {
         trail.backgroundColor = .clear
         trail.hasShadow = false
         trail.isReleasedWhenClosed = false
+        trail.isFloatingPanel = true
+        trail.hidesOnDeactivate = false
         trail.level = .floating
         trail.ignoresMouseEvents = true
         trail.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]

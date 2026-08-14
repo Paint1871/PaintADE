@@ -16,13 +16,13 @@ swift run PaintADEMCP --selftest
 PaintADE.app/Contents/MacOS/PaintADE --selftest
 ```
 
-Erwartung (2026-08-11):
+Erwartung (2026-08-13):
 
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (93 Fälle; zusätzlich Provider-Exit-Projektion, Grok-Readiness, Missing-CLI-Erkennung, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen und Speech-Input-Optionen) |
-| `PaintADE --selftest` | **75 passed, 0 failed** |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (108 Fälle; zusätzlich Provider-Exit-Projektion, Grok-Readiness, Missing-CLI-Erkennung, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen, Speech-Input-Optionen, Grok-Confirm ohne Modell-Selbstfreigabe, Voice-Metadata ohne Body und newest-first Peer-Load) |
+| `PaintADE --selftest` | **79 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, bounded stdio-Request-Reader, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | `swift build -Xswiftc -warn-concurrency` | grün; bekannte Swift-6-Migrationswarnungen in bestehenden AppKit-/Formatter-Stellen bleiben separat offen |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |
@@ -110,22 +110,24 @@ Systemrechte und werden manuell als Bundle geprüft:
    darf dadurch nicht verschwinden.
 4. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
    (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
-5. Eine Peer-Nachricht senden und den integrierten Status-Metadatenlauf im
-   Kartenkopf von `CREATED` über `DELIVERED` und `IN PROGRESS` bis `COMPLETE`
-   oder `ERROR` prüfen. Bei
-   Bedarf den Kopfbereich überfahren, um die vollständige Ursache bzw. den
-   letzten Auftragstext als Tooltip zu prüfen. Im Zielagenten
-   `paintade peer_inbox` ziehen und anschließend `paintade peer_complete`
-   ausführen. Als User-Shell zusätzlich prüfen, dass `paintade peer_inbox`
-   ein nicht-konsumierender Workspace-Dump ist und keinen Agenten-Cursor
-   bewegt. Board-Verben nur als expliziten Compatibility-Check verwenden.
+5. Eine User-/Dock-Nachricht senden und prüfen, dass der Auftragstext im
+   Zielterminal steht und der Kartenkopf nach dem PTY-Write `DELIVERED`
+   zeigt, nicht nur eine Inbox-Wakeup-Zeile. Bei Voice muss die
+   Sternschnuppe zur Zielkarte laufen. Agent-zu-Agent weiter über
+   `paintade peer_inbox` / `paintade peer_complete` prüfen. Als User-Shell
+   zusätzlich prüfen, dass `paintade peer_inbox` ein nicht-konsumierender
+   Workspace-Dump ist. Board-Verben nur als expliziten Compatibility-Check
+   verwenden.
 6. Optional: `paintade peer_spawn codex --task "…"` ohne Namen und mit Namen;
    zusätzlich einen `--thread <conversation_id>`-Spawn prüfen. Mehrere
    namenlose Spawns müssen zunächst unterschiedliche freie Callsigns verwenden;
    eine Variante wie `Keno 2` erscheint erst nach Ausschöpfung des Pools. Ein
    gefährlicher User-Erstauftrag muss als idle Agent erscheinen und erst nach
    Confirmation in die Inbox geschrieben werden; Agent-zu-Agent-Spawns bleiben
-   ungegated.
+   ungegated. Ein Öffnen ohne `--task` oder ohne ausdrücklich zugeteilte
+   Arbeit darf keine Wake-up-Zeile und keine Inbox-Nachricht erzeugen.
+   Ein User- oder Voice-Auftrag muss als Klartext im Zielterminal stehen,
+   nicht als Inbox-Wakeup.
 7. Nach explizitem Voice-Opt-in Fusion Voice und – falls OAuth/Mikrofon
    vorhanden – Grok Realtime starten,
    abbrechen und erneut starten; dabei Dock, Buddy, TTS-Unterdrückung und

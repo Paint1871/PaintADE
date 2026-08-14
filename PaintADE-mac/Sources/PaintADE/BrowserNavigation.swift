@@ -33,6 +33,16 @@ enum BrowserNavigation {
         return true
     }
 
+    /// Local HTML previews may talk to a loopback dev server. They must not
+    /// become a WKWebView trampoline to the public internet.
+    static func isLocalWebURL(_ url: URL) -> Bool {
+        guard isWebURL(url), let host = url.host?.lowercased() else { return false }
+        return host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "0.0.0.0"
+    }
+
     /// Resolve an agent-provided HTML entry point only inside the agent's
     /// workspace. The path is deliberately relative so a peer cannot turn the
     /// preview verb into an arbitrary local-file reader.

@@ -740,6 +740,9 @@ final class RuntimeBoundaryTests: XCTestCase {
         XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(asset, within: root))
         XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(outside, within: root))
         XCTAssertFalse(BrowserNavigation.isAllowedLocalPreviewDocumentURL(linked, within: root))
+        XCTAssertTrue(BrowserNavigation.isLocalWebURL(URL(string: "http://127.0.0.1:5173/")!))
+        XCTAssertTrue(BrowserNavigation.isLocalWebURL(URL(string: "http://localhost:3000/")!))
+        XCTAssertFalse(BrowserNavigation.isLocalWebURL(URL(string: "https://example.com/")!))
     }
 
     func testGrokServerErrorIncludesProviderMessage() {

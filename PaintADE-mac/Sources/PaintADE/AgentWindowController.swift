@@ -542,7 +542,10 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
     /// *active* Space is wrong when an agent delegates in the background.
     func attachToWorkspaceAnchor(_ anchor: NSWindow?) {
         guard let anchor, anchor !== window else { return }
-        guard workspaceAnchorWindow !== anchor else { return }
+        if workspaceAnchorWindow === anchor,
+           anchor.childWindows?.contains(where: { $0 === window }) == true {
+            return
+        }
         workspaceAnchorWindow?.removeChildWindow(window)
         workspaceAnchorWindow = anchor
         anchor.addChildWindow(window, ordered: .above)
@@ -721,6 +724,28 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         workspaceAnchorWindow = nil
         window.close()
         onClose?(self)
+        releaseCallbacks()
+    }
+
+    /// Drop AppKit-facing callbacks so a closed controller cannot keep
+    /// WindowManager (or itself) alive through a strong capture.
+    func releaseCallbacks() {
+        onLaunchStateChanged = nil
+        onFrameChanged = nil
+        onVisualContentChanged = nil
+        onDidBecomeKey = nil
+        onProviderUnavailable = nil
+        onLaunchFailure = nil
+        onClose = nil
+        onCloseRequest = nil
+        onImageDrop = nil
+        onPeerDeliveryFlushed = nil
+        onBoardAssignmentTimedOut = nil
+        onBoardLeadWakeTimedOut = nil
+        onBoardDeliveryFlushed = nil
+        onBoardUserResultRequest = nil
+        onWorkspaceMCPUnavailable = nil
+        onCapabilityChanged = nil
     }
 
     /// Tear down a controller that failed before it entered WindowManager's
@@ -732,6 +757,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         workspaceAnchorWindow?.removeChildWindow(window)
         workspaceAnchorWindow = nil
         window.close()
+        releaseCallbacks()
     }
 
     /// App termination is deliberately not a user closing a card. The card
@@ -744,6 +770,7 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         workspaceAnchorWindow?.removeChildWindow(window)
         workspaceAnchorWindow = nil
         window.close()
+        releaseCallbacks()
     }
 
     private func stopRuntimeResources() {
@@ -754,23 +781,27 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
         terminal.terminateProcessTree()
     }
 
-    /// Notify an agent that a durable peer message is waiting. The message
-    /// body never travels through the PTY; the agent pulls it with
-    /// `paintade_inbox` / `paintade peer_inbox`. This is only a tiny wake-up
-    /// and is not a role prompt.
+    /// Write a peer line into this terminal. User/Voice get the real task
+    /// body. Agent-to-agent still gets only the inbox pointer.
     @discardableResult
-    func wakeForPeerMessage(messageID: String) -> Bool {
+    func deliverPeerToTerminal(text: String, messageID: String) -> Bool {
         guard !messageID.isEmpty else { return false }
         guard !provider.isPlainShell else {
             onPeerDeliveryFlushed?(self, messageID, false)
             return false
         }
         return enqueueOrSend(
-            text: TerminalInput.submitting(PeerMessaging.inboxWakeup),
+            text: TerminalInput.submitting(text),
             boardAssignmentId: nil,
             boardLeadWake: false,
             peerMessageID: messageID
         ) == .written
+    }
+
+    /// Agent-to-agent inbox nudge. The body stays in MCP; this is not a task.
+    @discardableResult
+    func wakeForPeerMessage(messageID: String) -> Bool {
+        deliverPeerToTerminal(text: PeerMessaging.inboxWakeup, messageID: messageID)
     }
 
     /// Write a compact control line into this agent's terminal. If the
@@ -918,9 +949,9 @@ final class AgentWindowController: NSObject, LocalProcessTerminalViewDelegate, N
             }
         }
 
-        // A peer wake-up contains no user task content — only the instruction
-        // to pull the durable inbox. Force only when the provider looks ready
-        // or still sits at a prompt; silent "thinking" gaps must queue + retry
+        // Peer PTY writes are either the real user/voice task or an agent
+        // inbox pointer. Force only when the provider looks ready or still
+        // sits at a prompt; silent "thinking" gaps must queue + retry
         // instead of injecting into a mid-turn TUI.
         if isPeer,
            pendingInputs.isEmpty,

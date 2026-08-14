@@ -46,10 +46,24 @@ enum PeerMessageStatusMachine {
         }
     }
 
-    /// A failed PTY wake may only annotate a still-queued, still-unread
+    /// A failed PTY write may only annotate a still-queued, still-unread
     /// message. Once the inbox cursor moved, the callback is stale.
     static func canApplyWakeFailure(to message: PeerMessage) -> Bool {
         message.status == .queued && message.inboxReadAt == nil
+    }
+
+    /// User/Voice typed the task into the terminal. That write is delivery;
+    /// mark the row read so the agent is not asked to pull the same text.
+    static func afterUserDirectDelivery(_ message: PeerMessage, at date: Date) -> PeerMessage? {
+        guard message.senderAgentID == nil,
+              message.status == .queued,
+              message.inboxReadAt == nil else { return nil }
+        var updated = message
+        updated.status = .delivered
+        updated.deliveredAt = date
+        updated.inboxReadAt = date
+        updated.error = nil
+        return updated
     }
 
     /// Computes the durable result of an inbox pull. A legacy/in-flight
@@ -178,9 +192,37 @@ enum PeerMessaging {
     static let defaultInboxLimit = 20
     static let maxInboxLimit = 50
 
-    /// The only automatic terminal text used by peer delivery. It points the
-    /// agent at its inbox and carries neither mission text nor role guidance.
+    /// Agent-to-agent only. User/Voice type the real task body into the PTY.
     static let inboxWakeup = "PaintADE: New peer message in the inbox. Use paintade_inbox or paintade peer_inbox and reply directly."
+
+    enum TerminalDelivery: Equatable {
+        case directBody
+        case inboxWake
+    }
+
+    static func terminalDelivery(userOriginated: Bool) -> TerminalDelivery {
+        userOriginated ? .directBody : .inboxWake
+    }
+
+    /// An agent may message another open peer. Sending to itself is not work
+    /// and just burns a turn. User/Voice addressing an open card is never self-send.
+    static func isSelfSend(
+        senderAgentID: String?,
+        senderName: String,
+        targetID: String,
+        targetName: String
+    ) -> Bool {
+        guard let senderAgentID, !senderAgentID.isEmpty else { return false }
+        if senderAgentID.caseInsensitiveCompare(targetID) == .orderedSame { return true }
+        return senderName.caseInsensitiveCompare(targetName) == .orderedSame
+    }
+
+    static func terminalText(for message: PeerMessage, delivery: TerminalDelivery) -> String {
+        switch delivery {
+        case .directBody: return message.body
+        case .inboxWake: return inboxWakeup
+        }
+    }
 
     /// Select the non-consuming, user-facing Realtime snapshot. The voice
     /// surface is not an agent inbox and must not replay history or surface a
@@ -215,17 +257,23 @@ enum PeerMessaging {
         return trimmed
     }
 
-    static func messageData(_ message: PeerMessage, fullBody: Bool = true) -> [String: Any] {
+    static func messageData(
+        _ message: PeerMessage,
+        includeBody: Bool = true,
+        fullBody: Bool = true
+    ) -> [String: Any] {
         var data: [String: Any] = [
             "id": message.id,
             "sender": message.senderName,
             "target": message.targetName,
             "status": message.status.rawValue,
-            "body": fullBody || message.body.count <= 400
-                ? message.body
-                : String(message.body.prefix(400)) + " …",
             "createdAt": message.createdAt.timeIntervalSince1970,
         ]
+        if includeBody {
+            data["body"] = fullBody || message.body.count <= 400
+                ? message.body
+                : String(message.body.prefix(400)) + " …"
+        }
         if let senderAgentID = message.senderAgentID { data["senderAgentID"] = senderAgentID }
         data["targetAgentID"] = message.targetAgentID
         if let conversationID = message.conversationID { data["conversationID"] = conversationID }
@@ -235,6 +283,26 @@ enum PeerMessaging {
         if let completedAt = message.completedAt { data["completedAt"] = completedAt.timeIntervalSince1970 }
         if let error = message.error { data["error"] = error }
         return data
+    }
+
+    /// Voice/Realtime must not receive the durable body. History stays behind
+    /// an explicit `paintade_get_message` on the agent/MCP path.
+    static func voiceMessageMetadata(_ message: PeerMessage) -> [String: Any] {
+        messageData(message, includeBody: false)
+    }
+
+    /// Official PaintADE bootstrap text is not user work. If Voice or a
+    /// provider echoes the wake-up / MCP initialize block as a first task,
+    /// the new card must stay idle.
+    static func shouldDropInventedStartupTask(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lowered = trimmed.lowercased()
+        if lowered.contains(inboxWakeup.lowercased()) { return true }
+        if lowered.contains("use paintade_inbox or paintade peer_inbox") { return true }
+        if lowered.contains("paintade peer workspace") { return true }
+        if lowered.contains("opening this card is not a task") { return true }
+        return false
     }
 
     static func memoryData(_ entry: PeerMemoryEntry, fullValue: Bool = true) -> [String: Any] {

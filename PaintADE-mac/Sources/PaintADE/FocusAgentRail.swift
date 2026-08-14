@@ -314,7 +314,10 @@ final class FocusAgentRail: NSObject {
 
     func attach(to parent: NSWindow?) {
         guard let parent, parent !== window else { return }
-        guard attachedParent !== parent else { return }
+        if attachedParent === parent,
+           parent.childWindows?.contains(where: { $0 === window }) == true {
+            return
+        }
         attachedParent?.removeChildWindow(window)
         attachedParent = parent
         parent.addChildWindow(window, ordered: .above)
