@@ -21,8 +21,8 @@ Erwartung (2026-08-13):
 | Check | Ergebnis |
 | --- | --- |
 | `swift build` | grün |
-| `swift test` | XCTest-Ziel `PaintADETests` grün (108 Fälle; zusätzlich Provider-Exit-Projektion, Grok-Readiness, Missing-CLI-Erkennung, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen, Speech-Input-Optionen, Grok-Confirm ohne Modell-Selbstfreigabe, Voice-Metadata ohne Body und newest-first Peer-Load) |
-| `PaintADE --selftest` | **79 passed, 0 failed** |
+| `swift test` | XCTest-Ziel `PaintADETests` grün (inkl. Workspace-Desk/Progress/Sticky-Memory und Mission-Control-Parser; Provider-Exit-Projektion, Grok-Readiness, Missing-CLI-Erkennung, Bridge-Response-Budget, Bridge-Request-Framing, symlink-sicherer Bridge-Start, lokale Preview-Grenzen, Speech-Input-Optionen, Grok-Confirm ohne Modell-Selbstfreigabe, Voice-Metadata ohne Body und newest-first Peer-Load) |
+| `PaintADE --selftest` | **90 passed, 0 failed** |
 | `PaintADEMCP --selftest` | PASS (Peer-Toolvertrag, bounded stdio-Request-Reader, optionaler Spawn-Name, `conversation_id`/`--thread`, Preview, Limits) |
 | `swift build -Xswiftc -warn-concurrency` | grün; bekannte Swift-6-Migrationswarnungen in bestehenden AppKit-/Formatter-Stellen bleiben separat offen |
 | Bundle | `build_app.sh debug` + `Info.plist`/Helfer-Lint |

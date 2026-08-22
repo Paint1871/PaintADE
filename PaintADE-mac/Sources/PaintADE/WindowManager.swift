@@ -2634,6 +2634,7 @@ final class WindowManager {
                 messagesUnavailable = true
             }
         }
+        let desk = workspaceDeskSnapshot()
         return WorkspaceActivityOverview(
             agents: windows.map { controller in
                 WorkspaceActivityOverview.Agent(
@@ -2657,8 +2658,201 @@ final class WindowManager {
                     sourceName: browser.sourceName
                 )
             },
-            messagesUnavailable: messagesUnavailable
+            messagesUnavailable: messagesUnavailable,
+            memoryCount: desk.visibleMemoryCount,
+            memoryUnavailable: desk.memoryUnavailable,
+            progressOpenCount: desk.progress.openCount,
+            progressDoneCount: desk.progress.doneCount
         )
+    }
+
+    func deskPageID() -> String {
+        WorkspaceDesk.pageID(projectID: currentProject?.id)
+    }
+
+    func focusedVisibleAgentName() -> String? {
+        let visible = visibleAgents()
+        if let lastFocused, visible.contains(where: { $0.name == lastFocused }) {
+            return lastFocused
+        }
+        if visible.count == 1 { return visible[0].name }
+        return nil
+    }
+
+    func workspaceDeskSnapshot() -> WorkspaceDeskSnapshot {
+        let pageID = deskPageID()
+        let projectName = currentProject?.name ?? "Default page"
+        guard store.isOperational else {
+            var empty = WorkspaceDeskSnapshot.empty
+            empty.pageID = pageID
+            empty.projectName = projectName
+            empty.memoryUnavailable = true
+            empty.focusedAgentName = focusedVisibleAgentName()
+            return empty
+        }
+        let entries = store.loadPeerMemory(limit: 200)
+        guard store.isOperational else {
+            var empty = WorkspaceDeskSnapshot.empty
+            empty.pageID = pageID
+            empty.projectName = projectName
+            empty.memoryUnavailable = true
+            empty.focusedAgentName = focusedVisibleAgentName()
+            return empty
+        }
+        let pins = WorkspacePinDocument.decode(reservedMemoryValue(WorkspaceDesk.pinsKey, in: entries))
+        let progress = WorkspaceProgressDocument.decode(reservedMemoryValue(WorkspaceDesk.progressKey, in: entries))
+            .list(for: pageID)
+        let sticky = WorkspaceStickyDocument.decode(reservedMemoryValue(WorkspaceDesk.stickyKey, in: entries))
+            .text(for: pageID)
+        let visibleMemory = entries
+            .filter { !WorkspaceDesk.isReservedKey($0.key) }
+            .sorted { lhs, rhs in
+                let leftPinned = pins.contains(lhs.id)
+                let rightPinned = pins.contains(rhs.id)
+                if leftPinned != rightPinned { return leftPinned && !rightPinned }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id > rhs.id
+            }
+        return WorkspaceDeskSnapshot(
+            pageID: pageID,
+            projectName: projectName,
+            progress: progress,
+            memory: visibleMemory,
+            memoryUnavailable: false,
+            pinnedIDs: pins.ids,
+            stickyPreview: sticky,
+            focusedAgentName: focusedVisibleAgentName()
+        )
+    }
+
+    @discardableResult
+    func handleDeskAction(_ action: WorkspaceDeskAction) -> String? {
+        switch action {
+        case .toggleProgress(let id):
+            var list = workspaceDeskSnapshot().progress
+            guard list.toggle(id), saveProgressList(list) else {
+                return "Progress could not be updated."
+            }
+            return nil
+        case .addProgress(let text):
+            var list = workspaceDeskSnapshot().progress
+            guard list.add(text) != nil else {
+                return list.items.count >= WorkspaceDesk.maxProgressItems
+                    ? "Progress is full."
+                    : "Add a short progress item first."
+            }
+            guard saveProgressList(list) else { return "Progress could not be stored." }
+            return nil
+        case .removeProgress(let id):
+            var list = workspaceDeskSnapshot().progress
+            guard list.remove(id), saveProgressList(list) else {
+                return "Progress item could not be removed."
+            }
+            return nil
+        case .pinMemory(let id, let pinned):
+            guard setMemoryPinned(id: id, pinned: pinned) else {
+                return "Memory pin could not be saved."
+            }
+            return nil
+        case .deleteMemory(let id):
+            do {
+                try deleteUserMemory(id: id)
+                return nil
+            } catch let error as PeerMessagingError {
+                return memoryErrorMessage(error)
+            } catch {
+                return "Memory could not be deleted."
+            }
+        case .openSticky, .sendSticky:
+            return nil
+        }
+    }
+
+    func loadStickyText() -> String {
+        workspaceDeskSnapshot().stickyPreview
+    }
+
+    @discardableResult
+    func saveStickyText(_ text: String, pageID: String? = nil) -> Bool {
+        var document = loadStickyDocument()
+        document.setText(text, for: pageID ?? deskPageID())
+        return saveReservedMemory(key: WorkspaceDesk.stickyKey, value: document.encode())
+    }
+
+    private func saveProgressList(_ list: ProgressList) -> Bool {
+        var document = loadProgressDocument()
+        document.setList(list, for: deskPageID())
+        return saveReservedMemory(key: WorkspaceDesk.progressKey, value: document.encode())
+    }
+
+    private func setMemoryPinned(id: String, pinned: Bool) -> Bool {
+        var document = loadPinDocument()
+        document.setPinned(id, pinned: pinned)
+        return saveReservedMemory(key: WorkspaceDesk.pinsKey, value: document.encode())
+    }
+
+    private func deleteUserMemory(id: String) throws {
+        guard store.isOperational else { throw PeerMessagingError.persistence }
+        guard let entry = store.loadPeerMemory(id: id) else {
+            throw PeerMessagingStoreOutcome.loadMiss(storeOperational: store.isOperational)
+        }
+        guard !WorkspaceDesk.isReservedKey(entry.key) else {
+            throw PeerMessagingError.invalidArgs("Desk memory is edited in Mission Control.")
+        }
+        guard store.deletePeerMemory(id: id) else { throw PeerMessagingError.persistence }
+        var pins = loadPinDocument()
+        if pins.contains(id) {
+            pins.setPinned(id, pinned: false)
+            _ = saveReservedMemory(key: WorkspaceDesk.pinsKey, value: pins.encode())
+        }
+        onActivityChanged?()
+    }
+
+    private func loadProgressDocument() -> WorkspaceProgressDocument {
+        WorkspaceProgressDocument.decode(loadReservedMemory(WorkspaceDesk.progressKey))
+    }
+
+    private func loadStickyDocument() -> WorkspaceStickyDocument {
+        WorkspaceStickyDocument.decode(loadReservedMemory(WorkspaceDesk.stickyKey))
+    }
+
+    private func loadPinDocument() -> WorkspacePinDocument {
+        WorkspacePinDocument.decode(loadReservedMemory(WorkspaceDesk.pinsKey))
+    }
+
+    private func loadReservedMemory(_ key: String) -> String {
+        guard store.isOperational else { return "" }
+        let entries = store.loadPeerMemory(scope: .shared, scopeID: WorkspaceDesk.sharedScopeID, key: key, limit: 1)
+        return entries.first?.value ?? ""
+    }
+
+    private func saveReservedMemory(key: String, value: String) -> Bool {
+        do {
+            _ = try writePeerMemory(
+                scope: .shared,
+                scopeID: WorkspaceDesk.sharedScopeID,
+                key: key,
+                value: value,
+                authority: .user
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func reservedMemoryValue(_ key: String, in entries: [PeerMemoryEntry]) -> String {
+        entries.first { $0.scope == .shared && $0.scopeID == WorkspaceDesk.sharedScopeID && $0.key == key }?.value ?? ""
+    }
+
+    private func memoryErrorMessage(_ error: PeerMessagingError) -> String {
+        switch error {
+        case .invalidArgs(let message): return message
+        case .notFound: return "Memory entry is gone."
+        case .unauthorized: return "Memory change is not authorized."
+        case .conflict(let message): return message
+        case .persistence: return "Memory is temporarily unavailable."
+        }
     }
 
     @discardableResult

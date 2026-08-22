@@ -34,6 +34,9 @@ final class VoiceCoordinator {
     /// reaches that slot through this hook instead of being rejected as a
     /// foreign confirmation.
     var onExternalConfirmationAnswer: ((GrokConfirmationDecision) -> Bool)?
+    /// Mission Control / sticky note are AppDelegate overlays. Opening them
+    /// must not go through MCP or the peer inbox.
+    var onShowDesk: ((WorkspaceDeskPage) -> Void)?
 
     // MARK: Pending confirmation (spec Sicherheitsmodell)
 
@@ -453,6 +456,18 @@ final class VoiceCoordinator {
             feedback.commandComplete("Browser opened")
             feedback.respond("Browser opened")
 
+        case .showDesk(let page):
+            onShowDesk?(page)
+            let detail: String
+            switch page {
+            case .team: detail = "Mission Control opened"
+            case .memory: detail = "Memory opened"
+            case .progress: detail = "Progress opened"
+            case .note: detail = "Sticky note opened"
+            }
+            feedback.commandComplete(detail)
+            feedback.respond(detail)
+
         case .focus(let name):
             if isNegated(transcript) {
                 feedback.commandCancelled("Focus unchanged")
@@ -554,6 +569,13 @@ final class VoiceCoordinator {
     }
 
     // MARK: Safety gate
+
+    /// Deliver an already-composed user task without re-parsing it. Sticky
+    /// notes and other desk surfaces must use this so words like "to" in the
+    /// note cannot be sliced by IntentParser.
+    func sendUserTask(to name: String, text: String, source: InputSource, feedback: FeedbackChannel) {
+        sendWithGate(target: name, text: text, source: source, feedback: feedback)
+    }
 
     private func sendWithGate(target: String, text: String, source: InputSource, feedback: FeedbackChannel) {
         send(target: target, text: text, source: source, feedback: feedback)

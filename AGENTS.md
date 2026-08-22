@@ -61,9 +61,13 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   `App safety` und `Agent rights` bleiben ausdrücklich getrennte Scopes.
   Settings ist über den Dock, **View → Settings…** und `⌘,` erreichbar und
   öffnet beim erneuten Anzeigen wieder die Overview. Die read-only Activity-
-  Übersicht ist zusätzlich direkt über **View → Activity overview…** erreichbar.
-  Sie schließt per `Esc` oder Klick außerhalb; VoiceOver erhält beschriftete
-  Gruppen für reine Statuszeilen sowie fokussierbare Button-Zeilen für Agenten.
+  Übersicht ist zusätzlich direkt über **View → Mission Control…** (`⌥⌘M`),
+  die Command-Suche und **+** erreichbar. Mission Control zeigt Team, Memory,
+  Progress und den Sticky-Note-Handoff. Memory/Progress/Notiz liegen in
+  reservierten Shared-Memory-Keys und ändern weder den MCP-Server noch den
+  User-/Voice-Direktpfad ins Terminal. Die Übersicht schließt per `Esc` oder
+  Klick außerhalb; VoiceOver erhält beschriftete Gruppen für reine Statuszeilen
+  sowie fokussierbare Button-Zeilen für Agenten.
 - Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
   zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
   Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste
@@ -227,6 +231,7 @@ Nach Swift-Änderungen mindestens Build, `swift test` und beide Selftests ausfü
 - Peer-Kommunikation, Board-Kompatibilität und Handoffs: `docs/current-state.md`, `PeerMessaging.swift`, `BridgeServer.swift`, `BoardCenter.swift`, `BoardModel.swift`, `BoardOrchestration.swift`.
 - Voice-Parser und Sicherheit: `IntentParser.swift`, `IntentRouter.swift`, `FusionLane.swift`, `SpeechVocabulary.swift`, `Phonetics.swift`, `TaskRewriter.swift`, `SafetyGate.swift`, `ConfirmationCoordinator.swift`, `SafeLogging.swift`.
 - Persistenz und Nachvollziehbarkeit: `SessionStore.swift`, `PaintADEPaths.swift`, `ProjectPathPolicy.swift`, `PersistenceCoordinator.swift`, `StorageRetention.swift`, `WorkspaceActivityOverview.swift`, `AuditLog.swift`.
+- Mission Control, Memory-Browser, Progress und Sticky Note: `WorkspaceDesk.swift`, `ActivityOverviewPanel.swift`, `StickyNotePanel.swift`, `WindowManager.swift`; kein MCP- oder Inbox-Vertrag.
 - Tests und CI: `docs/testing.md`, `SelfTest.swift`, `Tests/PaintADETests/`, `.github/workflows/macos.yml`.
 
 ## Branch- und Arbeitsregeln

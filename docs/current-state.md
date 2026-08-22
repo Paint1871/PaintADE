@@ -499,15 +499,25 @@ UI-Orientierung:
   describe their separate scopes. Settings is reachable from the dock,
   **View → Settings…**, and `⌘,`; reopening it returns to the Overview. The
   read-only Activity overview is also directly reachable from
-  **View → Activity overview…**.
+  **View → Mission Control…** (`⌥⌘M`), the command search, and **+**.
+- Mission Control is the first-class workspace map: Team, Memory, Progress
+  and a sticky-note hand-off. Memory, progress and the sticky note persist in
+  reserved shared-memory keys (`paintade.progress`, `paintade.sticky`,
+  `paintade.pins`) so agents can already read or write them through the
+  existing memory tools. The MCP server, inbox pull and user/voice terminal
+  delivery are unchanged. Sending the sticky note uses SafetyGate and then
+  `sendPeerMessageFromUser` with the note text unchanged. It does not wrap
+  the note in `Tell …` for IntentParser, so words like "to" stay in the
+  terminal write. It is not an inbox wake-up.
 - The Voice page separates interaction mode, TTS, Fusion, Grok Realtime and
   Buddy presentation. `Start Voice` is unavailable while Realtime is already
   running and `Stop` is unavailable while it is idle. Connections names the
   Grok OAuth path and the not-yet-wired OpenAI/GPT API-key path separately.
-- Activity has inline counts for agent cards, open peer messages and research
-  cards before the optional full read-only overview. Short pages use a shorter
-  panel height so an empty Activity surface does not dominate the workspace.
-  The overview closes with `Esc` or an outside click; VoiceOver receives
+- Activity has inline counts for agent cards, open peer messages, research
+  cards, memory keys and project progress before opening Mission Control.
+  Short pages use a shorter panel height so an empty Activity surface does
+  not dominate the workspace. Mission Control closes with `Esc` or an outside
+  click; the sticky note stays until the user closes it. VoiceOver receives
   labelled group rows for read-only entries and button rows for focusable
   agent/compatibility entries.
 - Choice rows expose their selected state as radio-style controls, destructive
@@ -692,14 +702,14 @@ Backpressure, PTY-Identität), die explizite Board-Kompatibilität sowie Layout-
 und Persistenzgrenzen. Die entfernten Claim-/Heavy-Run-/Orchestrator-
 Pure-Tests sind nicht mehr Teil des Targets.
 
-Aktueller Stand: **`PaintADE --selftest` → 79 passed, 0 failed**;
+Aktueller Stand: **`PaintADE --selftest` → 90 passed, 0 failed**;
 `PaintADEMCP --selftest` prüft weiterhin den Peer-Toolvertrag (inkl. optionalem
 Spawn-Namen und `conversation_id`/`--thread`-Weitergabe); `swift test` deckt zusätzlich Provider-Readiness-Fixtures,
 Board-CAS/Abandon/Wake-Cap, Peer-Inbox-CAS/Pull/Idempotenz, IntentParser/
 Phonetics, Canvas-Transform, Voice-Close-Targets, Speech-Input-Optionen,
-Grok-Confirm-User-Attestation, Voice-Inbox ohne Body und
-Legacy-Schema-Fail-soft ab (108 XCTest-Fälle; die finale Verifikation ist
-maßgeblich).
+Grok-Confirm-User-Attestation, Voice-Inbox ohne Body, Workspace-Desk/
+Progress/Sticky und Legacy-Schema-Fail-soft ab (122 XCTest-Fälle; die finale
+Verifikation ist maßgeblich).
 
 Live-Provider- und Mikrofonläufe bleiben separate manuelle Tests; ein grüner
 Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
@@ -725,6 +735,12 @@ Selftest beweist nicht automatisch eine echte OAuth-, PTY- oder Audio-Session.
   transaktionaler Inbox-Pull, Retention.
 - `PaintADE-mac/Sources/PaintADE/WindowManager.swift` — Agenten, Fenster,
   Spawn/Rollback, Close, Workspace-Vererbung, Layout-Save-Feedback.
+- `PaintADE-mac/Sources/PaintADE/WorkspaceDesk.swift` — Progress, Sticky Note
+  und Pin-Dokument über reservierte Shared-Memory-Keys.
+- `PaintADE-mac/Sources/PaintADE/ActivityOverviewPanel.swift` — Mission Control
+  (Team/Memory/Progress/Note).
+- `PaintADE-mac/Sources/PaintADE/StickyNotePanel.swift` — eine projektbezogene
+  Notiz; Senden tippt in das fokussierte Terminal.
 - `PaintADE-mac/Sources/PaintADE/ProjectPathPolicy.swift` — Projektordner-
   Grenze unter `PaintADE-Projekte`.
 - `PaintADE-mac/Sources/PaintADE/ProviderDelivery.swift` und

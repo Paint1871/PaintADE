@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private lazy var commandFeedbackPanel = CommandFeedbackPanelController(center: commandFeedback)
     private lazy var popup = CommandCenterPopup()
     private lazy var activityOverview = ActivityOverviewPanel()
+    private lazy var stickyNote = StickyNotePanel()
     private lazy var settingsPanel = SettingsPanel()
     private let onboardingStore = OnboardingStore()
     private lazy var onboardingPanel = OnboardingPanelController()
@@ -182,6 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popup.attach(to: commandBar.panel)
         activityOverview.screenProvider = workspaceScreen
         activityOverview.attach(to: backgroundWindow)
+        stickyNote.screenProvider = workspaceScreen
+        stickyNote.attach(to: backgroundWindow)
         settingsPanel.screenProvider = workspaceScreen
         settingsPanel.attach(to: backgroundWindow)
         onboardingPanel.screenProvider = workspaceScreen
@@ -257,6 +260,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         voice.onExternalConfirmationAnswer = { [weak self] decision in
             self?.resolveGrokConfirmation(decision) ?? false
+        }
+        voice.onShowDesk = { [weak self] page in
+            self?.openDesk(page)
         }
         self.voice = voice
 
@@ -371,7 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.popup.toggle()
         }
         commandBar.onOpenActivityOverview = { [weak self] in
-            self?.activityOverview.toggle()
+            self?.openDesk(.team)
         }
         commandBar.onOpenSettings = { [weak self] in
             self?.settingsPanel.toggle()
@@ -518,7 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // This row is an explicit "Open" action. It must be idempotent
             // even if a previous workspace-screen transition left the panel's
             // presentation request pending.
-            self?.activityOverview.show()
+            self?.openDesk(.team)
         }
         commandBar.setYoloMode(config.confirmMode == "yolo")
         commandBar.setAutoArrangeMode(windowManager.currentAutoArrangeMode)
@@ -527,12 +533,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         windowManager.onActivityChanged = { [weak self] in
             self?.activityOverview.refreshIfVisible()
+            self?.stickyNote.reloadIfVisible(force: false)
             self?.onboardingCoordinator?.refresh()
         }
         windowManager.onProjectsChanged = { [weak self] in
             guard let self else { return }
             self.rebuildProjektMenu()
             self.commandBar.setProjectLabel(self.windowManager.currentProject?.name ?? "(Standard)")
+            self.activityOverview.refreshIfVisible()
+            self.stickyNote.reloadIfVisible(force: true)
             self.onboardingCoordinator?.refresh()
         }
         rebuildProjektMenu()
@@ -587,6 +596,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 feedback.commandComplete("Settings opened")
             }
         }
+        popup.onOpenDesk = { [weak self] page in
+            guard let self else { return }
+            let title: String
+            switch page {
+            case .team: title = "Mission Control"
+            case .memory: title = "Memory"
+            case .progress: title = "Progress"
+            case .note: title = "Sticky note"
+            }
+            self.completeCommandAction(title) { feedback in
+                self.openDesk(page)
+                feedback.commandComplete("\(title) opened")
+            }
+        }
         popup.onSwitchProject = { [weak self] id in
             guard let self else { return }
             let project = self.windowManager.projects.first(where: { $0.id == id })
@@ -619,6 +642,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activityOverview.overviewProvider = { [weak self] in
             self?.windowManager.activityOverview() ?? WorkspaceActivityOverview(agents: [], messages: [], browsers: [])
         }
+        activityOverview.deskProvider = { [weak self] in
+            self?.windowManager.workspaceDeskSnapshot() ?? .empty
+        }
+        activityOverview.onDeskAction = { [weak self] action in
+            self?.handleDeskAction(action)
+        }
         activityOverview.boardSnapshotProvider = { [weak self] in
             guard let self else { return nil }
             guard self.windowManager.boardCenter.hasActiveSession else { return nil }
@@ -629,6 +658,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         activityOverview.onFocusAgent = { [weak self] name in
             _ = self?.windowManager.focus(name: name)
+        }
+        stickyNote.textProvider = { [weak self] in
+            self?.windowManager.loadStickyText() ?? ""
+        }
+        stickyNote.projectNameProvider = { [weak self] in
+            self?.windowManager.currentProject?.name ?? "Default page"
+        }
+        stickyNote.focusedAgentProvider = { [weak self] in
+            self?.windowManager.focusedVisibleAgentName()
+        }
+        stickyNote.pageIDProvider = { [weak self] in
+            self?.windowManager.deskPageID() ?? WorkspaceDesk.defaultPageID
+        }
+        stickyNote.onSave = { [weak self] text, pageID in
+            self?.windowManager.saveStickyText(text, pageID: pageID) ?? false
+        }
+        stickyNote.onSend = { [weak self] in
+            self?.sendStickyNoteThroughUserPath() ?? (false, nil, "Sticky note could not be sent.")
         }
 
         commandBar.onEmptyCommit = { [weak self] in self?.popup.show() }
@@ -1970,6 +2017,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         activityOverview.attach(to: backgroundWindow)
         activityOverview.reanchorWorkspace()
         activityOverview.bringToFront()
+        stickyNote.attach(to: backgroundWindow)
+        stickyNote.reanchorWorkspace()
         settingsPanel.attach(to: backgroundWindow)
         settingsPanel.reanchorWorkspace()
         onboardingPanel.attach(to: backgroundWindow)
@@ -3416,7 +3465,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openActivityOverviewMenu(_ sender: Any?) {
-        activityOverview.show()
+        openDesk(.team)
+    }
+
+    @objc private func openStickyNoteMenu(_ sender: Any?) {
+        openDesk(.note)
+    }
+
+    /// Sticky send uses SafetyGate + the user terminal write. It must not go
+    /// through IntentParser: words like "to" inside the note would be sliced.
+    private func sendStickyNoteThroughUserPath() -> (ok: Bool, name: String?, message: String) {
+        let text = windowManager.loadStickyText().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            return (false, nil, "Sticky note is empty.")
+        }
+        guard let name = windowManager.focusedVisibleAgentName() else {
+            return (false, nil, "Focus an agent first.")
+        }
+        guard let voice else {
+            return (false, name, "Command ingress is not ready.")
+        }
+        let visual = commandFeedback.begin(
+            input: text,
+            source: .typed,
+            displaySource: "STICKY NOTE"
+        )
+        commandFeedbackPanel.show()
+        voice.sendUserTask(to: name, text: text, source: .typed, feedback: visual)
+        return (true, name, "Sending to \(name)")
+    }
+
+    private func openDesk(_ page: WorkspaceDeskPage) {
+        switch page {
+        case .note:
+            stickyNote.show()
+        case .team, .memory, .progress:
+            activityOverview.show(page: page)
+        }
+    }
+
+    @discardableResult
+    private func handleDeskAction(_ action: WorkspaceDeskAction) -> String? {
+        switch action {
+        case .openSticky:
+            stickyNote.show()
+            return nil
+        case .sendSticky:
+            let result = sendStickyNoteThroughUserPath()
+            return result.message
+        default:
+            let message = windowManager.handleDeskAction(action)
+            activityOverview.refreshIfVisible()
+            return message
+        }
     }
 
     @objc private func arrangeWindows(_ sender: Any?) {
@@ -3568,12 +3669,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenu.addItem(commandCenterItem)
         self.commandCenterItem = commandCenterItem
         let activityOverviewItem = NSMenuItem(
-            title: "Activity overview…",
+            title: "Mission Control…",
             action: #selector(openActivityOverviewMenu(_:)),
-            keyEquivalent: ""
+            keyEquivalent: "m"
         )
+        activityOverviewItem.keyEquivalentModifierMask = [.command, .option]
         activityOverviewItem.target = self
         viewMenu.addItem(activityOverviewItem)
+        let stickyNoteItem = NSMenuItem(
+            title: "Sticky note…",
+            action: #selector(openStickyNoteMenu(_:)),
+            keyEquivalent: ""
+        )
+        stickyNoteItem.target = self
+        viewMenu.addItem(stickyNoteItem)
         let settingsItem = NSMenuItem(
             title: "Settings…",
             action: #selector(openSettingsMenu(_:)),

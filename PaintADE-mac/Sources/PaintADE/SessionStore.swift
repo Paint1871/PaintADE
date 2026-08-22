@@ -1129,11 +1129,33 @@ final class SessionStore {
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 
+    func loadPeerMemory(id: String) -> PeerMemoryEntry? {
+        loadPeerMemory(ids: [id], limit: 1).first
+    }
+
+    @discardableResult
+    func deletePeerMemory(id: String) -> Bool {
+        guard isOperational, let db else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM peer_memory WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            markQueryFailure("could not prepare peer-memory delete")
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindOptionalText(stmt, index: 1, value: id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            markQueryFailure("could not delete peer-memory row")
+            return false
+        }
+        return sqlite3_changes(db) > 0
+    }
+
     func loadPeerMemory(
         scope: PeerMemoryScope? = nil,
         scopeID: String? = nil,
         key: String? = nil,
         query: String? = nil,
+        ids: [String] = [],
         limit: Int = 50
     ) -> [PeerMemoryEntry] {
         guard isOperational, let db else { return [] }
@@ -1146,6 +1168,11 @@ final class SessionStore {
             filters.append("(memory_key LIKE ? OR value LIKE ?)")
             values.append("%\(query)%")
             values.append("%\(query)%")
+        }
+        if !ids.isEmpty {
+            let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ", ")
+            filters.append("id IN (\(placeholders))")
+            values.append(contentsOf: ids)
         }
         var sql = """
             SELECT id, scope, scope_id, memory_key, value, author_agent_id,

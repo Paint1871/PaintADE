@@ -1185,6 +1185,10 @@ final class CommandBarController {
         browser.target = self
         browser.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
         menu.addItem(browser)
+        let mission = NSMenuItem(title: "Mission Control", action: #selector(openMissionControlFromMenu), keyEquivalent: "")
+        mission.target = self
+        mission.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil)
+        menu.addItem(mission)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: plusButton.bounds.maxY + 6), in: plusButton)
     }
 
@@ -1196,6 +1200,10 @@ final class CommandBarController {
 
     @objc private func openBrowserFromMenu() {
         onOpenBrowser?()
+    }
+
+    @objc private func openMissionControlFromMenu() {
+        onOpenActivityOverview?()
     }
 
     private func dotImage(color: NSColor) -> NSImage {

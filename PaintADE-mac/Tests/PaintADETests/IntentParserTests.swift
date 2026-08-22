@@ -63,6 +63,24 @@ final class IntentParserTests: XCTestCase {
         XCTAssertEqual(unknown, .answer(clarification))
     }
 
+    func testDeskCommandsOpenSurfacesWithoutBecomingTasks() {
+        XCTAssertEqual(IntentParser.parse("Open Mission Control"), .showDesk(.team))
+        XCTAssertEqual(IntentParser.parse("Show memory"), .showDesk(.memory))
+        XCTAssertEqual(IntentParser.parse("Show progress"), .showDesk(.progress))
+        XCTAssertEqual(IntentParser.parse("Open sticky note"), .showDesk(.note))
+        XCTAssertEqual(
+            IntentParser.parse("Tell Skye to remember the memory leak", knownNames: names),
+            .sendTask(name: "Skye", text: "remember the memory leak")
+        )
+    }
+
+    func testTellWrapperSlicesWordsLikeToSoStickySendMustNotUseIt() {
+        XCTAssertEqual(
+            IntentParser.parse("Tell Skye: Remember to check the README", knownNames: names),
+            .sendTask(name: "Skye", text: "check the README")
+        )
+    }
+
     func testRouterNormalizesKnownProviderWithoutChangingTarget() {
         XCTAssertEqual(
             IntentRouter.normalize(

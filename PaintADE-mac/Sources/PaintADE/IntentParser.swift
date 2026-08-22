@@ -4,6 +4,7 @@ import Foundation
 enum VoiceIntent: Equatable {
     case open(providerID: String?, name: String?)
     case openBrowser
+    case showDesk(WorkspaceDeskPage)
     case focus(name: String)
     case sendTask(name: String, text: String)
     /// "Tell them to …" — address the most recently focused/open agent.
@@ -162,6 +163,7 @@ enum IntentParser {
             return intent
         }
         if let intent = parseSendTask(original, words: words, knownNames: knownNames) { return intent }
+        if let intent = parseDesk(text: text, words: words) { return intent }
         if browserWords.contains(where: { words.contains($0) }) { return .openBrowser }
         if let intent = parseOpen(words: words, knownNames: knownNames) { return intent }
         if let intent = parseClose(words: words, knownNames: knownNames) { return intent }
@@ -681,6 +683,32 @@ enum IntentParser {
             }
         }
         return .open(providerID: providerID, name: name)
+    }
+
+    private static func parseDesk(text: String, words: [String]) -> VoiceIntent? {
+        if text.contains("mission control")
+            || text.contains("activity overview")
+            || text.contains("workspace overview") {
+            return .showDesk(.team)
+        }
+        if text.contains("sticky note")
+            || text.contains("scratchpad")
+            || text.contains("scratch pad") {
+            return .showDesk(.note)
+        }
+        if text.contains("memory browser")
+            || text.contains("shared memory")
+            || text.contains("shared brain")
+            || (words.contains("memory") && words.contains(where: { ["open", "show", "zeig", "zeige"].contains($0) })) {
+            return .showDesk(.memory)
+        }
+        if text.contains("progress list")
+            || text.contains("show progress")
+            || text.contains("open progress")
+            || (words.contains("checklist") && words.contains(where: { ["open", "show", "zeig", "zeige"].contains($0) })) {
+            return .showDesk(.progress)
+        }
+        return nil
     }
 
     private static func parseClose(words: [String], knownNames: [String]) -> VoiceIntent? {

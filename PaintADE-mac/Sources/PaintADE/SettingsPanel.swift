@@ -219,7 +219,7 @@ private enum SettingsCategory: Int, CaseIterable {
         case .workspace: return "Wallpaper, readability, and card arrangement."
         case .shortcuts: return "Keyboard shortcuts and command-center access."
         case .safety: return "PaintADE confirmations for risky actions."
-        case .activity: return "A read-only view of workspace activity."
+        case .activity: return "Mission Control: team, memory, progress, and the sticky note."
         }
     }
 
@@ -1689,8 +1689,8 @@ final class SettingsPanel {
 
         let innerW = width - 20
         stack.addArrangedSubview(sectionLabel(
-            "Workspace activity",
-            subtitle: "Inspect agents, recent peer messages, and the latest audit events.",
+            "Mission Control",
+            subtitle: "Inspect agents, shared memory, project progress, and the latest audit events.",
             width: innerW
         ))
 
@@ -1730,13 +1730,37 @@ final class SettingsPanel {
             color: Accent.cyan.color,
             width: innerW
         ))
+        let memoryDetail: String
+        if overview.memoryUnavailable {
+            memoryDetail = "Memory unavailable"
+        } else if overview.memoryCount == 0 {
+            memoryDetail = "No shared memory keys"
+        } else {
+            memoryDetail = "\(overview.memoryCount) memory key\(overview.memoryCount == 1 ? "" : "s")"
+        }
+        stack.addArrangedSubview(infoRow(
+            title: "Memory",
+            detail: memoryDetail,
+            symbol: "brain",
+            color: overview.memoryUnavailable ? Accent.amber.color : Accent.purple.color,
+            width: innerW
+        ))
+        stack.addArrangedSubview(infoRow(
+            title: "Progress",
+            detail: overview.progressOpenCount == 0 && overview.progressDoneCount == 0
+                ? "No checklist on this project page"
+                : "\(overview.progressOpenCount) open · \(overview.progressDoneCount) done",
+            symbol: "checklist",
+            color: Accent.mint.color,
+            width: innerW
+        ))
 
-        let row = linkRow(title: "Open activity overview", symbol: "list.bullet.rectangle") { [weak self] in
+        let row = linkRow(title: "Open Mission Control", symbol: "square.grid.2x2") { [weak self] in
             self?.hide()
             self?.onOpenActivityOverview?()
         }
-        row.setAccessibilityLabel("Open activity overview")
-        row.setAccessibilityHelp("Open the read-only workspace activity overview")
+        row.setAccessibilityLabel("Open Mission Control")
+        row.setAccessibilityHelp("Open Mission Control for team, memory, progress, and the sticky note")
         stack.addArrangedSubview(row)
 
         NSLayoutConstraint.activate([
@@ -2298,6 +2322,7 @@ final class SettingsPanel {
         let cfg = configProvider?() ?? AppConfig.load()
         var rows: [(String, String, String)] = [
             ("⌘K", "Command Center", "Search agents and actions"),
+            ("⌥⌘M", "Mission Control", "Team, memory, progress, sticky note"),
             ("⌘,", "Settings", "Open this panel"),
         ]
         if cfg.voiceInterfaceEnabled {
@@ -2382,7 +2407,7 @@ final class SettingsPanel {
         card.addSubview(stack)
 
         let innerW = width - 20
-        stack.addArrangedSubview(linkRow(title: "Activity overview", symbol: "list.bullet.rectangle") { [weak self] in
+        stack.addArrangedSubview(linkRow(title: "Mission Control", symbol: "square.grid.2x2") { [weak self] in
             self?.hide()
             self?.onOpenActivityOverview?()
         })

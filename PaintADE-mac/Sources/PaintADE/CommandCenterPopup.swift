@@ -200,6 +200,7 @@ final class CommandCenterPopup {
     var onNewProject: (() -> Void)?
     var onOpenProject: (() -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onOpenDesk: ((WorkspaceDeskPage) -> Void)?
 
     /// Supplies and focuses the canonical field in the bottom command bar.
     var commandTextProvider: (() -> String)?
@@ -434,6 +435,42 @@ final class CommandCenterPopup {
             )
         }
 
+        add(
+            kind: .action,
+            title: "Mission Control",
+            subtitle: "Team, memory, progress, sticky note",
+            hint: "↵ open",
+            symbol: "square.grid.2x2",
+            accent: .cyan,
+            action: { [weak self] in self?.onOpenDesk?(.team) }
+        )
+        add(
+            kind: .action,
+            title: "Memory",
+            subtitle: "Browse shared, thread, and agent memory",
+            hint: "↵ open",
+            symbol: "brain",
+            accent: .purple,
+            action: { [weak self] in self?.onOpenDesk?(.memory) }
+        )
+        add(
+            kind: .action,
+            title: "Progress",
+            subtitle: "Open and done items for this project",
+            hint: "↵ open",
+            symbol: "checklist",
+            accent: .mint,
+            action: { [weak self] in self?.onOpenDesk?(.progress) }
+        )
+        add(
+            kind: .action,
+            title: "Sticky note",
+            subtitle: "One note · send types into the focused terminal",
+            hint: "↵ open",
+            symbol: "note.text",
+            accent: .amber,
+            action: { [weak self] in self?.onOpenDesk?(.note) }
+        )
         add(
             kind: .action,
             title: "Open browser",
