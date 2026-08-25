@@ -461,12 +461,33 @@ final class VoiceCoordinator {
             let detail: String
             switch page {
             case .team: detail = "Mission Control opened"
-            case .memory: detail = "Memory opened"
-            case .progress: detail = "Progress opened"
+            case .memory: detail = "Notes opened"
+            case .progress: detail = "Checklist opened"
             case .note: detail = "Sticky note opened"
             }
             feedback.commandComplete(detail)
             feedback.respond(detail)
+
+        case .remember(let text):
+            do {
+                let entry = try windowManager.saveUserMemoryNote(text)
+                onShowDesk?(.memory)
+                let title = WorkspaceDesk.displayTitle(forKey: entry.key)
+                feedback.commandComplete("Saved note \(title)")
+                feedback.respond("Saved note \(title)")
+            } catch let error as PeerMessagingError {
+                let message: String
+                switch error {
+                case .invalidArgs(let detail): message = detail
+                case .persistence: message = "Memory is temporarily unavailable."
+                default: message = "Note could not be saved."
+                }
+                feedback.commandFailed(message)
+                feedback.respond(message)
+            } catch {
+                feedback.commandFailed("Note could not be saved.")
+                feedback.respond("Note could not be saved.")
+            }
 
         case .focus(let name):
             if isNegated(transcript) {

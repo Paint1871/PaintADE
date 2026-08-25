@@ -2585,20 +2585,37 @@ final class WindowManager {
     ) throws -> [PeerMemoryEntry] {
         guard authority != .none else { throw PeerMessagingError.unauthorized }
         guard store.isOperational else { throw PeerMessagingError.persistence }
-        let entries = store.loadPeerMemory(scope: scope, scopeID: scopeID, key: key, query: query, limit: 200)
+        let rawQuery = query.flatMap { PeerMessaging.clean($0, max: 2_000) }
+        let useIndex = rawQuery != nil && key == nil
+        let entries = store.loadPeerMemory(
+            scope: scope,
+            scopeID: scopeID,
+            key: key,
+            query: useIndex ? nil : rawQuery,
+            limit: 200
+        )
         guard store.isOperational else { throw PeerMessagingError.persistence }
+        let scoped: [PeerMemoryEntry]
         switch authority {
         case .user:
-            return Array(entries.prefix(limit))
+            scoped = entries
         case .agent(let identity):
-            let visible = entries.filter { entry in
+            scoped = entries.filter { entry in
                 entry.scope == .shared || entry.scope == .thread ||
                     (entry.scope == .agent && entry.scopeID == identity.agentID)
             }
-            return Array(visible.prefix(max(1, min(limit, 200))))
         case .none:
             throw PeerMessagingError.unauthorized
         }
+        let visible: [PeerMemoryEntry]
+        if let key, !key.isEmpty {
+            visible = scoped
+        } else if let rawQuery {
+            visible = PeerMemoryIndex.matches(scoped, query: rawQuery)
+        } else {
+            visible = scoped.filter { !WorkspaceDesk.isReservedKey($0.key) }
+        }
+        return Array(visible.prefix(max(1, min(limit, 200))))
     }
 
     func statusInfo(name: String) -> (activity: AgentActivity, lastLine: String?, project: String?)? {
@@ -2743,6 +2760,15 @@ final class WindowManager {
             }
             guard saveProgressList(list) else { return "Progress could not be stored." }
             return nil
+        case .addMemory(let text):
+            do {
+                _ = try saveUserMemoryNote(text)
+                return nil
+            } catch let error as PeerMessagingError {
+                return memoryErrorMessage(error)
+            } catch {
+                return "Note could not be saved."
+            }
         case .removeProgress(let id):
             var list = workspaceDeskSnapshot().progress
             guard list.remove(id), saveProgressList(list) else {
@@ -2789,6 +2815,23 @@ final class WindowManager {
         var document = loadPinDocument()
         document.setPinned(id, pinned: pinned)
         return saveReservedMemory(key: WorkspaceDesk.pinsKey, value: document.encode())
+    }
+
+    @discardableResult
+    func saveUserMemoryNote(_ rawText: String) throws -> PeerMemoryEntry {
+        guard let value = PeerMessaging.clean(rawText, max: PeerMessaging.maxMemoryValueLength) else {
+            throw PeerMessagingError.invalidArgs("Add a short note first.")
+        }
+        guard let key = PeerMemoryIndex.key(from: value) else {
+            throw PeerMessagingError.invalidArgs("Add a short note first.")
+        }
+        return try writePeerMemory(
+            scope: .shared,
+            scopeID: nil,
+            key: key,
+            value: value,
+            authority: .user
+        )
     }
 
     private func deleteUserMemory(id: String) throws {

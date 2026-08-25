@@ -62,12 +62,17 @@ Dieses Dokument ist der schnelle Einstieg in die PaintADE-Codebasis. Es beschrei
   Settings ist über den Dock, **View → Settings…** und `⌘,` erreichbar und
   öffnet beim erneuten Anzeigen wieder die Overview. Die read-only Activity-
   Übersicht ist zusätzlich direkt über **View → Mission Control…** (`⌥⌘M`),
-  die Command-Suche und **+** erreichbar. Mission Control zeigt Team, Memory,
-  Progress und den Sticky-Note-Handoff. Memory/Progress/Notiz liegen in
-  reservierten Shared-Memory-Keys und ändern weder den MCP-Server noch den
-  User-/Voice-Direktpfad ins Terminal. Die Übersicht schließt per `Esc` oder
-  Klick außerhalb; VoiceOver erhält beschriftete Gruppen für reine Statuszeilen
-  sowie fokussierbare Button-Zeilen für Agenten.
+  die Command-Suche und **+** erreichbar. Mission Control hat zwei Tabs:
+  Team und Notes. Das Panel ist verschiebbar, hat einen Close-Button und
+  bleibt per `Esc` oder Klick außerhalb schließbar. Notes sind geteilte
+  Workspace-Notizen mit lesbaren Titeln, einem Add-Feld und Löschen; der
+  Text klappt nur nach einem Klick auf. Pin-UI, Related-Notes im Command-
+  Feedback und der Sticky-Tab gehören nicht in dieses Overlay. Die Sticky
+  Note bleibt ein eigenes Panel. Nutzer können Notizen in Mission Control
+  oder mit „Remember: …“ anlegen. Memory/Progress/Notiz liegen in reservierten
+  Shared-Memory-Keys und ändern weder den MCP-Server noch den
+  User-/Voice-Direktpfad ins Terminal. VoiceOver erhält beschriftete Gruppen
+  für reine Statuszeilen sowie fokussierbare Button-Zeilen für Agenten.
 - Ein leerer Erststart öffnet ein versioniertes Onboarding statt automatisch
   zwei Provider-Karten anzulegen: PATH-Check, optionale Projektauswahl,
   Berechtigungsmodus, optionale Grok-Voice-Verbindung, Agent-Start, eine feste

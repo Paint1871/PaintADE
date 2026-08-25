@@ -72,6 +72,14 @@ final class IntentParserTests: XCTestCase {
             IntentParser.parse("Tell Skye to remember the memory leak", knownNames: names),
             .sendTask(name: "Skye", text: "remember the memory leak")
         )
+        XCTAssertEqual(
+            IntentParser.parse("Remember: onboarding stays in the foreground"),
+            .remember(text: "onboarding stays in the foreground")
+        )
+        XCTAssertEqual(
+            IntentParser.parse("Merk dir dass Preview nur HTML nimmt"),
+            .remember(text: "Preview nur HTML nimmt")
+        )
     }
 
     func testTellWrapperSlicesWordsLikeToSoStickySendMustNotUseIt() {

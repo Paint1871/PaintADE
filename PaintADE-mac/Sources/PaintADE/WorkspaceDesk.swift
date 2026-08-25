@@ -36,8 +36,8 @@ enum WorkspaceDeskPage: String, CaseIterable, Equatable {
     var title: String {
         switch self {
         case .team: return "Team"
-        case .memory: return "Memory"
-        case .progress: return "Progress"
+        case .memory: return "Notes"
+        case .progress: return "Checklist"
         case .note: return "Note"
         }
     }
@@ -45,10 +45,144 @@ enum WorkspaceDeskPage: String, CaseIterable, Equatable {
     var symbol: String {
         switch self {
         case .team: return "person.2"
-        case .memory: return "brain"
+        case .memory: return "square.stack"
         case .progress: return "checklist"
         case .note: return "note.text"
         }
+    }
+
+    var help: String {
+        switch self {
+        case .team: return "Agents and cards on this page"
+        case .memory: return "Shared notes for this workspace"
+        case .progress: return "Checklist for this project page"
+        case .note: return "Scratch note for this project page"
+        }
+    }
+}
+
+extension WorkspaceDesk {
+    /// Human title for a memory key. Snake_case and kebab-case stay as storage
+    /// identifiers; Mission Control should not lead with those machine names.
+    static func displayTitle(forKey key: String) -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Untitled note" }
+        let spaced = trimmed
+            .replacingOccurrences(of: "[_\\-]+", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spaced.isEmpty else { return "Untitled note" }
+        return spaced.split(separator: " ").map { word in
+            guard let first = word.first else { return "" }
+            return String(first).uppercased() + word.dropFirst()
+        }.joined(separator: " ")
+    }
+
+    static func authorLabel(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "Unknown" }
+        if trimmed.caseInsensitiveCompare("user") == .orderedSame { return "You" }
+        return trimmed
+    }
+}
+
+/// Thin ranking over the existing key/value store. This is not embeddings,
+/// FTS, or prompt injection: it only makes pull-based notes easier to find.
+enum PeerMemoryIndex {
+    private static let stopWords: Set<String> = [
+        "the", "a", "an", "and", "or", "to", "of", "for", "in", "on", "is", "it",
+        "this", "that", "with", "from", "as", "at", "be", "by", "was", "are",
+        "were", "please", "could", "would", "should", "can", "just", "into",
+        "about", "your", "you", "me", "my", "our", "we", "them", "they",
+        "der", "die", "das", "und", "oder", "den", "dem", "des", "ein", "eine",
+        "einen", "einer", "mit", "von", "fuer", "für", "auf", "ist", "im", "ins",
+        "bitte", "dass", "daß",
+    ]
+
+    static func tokens(in text: String) -> [String] {
+        text.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { $0.count >= 3 && !stopWords.contains($0) }
+    }
+
+    static func matches(_ entries: [PeerMemoryEntry], query: String) -> [PeerMemoryEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return entries.filter { !WorkspaceDesk.isReservedKey($0.key) }
+        }
+        let notes = entries.filter { !WorkspaceDesk.isReservedKey($0.key) }
+        let words = tokens(in: trimmed)
+        let ranked = notes.compactMap { entry -> (PeerMemoryEntry, Int)? in
+            let score = score(entry, tokens: words, rawQuery: trimmed.lowercased())
+            return score > 0 ? (entry, score) : nil
+        }
+        .sorted { lhs, rhs in
+            if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+            if lhs.0.updatedAt != rhs.0.updatedAt { return lhs.0.updatedAt > rhs.0.updatedAt }
+            return lhs.0.id > rhs.0.id
+        }
+        return ranked.map(\.0)
+    }
+
+    /// High-confidence overlaps for a user task. Used only as a hint — never
+    /// written into the terminal payload.
+    static func related(_ entries: [PeerMemoryEntry], to task: String, limit: Int = 3) -> [PeerMemoryEntry] {
+        let words = tokens(in: task).filter { $0.count >= 4 }
+        guard !words.isEmpty else { return [] }
+        return matches(entries, query: task)
+            .filter { entry in
+                let key = searchableKey(entry)
+                return words.contains { key.contains($0) }
+            }
+            .prefix(max(1, min(limit, 5)))
+            .map { $0 }
+    }
+
+    static func key(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var words = tokens(in: trimmed)
+        if words.isEmpty {
+            words = trimmed.lowercased()
+                .split { !$0.isLetter && !$0.isNumber }
+                .map(String.init)
+                .filter { !$0.isEmpty }
+        }
+        guard !words.isEmpty else { return nil }
+        let slug = words.prefix(6).joined(separator: "_")
+        let clipped = String(slug.prefix(PeerMessaging.maxKeyLength))
+        return clipped.isEmpty ? nil : clipped
+    }
+
+    private static func score(_ entry: PeerMemoryEntry, tokens: [String], rawQuery: String) -> Int {
+        let key = searchableKey(entry)
+        let value = entry.value.lowercased()
+        let title = WorkspaceDesk.displayTitle(forKey: entry.key).lowercased()
+        if tokens.isEmpty {
+            return (key.contains(rawQuery) || value.contains(rawQuery) || title.contains(rawQuery)) ? 1 : 0
+        }
+        var score = 0
+        var keyHits = 0
+        var valueHits = 0
+        for token in tokens {
+            if key.contains(token) || title.contains(token) {
+                keyHits += 1
+                score += 3
+            } else if value.contains(token) {
+                valueHits += 1
+                score += 1
+            }
+        }
+        if keyHits == tokens.count { score += 4 }
+        if keyHits + valueHits == tokens.count { score += 1 }
+        return score
+    }
+
+    private static func searchableKey(_ entry: PeerMemoryEntry) -> String {
+        (entry.key + " " + WorkspaceDesk.displayTitle(forKey: entry.key))
+            .lowercased()
+            .replacingOccurrences(of: "[_\\-]+", with: " ", options: .regularExpression)
     }
 }
 
@@ -56,6 +190,7 @@ enum WorkspaceDeskAction: Equatable {
     case toggleProgress(String)
     case addProgress(String)
     case removeProgress(String)
+    case addMemory(String)
     case pinMemory(String, Bool)
     case deleteMemory(String)
     case openSticky

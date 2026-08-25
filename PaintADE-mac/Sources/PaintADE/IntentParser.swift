@@ -9,6 +9,8 @@ enum VoiceIntent: Equatable {
     case sendTask(name: String, text: String)
     /// "Tell them to …" — address the most recently focused/open agent.
     case sendTaskToFocused(text: String)
+    /// Save a workspace note. Agent-directed "tell X to remember …" stays a send.
+    case remember(text: String)
     case close(name: String)
     case status(name: String?)
     case showAll
@@ -163,6 +165,7 @@ enum IntentParser {
             return intent
         }
         if let intent = parseSendTask(original, words: words, knownNames: knownNames) { return intent }
+        if let intent = parseRemember(original, text: text, words: words) { return intent }
         if let intent = parseDesk(text: text, words: words) { return intent }
         if browserWords.contains(where: { words.contains($0) }) { return .openBrowser }
         if let intent = parseOpen(words: words, knownNames: knownNames) { return intent }
@@ -683,6 +686,35 @@ enum IntentParser {
             }
         }
         return .open(providerID: providerID, name: name)
+    }
+
+    private static func parseRemember(
+        _ original: String,
+        text: String,
+        words: [String]
+    ) -> VoiceIntent? {
+        if words.contains(where: { sendTriggers.contains($0) }) { return nil }
+        let prefixes = [
+            "remember that ",
+            "remember: ",
+            "remember ",
+            "save a note ",
+            "note to self ",
+            "merk dir dass ",
+            "merk dir: ",
+            "merk dir ",
+            "merke dir ",
+            "notiere: ",
+            "notiere ",
+        ]
+        for prefix in prefixes where text.hasPrefix(prefix) {
+            guard original.count >= prefix.count else { continue }
+            let body = String(original.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard body.count >= 8 else { return nil }
+            return .remember(text: body)
+        }
+        return nil
     }
 
     private static func parseDesk(text: String, words: [String]) -> VoiceIntent? {

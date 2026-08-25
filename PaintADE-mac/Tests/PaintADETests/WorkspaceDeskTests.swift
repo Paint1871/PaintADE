@@ -2,6 +2,46 @@ import XCTest
 @testable import PaintADE
 
 final class WorkspaceDeskTests: XCTestCase {
+    func testMemoryKeysRenderAsHumanTitles() {
+        XCTAssertEqual(WorkspaceDesk.displayTitle(forKey: "onboarding_foreground_rule"), "Onboarding Foreground Rule")
+        XCTAssertEqual(WorkspaceDesk.displayTitle(forKey: "Marshall_Deutschland_Quellen"), "Marshall Deutschland Quellen")
+        XCTAssertEqual(WorkspaceDesk.displayTitle(forKey: "  build-note  "), "Build Note")
+        XCTAssertEqual(WorkspaceDesk.displayTitle(forKey: "   "), "Untitled note")
+        XCTAssertEqual(WorkspaceDesk.authorLabel(for: "user"), "You")
+        XCTAssertEqual(WorkspaceDesk.authorLabel(for: "Keno"), "Keno")
+        XCTAssertEqual(WorkspaceDesk.authorLabel(for: "  "), "Unknown")
+        XCTAssertEqual(WorkspaceDeskPage.memory.symbol, "square.stack")
+        XCTAssertEqual(WorkspaceDeskPage.memory.help, "Shared notes for this workspace")
+    }
+
+    func testMemorySearchRanksKeyTokensAndSkipsReservedRows() {
+        let now = Date()
+        func entry(id: String, key: String, value: String) -> PeerMemoryEntry {
+            PeerMemoryEntry(
+                id: id,
+                scope: .shared,
+                scopeID: "workspace",
+                key: key,
+                value: value,
+                authorAgentID: nil,
+                authorName: "user",
+                createdAt: now,
+                updatedAt: now
+            )
+        }
+        let notes = [
+            entry(id: "1", key: "Marshall_Deutschland_Quellen", value: "Archive links"),
+            entry(id: "2", key: "build-note", value: "keep the MCP contract"),
+            entry(id: "3", key: WorkspaceDesk.progressKey, value: #"{"items":[]}"#),
+        ]
+        let matches = PeerMemoryIndex.matches(notes, query: "Marshall Deutschland")
+        XCTAssertEqual(matches.map(\.key), ["Marshall_Deutschland_Quellen"])
+        XCTAssertEqual(PeerMemoryIndex.key(from: "Onboarding stays in the foreground"), "onboarding_stays_foreground")
+        let related = PeerMemoryIndex.related(notes, to: "Research Marshall Deutschland sources")
+        XCTAssertEqual(related.map(\.key), ["Marshall_Deutschland_Quellen"])
+        XCTAssertTrue(PeerMemoryIndex.related(notes, to: "please check this").isEmpty)
+    }
+
     func testReservedKeysStayOnTheExistingMemorySurface() {
         XCTAssertEqual(WorkspaceDesk.progressKey, "paintade.progress")
         XCTAssertEqual(WorkspaceDesk.stickyKey, "paintade.sticky")

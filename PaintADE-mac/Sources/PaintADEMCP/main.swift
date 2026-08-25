@@ -599,19 +599,19 @@ enum PaintADEMCP {
         ),
         tool(
             "paintade_memory_write",
-            "Write one durable shared, thread, or private-agent memory entry.",
+            "Save one durable workspace fact or decision. Use a short human key. Do not write at startup.",
             ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": conversationID, "conversation_id": conversationID, "key": memoryKey, "value": ["type": "string", "minLength": 1, "maxLength": 20_000]],
             ["scope", "key", "value"]
         ),
         tool(
             "paintade_memory_read",
-            "Read durable memory without injecting it into every prompt.",
+            "Read durable workspace notes without injecting them into every prompt. Use a key when you already know it.",
             ["scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "scope_id": conversationID, "conversation_id": conversationID, "key": memoryKey, "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
             []
         ),
         tool(
             "paintade_memory_search",
-            "Search visible durable memory by key or value.",
+            "Search workspace notes by topic when the current task continues earlier work. Do not search at startup or poll.",
             ["query": searchQuery, "scope": ["type": "string", "enum": ["shared", "thread", "agent"]], "limit": ["type": "integer", "minimum": 1, "maximum": 200]],
             ["query"]
         ),

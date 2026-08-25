@@ -69,6 +69,35 @@ final class CommandFeedbackTests: XCTestCase {
         XCTAssertEqual(center.entries.first?.peerMessageID, base.id)
     }
 
+    func testRelatedMemoryAnnotationSurvivesPeerStatusUpdates() {
+        let center = CommandFeedbackCenter()
+        let channel = center.begin(input: "Research Marshall", source: .typed)
+        channel.annotate("Related notes: Marshall Deutschland Quellen")
+        let created = Date(timeIntervalSince1970: 1_700_000_100)
+        var message = PeerMessage(
+            id: "feedback-related-peer",
+            senderAgentID: nil,
+            senderName: "Du",
+            targetAgentID: "worker-id",
+            targetName: "Worker",
+            body: "Research Marshall",
+            conversationID: nil,
+            replyToID: nil,
+            status: .queued,
+            createdAt: created,
+            deliveredAt: nil,
+            inboxReadAt: nil,
+            completedAt: nil,
+            error: nil
+        )
+        channel.peerMessageCreated(message)
+        message.status = .delivered
+        message.deliveredAt = created.addingTimeInterval(1)
+        center.update(message)
+        XCTAssertEqual(center.entries.first?.state, .delivered)
+        XCTAssertEqual(center.entries.first?.annotation, "Related notes: Marshall Deutschland Quellen")
+    }
+
     func testCompositeFeedbackForwardsTheSameLifecycleToBothChannels() {
         let first = FeedbackSpy()
         let second = FeedbackSpy()

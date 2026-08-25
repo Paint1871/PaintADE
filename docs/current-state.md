@@ -500,12 +500,22 @@ UI-Orientierung:
   **View → Settings…**, and `⌘,`; reopening it returns to the Overview. The
   read-only Activity overview is also directly reachable from
   **View → Mission Control…** (`⌥⌘M`), the command search, and **+**.
-- Mission Control is the first-class workspace map: Team, Memory, Progress
-  and a sticky-note hand-off. Memory, progress and the sticky note persist in
-  reserved shared-memory keys (`paintade.progress`, `paintade.sticky`,
-  `paintade.pins`) so agents can already read or write them through the
-  existing memory tools. The MCP server, inbox pull and user/voice terminal
-  delivery are unchanged. Sending the sticky note uses SafetyGate and then
+- Mission Control is a movable two-tab map: **Team** (open agents and
+  browser cards) and **Notes** (shared workspace notes). It has a close
+  button and still dismisses with `Esc` or an outside click. Notes use
+  human titles, an add field, click-to-expand body and delete — not a key
+  dump, pin UI or always-open detail pane. Search appears once there are
+  several notes. The sticky note stays its own panel; a command-only
+  checklist remains behind “Show progress”. Memory, progress and the sticky
+  note persist in reserved shared-memory keys (`paintade.progress`,
+  `paintade.sticky`, `paintade.pins`) so agents can already read or write
+  them through the existing memory tools. Shared-note search is
+  token-ranked; reserved desk keys stay out of listings. Users can add a
+  note in Mission Control or with “Remember: …”; “Tell Keno to remember …”
+  stays a send. A user/voice task body is never rewritten with notes.
+  Agents still pull via `memory_search` / `memory_read` and must not search
+  at startup. The MCP server, inbox pull and user/voice terminal delivery
+  are unchanged. Sending the sticky note uses SafetyGate and then
   `sendPeerMessageFromUser` with the note text unchanged. It does not wrap
   the note in `Tell …` for IntentParser, so words like "to" stay in the
   terminal write. It is not an inbox wake-up.
@@ -514,12 +524,12 @@ UI-Orientierung:
   running and `Stop` is unavailable while it is idle. Connections names the
   Grok OAuth path and the not-yet-wired OpenAI/GPT API-key path separately.
 - Activity has inline counts for agent cards, open peer messages, research
-  cards, memory keys and project progress before opening Mission Control.
+  cards, shared notes and project progress before opening Mission Control.
   Short pages use a shorter panel height so an empty Activity surface does
-  not dominate the workspace. Mission Control closes with `Esc` or an outside
-  click; the sticky note stays until the user closes it. VoiceOver receives
-  labelled group rows for read-only entries and button rows for focusable
-  agent/compatibility entries.
+  not dominate the workspace. Mission Control closes with the close button,
+  `Esc`, or an outside click; the sticky note stays until the user closes it.
+  VoiceOver receives labelled group rows for read-only entries and button
+  rows for focusable agent/compatibility entries.
 - Choice rows expose their selected state as radio-style controls, destructive
   actions are marked separately, and the panel remains accessible to VoiceOver.
 - Translucente Terminal-Karten mit leichtem Blur/Tint.

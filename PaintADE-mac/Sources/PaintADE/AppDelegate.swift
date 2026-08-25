@@ -601,8 +601,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let title: String
             switch page {
             case .team: title = "Mission Control"
-            case .memory: title = "Memory"
-            case .progress: title = "Progress"
+            case .memory: title = "Notes"
+            case .progress: title = "Checklist"
             case .note: title = "Sticky note"
             }
             self.completeCommandAction(title) { feedback in
@@ -652,9 +652,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return nil }
             guard self.windowManager.boardCenter.hasActiveSession else { return nil }
             return try? self.windowManager.boardCenter.snapshot(for: .user)
-        }
-        activityOverview.auditProvider = { [weak self] in
-            self?.audit.recent ?? []
         }
         activityOverview.onFocusAgent = { [weak self] name in
             _ = self?.windowManager.focus(name: name)

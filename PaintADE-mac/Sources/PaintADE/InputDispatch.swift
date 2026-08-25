@@ -24,6 +24,9 @@ protocol FeedbackChannel: AnyObject {
         detail: String,
         targetName: String?
     )
+
+    /// Extra session-only hint that peer-status updates must not overwrite.
+    func annotate(_ text: String)
 }
 
 extension FeedbackChannel {
@@ -33,6 +36,7 @@ extension FeedbackChannel {
         detail: String,
         targetName: String? = nil
     ) {}
+    func annotate(_ text: String) {}
 
     func commandRouting(_ detail: String = "Processing") {
         commandState(.routing, detail: detail, targetName: nil)
@@ -95,6 +99,7 @@ struct CommandFeedbackEntry: Equatable, Identifiable {
     var detail: String
     var createdAt: Date
     var peerMessageID: String?
+    var annotation: String?
 }
 
 /// Ephemeral UI state only. Command text is never persisted or audited here.
@@ -117,7 +122,8 @@ final class CommandFeedbackCenter {
             state: .routing,
             detail: "Processing",
             createdAt: Date(),
-            peerMessageID: nil
+            peerMessageID: nil,
+            annotation: nil
         )
         entries.insert(entry, at: 0)
         notify()
@@ -150,6 +156,14 @@ final class CommandFeedbackCenter {
         entries[index].state = state
         entries[index].detail = detail
         if let targetName { entries[index].targetName = targetName }
+        notify()
+    }
+
+    fileprivate func annotate(_ text: String, for entryID: String) {
+        guard let index = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        let clipped = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clipped.isEmpty else { return }
+        entries[index].annotation = clipped
         notify()
     }
 
@@ -206,6 +220,7 @@ final class CommandFeedbackChannel: FeedbackChannel {
 
     func respond(_ text: String) { center?.respond(text, for: entryID) }
     func peerMessageCreated(_ message: PeerMessage) { center?.peerMessageCreated(message, for: entryID) }
+    func annotate(_ text: String) { center?.annotate(text, for: entryID) }
     func commandState(
         _ state: CommandFeedbackState,
         detail: String,
@@ -230,6 +245,10 @@ final class CompositeFeedbackChannel: FeedbackChannel {
 
     func peerMessageCreated(_ message: PeerMessage) {
         channels.forEach { $0.peerMessageCreated(message) }
+    }
+
+    func annotate(_ text: String) {
+        channels.forEach { $0.annotate(text) }
     }
 
     func commandState(

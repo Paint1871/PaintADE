@@ -1435,7 +1435,8 @@ final class CommandFeedbackPanelController {
         let age = seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m"
         let source = entry.sourceLabel ?? (entry.source == .voice ? "VOICE" : "TEXT")
         let target = entry.targetName.map { " → \($0)" } ?? ""
-        return "\(entry.state.label.padding(toLength: 14, withPad: " ", startingAt: 0)) \(source.padding(toLength: 12, withPad: " ", startingAt: 0)) \(short(entry.detail, 56))\(target)  \(age)"
+        let related = entry.annotation.map { " · \($0)" } ?? ""
+        return "\(entry.state.label.padding(toLength: 14, withPad: " ", startingAt: 0)) \(source.padding(toLength: 12, withPad: " ", startingAt: 0)) \(short(entry.detail, 48))\(related)\(target)  \(age)"
     }
 
     private func short(_ value: String, _ limit: Int) -> String {

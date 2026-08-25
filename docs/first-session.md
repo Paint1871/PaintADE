@@ -106,6 +106,8 @@ paintade peer_complete <message-id> complete
 paintade memory_search "README" --scope shared
 ```
 
+`memory_search` ranks token overlap (so `Marshall Deutschland` finds `Marshall_Deutschland_Quellen`). PaintADE does not inject notes into a new terminal; agents search when the current task continues earlier work. A typed `Remember: …` saves a workspace note without sending a peer task.
+
 Die MCP-Namen sind die entsprechenden `paintade_*`-Tools:
 `paintade_list_agents`, `paintade_spawn`, `paintade_send`, `paintade_inbox`,
 `paintade_get_message`, `paintade_complete_message`,

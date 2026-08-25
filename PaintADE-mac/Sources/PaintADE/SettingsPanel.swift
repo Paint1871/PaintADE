@@ -219,7 +219,7 @@ private enum SettingsCategory: Int, CaseIterable {
         case .workspace: return "Wallpaper, readability, and card arrangement."
         case .shortcuts: return "Keyboard shortcuts and command-center access."
         case .safety: return "PaintADE confirmations for risky actions."
-        case .activity: return "Mission Control: team, memory, progress, and the sticky note."
+        case .activity: return "Mission Control: agents and workspace notes."
         }
     }
 
@@ -1690,7 +1690,7 @@ final class SettingsPanel {
         let innerW = width - 20
         stack.addArrangedSubview(sectionLabel(
             "Mission Control",
-            subtitle: "Inspect agents, shared memory, project progress, and the latest audit events.",
+            subtitle: "Inspect agents and shared workspace notes.",
             width: innerW
         ))
 
@@ -1734,14 +1734,14 @@ final class SettingsPanel {
         if overview.memoryUnavailable {
             memoryDetail = "Memory unavailable"
         } else if overview.memoryCount == 0 {
-            memoryDetail = "No shared memory keys"
+            memoryDetail = "No shared notes"
         } else {
-            memoryDetail = "\(overview.memoryCount) memory key\(overview.memoryCount == 1 ? "" : "s")"
+            memoryDetail = "\(overview.memoryCount) shared note\(overview.memoryCount == 1 ? "" : "s")"
         }
         stack.addArrangedSubview(infoRow(
             title: "Memory",
             detail: memoryDetail,
-            symbol: "brain",
+            symbol: "square.stack",
             color: overview.memoryUnavailable ? Accent.amber.color : Accent.purple.color,
             width: innerW
         ))
@@ -1760,7 +1760,7 @@ final class SettingsPanel {
             self?.onOpenActivityOverview?()
         }
         row.setAccessibilityLabel("Open Mission Control")
-        row.setAccessibilityHelp("Open Mission Control for team, memory, progress, and the sticky note")
+        row.setAccessibilityHelp("Open Mission Control for agents and workspace notes")
         stack.addArrangedSubview(row)
 
         NSLayoutConstraint.activate([
@@ -2322,7 +2322,7 @@ final class SettingsPanel {
         let cfg = configProvider?() ?? AppConfig.load()
         var rows: [(String, String, String)] = [
             ("⌘K", "Command Center", "Search agents and actions"),
-            ("⌥⌘M", "Mission Control", "Team, memory, progress, sticky note"),
+            ("⌥⌘M", "Mission Control", "Agents and workspace notes"),
             ("⌘,", "Settings", "Open this panel"),
         ]
         if cfg.voiceInterfaceEnabled {
