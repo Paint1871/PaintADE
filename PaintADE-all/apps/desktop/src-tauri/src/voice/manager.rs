@@ -79,6 +79,7 @@ impl VoiceManager {
         host: DesktopHost,
         model: String,
         voice: String,
+        idle_timeout_sec: f64,
     ) -> Result<(), String> {
         if self.realtime_active.load(Ordering::SeqCst) {
             return Ok(());
@@ -100,6 +101,7 @@ impl VoiceManager {
             model,
             voice,
             Arc::clone(&self.realtime_active),
+            idle_timeout_sec,
         );
         *self.realtime.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
         Ok(())

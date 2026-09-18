@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -235,15 +235,26 @@ pub fn start(
     model: String,
     voice: String,
     active: Arc<AtomicBool>,
+    idle_timeout_sec: f64,
 ) -> RealtimeSession {
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(run(app, host, oauth, model, voice, cancel_rx, active));
+    let task = tokio::spawn(run(
+        app,
+        host,
+        oauth,
+        model,
+        voice,
+        cancel_rx,
+        active,
+        idle_timeout_sec,
+    ));
     RealtimeSession {
         cancel: cancel_tx,
         task,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     app: AppHandle,
     host: DesktopHost,
@@ -252,9 +263,20 @@ async fn run(
     voice: String,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     active: Arc<AtomicBool>,
+    idle_timeout_sec: f64,
 ) {
     emit_state(&app, "Connecting to Grok Realtime …");
-    if let Err(error) = run_inner(&app, host, oauth, model, voice, &mut cancel).await {
+    if let Err(error) = run_inner(
+        &app,
+        host,
+        oauth,
+        model,
+        voice,
+        &mut cancel,
+        idle_timeout_sec,
+    )
+    .await
+    {
         emit_error(&app, &error.to_string());
     }
     active.store(false, Ordering::SeqCst);
@@ -268,6 +290,7 @@ async fn run_inner(
     model: String,
     voice: String,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
+    idle_timeout_sec: f64,
 ) -> Result<(), VoiceError> {
     let bearer = oauth
         .bearer_token()
@@ -326,15 +349,41 @@ async fn run_inner(
     let mut mic_buffer: Vec<i16> = Vec::with_capacity(MIC_CHUNK_SAMPLES * 2);
     let mut session_error: Option<VoiceError> = None;
 
+    // Port of the Swift idle guard: only real speech energy resets it — a
+    // silent microphone must not keep a paid Realtime session alive
+    // forever. `0` (or non-finite garbage) disables the monitor.
+    let idle_timeout = (idle_timeout_sec.is_finite() && idle_timeout_sec > 0.0)
+        .then(|| Duration::from_secs_f64(idle_timeout_sec.min(3600.0)));
+    let mut last_speech = Instant::now();
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         tokio::select! {
             biased;
             _ = cancel.changed() => break,
+            _ = idle_tick.tick(), if idle_timeout.is_some() => {
+                if last_speech.elapsed() >= idle_timeout.unwrap_or_default() {
+                    emit_state(app, "Voice ended · inactivity");
+                    break;
+                }
+            }
             mic = mic_rx.recv() => {
                 let Some(chunk) = mic else { break };
                 mic_buffer.extend_from_slice(&chunk);
                 while mic_buffer.len() >= MIC_CHUNK_SAMPLES {
                     let frame: Vec<i16> = mic_buffer.drain(..MIC_CHUNK_SAMPLES).collect();
+                    // Gate-blocked frames never reach this loop, so the RMS
+                    // check stays inside the same `!inputBlocked` scope as
+                    // Swift's capture callback.
+                    let energy: f64 = frame
+                        .iter()
+                        .map(|sample| (*sample as f64 / 32768.0).powi(2))
+                        .sum::<f64>()
+                        / frame.len() as f64;
+                    if energy.sqrt() >= 0.012 {
+                        last_speech = Instant::now();
+                    }
                     let encoded = base64::engine::general_purpose::STANDARD.encode(
                         frame.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>(),
                     );

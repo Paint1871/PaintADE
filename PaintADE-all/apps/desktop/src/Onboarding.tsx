@@ -4,12 +4,15 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   agentSpawn,
   createProject,
+  getConfig,
   getOnboardingState,
   openProject,
   providerProbe,
   selectProject,
   sendPeer,
+  setConfig,
   setOnboardingState,
+  voiceStatus,
   type ProviderProbeRow,
 } from "./pty";
 
@@ -81,6 +84,7 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
   const [provider, setProvider] = useState<string | null>(null);
   const [permission, setPermission] = useState<PermissionMode>("normal");
   const [voiceChoice, setVoiceChoice] = useState<VoiceChoice>("undecided");
+  const [voiceOauth, setVoiceOauth] = useState<"connected" | "other" | null>(null);
   const [agentID, setAgentID] = useState<string | null>(null);
   const [pendingAgent, setPendingAgent] = useState<{ id: string; name: string; provider: string } | null>(null);
   const [sampleMessageID, setSampleMessageID] = useState<string | null>(null);
@@ -112,6 +116,17 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
       .catch(() => undefined);
     return () => { disposed = true; };
   }, []);
+
+  // Enable Voice stays gated on the Grok CLI session — re-check whenever the
+  // voice step is shown so a CLI sign-in between steps is picked up.
+  useEffect(() => {
+    if (STEP_KEYS[step] !== "voice") return;
+    let disposed = false;
+    void voiceStatus()
+      .then((status) => { if (!disposed) setVoiceOauth(status.oauth === "connected" ? "connected" : "other"); })
+      .catch(() => { if (!disposed) setVoiceOauth("other"); });
+    return () => { disposed = true; };
+  }, [step]);
 
   const persist = (patch: { status?: string; step?: number; provider?: string | null; permission?: PermissionMode; voice?: VoiceChoice; agent?: string | null; sample?: string | null }) => {
     const nextStep = patch.step ?? step;
@@ -319,6 +334,10 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
     setVoiceChoice(choice);
     setError(null);
     persist({ voice: choice });
+    // The choice lands in AppConfig immediately — surviving a later Skip.
+    void getConfig()
+      .then((config) => setConfig({ ...config, voiceInterfaceEnabled: choice === "connect" }))
+      .catch(() => undefined);
   };
 
   const makeProject = () => {
@@ -512,12 +531,13 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
 
           {STEP_KEYS[step] === "voice" ? <>
             <h1>Choose your interaction mode</h1>
-            <p>Text only keeps the microphone, Buddy, and voice controls off. Enable Voice if you want Fusion push-to-talk or the optional Grok Realtime path. No microphone permission is requested until you use Voice.</p>
-            <InfoCard title="Voice" detail="Voice ships in a later PaintADE release. Text only stays on." />
+            <p>Text only keeps the microphone and voice controls off. Enable Voice for Grok Realtime speech and spoken status updates. No microphone permission is requested until you use Voice.</p>
+            <InfoCard title="Voice" detail={voiceOauth === "connected" ? "Grok sign-in found — Realtime voice and spoken status updates are ready." : "Voice needs the Grok CLI sign-in first — run `grok` once and authorize. Text only stays on meanwhile."} />
             <div className="onboarding-row">
-              <button type="button" className="onboarding-secondary" disabled title="Voice ships in a later PaintADE release. Text only stays on.">Enable Voice</button>
+              <button type="button" className={`onboarding-secondary${voiceChoice === "connect" ? " is-primary" : ""}`} disabled={voiceOauth !== "connected"} title={voiceOauth === "connected" ? "Enable Grok Realtime voice" : "Sign in to the Grok CLI first (run `grok` once)"} onClick={() => pickVoice("connect")}>{voiceChoice === "connect" ? "✓ Voice" : "Enable Voice"}</button>
               <button type="button" className={`onboarding-secondary${voiceChoice === "later" ? " is-primary" : ""}`} onClick={() => pickVoice("later")}>{voiceChoice === "later" ? "✓ Text only" : "Text only"}</button>
             </div>
+            {voiceChoice === "connect" ? <p>Voice controls are on. Manage Grok voice and TTS under Settings → Voice.</p> : null}
             {voiceChoice === "later" ? <p>Text only is active. You can enable Voice later under Settings → Voice.</p> : null}
           </> : null}
 

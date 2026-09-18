@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { getConfig, providerProbe, setConfig, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
+import { getConfig, providerProbe, setConfig, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
 import type { ProviderProbeRow } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
@@ -445,6 +445,15 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                     {TTS_ROWS.map((row) => (
                       <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.ttsEngine === row.value} onPick={() => update("ttsEngine", row.value)} />
                     ))}
+                    <button
+                      type="button"
+                      className="settings-pill"
+                      disabled={config.ttsEngine !== "grok" || voice?.oauth !== "connected"}
+                      title={config.ttsEngine !== "grok" ? "Pick the Grok TTS engine first" : voice?.oauth !== "connected" ? "Grok sign-in required" : "Play a short Grok TTS sample"}
+                      onClick={() => { void voiceSpeak("PaintADE. The voice is ready.").catch((error: unknown) => onFeedback(String(error))); }}
+                    >
+                      Test voice
+                    </button>
                   </section>
 
                   <section className="settings-section">

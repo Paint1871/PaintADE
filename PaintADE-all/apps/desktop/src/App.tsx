@@ -181,6 +181,10 @@ function App() {
     label: voiceLabel,
     onToggle: toggleVoice,
   };
+  // Menu accelerators fire outside the mount effect — route through a ref so
+  // ⌥⌘V always sees the current session state instead of a stale closure.
+  const toggleVoiceRef = useRef(toggleVoice);
+  toggleVoiceRef.current = toggleVoice;
 
   const setFeedback = (text: string): string => {
     const parts = text.split("·").map((part) => part.trim()).filter(Boolean);
@@ -265,6 +269,7 @@ function App() {
     void listenMenuAction((id) => {
       if (id === "command-search") { setSelectedSuggestion(0); setSearchOpen(true); commandRef.current?.focus(); }
       else if (id === "settings") setShowSettings(true);
+      else if (id === "voice-toggle") toggleVoiceRef.current();
       else if (id === "onboarding") reopenOnboarding();
       else if (id === "new-project") setNewProjectOpen(true);
       else if (id === "open-project") openProjectFolder();
@@ -866,7 +871,7 @@ function App() {
       </section>
     </div> : null}
     {confirmation ? <div className="confirmation-card" role="dialog" aria-label="Safety confirmation"><div className="confirmation-card-head"><span className="confirmation-card-dot" aria-hidden="true" />CONFIRMATION</div><p>{confirmation.text}</p><div className="confirmation-actions"><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>Yes</button><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>No</button></div></div> : null}
-    {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => setShowOnboarding(false)} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text })} /> : null}
+    {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text })} /> : null}
     {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onVoiceEnabledChange={setVoiceEnabled} /> : null}
   </div>;
 }

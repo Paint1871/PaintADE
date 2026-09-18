@@ -377,6 +377,8 @@ button { -webkit-tap-highlight-color: transparent; }
 .settings-pill-row { display: flex; gap: 8px; margin-top: 4px; }
 .settings-pill { height: 30px; padding: 0 14px; color: rgba(223, 227, 233, 0.78); background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(188, 221, 234, 0.14); border-radius: 15px; font-family: var(--pa-mono); font-size: 11px; font-weight: 500; cursor: pointer; }
 .settings-pill:hover { background: rgba(255, 255, 255, 0.085); }
+.settings-pill:disabled { opacity: 0.42; cursor: default; }
+.settings-pill:disabled:hover { background: rgba(255, 255, 255, 0.045); }
 .settings-pill.is-emphasis { color: #6fb3c7; border-color: rgba(111, 179, 199, 0.4); }
 .settings-footnote { margin: 2px 4px 0; color: rgba(223, 227, 233, 0.5); font-size: 11px; line-height: 1.5; }
 .settings-live-dot { width: 7px; height: 7px; flex: 0 0 7px; background: #6fd8a4; border-radius: 50%; box-shadow: 0 0 7px rgba(111, 216, 164, 0.5); }

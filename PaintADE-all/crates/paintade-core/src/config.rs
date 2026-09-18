@@ -24,6 +24,9 @@ pub struct AppConfig {
     /// Realtime model identifier for the xAI websocket session
     /// (Swift `grokRealtimeModel` parity).
     pub grok_realtime_model: String,
+    /// Seconds of mic silence before a Realtime session ends itself; `0`
+    /// disables the guard (Swift `grokRealtimeIdleTimeoutSec` parity).
+    pub grok_realtime_idle_timeout_sec: f64,
     pub auto_arrange_mode: String,
     pub scrim: f64,
     pub wallpaper: Option<String>,
@@ -41,6 +44,7 @@ impl Default for AppConfig {
             tts_engine: "off".into(),
             grok_realtime_voice: "eve".into(),
             grok_realtime_model: "grok-voice-latest".into(),
+            grok_realtime_idle_timeout_sec: 120.0,
             auto_arrange_mode: "manual".into(),
             scrim: 0.14,
             wallpaper: None,
@@ -59,6 +63,7 @@ impl AppConfig {
             && GROK_REALTIME_VOICES.contains(&self.grok_realtime_voice.as_str())
             && !self.grok_realtime_model.trim().is_empty()
             && self.grok_realtime_model.len() <= 200
+            && self.grok_realtime_idle_timeout_sec.is_finite()
             && self
                 .wallpaper
                 .as_ref()
@@ -73,6 +78,12 @@ impl AppConfig {
     pub fn normalized(mut self) -> Self {
         if self.confirm_mode == "never" {
             self.confirm_mode = "yolo".into();
+        }
+        // Out-of-range but finite values clamp like the Swift decode
+        // (`min(3600, max(0, timeout))`) instead of failing the whole file.
+        if self.grok_realtime_idle_timeout_sec.is_finite() {
+            self.grok_realtime_idle_timeout_sec =
+                self.grok_realtime_idle_timeout_sec.clamp(0.0, 3600.0);
         }
         self
     }

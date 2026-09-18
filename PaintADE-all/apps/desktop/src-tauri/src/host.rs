@@ -605,6 +605,13 @@ impl DesktopHost {
             )
             .item(&item("command-search", "Command search (⌥Space)")?)
             .item(
+                // ⌥⌘V matches the Swift global-hotkey muscle memory, scoped
+                // in-app; the webview owns the start/stop decision.
+                &MenuItemBuilder::with_id("voice-toggle", "Toggle voice")
+                    .accelerator("CmdOrCtrl+Alt+V")
+                    .build(app)?,
+            )
+            .item(
                 &MenuItemBuilder::with_id("settings", "Settings…")
                     .accelerator("CmdOrCtrl+,")
                     .build(app)?,
@@ -1605,8 +1612,15 @@ impl DesktopHost {
             );
             return Err(SpawnError::Launch(error));
         }
-        let _ = self.save_layout();
+        let layout_persisted = self.save_layout().is_ok();
         self.auto_arrange();
+        // Swift `speech.speak` parity on launch — gated by `tts_engine`
+        // inside `voice_notify`, silent while Realtime owns the channel.
+        self.voice_notify(if layout_persisted {
+            format!("{name} is starting.")
+        } else {
+            format!("{name} is starting, but its layout could not be saved.")
+        });
         let spawn_source = match &origin {
             MessageOrigin::Agent { name, .. } => name.clone(),
             MessageOrigin::User => "user".to_string(),
@@ -2647,6 +2661,14 @@ impl DesktopHost {
             .clone()
         {
             self.emit_snapshot(&app);
+        }
+        // Swift `applyProject` parity: only a real project page announces
+        // itself — switching back to the default page stays silent.
+        if let Some(project) = projects.iter().find(|project| project.id == id) {
+            self.voice_notify(format!(
+                "Project {} active. This project's terminals are open.",
+                project.name
+            ));
         }
         self.refresh_menu();
         Ok(())
@@ -5253,6 +5275,7 @@ pub async fn voice_start(app: AppHandle, host: State<'_, DesktopHost>) -> Result
         owned,
         config.grok_realtime_model,
         config.grok_realtime_voice,
+        config.grok_realtime_idle_timeout_sec,
     )
 }
 
@@ -5333,7 +5356,11 @@ pub fn config_get(host: State<'_, DesktopHost>) -> AppConfig {
 }
 
 #[tauri::command]
-pub async fn config_set(host: State<'_, DesktopHost>, config: AppConfig) -> Result<(), String> {
+pub async fn config_set(
+    app: AppHandle,
+    host: State<'_, DesktopHost>,
+    config: AppConfig,
+) -> Result<(), String> {
     // Legacy "never" spellings surface as the explicit UI choice (yolo) —
     // a silent no-confirmation state must never hide behind a different name.
     let config = config.normalized();
@@ -5368,6 +5395,14 @@ pub async fn config_set(host: State<'_, DesktopHost>, config: AppConfig) -> Resu
             &config.agent_permission_mode,
             "CLI permissions for new windows",
         );
+    }
+    // Switching the voice surface off must not leave an invisible microphone
+    // running; turning TTS off cancels an in-flight spoken line.
+    if !config.voice_interface_enabled && host.inner.voice.realtime_running() {
+        host.inner.voice.stop_realtime(&app);
+    }
+    if config.tts_engine != "grok" {
+        host.inner.voice.stop_speaking(&app);
     }
     // The menu carries wallpaper-dependent state (Remove wallpaper enabled).
     host.refresh_menu();
