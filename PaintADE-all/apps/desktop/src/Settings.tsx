@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { getConfig, providerProbe, setConfig, wallpaperImport, workspaceSnapshot } from "./pty";
+import { getConfig, providerProbe, setConfig, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
 import type { ProviderProbeRow } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
@@ -14,6 +14,8 @@ type Config = {
   canvasNavigationEnabled: boolean;
   feedbackStripEnabled: boolean;
   ttsEngine: string;
+  grokRealtimeVoice: string;
+  grokRealtimeModel: string;
   autoArrangeMode: string;
   scrim: number;
   wallpaper: string | null;
@@ -28,6 +30,8 @@ const DEFAULT_CONFIG: Config = {
   canvasNavigationEnabled: false,
   feedbackStripEnabled: true,
   ttsEngine: "off",
+  grokRealtimeVoice: "eve",
+  grokRealtimeModel: "grok-voice-latest",
   autoArrangeMode: "manual",
   scrim: 0.14,
   wallpaper: null,
@@ -56,6 +60,7 @@ type Props = {
   onWallpaperChange: (value: string | null) => void;
   onScrimChange: (value: number) => void;
   onFeedbackStripChange: (value: boolean) => void;
+  onVoiceEnabledChange: (value: boolean) => void;
 };
 
 const PERMISSION_ROWS: { value: string; title: string; detail: string }[] = [
@@ -86,6 +91,20 @@ const CONFIRM_ROWS: { value: string; title: string; detail: string; destructive?
   { value: "yolo", title: "YOLO", detail: "Skip confirmations entirely", destructive: true },
 ];
 
+// Swift `GrokRealtimeVoice` allowed voices — the host validates the same set.
+const GROK_VOICE_ROWS: { value: string; title: string; detail: string }[] = [
+  { value: "eve", title: "Eve", detail: "Default Grok voice" },
+  { value: "ara", title: "Ara", detail: "Warm alto" },
+  { value: "leo", title: "Leo", detail: "Calm baritone" },
+  { value: "rex", title: "Rex", detail: "Bright tenor" },
+  { value: "sal", title: "Sal", detail: "Soft neutral" },
+];
+
+const TTS_ROWS: { value: string; title: string; detail: string }[] = [
+  { value: "off", title: "Off", detail: "No spoken status output" },
+  { value: "grok", title: "Grok TTS", detail: "xAI voices for status phrases such as “Pico needs your attention”" },
+];
+
 const SHORTCUTS: { key: string; title: string; detail: string }[] = [
   { key: "⌥ SPACE", title: "Command search", detail: "Search agents and actions" },
   { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
@@ -112,7 +131,7 @@ function wallpaperTitle(value: string | null): string {
   return resolveWallpaper(value).name;
 }
 
-export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange }: Props) {
+export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onVoiceEnabledChange }: Props) {
   const [page, setPage] = useState<Page>(() => {
     // Dev-only: `?settings=<page>` deep-links a page for visual preview.
     const requested = import.meta.env.DEV
@@ -123,6 +142,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   const [config, setConfigState] = useState<Config>(DEFAULT_CONFIG);
   const [probes, setProbes] = useState<ProviderProbeRow[]>([]);
   const [activity, setActivity] = useState<{ agents: AgentCard[]; browsers: number; persistenceOk: boolean } | null | undefined>(undefined);
+  const [voice, setVoice] = useState<{ oauth: string; detail: string; realtime: boolean } | null>(null);
   const [offset, setOffset] = useState<{ x: number; y: number } | null>(null);
   const cardRef = useRef<HTMLElement>(null);
   const dragRef = useRef<{ pointer: number; startX: number; startY: number; baseX: number; baseY: number } | null>(null);
@@ -146,6 +166,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   useEffect(() => {
     let alive = true;
     if (page === "Overview" || page === "Connections") void providerProbe().then((list) => { if (alive) setProbes(list); }).catch(() => {});
+    if (page === "Voice" || page === "Connections") void voiceStatus().then((status) => { if (alive) setVoice(status); }).catch(() => {});
     if (page === "Activity") {
       setActivity(undefined);
       void workspaceSnapshot()
@@ -170,6 +191,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         if (key === "wallpaper") onWallpaperChange(typeof value === "string" ? value : null);
         if (key === "scrim" && typeof value === "number") onScrimChange(value);
         if (key === "feedbackStripEnabled" && typeof value === "boolean") onFeedbackStripChange(value);
+        if (key === "voiceInterfaceEnabled" && typeof value === "boolean") onVoiceEnabledChange(value);
         onFeedback("Settings saved.");
       })
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
@@ -398,12 +420,42 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
               ) : null}
 
               {page === "Voice" ? (
-                <section className="settings-section">
-                  <SectionLabel title="Interaction mode" subtitle="Voice is optional; the command field always remains available" />
-                  <OptionRow title="Text only" detail="Realtime voice, speech recognition, text-to-speech, and the Buddy are not active in this port." selected onPick={() => {}} disabled />
-                  <OptionRow title="Voice controls" detail="Ships in a later PaintADE release. No microphone permission is requested here." selected={false} onPick={() => {}} disabled />
-                  <p className="settings-footnote">This build does not request microphone access. The command dock remains available for typed work.</p>
-                </section>
+                <>
+                  <section className="settings-section">
+                    <SectionLabel title="Grok sign-in" subtitle="PaintADE uses the Grok CLI OAuth session — no separate token is stored" />
+                    <InfoRow
+                      icon={voice?.oauth === "connected" ? "✓" : voice?.oauth === "expired" ? "↻" : "◍"}
+                      tone={voice?.oauth === "connected" ? "mint" : voice ? "amber" : "violet"}
+                      title={voice?.realtime ? "Realtime active" : "Grok OAuth"}
+                      detail={voice ? voice.detail : "Checking the Grok session…"}
+                    />
+                    {voice && voice.oauth !== "connected" ? (
+                      <p className="settings-footnote">Authorize once in the Grok CLI — PaintADE reads <code>~/.grok/auth.json</code> and refreshes it; expired sessions still recover via the refresh token.</p>
+                    ) : null}
+                  </section>
+
+                  <section className="settings-section">
+                    <SectionLabel title="Interaction mode" subtitle="Voice is optional; the command field always remains available" />
+                    <OptionRow title="Text only" detail="No microphone, no Realtime session. The mic button stays hidden." selected={!config.voiceInterfaceEnabled} onPick={() => update("voiceInterfaceEnabled", false)} />
+                    <OptionRow title="Voice controls" detail="Mic button in the dock starts a Grok Realtime session that can assign tasks to agents." selected={config.voiceInterfaceEnabled} onPick={() => update("voiceInterfaceEnabled", true)} />
+                  </section>
+
+                  <section className="settings-section">
+                    <SectionLabel title="Speech output" subtitle="Standalone TTS speaks status phrases while Realtime is not running" />
+                    {TTS_ROWS.map((row) => (
+                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.ttsEngine === row.value} onPick={() => update("ttsEngine", row.value)} />
+                    ))}
+                  </section>
+
+                  <section className="settings-section">
+                    <SectionLabel title="Grok voice" subtitle={`${config.grokRealtimeModel} · shared by Realtime and TTS`} />
+                    {GROK_VOICE_ROWS.map((row) => (
+                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.grokRealtimeVoice === row.value} onPick={() => update("grokRealtimeVoice", row.value)} />
+                    ))}
+                  </section>
+
+                  <p className="settings-footnote">Realtime asks for microphone permission on first start. Voice commands that need safety confirmation still wait for your spoken or typed yes — the voice layer can never approve its own requests.</p>
+                </>
               ) : null}
 
               {page === "Agent rights" ? (

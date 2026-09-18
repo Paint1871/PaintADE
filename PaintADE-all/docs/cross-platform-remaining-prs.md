@@ -28,7 +28,7 @@ them as app resources. Browser research cards now persist drag/resize changes;
 local HTML previews stay session-only and render in a sandboxed in-canvas
 preview surface.
 
-**Shipping rule (final, not reopened):** as soon as PRs 1–8 + 9b actually run, Tauri is the only shipping app on macOS, Linux, and Windows. Swift stays in-tree as reference. Do not delete `PaintADE-mac/`. Distinct app-id `PaintADE-Desktop`. Never open Swift’s `sessions.db`. ACP does not replace the peer bus. Voice is a later RFC.
+**Shipping rule (final, not reopened):** as soon as PRs 1–8 + 9b actually run, Tauri is the only shipping app on macOS, Linux, and Windows. Swift stays in-tree as reference. Do not delete `PaintADE-mac/`. Distinct app-id `PaintADE-Desktop`. Never open Swift’s `sessions.db`. ACP does not replace the peer bus.
 
 The user asked to **implement all remaining PRs in the accepted plan now**, including PR 10 (`acpEnabled`) and PR 11 (`editorCardsEnabled`, session-only, no v12 schema overload). Those two stay behind flags and are not required for the first usable slice, but they are in this program of work.
 
@@ -72,7 +72,7 @@ Swift already has the contracts. Remaining PRs port those contracts onto the lan
 
 ### Non-goals
 
-- Voice of any kind (Grok Realtime, Fusion PTT, Buddy, image tray, global hotkeys). Later RFC.
+- Fusion PTT, Buddy, image tray and global hotkeys. Grok Realtime + standalone TTS shipped separately (see below).
 - Deleting `PaintADE-mac/`. Opening Swift’s `~/Library/Application Support/PaintADE/sessions.db`. WAL. Schema v13.
 - Replacing the peer bus with ACP. Advertising ACP `fs/*` or `terminal/*`.
 - Persisting CodeMirror geometry or ACP session ids (would be v13).
@@ -676,7 +676,7 @@ Explicit “Open onboarding again…” (View menu + search action) calls `reset
    Show CLI found / CLI not on PATH and capability label (`MCP + CLI` / `CLI fallback` / `No peer channel`). Cannot continue without an installed provider (or Skip).
 3. **Workspace** — Default page, New project, Open project (project APIs may be stubbed until 9b; if 8 lands first, New/Open can no-op with “Projects land in the next PR” **or** land 8 after 9b as the accepted plan already sequences 8 then 9b). Prefer implementing `project_create`/`project_select` in 9b and letting step 3 call them; until then Default page is enough to continue.
 4. **Permissions** — Normal / Auto / CLI-YOLO. YOLO needs an extra in-panel confirm. Writes `agentPermissionMode` for **new** windows.
-5. **Optional voice** — **Text only** (maps to `voiceChoice=later`, `voiceInterfaceEnabled=false`). **Enable Voice** is disabled with copy: `Voice ships in a later PaintADE release. Text only stays on.` User must still pick Text only (`undecided` blocks Continue — Swift: “Choose Voice or Text only before starting the agent.”).
+5. **Optional voice** — **Text only** (maps to `voiceChoice=later`, `voiceInterfaceEnabled=false`). **Enable Voice** (`voiceChoice=connect`, `voiceInterfaceEnabled=true`) is available when the Grok OAuth session is connected; without it the option explains that the Grok CLI sign-in is required first. User must still pick a side (`undecided` blocks Continue — Swift: “Choose Voice or Text only before starting the agent.”).
 6. **First task** — `agent_spawn` selected provider, idle, depth 0. Wait until `AGENT · READY`. Button **Send example task** sends the **real** sample via `send_peer_message(User)`:
 
    `Inspect the current PaintADE workspace and name three important files.`
@@ -708,9 +708,9 @@ DOM overlay, child of the single window. `⌘,` / `Ctrl+,`. Re-open returns to *
 - Explicit: **GPT / API-key Realtime is not wired.**
 - App safety vs Agent rights are different scopes.
 
-**Connections:** Grok OAuth is **read-only status** “managed by the Grok CLI; PaintADE does not copy tokens.” Groq/DashScope key fields may exist in `config.json` but Voice is disabled; do not auto-switch TTS when a key is saved (`AppConfig` rule).
+**Connections:** Grok OAuth is **read-only status** “managed by the Grok CLI; PaintADE does not copy tokens.” Do not auto-switch TTS when a key is saved (`AppConfig` rule).
 
-**Voice:** all controls disabled. Visible explanation: `Voice (Grok Realtime, Fusion, Buddy) is not in this build.` STT/TTS selectors visible but disabled; TTS shows `Off`.
+**Voice:** shipped controls — Text only vs Voice controls (`voiceInterfaceEnabled`), TTS engine (`off`/`grok`), Grok voice (`ara|eve|leo|rex|sal`), live OAuth/Realtime status. `grokRealtimeModel` defaults to `grok-voice-latest`. Fusion PTT, Buddy and image tray remain absent — `paintade_list_images` answers honestly that image artifacts are unsupported.
 
 **Agent rights:** Normal / Auto / CLI-YOLO. Callout: “New windows only.”
 
@@ -1193,3 +1193,15 @@ PRs 1–5 are **already landed (working tree)** and are not work to do:
   - sticky via `paintade.sticky` (already reserved)
 - **Dependencies:** PR 9b
 - **Description:** Behind `editorCardsEnabled` (default false). Does not replace xterm. **Session-only**; card copy states it will not survive restart. Do not write `windows.provider`. Sticky text remains durable memory; geometry does not. Persistence requires a v13 RFC (out of this program).
+
+### PR 12 — Grok voice (OAuth, TTS, Realtime) — shipped
+
+- **Status:** implemented in `apps/desktop/src-tauri/src/voice/`.
+- **OAuth (`oauth.rs`):** `GrokOAuthStore` port — reads the Grok CLI's `~/.grok/auth.json`, refreshes the bearer via OIDC discovery + token endpoint, rewrites the file through `atomic_write_restricted` (0600). No token is copied into `config.json` or exposed to the webview.
+- **TTS (`tts.rs`):** `POST https://api.x.ai/v1/tts` → MP3 → `voice:tts` event; the webview plays the blob. Generation counter invalidates in-flight speech on barge-in (`voice:tts-stop`). Host triggers: confirmation armed ("… needs your attention") and agent closed ("… closed"), gated by `ttsEngine=grok` and suspended while Realtime runs.
+- **Audio (`audio.rs`):** `cpal` mic → mono downmix → linear resample to 24 kHz s16le; speaker queue resamples wire PCM to the device rate. `buffered_ms` backs the delayed `response.create`.
+- **Realtime (`realtime.rs`):** `client_secrets` (300 s) → `wss://api.x.ai/v1/realtime?model=…` with the ephemeral token in the Authorization header; `session.update` carries `grok-transcribe`, server VAD, 24 kHz PCM in/out and the 18 `paintade_*` tools with the verbatim Swift instructions. `GrokToolBatchTracker` port batches tool outputs into one `response.create`. The output gate drops mic frames while assistant audio is scheduled. Completed user utterances resolve a pending confirmation through the same shared slot (`confirm_answer`).
+- **Tools (`tools.rs`):** dispatch into the same host methods as typed commands (`send_user`, `voice_spawn`, `close_agent`, `close_browser`, `focus_*`, `preview`, store-backed inbox/memory). Confirm tools may only cancel — `approved: true` is refused. `paintade_list_images` reports image artifacts as unsupported.
+- **Manager (`manager.rs`):** one OAuth store, at most one session, standalone-TTS gate. Commands: `voice_status`, `voice_start`, `voice_stop`, `voice_speak`.
+- **Frontend:** mic button in the dock (visible when `voiceInterfaceEnabled`), state label + speaking pulse, transcripts and errors in the existing feedback strip (`source=VOICE`), hidden `<audio>` playback for TTS clips. Settings → Voice controls all of it live.
+- **Caveats:** no Buddy, no image tray, no Fusion PTT, no global hotkey. Onboarding offers Enable Voice only when OAuth is connected. `NSMicrophoneUsageDescription` set via `Info.plist`; CSP gained `media-src 'self' blob:`.

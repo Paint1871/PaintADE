@@ -248,3 +248,54 @@ export async function wallpaperImport(path: string): Promise<string> {
 export async function wallpaperData(): Promise<string | null> {
   return invoke<string | null>("wallpaper_data");
 }
+
+// Voice surface — Grok OAuth state, Realtime session control and the
+// standalone-TTS events. Tokens and PCM never cross this boundary.
+
+export type VoiceStatus = {
+  oauth: "connected" | "missing" | "expired" | "invalid";
+  detail: string;
+  realtime: boolean;
+};
+
+export async function voiceStatus(): Promise<VoiceStatus> {
+  return invoke<VoiceStatus>("voice_status");
+}
+
+export async function voiceStart(): Promise<void> {
+  return invoke<void>("voice_start");
+}
+
+export async function voiceStop(): Promise<void> {
+  return invoke<void>("voice_stop");
+}
+
+export async function voiceSpeak(text: string): Promise<void> {
+  return invoke<void>("voice_speak", { text });
+}
+
+export async function listenVoiceState(
+  handler: (state: { state?: string; speaking?: boolean }) => void,
+): Promise<UnlistenFn> {
+  return listen("voice:state", (event) => handler(event.payload as { state?: string; speaking?: boolean }));
+}
+
+export async function listenVoiceTranscript(
+  handler: (line: { role: string; text: string }) => void,
+): Promise<UnlistenFn> {
+  return listen("voice:transcript", (event) => handler(event.payload as { role: string; text: string }));
+}
+
+export async function listenVoiceError(handler: (message: string) => void): Promise<UnlistenFn> {
+  return listen("voice:error", (event) => handler((event.payload as { message: string }).message));
+}
+
+export async function listenVoiceTts(
+  handler: (clip: { id: number; audio: string }) => void,
+): Promise<UnlistenFn> {
+  return listen("voice:tts", (event) => handler(event.payload as { id: number; audio: string }));
+}
+
+export async function listenVoiceTtsStop(handler: () => void): Promise<UnlistenFn> {
+  return listen("voice:tts-stop", handler);
+}

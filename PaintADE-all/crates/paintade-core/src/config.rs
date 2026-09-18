@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// xAI voice ids accepted for Realtime Voice and standalone Grok TTS
+/// (Swift `AppConfig.grokRealtimeVoices` parity).
+pub const GROK_REALTIME_VOICES: &[&str] = &["ara", "eve", "leo", "rex", "sal"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppConfig {
@@ -14,6 +18,12 @@ pub struct AppConfig {
     /// working while it is off.
     pub feedback_strip_enabled: bool,
     pub tts_engine: String,
+    /// xAI voice id shared by Realtime Voice and standalone Grok TTS
+    /// (Swift `grokRealtimeVoice` parity; `grokRealtimeVoices` allowlist).
+    pub grok_realtime_voice: String,
+    /// Realtime model identifier for the xAI websocket session
+    /// (Swift `grokRealtimeModel` parity).
+    pub grok_realtime_model: String,
     pub auto_arrange_mode: String,
     pub scrim: f64,
     pub wallpaper: Option<String>,
@@ -29,6 +39,8 @@ impl Default for AppConfig {
             canvas_navigation_enabled: false,
             feedback_strip_enabled: true,
             tts_engine: "off".into(),
+            grok_realtime_voice: "eve".into(),
+            grok_realtime_model: "grok-voice-latest".into(),
             auto_arrange_mode: "manual".into(),
             scrim: 0.14,
             wallpaper: None,
@@ -43,8 +55,10 @@ impl AppConfig {
             && ["manual", "newCards", "automatic"].contains(&self.auto_arrange_mode.as_str())
             && self.scrim.is_finite()
             && (0.0..=1.0).contains(&self.scrim)
-            && !self.voice_interface_enabled
-            && self.tts_engine == "off"
+            && ["off", "grok"].contains(&self.tts_engine.as_str())
+            && GROK_REALTIME_VOICES.contains(&self.grok_realtime_voice.as_str())
+            && !self.grok_realtime_model.trim().is_empty()
+            && self.grok_realtime_model.len() <= 200
             && self
                 .wallpaper
                 .as_ref()
@@ -116,6 +130,30 @@ mod tests {
         assert!(!config.voice_interface_enabled);
         assert_eq!(config.tts_engine, "off");
         assert!(config.validate());
+    }
+    #[test]
+    fn voice_choices_are_validated() {
+        let config = AppConfig {
+            voice_interface_enabled: true,
+            tts_engine: "grok".into(),
+            ..AppConfig::default()
+        };
+        assert!(config.validate());
+        let bad_engine = AppConfig {
+            tts_engine: "cloud".into(),
+            ..AppConfig::default()
+        };
+        assert!(!bad_engine.validate());
+        let bad_voice = AppConfig {
+            grok_realtime_voice: "zephyr".into(),
+            ..AppConfig::default()
+        };
+        assert!(!bad_voice.validate());
+        let empty_model = AppConfig {
+            grok_realtime_model: "  ".into(),
+            ..AppConfig::default()
+        };
+        assert!(!empty_model.validate());
     }
     #[test]
     fn legacy_never_surfaces_as_yolo() {

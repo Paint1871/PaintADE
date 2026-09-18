@@ -63,7 +63,7 @@ the Swift `sessions.db` from Tauri by default.
 
 ## Aktuelle Produktregeln
 
-- PaintADE ist eine native macOS-App; der aktive Stack ist Swift/AppKit.
+- PaintADE shipped als Tauri-App auf macOS, Linux und Windows (`PaintADE-all/`); der Swift/AppKit-Stack in `PaintADE-mac/` bleibt die Verhaltensreferenz und wird nicht gelöscht.
 - Die aktuelle Produktoberfläche ist English-only: Menüs, Onboarding, Karten,
   Command-Feedback, Bestätigungen, Voice-Prompts und TTS-Defaults verwenden
   Englisch. Deutsche Parser-/Sprachaliasse bleiben höchstens als unsichtbare

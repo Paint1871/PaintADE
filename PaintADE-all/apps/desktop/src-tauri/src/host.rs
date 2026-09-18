@@ -328,6 +328,9 @@ struct HostInner {
     current_project: Mutex<Option<String>>,
     focused_agent: Mutex<Option<String>>,
     focused_browser: Mutex<Option<String>>,
+    /// Voice runtime: shared Grok OAuth store, at most one Realtime session
+    /// and the standalone-TTS path for non-realtime status speech.
+    voice: crate::voice::manager::VoiceManager,
     /// Last viewport size reported by the frontend; used for arrange/cascade
     /// geometry so the host lays out against the real canvas like Swift's
     /// `workspaceVisibleFrame()`.
@@ -416,6 +419,7 @@ impl DesktopHost {
             pending_browser_frames: Mutex::new(HashMap::new()),
             browser_views: Mutex::new(HashMap::new()),
             mcp_leases: crate::mcp::WorkspaceLeases::default(),
+            voice: crate::voice::manager::VoiceManager::new(),
             audit,
             layout_failure_reported: std::sync::atomic::AtomicBool::new(false),
         });
@@ -429,6 +433,33 @@ impl DesktopHost {
         self.restore_windows();
         self.emit_snapshot(&app);
         Ok(())
+    }
+
+    /// Short status phrase through standalone Grok TTS — the non-realtime
+    /// speech path (`SpeechFeedback` parity). No-op when TTS is off or a
+    /// Realtime session owns the conversation; never blocks the caller.
+    fn voice_notify(&self, phrase: String) {
+        let config = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if config.tts_engine != "grok" {
+            return;
+        }
+        let Some(app) = self
+            .inner
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        self.inner
+            .voice
+            .speak(&app, phrase, config.grok_realtime_voice);
     }
 
     /// Compact content-free audit line — who did what to whom, when, with
@@ -2142,6 +2173,7 @@ impl DesktopHost {
                 },
             );
         }
+        self.voice_notify(format!("{} needs your attention", message.target_name));
         Ok(CommandResult {
             status: "confirmation".into(),
             message: question.clone(),
@@ -2355,6 +2387,7 @@ impl DesktopHost {
                     },
                 );
             }
+            self.voice_notify(format!("{} needs your attention", card.name));
             return Ok(CommandResult {
                 status: "confirmation".into(),
                 message: question.clone(),
@@ -2388,6 +2421,7 @@ impl DesktopHost {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
             .ok_or_else(|| "Agent is not open.".to_string())?;
+        let closed_name = runtime.card.name.clone();
         if self.save_layout().is_err() {
             self.inner
                 .agents
@@ -2434,6 +2468,7 @@ impl DesktopHost {
         {
             self.emit_snapshot(&app);
         }
+        self.voice_notify(format!("{closed_name} closed"));
         Ok(())
     }
 
@@ -2750,6 +2785,162 @@ impl DesktopHost {
         Ok(())
     }
 
+    // Voice-surface helpers — the Realtime tool layer shares the same host
+    // internals as typed commands and MCP so gates stay identical.
+
+    pub(crate) fn voice_resolve_agent(&self, target: &str) -> Option<AgentCard> {
+        self.resolve_target(target).ok()
+    }
+
+    /// `GrokConfirmationGate` parity: completed user utterances may only
+    /// resolve the shared slot while a confirmation is actually armed.
+    pub(crate) fn voice_confirmation_pending(&self) -> bool {
+        self.inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_pending()
+    }
+
+    /// `spawn_card` with the structured outcome kept: voice must report
+    /// `confirmationRequired` when a gated first task was parked, which the
+    /// flattened `agent_spawn` command cannot see.
+    pub(crate) fn voice_spawn(
+        &self,
+        app: &AppHandle,
+        provider: String,
+        name: Option<String>,
+        task: Option<String>,
+        conversation_id: Option<String>,
+    ) -> Result<(AgentCard, bool), String> {
+        let outcome = self
+            .spawn_card_with_context(
+                app.clone(),
+                provider,
+                name,
+                task,
+                conversation_id,
+                None,
+                None,
+                None,
+                0,
+                MessageOrigin::User,
+            )
+            .map_err(|error| match error {
+                SpawnError::Peer(error) => peer_error_text(error),
+                SpawnError::Launch(detail) => detail,
+            })?;
+        match outcome.task {
+            SpawnTaskState::Idle | SpawnTaskState::Sent(_) => Ok((outcome.card, false)),
+            SpawnTaskState::AwaitingConfirmation => Ok((outcome.card, true)),
+            SpawnTaskState::RolledBack(_) => Err(
+                "The spawn was rolled back because the initial peer message could not be stored."
+                    .into(),
+            ),
+            SpawnTaskState::Partial(_) => Err(format!(
+                "The agent is partially set up; send the message to agent ID {} instead of spawning again.",
+                outcome.card.id
+            )),
+            SpawnTaskState::ConfirmationUnavailable(_) => Err(format!(
+                "{} is starting, but the safety confirmation could not be requested; the initial task was not sent.",
+                outcome.card.name
+            )),
+        }
+    }
+
+    /// Non-consuming unread-metadata dump for the voice inbox tool — mirrors
+    /// the user-CLI surface: open-agent targets only, never bodies, and no
+    /// inbox cursor moves (agents must pull their own inbox).
+    pub(crate) async fn voice_unread_peer_messages(&self, limit: usize) -> Vec<PeerMessage> {
+        let target_ids: Vec<String> = self
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|agent| agent.card.id.clone())
+            .collect();
+        if target_ids.is_empty() {
+            return Vec::new();
+        }
+        let store = self.inner.store.clone();
+        let query = PeerMessageQuery {
+            target_agent_ids: Some(target_ids),
+            limit: Some(limit as i32),
+            unread_only: true,
+            newest_first: true,
+            ..PeerMessageQuery::default()
+        };
+        self.inner
+            .runtime
+            .spawn(async move { store.load_peer_messages(&query).await })
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn voice_memory_read(
+        &self,
+        query: Option<String>,
+        limit: i32,
+    ) -> Vec<PeerMemoryEntry> {
+        let store = self.inner.store.clone();
+        self.inner
+            .runtime
+            .spawn(async move {
+                store
+                    .query_peer_memory(&paintade_core::PeerMemoryQuery {
+                        scope: Some(PeerMemoryScope::Shared),
+                        query,
+                        limit: Some(limit),
+                        ..paintade_core::PeerMemoryQuery::default()
+                    })
+                    .await
+            })
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or_default()
+    }
+
+    /// Shared-scope write with `"user"` authorship — same shape the bridge
+    /// produces for `CallerAuthority::User`, since voice acts on the user's
+    /// behalf inside the same gates.
+    pub(crate) async fn voice_memory_write(
+        &self,
+        key: String,
+        value: String,
+    ) -> Result<PeerMemoryEntry, String> {
+        let now = paintade_core::unix_now();
+        let entry = PeerMemoryEntry {
+            id: format!("mem_{}", Uuid::new_v4()),
+            scope: PeerMemoryScope::Shared,
+            scope_id: paintade_core::SHARED_MEMORY_SCOPE_ID.to_string(),
+            key,
+            value,
+            author_agent_id: None,
+            author_name: "user".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let store = self.inner.store.clone();
+        let saved = self
+            .inner
+            .runtime
+            .spawn({
+                let entry = entry.clone();
+                async move { store.save_peer_memory(&entry).await }
+            })
+            .await
+            .map_err(|_| "Peer state could not be stored.".to_string())?;
+        if saved {
+            Ok(entry)
+        } else {
+            Err("Peer state could not be stored.".to_string())
+        }
+    }
+
     pub fn focus_agent(&self, id: &str) -> Result<(), PeerError> {
         let card = self.resolve_target(id)?;
         *self
@@ -2881,6 +3072,7 @@ impl DesktopHost {
                     },
                 );
             }
+            self.voice_notify(format!("{} needs your attention", browser.title));
             return Ok(CommandResult {
                 status: "confirmation".into(),
                 message: question.clone(),
@@ -5023,6 +5215,71 @@ pub async fn confirm_answer(
     text: String,
 ) -> Result<CommandResult, String> {
     host.confirm_answer(&text)
+}
+
+#[tauri::command]
+pub fn voice_status(host: State<'_, DesktopHost>) -> Value {
+    use crate::voice::oauth::ConnectionState;
+    let state = host.inner.voice.oauth_state();
+    let kind = match &state {
+        ConnectionState::Connected { .. } => "connected",
+        ConnectionState::Missing => "missing",
+        ConnectionState::Expired => "expired",
+        ConnectionState::Invalid => "invalid",
+    };
+    serde_json::json!({
+        "oauth": kind,
+        "detail": state.label(),
+        "realtime": host.inner.voice.realtime_running(),
+    })
+}
+
+#[tauri::command]
+pub async fn voice_start(app: AppHandle, host: State<'_, DesktopHost>) -> Result<(), String> {
+    let config = host
+        .inner
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !config.voice_interface_enabled {
+        return Err("Voice is disabled — enable it in Settings → Voice.".into());
+    }
+    let owned = DesktopHost {
+        inner: Arc::clone(&host.inner),
+    };
+    host.inner.voice.start_realtime(
+        app,
+        owned,
+        config.grok_realtime_model,
+        config.grok_realtime_voice,
+    )
+}
+
+#[tauri::command]
+pub fn voice_stop(app: AppHandle, host: State<'_, DesktopHost>) {
+    host.inner.voice.stop_realtime(&app);
+}
+
+#[tauri::command]
+pub async fn voice_speak(
+    app: AppHandle,
+    host: State<'_, DesktopHost>,
+    text: String,
+) -> Result<(), String> {
+    let config = host
+        .inner
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if config.tts_engine != "grok" {
+        return Err("Text-to-speech is off — set a TTS engine in Settings → Voice.".into());
+    }
+    host.inner
+        .voice
+        .speak(&app, text, config.grok_realtime_voice);
+    Ok(())
 }
 
 #[tauri::command]

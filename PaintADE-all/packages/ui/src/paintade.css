@@ -290,6 +290,13 @@
 .pa-dock-btn:hover, .pa-dock-btn:focus-visible { color: #f2fbff; background: rgba(255, 255, 255, 0.08); }
 .pa-dock-btn:focus-visible { outline: 1px solid rgba(111, 179, 199, 0.54); outline-offset: 1px; }
 .pa-dock-btn svg { display: block; width: 13px; height: 13px; }
+.pa-dock-mic.is-active { color: #8fe3b0; background: rgba(110, 231, 168, 0.12); }
+.pa-dock-mic.is-active:hover, .pa-dock-mic.is-active:focus-visible { color: #b8f4d0; background: rgba(110, 231, 168, 0.18); }
+.pa-dock-mic.is-speaking { animation: pa-mic-pulse 1.1s ease-in-out infinite; }
+@keyframes pa-mic-pulse {
+  0%, 100% { color: #8fe3b0; }
+  50% { color: #e3fff0; }
+}
 
 /* Project trigger + pop-up menus, mirroring the macOS command bar. */
 .pa-dock-anchor { position: relative; display: flex; align-items: center; }

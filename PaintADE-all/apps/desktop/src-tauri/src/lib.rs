@@ -2,6 +2,7 @@ mod acp_host;
 mod host;
 mod mcp;
 mod pty_host;
+mod voice;
 
 use host::{
     agent_close, agent_spawn, arrange_now, browser_layout_update, browser_view_hide,
@@ -10,8 +11,8 @@ use host::{
     confirm_yes, editor_close, editor_layout_update, editor_open, editor_write, exit_focus,
     focus_agent, focus_browser, layout_update, onboarding_set, onboarding_state, peer_send_user,
     preview_open, project_create, project_forget, project_list, project_open, project_select,
-    provider_probe, pty_platform, pty_resize, pty_scrollback, pty_write, wallpaper_data,
-    wallpaper_import, workspace_snapshot, DesktopHost,
+    provider_probe, pty_platform, pty_resize, pty_scrollback, pty_write, voice_speak, voice_start,
+    voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot, DesktopHost,
 };
 use tauri::Manager;
 
@@ -72,6 +73,10 @@ pub fn run() {
             provider_probe,
             wallpaper_import,
             wallpaper_data,
+            voice_status,
+            voice_start,
+            voice_stop,
+            voice_speak,
         ])
         .setup(|app| {
             let host = DesktopHost::new().map_err(Box::<dyn std::error::Error>::from)?;

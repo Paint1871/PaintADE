@@ -1,5 +1,13 @@
 import { type FormEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
 
+export type VoiceDockState = {
+  enabled: boolean;
+  active: boolean;
+  speaking: boolean;
+  label: string;
+  onToggle: () => void;
+};
+
 export type CommandDockProps = {
   value: string;
   onChange: (value: string) => void;
@@ -14,6 +22,7 @@ export type CommandDockProps = {
   projectLabel?: string;
   onProjectTrigger?: () => void;
   onArrange?: () => void;
+  voice?: VoiceDockState;
   projectMenu?: ReactNode;
   plusMenu?: ReactNode;
 };
@@ -32,6 +41,7 @@ export function CommandDock({
   projectLabel,
   onProjectTrigger,
   onArrange,
+  voice,
   projectMenu,
   plusMenu,
 }: CommandDockProps) {
@@ -109,6 +119,36 @@ export function CommandDock({
         ) : null}
         <span className="pa-dock-divider" aria-hidden="true" />
         <div className="pa-dock-actions">
+          {voice?.enabled ? (
+            <button
+              type="button"
+              className={`pa-dock-btn pa-dock-mic${voice.active ? " is-active" : ""}${voice.speaking ? " is-speaking" : ""}`}
+              aria-label={voice.active ? "Stop voice" : "Start voice"}
+              aria-pressed={voice.active}
+              title={voice.label}
+              onClick={voice.onToggle}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect
+                  x="5.5"
+                  y="2"
+                  width="5"
+                  height="8"
+                  rx="2.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                />
+                <path
+                  d="M3.5 7.5a4.5 4.5 0 0 0 9 0 M8 12v2.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          ) : null}
           <button
             type="button"
             className="pa-dock-btn"

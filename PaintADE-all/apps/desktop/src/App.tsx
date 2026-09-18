@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type WorldFrame } from "@paintade/ui";
+import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
 import type { AgentCard, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
 import { BrowserCard } from "./BrowserCard";
@@ -11,7 +11,7 @@ import { EditorView } from "./EditorView";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenWorkspaceSnapshot, openEditor, openPreview, openProject, reportViewport, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenWorkspaceSnapshot, openEditor, openPreview, openProject, reportViewport, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -104,6 +104,10 @@ function App() {
   const [customWallpaperSrc, setCustomWallpaperSrc] = useState<string | null>(null);
   const [scrim, setScrim] = useState(0.14);
   const [ghosts, setGhosts] = useState<CardGhost[]>([]);
+  const [voiceEnabled, setVoiceEnabled] = useState(false);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceSpeaking, setVoiceSpeaking] = useState(false);
+  const [voiceLabel, setVoiceLabel] = useState("Voice");
   // Focus frames are laid out against the live viewport — tracking it in
   // state keeps the memo honest across window resizes.
   const [viewport, setViewport] = useState(() => ({
@@ -120,6 +124,29 @@ function App() {
   const commandHistory = useRef<string[]>([]);
   const historyIndex = useRef<number | null>(null);
   const historyDraft = useRef("");
+  const ttsAudio = useRef<{ element: HTMLAudioElement; url: string } | null>(null);
+  const voiceTranscriptEntry = useRef<{ role: string; id: string; text: string } | null>(null);
+
+  const stopTtsPlayback = () => {
+    if (!ttsAudio.current) return;
+    ttsAudio.current.element.pause();
+    URL.revokeObjectURL(ttsAudio.current.url);
+    ttsAudio.current = null;
+  };
+
+  const playTtsClip = (base64: string) => {
+    try {
+      const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+      stopTtsPlayback();
+      const url = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
+      const element = new Audio(url);
+      ttsAudio.current = { element, url };
+      element.onended = () => { URL.revokeObjectURL(url); if (ttsAudio.current?.element === element) ttsAudio.current = null; };
+      void element.play().catch(() => stopTtsPlayback());
+    } catch {
+      /* malformed clip — the host already reported the failure path */
+    }
+  };
 
   const pushFeedback = (state: string, detail: string, opts?: { input?: string; source?: string; targetName?: string }) => {
     const entry: FeedbackEntry = { id: `fb-${++feedbackSeq.current}`, input: opts?.input ?? "", source: opts?.source ?? "TEXT", state, detail, targetName: opts?.targetName, createdAt: Date.now() };
@@ -130,6 +157,31 @@ function App() {
     if (!id) { pushFeedback(state, detail, { targetName }); return; }
     setFeedbackEntries((current) => current.map((entry) => (entry.id === id ? { ...entry, state, detail, ...(targetName ? { targetName } : {}), ...(peerMessageID ? { peerMessageID } : {}) } : entry)));
   };
+  const toggleVoice = () => {
+    if (voiceActive) {
+      void voiceStop().catch((error: unknown) => pushFeedback("error", `Voice could not stop: ${String(error)}`, { source: "VOICE" }));
+      setVoiceActive(false);
+      setVoiceSpeaking(false);
+      setVoiceLabel("Start voice");
+      return;
+    }
+    setVoiceActive(true);
+    setVoiceLabel("Connecting …");
+    void voiceStart().catch((error: unknown) => {
+      setVoiceActive(false);
+      setVoiceLabel("Start voice");
+      pushFeedback("error", String(error), { source: "VOICE" });
+    });
+  };
+
+  const dockVoice: VoiceDockState = {
+    enabled: voiceEnabled,
+    active: voiceActive,
+    speaking: voiceSpeaking,
+    label: voiceLabel,
+    onToggle: toggleVoice,
+  };
+
   const setFeedback = (text: string): string => {
     const parts = text.split("·").map((part) => part.trim()).filter(Boolean);
     const index = parts.findIndex((part) => FEEDBACK_STATE_WORDS.has(part.toLowerCase()));
@@ -166,6 +218,7 @@ function App() {
       setWallpaperValue(typeof config.wallpaper === "string" ? config.wallpaper : null);
       if (typeof config.scrim === "number" && Number.isFinite(config.scrim)) setScrim(Math.min(0.38, Math.max(0.08, config.scrim)));
       if (typeof config.feedbackStripEnabled === "boolean") setFeedbackVisible(config.feedbackStripEnabled);
+      if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
     }).catch(() => undefined);
     void workspaceSnapshot().then((value) => {
       if (disposed) return;
@@ -226,7 +279,41 @@ function App() {
         ? { ...entry, state: peerStateFor(message.status), detail: peerDetailFor(message), targetName: message.target_name }
         : entry));
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
-    return () => { disposed = true; window.removeEventListener("resize", reportViewportSize); for (const unlisten of unlisteners) unlisten(); };
+    // Voice surface — session lifecycle, transcripts into the same feedback
+    // channel as typed commands, and standalone-TTS playback. A webview
+    // reload re-syncs the running flag via voiceStatus.
+    void voiceStatus().then((status) => {
+      if (disposed) return;
+      setVoiceActive(status.realtime);
+      if (status.oauth === "missing") setVoiceLabel("Voice — Grok sign-in missing");
+      else if (status.oauth === "invalid") setVoiceLabel("Voice — Grok session unreadable");
+      else setVoiceLabel(status.realtime ? "Stop voice" : "Start voice");
+    }).catch(() => undefined);
+    void listenVoiceState((state) => {
+      if (state.speaking !== undefined) setVoiceSpeaking(state.speaking);
+      if (!state.state) return;
+      setVoiceLabel(state.state);
+      if (state.state === "Voice off") { setVoiceActive(false); setVoiceSpeaking(false); setVoiceLabel("Start voice"); voiceTranscriptEntry.current = null; }
+      else if (state.state === "Connected · speak now") setVoiceActive(true);
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenVoiceTranscript((line) => {
+      const text = line.text.trim();
+      if (!text) { voiceTranscriptEntry.current = null; return; }
+      const current = voiceTranscriptEntry.current;
+      if (current && current.role === line.role && text.startsWith(current.text)) {
+        current.text = text;
+        updateFeedback(current.id, line.role === "user" ? "voice-you" : "voice", text);
+        return;
+      }
+      const id = pushFeedback(line.role === "user" ? "voice-you" : "voice", text, { source: "VOICE" });
+      voiceTranscriptEntry.current = { role: line.role, id, text };
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenVoiceError((message) => {
+      pushFeedback("error", message, { source: "VOICE" });
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenVoiceTts((clip) => playTtsClip(clip.audio)).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenVoiceTtsStop(() => stopTtsPlayback()).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    return () => { disposed = true; window.removeEventListener("resize", reportViewportSize); stopTtsPlayback(); for (const unlisten of unlisteners) unlisten(); };
   }, []);
 
   // Custom wallpapers live in the data root; the webview renders them via a
@@ -723,6 +810,7 @@ function App() {
         projectLabel={projectLabel || "(Standard)"}
         onProjectTrigger={() => setDockMenu((current) => current === "project" ? null : "project")}
         onArrange={() => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}
+        voice={dockVoice}
         projectMenu={dockMenu === "project" ? <DockMenu align="left" label="Projects" entries={projectMenuEntries} onSelect={pickProjectMenu} onClose={() => setDockMenu(null)} /> : null}
         plusMenu={dockMenu === "plus" ? <DockMenu label="New window" entries={plusMenuEntries} onSelect={pickPlusMenu} onClose={() => setDockMenu(null)} /> : null}
         onKeyDown={(event) => {
@@ -779,7 +867,7 @@ function App() {
     </div> : null}
     {confirmation ? <div className="confirmation-card" role="dialog" aria-label="Safety confirmation"><div className="confirmation-card-head"><span className="confirmation-card-dot" aria-hidden="true" />CONFIRMATION</div><p>{confirmation.text}</p><div className="confirmation-actions"><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>Yes</button><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>No</button></div></div> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => setShowOnboarding(false)} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text })} /> : null}
-    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onVoiceEnabledChange={setVoiceEnabled} /> : null}
   </div>;
 }
 

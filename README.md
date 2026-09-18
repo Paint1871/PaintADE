@@ -76,6 +76,13 @@ Product language is English-only.
   routing → confirmation → delivery → work → completion per command; the
   history expands on click, closes on Esc or click-outside, and can be hidden
   entirely in Settings.
+- **Grok voice**: Realtime speech through the Grok CLI's OAuth session —
+  spoken commands drive the same bridge dispatch as typed input (spawn,
+  assign, focus, previews, memory, peer messages) and share the single 20 s
+  confirmation slot; a standalone TTS engine speaks short status lines such
+  as "Rumi needs your attention" while Realtime is off. Microphone capture
+  and tokens stay in the native host; the webview only sees transcripts and
+  playback blobs.
 - **Projects**: a project is a folder under `~/Documents/PaintADE-Projekte/<name>`;
   switching keeps each project's live terminal cards on its own page.
 - **Focus mode**: one enlarged card with a right-side rail of the remaining
@@ -111,9 +118,9 @@ Product language is English-only.
 - **Persistence**: layout, peer state and memory live in SQLite; terminal peer
   messages older than 90 days and memory older than 180 days follow the
   documented retention policy; audit logging is content-free.
-- **Swift-only extras** (`PaintADE-mac`): Grok Realtime voice (⌥⌘V), Fusion
-  push-to-talk (hold Control), Pixel-Buddy with image inventory, global
-  hotkeys, macOS Spaces anchoring, Mission Control overlay.
+- **Swift-only extras** (`PaintADE-mac`): Fusion push-to-talk (hold Control),
+  Pixel-Buddy with image inventory, global hotkeys, macOS Spaces anchoring,
+  Mission Control overlay.
 
 ## Run
 
@@ -136,6 +143,12 @@ pnpm typecheck
 pnpm --filter @paintade/desktop test
 pnpm --filter @paintade/desktop build
 ```
+
+Voice (optional): sign in to the Grok CLI once (`grok` → OAuth), then pick
+**Settings → Voice → Voice controls**. PaintADE reuses `~/.grok/auth.json`
+read-only and refreshes it in place — see
+[`PaintADE-mac/VOICE-SETUP.md`](./PaintADE-mac/VOICE-SETUP.md) for the CLI
+sign-in. The mic button appears in the dock while voice controls are on.
 
 **Swift reference** (macOS only):
 

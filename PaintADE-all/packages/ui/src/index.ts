@@ -19,7 +19,7 @@ export { GlassCard } from "./GlassCard";
 export type { GlassCardProps } from "./GlassCard";
 
 export { CommandDock } from "./CommandDock";
-export type { CommandDockProps } from "./CommandDock";
+export type { CommandDockProps, VoiceDockState } from "./CommandDock";
 
 export { DockMenu } from "./DockMenu";
 export type { DockMenuEntry, DockMenuProps } from "./DockMenu";
