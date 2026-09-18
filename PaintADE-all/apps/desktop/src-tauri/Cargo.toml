@@ -1,0 +1,38 @@
+[package]
+name = "paintade-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PaintADE Tauri desktop shell"
+authors = ["PaintADE"]
+publish.workspace = true
+
+[lib]
+# Unique on Windows so the lib and bin names do not collide.
+name = "paintade_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `unstable` is required for the in-app research cards: multiwebview
+# (`Window::add_child`, `WebviewBuilder::on_navigation`) is the only way a
+# card renders a real page inside the canvas window instead of punting to
+# the system browser.
+tauri = { version = "2", features = ["unstable"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+paintade-acp.workspace = true
+paintade-bridge.workspace = true
+paintade-core.workspace = true
+paintade-pty.workspace = true
+
+tokio = { version = "1", features = ["sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+tempfile = "3"

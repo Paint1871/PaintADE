@@ -1,0 +1,148 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppConfig {
+    pub confirm_mode: String,
+    pub agent_permission_mode: String,
+    pub voice_interface_enabled: bool,
+    pub acp_enabled: bool,
+    pub editor_cards_enabled: bool,
+    pub canvas_navigation_enabled: bool,
+    /// The command-feedback strip above the dock can be hidden per workspace
+    /// preference; command submission and the suggestions surface keep
+    /// working while it is off.
+    pub feedback_strip_enabled: bool,
+    pub tts_engine: String,
+    pub auto_arrange_mode: String,
+    pub scrim: f64,
+    pub wallpaper: Option<String>,
+}
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            confirm_mode: "dangerous".into(),
+            agent_permission_mode: "normal".into(),
+            voice_interface_enabled: false,
+            acp_enabled: false,
+            editor_cards_enabled: false,
+            canvas_navigation_enabled: false,
+            feedback_strip_enabled: true,
+            tts_engine: "off".into(),
+            auto_arrange_mode: "manual".into(),
+            scrim: 0.14,
+            wallpaper: None,
+        }
+    }
+}
+impl AppConfig {
+    pub fn validate(&self) -> bool {
+        ["dangerous", "always", "yolo", "never"].contains(&self.confirm_mode.as_str())
+            && ["normal", "auto", "automatic", "yolo"]
+                .contains(&self.agent_permission_mode.as_str())
+            && ["manual", "newCards", "automatic"].contains(&self.auto_arrange_mode.as_str())
+            && self.scrim.is_finite()
+            && (0.0..=1.0).contains(&self.scrim)
+            && !self.voice_interface_enabled
+            && self.tts_engine == "off"
+            && self
+                .wallpaper
+                .as_ref()
+                .map(|s| !s.is_empty() && !s.contains(['/', '\\']) && s != "." && s != "..")
+                .unwrap_or(true)
+    }
+    /// Surface the older "never" spelling as the explicit UI choice so a
+    /// silent no-confirmation state is never hidden (Swift AppConfig parity:
+    /// `mode == "never" ? "yolo" : mode`). There is no "decline" mode —
+    /// "never" was always a bypass alias, and the settings UI only exposes
+    /// the three real modes.
+    pub fn normalized(mut self) -> Self {
+        if self.confirm_mode == "never" {
+            self.confirm_mode = "yolo".into();
+        }
+        self
+    }
+    pub fn bypasses(&self) -> bool {
+        ["yolo", "never"].contains(&self.confirm_mode.as_str())
+    }
+}
+
+pub fn capability(
+    provider: &str,
+    workspace: Option<&str>,
+    helper: bool,
+    cli: bool,
+    native: Option<bool>,
+) -> &'static str {
+    let configured = match provider {
+        "claude" | "codex" => helper,
+        "opencode" => helper && native == Some(true),
+        "gemini" | "qwen" => {
+            helper && workspace.is_some_and(|s| !s.is_empty()) && native == Some(true)
+        }
+        _ => false,
+    };
+    if configured {
+        "native-mcp"
+    } else if cli {
+        "cli-fallback"
+    } else {
+        "unavailable"
+    }
+}
+
+/// Provider permission flags as structured argv tokens — the launcher builds
+/// both the Unix `exec` display line and the direct Windows ConPTY argv from
+/// them, so nothing reparses a quoted command string.
+pub fn permission_flags(provider: &str, mode: &str) -> &'static [&'static str] {
+    match (provider, mode) {
+        ("claude" | "grok", "auto" | "automatic") => &["--permission-mode", "auto"],
+        ("opencode", "auto" | "automatic" | "yolo") => &["--auto"],
+        ("claude" | "gemini", "yolo") => &["--dangerously-skip-permissions"],
+        ("grok", "yolo") => &["--always-approve"],
+        ("codex", "yolo") => &["--dangerously-bypass-approvals-and-sandbox"],
+        ("qwen", "yolo") => &["--approval-mode=yolo"],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn defaults_are_text_only() {
+        let config = AppConfig::default();
+        assert_eq!(config.confirm_mode, "dangerous");
+        assert!(!config.voice_interface_enabled);
+        assert_eq!(config.tts_engine, "off");
+        assert!(config.validate());
+    }
+    #[test]
+    fn legacy_never_surfaces_as_yolo() {
+        let config = AppConfig {
+            confirm_mode: "never".into(),
+            ..AppConfig::default()
+        };
+        assert!(config.validate(), "the legacy spelling still loads");
+        let config = config.normalized();
+        assert_eq!(config.confirm_mode, "yolo");
+        assert!(config.bypasses());
+        assert_eq!(config.normalized().confirm_mode, "yolo");
+    }
+    #[test]
+    fn capability_requires_verified_native_config() {
+        assert_eq!(capability("codex", None, true, true, None), "native-mcp");
+        assert_eq!(
+            capability("opencode", None, true, true, None),
+            "cli-fallback"
+        );
+        assert_eq!(
+            capability("gemini", Some("/tmp/p"), true, true, Some(true)),
+            "native-mcp"
+        );
+        assert_eq!(
+            capability("grok", None, true, true, Some(true)),
+            "cli-fallback"
+        );
+    }
+}

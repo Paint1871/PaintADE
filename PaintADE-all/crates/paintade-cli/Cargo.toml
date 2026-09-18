@@ -1,0 +1,28 @@
+[package]
+name = "paintade-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "PaintADE CLI (file-RPC client)"
+publish.workspace = true
+
+[[bin]]
+name = "paintade"
+path = "src/main.rs"
+
+[lib]
+name = "paintade_cli"
+path = "src/lib.rs"
+
+[dependencies]
+paintade-bridge = { path = "../paintade-bridge" }
+paintade-core = { path = "../paintade-core" }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time"] }

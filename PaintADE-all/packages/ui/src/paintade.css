@@ -1,0 +1,514 @@
+:root {
+  --pa-text: #dfe3e9;
+  --pa-text-dim: #8a93a3;
+  --pa-card: #111318;
+  --pa-bg: #0a0c0f;
+  --pa-well: #080a0d;
+  --pa-terminal-ink: #09141d;
+  --pa-cursor: #6fb3c7;
+  --pa-border: rgba(232, 242, 250, 0.13);
+  --pa-rim-body: rgba(255, 255, 255, 0.07);
+  --pa-rim-top: rgba(255, 255, 255, 0.2);
+  --pa-control-focus: #adcce6;
+  --pa-accent-mint: #79b08c;
+  --pa-accent-blue: #6f9fc7;
+  --pa-accent-amber: #c9a35c;
+  --pa-accent-red: #b36262;
+  --pa-accent-cyan: #6fb3c7;
+  --pa-accent-purple: #a882c7;
+  --pa-accent-slate: #8a93a3;
+  --pa-mono: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  --pa-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --pa-dock-notch: 6px;
+}
+
+.pa-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Agent cards: terminal glass — a light blur, a whispered card tint and a
+   hairline border. The terminal plane stays transparent so the wallpaper
+   breathes through, like the Swift terminal glass surface. */
+.pa-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--pa-text);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  background: rgba(17, 19, 24, 0.42);
+  -webkit-backdrop-filter: blur(14px) saturate(1.08);
+  backdrop-filter: blur(14px) saturate(1.08);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.025);
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+  touch-action: none;
+  /* Geometry changes (arrange, focus, restore) glide like the Swift window
+     moves; `is-dragging` cuts the transition so pointer tracking stays 1:1. */
+  transition:
+    left 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+  animation: pa-card-in 300ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.pa-card:focus-visible {
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24), 0 0 0 2px color-mix(in srgb, var(--pa-card-accent) 45%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+}
+
+.pa-card.is-active {
+  border-color: color-mix(in srgb, var(--pa-card-accent) 34%, rgba(255, 255, 255, 0.12));
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28), 0 0 18px color-mix(in srgb, var(--pa-card-accent) 9%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+}
+
+.pa-card.is-dragging {
+  cursor: grabbing;
+  border-color: color-mix(in srgb, var(--pa-card-accent) 52%, white 10%);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.34), 0 0 22px color-mix(in srgb, var(--pa-card-accent) 13%, transparent);
+  transition: none;
+}
+
+/* Title bar: one 26px whispered metadata run (Swift `setWindowTitle`). */
+.pa-card-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 0 0 26px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 4px 0 9px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.pa-card.is-dragging .pa-card-header { cursor: grabbing; }
+
+.pa-card-dot {
+  width: 5px;
+  height: 5px;
+  flex: 0 0 5px;
+  border-radius: 2.5px;
+  background: var(--pa-card-accent, var(--pa-cursor));
+  opacity: 0.9;
+}
+
+.pa-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--pa-mono);
+  line-height: 26px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pa-t-name {
+  color: rgba(223, 227, 233, 0.82);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.pa-t-sep {
+  margin: 0 6px;
+  color: rgba(138, 147, 163, 0.38);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.pa-t-provider {
+  color: rgba(138, 147, 163, 0.62);
+  font-size: 10px;
+}
+
+.pa-t-cap {
+  font-size: 8px;
+  font-weight: 500;
+}
+.pa-t-cap.pa-cap-native { color: rgba(121, 176, 140, 0.68); }
+.pa-t-cap.pa-cap-fallback { color: rgba(201, 163, 92, 0.72); }
+.pa-t-cap.pa-cap-unavailable { color: rgba(224, 85, 85, 0.78); }
+
+.pa-t-perm {
+  color: rgba(138, 147, 163, 0.5);
+  font-size: 9px;
+  font-weight: 500;
+}
+.pa-t-perm.is-yolo { color: rgba(201, 163, 92, 0.55); }
+
+.pa-t-status {
+  font-size: 9px;
+  font-weight: 500;
+}
+.pa-t-status.is-ready { color: rgba(138, 147, 163, 0.52); }
+.pa-t-status.is-starting { color: rgba(201, 163, 92, 0.52); }
+.pa-t-status.is-queued { color: rgba(111, 159, 199, 0.52); }
+.pa-t-status.is-delivered { color: rgba(111, 179, 199, 0.52); }
+.pa-t-status.is-processing { color: rgba(168, 130, 199, 0.52); }
+.pa-t-status.is-complete { color: rgba(121, 176, 140, 0.52); }
+.pa-t-status.is-failed { color: rgba(179, 98, 98, 0.84); }
+
+.pa-card-close {
+  display: grid;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  margin-right: 2px;
+  padding: 0;
+  place-items: center;
+  color: rgba(223, 227, 233, 0.55);
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+  opacity: 0.28;
+  transition: opacity 120ms ease;
+}
+
+.pa-card-header:hover .pa-card-close,
+.pa-card-close:focus-visible { opacity: 1; }
+.pa-card-close:hover,
+.pa-card-close:focus-visible { color: #fff; background: rgba(255, 255, 255, 0.1); }
+.pa-card-close svg { display: block; width: 8px; height: 8px; }
+
+.pa-card-rule {
+  height: 1px;
+  flex: 0 0 1px;
+  margin: 0;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.pa-card-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background: rgba(9, 20, 29, 0.05);
+}
+
+.pa-card-resize {
+  position: absolute;
+  z-index: 4;
+  right: 2px;
+  bottom: 2px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: rgba(231, 241, 248, 0.58);
+  background: transparent;
+  border: 0;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+
+.pa-card-resize:focus-visible { color: var(--pa-cursor); outline: 1px solid var(--pa-cursor); border-radius: 4px; }
+.pa-card-resize svg { position: absolute; right: 4px; bottom: 4px; display: block; width: 11px; height: 11px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55)); }
+
+/* Dock: retain the clipped pixel silhouette from the native app and add softer glass.
+   The clipped/blurred fill lives on a descendant-free `.pa-dock-glass` layer:
+   clip-path on `.pa-dock` itself would clip the upward-popping menus, and a
+   filter on `.pa-dock-wrap` would trap the fixed click-outside backdrop. */
+.pa-dock-wrap {
+  position: relative;
+  width: min(594px, calc(100vw - 28px));
+  height: 40px;
+}
+
+.pa-dock {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0 6px 0 6px;
+  box-sizing: border-box;
+  isolation: isolate;
+}
+
+.pa-dock-glass {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(rgba(226, 242, 250, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(226, 242, 250, 0.025) 1px, transparent 1px),
+    linear-gradient(140deg, rgba(22, 34, 47, 0.88), rgba(9, 17, 28, 0.8));
+  background-size: 18px 9px, 18px 9px, auto;
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  backdrop-filter: blur(22px) saturate(1.3);
+  clip-path: polygon(var(--pa-dock-notch) 0, calc(100% - var(--pa-dock-notch)) 0, 100% var(--pa-dock-notch), 100% calc(100% - var(--pa-dock-notch)), calc(100% - var(--pa-dock-notch)) 100%, var(--pa-dock-notch) 100%, 0 calc(100% - var(--pa-dock-notch)), 0 var(--pa-dock-notch));
+  filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.42));
+}
+
+.pa-dock-stroke { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.pa-dock-tick { position: absolute; z-index: 1; width: 2px; height: 2px; background: color-mix(in srgb, var(--pa-cursor) 76%, transparent); pointer-events: none; }
+.pa-dock-tick.is-tl { top: 4px; left: 9px; }
+.pa-dock-tick.is-br { right: 6px; bottom: 4px; }
+
+.pa-dock-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  margin: 0 5px 0 3px;
+  padding: 0 10px;
+  color: var(--pa-text);
+  background: rgba(3, 9, 16, 0.16);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  outline: none;
+  font-family: var(--pa-mono);
+  font-size: 12px;
+  line-height: 32px;
+}
+
+.pa-dock-field::placeholder { color: rgba(205, 219, 229, 0.63); }
+.pa-dock-field:focus { background: rgba(5, 13, 21, 0.4); border-color: rgba(111, 179, 199, 0.36); box-shadow: inset 0 0 0 1px rgba(111, 179, 199, 0.06); }
+.pa-dock-divider { width: 1px; height: 24px; flex: 0 0 1px; margin: 0 5px; background: rgba(220, 236, 246, 0.13); }
+.pa-dock-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.pa-dock-btn { display: grid; width: 26px; height: 32px; padding: 0; place-items: center; color: rgba(213, 230, 239, 0.72); background: transparent; border: 0; border-radius: 6px; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, transform 120ms ease; }
+.pa-dock-btn:active { transform: scale(0.86); }
+.pa-dock-btn:hover, .pa-dock-btn:focus-visible { color: #f2fbff; background: rgba(255, 255, 255, 0.08); }
+.pa-dock-btn:focus-visible { outline: 1px solid rgba(111, 179, 199, 0.54); outline-offset: 1px; }
+.pa-dock-btn svg { display: block; width: 13px; height: 13px; }
+
+/* Project trigger + pop-up menus, mirroring the macOS command bar. */
+.pa-dock-anchor { position: relative; display: flex; align-items: center; }
+.pa-dock-project {
+  width: auto;
+  min-width: 84px;
+  max-width: 130px;
+  height: 28px;
+  padding: 0 7px;
+  gap: 4px;
+  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+}
+.pa-dock-project:active { transform: scale(0.94); }
+.pa-dock-project-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--pa-mono);
+  font-size: 11px;
+}
+.pa-dock-project svg { flex: 0 0 auto; width: 10px; height: 10px; opacity: 0.55; }
+.pa-dock-menu-backdrop { position: fixed; inset: 0; z-index: 59; animation: pa-fade-in 140ms ease-out; }
+.pa-dock-menu {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  right: 0;
+  z-index: 60;
+  min-width: 190px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: linear-gradient(140deg, rgba(22, 34, 47, 0.97), rgba(9, 17, 28, 0.94));
+  border: 1px solid rgba(111, 179, 199, 0.3);
+  border-radius: 10px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: blur(22px) saturate(1.3);
+  backdrop-filter: blur(22px) saturate(1.3);
+  animation: pa-pop-up 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.pa-dock-menu.is-left { left: 0; right: auto; }
+.pa-dock-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 9px;
+  color: rgba(213, 230, 239, 0.85);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: var(--pa-mono);
+  font-size: 12px;
+  text-align: left;
+  transition: background-color 120ms ease, color 120ms ease;
+  animation: pa-row-in 170ms ease-out backwards;
+}
+.pa-dock-menu-item:hover:not(:disabled), .pa-dock-menu-item:focus-visible { background: rgba(111, 179, 199, 0.16); color: #f2fbff; }
+.pa-dock-menu-item:disabled { opacity: 0.45; cursor: default; }
+.pa-dock-menu-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+.pa-dock-menu-check { width: 10px; flex: 0 0 auto; font-size: 10px; }
+.pa-dock-menu-label { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-dock-menu-sep { height: 1px; margin: 4px 6px; background: rgba(220, 236, 246, 0.13); }
+
+/* Quiet status strip, anchored to the dock. Expanded, the same surface
+   gains a restrained pixel-glass frame for the session history rows. */
+.pa-feedback-wrap {
+  position: relative;
+  width: min(620px, calc(100vw - 44px));
+}
+.pa-feedback {
+  width: 100%;
+  height: 24px;
+  margin: 0;
+  padding: 0 14px;
+  overflow: hidden;
+  color: rgba(194, 208, 220, 0.78);
+  background: linear-gradient(90deg, transparent, rgba(7, 15, 25, 0.44) 12%, rgba(7, 15, 25, 0.44) 88%, transparent);
+  border: 0;
+  border-radius: 999px;
+  font-family: var(--pa-mono);
+  font-size: 9px;
+  letter-spacing: 0.075em;
+  line-height: 24px;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: default;
+}
+.pa-feedback.is-expanded {
+  border-radius: 8px 8px 0 0;
+}
+.pa-feedback-history {
+  position: absolute;
+  bottom: 24px;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 230px;
+  overflow: hidden auto;
+  padding: 10px 12px 12px;
+  background: rgba(10, 19, 30, 0.82);
+  border: 1px solid rgba(111, 179, 199, 0.28);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  animation: pa-pop-up 200ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.pa-feedback-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 22px;
+  font-family: var(--pa-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  color: rgba(214, 226, 236, 0.84);
+  animation: pa-row-in 170ms ease-out backwards;
+}
+.pa-feedback-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.pa-feedback-row-text {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+.pa-feedback-age {
+  flex: 0 0 auto;
+  color: rgba(194, 208, 220, 0.5);
+}
+.pa-feedback-more {
+  align-self: flex-end;
+  font-family: var(--pa-mono);
+  font-size: 9px;
+  color: rgba(194, 208, 220, 0.55);
+}
+.pa-feedback.is-error { color: #f0a4a4; }
+.pa-feedback.is-confirmation { color: #e6ca8e; }
+
+@media (max-width: 560px) {
+  .pa-card-header { padding: 0 4px 0 8px; }
+  .pa-t-sep { margin: 0 4px; }
+  .pa-dock-wrap { width: calc(100vw - 20px); }
+  .pa-dock { padding-left: 5px; padding-right: 6px; }
+  .pa-dock-field { padding: 0 8px; font-size: 12px; }
+  .pa-dock-btn { width: 26px; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .pa-card,
+  .pa-dock {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: #111a25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pa-card,
+  .pa-dock-btn,
+  .pa-card-close { transition: none; }
+  .pa-card,
+  .pa-dock-menu,
+  .pa-dock-menu-backdrop,
+  .pa-dock-menu-item,
+  .pa-feedback-history,
+  .pa-feedback-row { animation: none; }
+}
+
+/* Shared motion tokens — enter animations for cards and dock surfaces. */
+@keyframes pa-card-in {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes pa-pop-up {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes pa-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pa-row-in {
+  from { opacity: 0; transform: translateY(-7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Opening stagger — list items cascade in with a ~22ms step. */
+.pa-dock-menu-item:nth-of-type(2), .pa-feedback-row:nth-of-type(2) { animation-delay: 22ms; }
+.pa-dock-menu-item:nth-of-type(3), .pa-feedback-row:nth-of-type(3) { animation-delay: 44ms; }
+.pa-dock-menu-item:nth-of-type(4), .pa-feedback-row:nth-of-type(4) { animation-delay: 66ms; }
+.pa-dock-menu-item:nth-of-type(5), .pa-feedback-row:nth-of-type(5) { animation-delay: 88ms; }
+.pa-dock-menu-item:nth-of-type(6), .pa-feedback-row:nth-of-type(6) { animation-delay: 110ms; }
+.pa-dock-menu-item:nth-of-type(7), .pa-feedback-row:nth-of-type(7) { animation-delay: 132ms; }
+.pa-dock-menu-item:nth-of-type(8), .pa-feedback-row:nth-of-type(8) { animation-delay: 154ms; }
+.pa-dock-menu-item:nth-of-type(9), .pa-feedback-row:nth-of-type(9) { animation-delay: 176ms; }
+
+/* Slim scrollbars matching the palette instead of the OS default. */
+.pa-feedback-history,
+.pa-dock-menu {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(121, 190, 207, 0.32) transparent;
+}
+.pa-feedback-history::-webkit-scrollbar,
+.pa-dock-menu::-webkit-scrollbar { width: 8px; height: 8px; }
+.pa-feedback-history::-webkit-scrollbar-thumb,
+.pa-dock-menu::-webkit-scrollbar-thumb { background: rgba(121, 190, 207, 0.26); border-radius: 4px; }
+.pa-feedback-history::-webkit-scrollbar-thumb:hover,
+.pa-dock-menu::-webkit-scrollbar-thumb:hover { background: rgba(121, 190, 207, 0.44); }
+.pa-feedback-history::-webkit-scrollbar-track,
+.pa-feedback-history::-webkit-scrollbar-corner,
+.pa-dock-menu::-webkit-scrollbar-track,
+.pa-dock-menu::-webkit-scrollbar-corner { background: transparent; }

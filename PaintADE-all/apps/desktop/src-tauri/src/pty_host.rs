@@ -1,0 +1,255 @@
+//! Tauri glue for Unix PTY cards. The renderer cannot mint tokens.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use paintade_pty::{
+    spawn, unix_pty_supported, PtyEvent, PtySession, SpawnRequest, StatusSnapshot,
+    MAX_EVENT_PAYLOAD,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+pub const EVENT_PTY_DATA: &str = "pty://data";
+pub const EVENT_PTY_EXIT: &str = "pty://exit";
+pub const EVENT_AGENT_STATUS: &str = "agent://status";
+
+/// Bytes kept per agent so a freshly mounted terminal view can replay the
+/// session tail — the host owns the PTY, so the WebView never sees history.
+const SCROLLBACK_CAP: usize = 256 * 1024;
+
+#[derive(Default)]
+pub(crate) struct ScrollbackEntry {
+    bytes: VecDeque<u8>,
+    /// Sequence of the next emitted data event; the snapshot returns the last
+    /// emitted one so attaches can drop already-replayed chunks exactly.
+    next_seq: u64,
+}
+
+type ScrollbackMap = Arc<Mutex<HashMap<String, ScrollbackEntry>>>;
+
+pub struct PtyRegistry {
+    /// `Arc` lets lookups release the registry lock before touching the
+    /// session — session I/O must never stall other sessions' commands.
+    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    scrollback: ScrollbackMap,
+}
+
+impl PtyRegistry {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            scrollback: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn insert(&self, id: String, session: PtySession) {
+        let previous = self
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Arc::new(session));
+        // `close` tree-kills the previous session (~350ms) — outside the
+        // registry lock so other sessions stay writable meanwhile. The
+        // scrollback was already cleared before spawn; wiping it here would
+        // drop output the new session emitted in between.
+        if let Some(previous) = previous {
+            previous.close();
+        }
+    }
+
+    /// Record output and return its sequence number.
+    pub(crate) fn record(scrollback: &ScrollbackMap, id: &str, bytes: &[u8]) -> u64 {
+        let mut map = scrollback.lock().unwrap();
+        let entry = map.entry(id.to_string()).or_default();
+        entry.next_seq += 1;
+        entry.bytes.extend(bytes.iter().copied());
+        while entry.bytes.len() > SCROLLBACK_CAP {
+            entry.bytes.pop_front();
+        }
+        entry.next_seq
+    }
+
+    /// Current tail + sequence of the last emitted event.
+    pub(crate) fn scrollback_snapshot(&self, id: &str) -> PtyScrollbackPayload {
+        let map = self.scrollback.lock().unwrap();
+        match map.get(id) {
+            Some(entry) => PtyScrollbackPayload {
+                agent_id: id.to_string(),
+                data: STANDARD.encode(entry.bytes.iter().copied().collect::<Vec<u8>>()),
+                last_seq: entry.next_seq,
+            },
+            None => PtyScrollbackPayload {
+                agent_id: id.to_string(),
+                data: String::new(),
+                last_seq: 0,
+            },
+        }
+    }
+
+    /// Clone the session handle under the lock, then drop the lock before
+    /// any session call — the caller's command thread must not serialize
+    /// against other sessions' registry access.
+    fn session(&self, id: &str) -> Result<Arc<PtySession>, String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| paintade_pty::PtyError::SessionNotFound.to_string())
+    }
+
+    pub(crate) fn write(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        self.session(id)?.write(data).map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn deliver_programmatic(
+        &self,
+        id: &str,
+        data: &[u8],
+        message_id: Option<&str>,
+        on_flush: Option<Box<dyn FnOnce(bool) + Send>>,
+    ) -> Result<paintade_pty::ProgrammaticOutcome, String> {
+        self.session(id)?
+            .deliver_programmatic(data, message_id, on_flush)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        self.session(id)?
+            .resize(cols, rows)
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn close(&self, id: &str) {
+        let session = self.sessions.lock().unwrap().remove(id);
+        self.scrollback.lock().unwrap().remove(id);
+        if let Some(session) = session {
+            session.close();
+        }
+    }
+}
+
+impl Drop for PtyRegistry {
+    fn drop(&mut self) {
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        for session in sessions.into_values() {
+            session.close();
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PtyDataPayload {
+    pub agent_id: String,
+    pub data: String,
+    pub seq: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PtyScrollbackPayload {
+    pub agent_id: String,
+    pub data: String,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PtyExitPayload {
+    pub agent_id: String,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct PtyPlatform {
+    pub supported: bool,
+    pub os: &'static str,
+}
+
+pub(crate) fn forward_events(
+    app: AppHandle,
+    agent_id: String,
+    rx: std::sync::mpsc::Receiver<PtyEvent>,
+    scrollback: ScrollbackMap,
+    on_status: Option<Arc<dyn Fn(StatusSnapshot) + Send + Sync>>,
+    on_exit: Option<Arc<dyn Fn(Option<i32>) + Send + Sync>>,
+) {
+    thread::Builder::new()
+        .name(format!("paintade-pty-ui-{agent_id}"))
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                match event {
+                    PtyEvent::Data(bytes) => {
+                        // Record before emitting: a snapshot taken mid-chunk
+                        // already contains these bytes, so `seq <= last_seq`
+                        // is a safe drop for attaching views.
+                        let seq = PtyRegistry::record(&scrollback, &agent_id, &bytes);
+                        for chunk in bytes.chunks(MAX_EVENT_PAYLOAD / 2) {
+                            let payload = PtyDataPayload {
+                                agent_id: agent_id.clone(),
+                                data: STANDARD.encode(chunk),
+                                seq,
+                            };
+                            let _ = app.emit(EVENT_PTY_DATA, payload);
+                        }
+                    }
+                    PtyEvent::Status(status) => {
+                        if let Some(on_status) = &on_status {
+                            on_status(status.clone());
+                        }
+                        let _ = app.emit(EVENT_AGENT_STATUS, status);
+                    }
+                    PtyEvent::Exit { code } => {
+                        if let Some(on_exit) = &on_exit {
+                            on_exit(code);
+                        }
+                        let _ = app.emit(
+                            EVENT_PTY_EXIT,
+                            PtyExitPayload {
+                                agent_id: agent_id.clone(),
+                                exit_code: code,
+                            },
+                        );
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+pub(crate) fn spawn_host_with_status(
+    app: AppHandle,
+    registry: &PtyRegistry,
+    request: SpawnRequest,
+    on_status: Arc<dyn Fn(StatusSnapshot) + Send + Sync>,
+    on_exit: Arc<dyn Fn(Option<i32>) + Send + Sync>,
+) -> Result<StatusSnapshot, String> {
+    if request.agent_id.trim().is_empty() {
+        return Err("invalid-args".to_string());
+    }
+    if !unix_pty_supported() {
+        return Err(paintade_pty::PtyError::Unsupported.to_string());
+    }
+    let id = request.agent_id.clone();
+    // A respawned id replaces the old session; clear its tail up front so
+    // early output of the new session is not wiped by `insert`.
+    registry.scrollback.lock().unwrap().remove(&id);
+    match spawn(request) {
+        Ok((session, rx)) => {
+            let starting = StatusSnapshot::starting(id.clone());
+            forward_events(
+                app,
+                id.clone(),
+                rx,
+                registry.scrollback.clone(),
+                Some(on_status),
+                Some(on_exit),
+            );
+            registry.insert(id, session);
+            Ok(starting)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}

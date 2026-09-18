@@ -4,7 +4,9 @@
 # Swift / SwiftPM
 .build/
 .swiftpm/
-Packages/
+# Keep this scoped so the JS workspace `packages/` is not ignored on
+# case-insensitive macOS filesystems (where `Packages/` == `packages/`).
+PaintADE-mac/Packages/
 DerivedData/
 *.xcodeproj
 xcuserdata/
@@ -24,3 +26,19 @@ xcuserdata/
 # IDE
 .idea/
 .vscode/
+
+# JS / pnpm / Turborepo
+node_modules/
+dist/
+dist-ssr/
+.turbo/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Rust / Cargo / Tauri
+target/
+PaintADE-all/apps/desktop/src-tauri/target/
+PaintADE-all/apps/desktop/src-tauri/gen/

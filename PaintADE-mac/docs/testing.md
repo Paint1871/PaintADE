@@ -1,6 +1,6 @@
 # PaintADE – Test- und Privacy-Runbook
 
-**Stand:** 2026-08-11. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
+**Stand:** 2026-09-16. Kanonische Produktwahrheit: [`docs/current-state.md`](./current-state.md).
 
 ## Automatische Prüfung
 
@@ -30,6 +30,37 @@ Erwartung (2026-08-13):
 Die macOS-GitHub-Action (`.github/workflows/macos.yml`) führt dieselben Schritte
 aus und prüft zusätzlich `Info.plist`, die Bundle-Binaries und die mitgelieferten
 Bridge-Helfer.
+
+Tauri portable PTY (`crates/paintade-pty`, Unix PTY and Windows ConPTY):
+
+```bash
+cargo test -p paintade-pty
+pnpm typecheck
+```
+
+Live cards: `pnpm --filter @paintade/desktop tauri dev` on macOS, Linux or
+Windows. The renderer attaches to host-owned sessions; `pty_spawn` and
+`pty_close` are intentionally not public invoke commands. Windows uses a
+direct provider root through ConPTY and a Job Object through `portable-pty`.
+Manual browser check: open a research card for a real `https` site, drag and
+resize it, use back/forward/reload and the address bar, and confirm the page
+stays inside the card, `window.open`/`target=_blank` do not spawn windows,
+file:/custom schemes are refused, the stored URL follows in-page navigation,
+and the page parks (not closes) while the close confirmation, project dialog,
+onboarding or settings are open.
+
+Desktop workspace checks:
+
+```bash
+cargo test --workspace --exclude paintade-desktop
+cargo check -p paintade-desktop
+pnpm typecheck
+pnpm --filter @paintade/desktop build
+
+# Tauri package (also builds and bundles paintade / paintade-mcp helpers)
+pnpm --filter @paintade/desktop prepare:tauri
+pnpm --filter @paintade/desktop tauri build --debug --bundles app
+```
 
 ### Was die Tests abdecken
 
@@ -109,7 +140,13 @@ Systemrechte und werden manuell als Bundle geprüft:
    dokumentierte Groq-/macOS-Fallback greifen. Die Auswahl `Groq Whisper`
    darf dadurch nicht verschwinden.
 4. Einen Agenten je konfiguriertem Provider öffnen und die Capability-Anzeige
-   (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen.
+   (`native-mcp`, `cli-fallback` oder `unavailable`) prüfen. Bei Claude und
+   Codex zusätzlich den echten Handshake prüfen: `/mcp` in der Provider-Karte
+   muss `paintade` als verbunden mit den zehn Peer-Tools zeigen — ein
+   `failed (0 tools)` bedeutet, dass die `--env-file`-Identität das
+   stdio-Kind nicht erreicht hat. Die Datei liegt dabei als
+   `<bridge>/mcp-env/<agent-id>` mit 0600 und verschwindet beim Schließen
+   der Karte wieder.
 5. Eine User-/Dock-Nachricht senden und prüfen, dass der Auftragstext im
    Zielterminal steht und der Kartenkopf nach dem PTY-Write `DELIVERED`
    zeigt, nicht nur eine Inbox-Wakeup-Zeile. Bei Voice muss die

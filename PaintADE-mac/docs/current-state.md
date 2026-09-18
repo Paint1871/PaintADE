@@ -1,10 +1,51 @@
 # PaintADE — Aktueller Übergabestand
 
-**Stand:** 2026-08-15
+**Stand:** 2026-09-16
 **Canonical handoff:** Dieses Dokument beschreibt den aktuellen Produkt- und
 Implementierungsstand. `HANDOFF.md` verlinkt hierher; ältere Audit-, Review- und
 Design-Dokumente sind historische Belege und dürfen aktuelle Aussagen nicht
 überschreiben.
+
+## Cross-platform port
+
+A Tauri 2 + React 19 + Rust port lives under `apps/` and `crates/`, specified
+in [`docs/cross-platform-tauri-port.md`](./cross-platform-tauri-port.md). The
+host-owned slice is now runnable: the Rust host owns SQLite v12, bridge
+identity, PTY lifetime, peer send/spawn/inbox, confirmation, projects,
+arrangement/focus, onboarding, settings, previews, in-app research cards
+(external `http(s)` renders in a host-owned child webview whose top-level
+navigation is confined to web URLs and which matches no IPC capability;
+session-only local HTML keeps the sandboxed loopback iframe) and the
+session-only editor. Tauri uses a distinct `PaintADE-Desktop` root and never
+opens Swift's `sessions.db`; Swift remains in-tree as a reference surface.
+`.github/workflows/macos.yml` stays the Swift merge gate; `desktop.yml` checks
+the optional desktop workspace on macOS, Linux and Windows.
+
+PTY cards use `portable-pty`: `$SHELL` (or zsh/bash) on Unix and a direct
+provider root through ConPTY on Windows (plain terminals use COMSPEC, and
+`.cmd`/`.bat` provider shims spawn through `cmd /c`), with no login flag.
+Provider handoff, readiness evidence, 30-second launch timeout
+and identity-pinned teardown are shared; Windows additionally uses a Job Object
+with `KILL_ON_JOB_CLOSE`. User task writes are prompt-gated while keyboard
+`pty_write` remains ungated: a programmatic body is bounded to 32_000 chars,
+waits for observed prompt chrome plus a 750 ms quiet window before the input
+permit arms, and one prompt admits exactly one body. Plain shells refuse
+programmatic delivery entirely, and closing a card settles every queued
+receipt as undelivered. The WebView cannot mint tokens or start/close
+sessions; it only attaches to host-owned cards.
+ACP v1 is an optional adapter model behind `acpEnabled`; provider-specific
+transport selection is still disabled in the current UI, so ordinary PTY
+remains active and peer messages remain the collaboration bus. Editor cards
+are RAM only behind `editorCardsEnabled` and never enter schema v12.
+The Tauri build bundles the Rust `paintade` and `paintade-mcp` bridge helpers
+inside the app resources; provider cards therefore retain peer access after
+installation instead of depending on a developer checkout.
+The command dock parses German and English commands with an `IntentParser`
+port (`apps/desktop/src/intent.ts`): send-task, open/focus/close/show-all/
+arrange/browser intents, fuzzy + Kölner-phonetic name matching, negation
+cancelling, then the `Name: body` form, a bare provider word, and finally the
+focused/sole agent as the typed fallback. Named sends that do not resolve
+fail with the open-agent list rather than typing into a random PTY.
 
 ## Produktmodell
 
@@ -160,9 +201,13 @@ nur Loopback-`http`/`https`-Adressen erlaubt, kein öffentliches Netz.
 - Nur ungelesene Nachrichten werden geliefert.
 - Ein erfolgreicher Pull markiert sie als gelesen/zugestellt; eine reine
   Wake-up-Nachricht verbraucht sie nicht.
-- Der Pull markiert den gesamten gelieferten Batch in einer SQLite-Transaktion.
-  Bei einem Fehler wird vollständig zurückgerollt; Statusupdates verwenden
-  einen SQL-Compare-and-Swap gegen den beim Lesen beobachteten Status.
+- Der Pull markiert nur die tatsächlich gelieferten Zeilen — das längste
+  Präfix, das noch in das 480-KiB-Response-Budget der Bridge passt — in einer
+  SQLite-Transaktion. Der Rest bleibt ungelesen und kommt beim nächsten Pull
+  nach; bei einem Fehler wird vollständig zurückgerollt. Statusupdates
+  verwenden einen SQL-Compare-and-Swap gegen den beim Lesen beobachteten
+  Status; ein CAS-Miss rollt den gesamten Batch zurück, statt die Zeile still
+  zu überspringen.
 - Ein verspäteter Wake-Fehler darf nur eine weiterhin ungelesene `queued`-
   Nachricht annotieren. Bereits gelesene, laufende oder terminale Nachrichten
   bleiben unverändert; identische Callbacks sind idempotent.
@@ -208,6 +253,21 @@ Bei `cli-fallback` bzw. `unavailable` zeigt die Karte zusätzlich eine konkrete
 englische Hilfestellung. Für OpenCode nennt sie ausdrücklich die Voraussetzung
 eines strukturierten PaintADE-MCP-Servers; eine bloße oder unstrukturierte
 Konfigurationsdatei wird nie als `native-mcp` behandelt.
+
+Die Karten-Identität erreicht den MCP-Helper über eine karten-eigene
+`KEY=VALUE`-Datei unter `<bridge>/mcp-env/<agent-id>`: Provider-CLIs reichen
+das Eltern-Environment nicht zuverlässig an stdio-MCP-Kinder weiter (Codex
+scrubbt es bis auf eine kleine Allowlist), deshalb tragen argv und
+session-lokale Konfiguration nur den nicht-geheimen `--env-file`-Pfad, während
+die Datei selbst Token, Agent-ID und Bridge-Pfad mit 0600 im ohnehin
+beschränkten Bridge-Verzeichnis liegt. Der Helper akzeptiert aus der Datei
+ausschließlich die acht bekannten Identitätsschlüssel, eine bereits
+gesetzte Umgebungsvariable gewinnt immer, und die Datei wird beim Schließen
+der Karte, bei einem fehlgeschlagenen Launch und beim Token-Revoke entfernt.
+Gemini- und Qwen-Leases bleiben davon bewusst ausgenommen: Eine
+Workspace-Lease kann von mehreren Karten geteilt werden und kann deshalb
+keine karten-eigene Identität tragen; dort erben die MCP-Kinder die
+PTY-Umgebung wie bisher.
 
 ## Sichtbare Agenten- und Auftragszustände
 
@@ -545,8 +605,11 @@ UI-Orientierung:
   Ablehnung als `cancelled` sichtbar. Grok-Realtime-Tools hängen sich an
   denselben Feedback-Kanal, einschließlich Peer-Zustellung und Bestätigungen.
   Ein Klick öffnet den kurzen Verlauf in einer zurückhaltenden Pixel-Glass-
-  Fläche. Eingabetext und Verlauf bleiben flüchtig und werden weder in
-  SessionStore noch im Audit-Log gespeichert.
+  Fläche; Esc oder ein Klick daneben klappt ihn wieder zu. Der ganze
+  Streifen lässt sich über Settings → Workspace ausblenden
+  (`feedbackStripEnabled`, Standard an) — Befehle laufen dann ohne die
+  Statuszeile weiter. Eingabetext und Verlauf bleiben flüchtig und werden
+  weder in SessionStore noch im Audit-Log gespeichert.
 - Agentenkarten zeigen ihren aktuellen Agenten-, Auftrag- und Fehlerstatus in
   einem persistenten, einzeiligen Metadatenlauf im Kartenkopf; dieselben Werte
   erscheinen in Übersicht, Fokus-Rail und Command-Suche.

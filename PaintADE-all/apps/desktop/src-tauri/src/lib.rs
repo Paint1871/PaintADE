@@ -1,0 +1,108 @@
+mod acp_host;
+mod host;
+mod mcp;
+mod pty_host;
+
+use host::{
+    agent_close, agent_spawn, arrange_now, browser_layout_update, browser_view_hide,
+    browser_view_history, browser_view_navigate, browser_view_reload, browser_view_sync,
+    canvas_viewport, close_browser, config_get, config_set, confirm_answer, confirm_no,
+    confirm_yes, editor_close, editor_layout_update, editor_open, editor_write, exit_focus,
+    focus_agent, focus_browser, layout_update, onboarding_set, onboarding_state, peer_send_user,
+    preview_open, project_create, project_forget, project_list, project_open, project_select,
+    provider_probe, pty_platform, pty_resize, pty_scrollback, pty_write, wallpaper_data,
+    wallpaper_import, workspace_snapshot, DesktopHost,
+};
+use tauri::Manager;
+
+fn linked_crates() -> [&'static str; 4] {
+    [
+        paintade_core::name(),
+        paintade_pty::name(),
+        paintade_bridge::name(),
+        paintade_acp::name(),
+    ]
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = linked_crates();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            agent_spawn,
+            agent_close,
+            workspace_snapshot,
+            peer_send_user,
+            confirm_yes,
+            confirm_no,
+            confirm_answer,
+            pty_write,
+            pty_resize,
+            pty_scrollback,
+            pty_platform,
+            config_get,
+            config_set,
+            onboarding_state,
+            onboarding_set,
+            project_list,
+            project_create,
+            project_select,
+            project_open,
+            project_forget,
+            arrange_now,
+            canvas_viewport,
+            layout_update,
+            browser_layout_update,
+            focus_agent,
+            focus_browser,
+            exit_focus,
+            close_browser,
+            editor_open,
+            editor_write,
+            editor_close,
+            editor_layout_update,
+            preview_open,
+            browser_view_sync,
+            browser_view_hide,
+            browser_view_navigate,
+            browser_view_history,
+            browser_view_reload,
+            provider_probe,
+            wallpaper_import,
+            wallpaper_data,
+        ])
+        .setup(|app| {
+            let host = DesktopHost::new().map_err(Box::<dyn std::error::Error>::from)?;
+            app.manage(host.clone());
+            host.initialize(app.handle().clone())
+                .map_err(Box::<dyn std::error::Error>::from)?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let host = app.state::<DesktopHost>();
+                host.release_mcp_leases();
+                host.close_all_browser_views();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn links_workspace_crates() {
+        assert_eq!(
+            super::linked_crates(),
+            [
+                "paintade-core",
+                "paintade-pty",
+                "paintade-bridge",
+                "paintade-acp"
+            ]
+        );
+    }
+}

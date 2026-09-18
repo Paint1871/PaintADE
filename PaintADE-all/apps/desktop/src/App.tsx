@@ -1,0 +1,786 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type WorldFrame } from "@paintade/ui";
+import type { AgentCard, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
+import { XtermView, focusTerminal } from "./XtermView";
+import { BrowserCard } from "./BrowserCard";
+import { Onboarding } from "./Onboarding";
+import { Settings } from "./Settings";
+import { EditorView } from "./EditorView";
+import { fuzzyRank } from "./search";
+import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
+import { resolveWallpaper } from "./wallpapers";
+import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenWorkspaceSnapshot, openEditor, openPreview, openProject, reportViewport, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { resolveBrowserInput } from "./browserNav";
+import { focusFrames } from "./focusLayout";
+import { agentVisibleInProject } from "./projectScope";
+import "./App.css";
+
+const EMPTY_SNAPSHOT: WorkspaceSnapshot = { agents: [], browsers: [], editors: [], projects: [], current_project: null, current_project_path: null, focused_agent: null, focused_browser: null, persistence_ok: true, pty_supported: false };
+
+const DOCK_PROVIDERS = PROVIDERS;
+
+const PROVIDER_LABEL: Record<string, string> = {
+  ...Object.fromEntries(DOCK_PROVIDERS.map((provider) => [provider.id, provider.label])),
+  terminal: "Terminal",
+};
+
+const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform ?? "");
+const SEND_KEY_HINT = IS_MAC ? "⌘Return" : "Ctrl+Return";
+
+/// Structured dock suggestion — CommandCenterPopup PopupResult parity.
+type Suggestion = {
+  kind: "agent" | "action" | "project" | "provider";
+  title: string;
+  subtitle: string;
+  hint: string;
+  accent?: string;
+  run: () => void;
+};
+
+const MAX_SUGGESTION_ROWS = 6;
+
+type CardGhost = { id: string; name: string; frame: WorldFrame; zIndex: number };
+
+function lifecycleFromStatus(status: AgentStatusEvent): string {
+  if (status.launch_state === "failed") return "AGENT · ERROR";
+  if (status.launch_state === "ready") return "AGENT · READY";
+  return "AGENT · STARTING";
+}
+
+function StaticTerminal({ supported }: { supported: boolean }) {
+  return <div className="dummy-tty" role="status"><span className="dummy-tty-prompt">{supported ? "connecting to host session…" : "PTY unavailable on this platform"}</span><span className="dummy-tty-caret" aria-hidden="true" /></div>;
+}
+
+const FEEDBACK_STATE_WORDS = new Set(["routing", "confirmation", "queued", "delivering", "delivered", "working", "complete", "completed", "closed", "done", "failed", "error", "cancelled", "expired", "starting"]);
+
+function stateForStatus(status: string) {
+  const key = status.toLowerCase();
+  if (key === "closed" || key === "complete" || key === "completed" || key === "done") return "completed";
+  if (key === "starting") return "routing";
+  if (key === "error") return "failed";
+  return key;
+}
+
+// PeerMessageStatus → CommandFeedbackState, mirroring InputDispatch.state(for:).
+function peerStateFor(status: string) {
+  switch (status) {
+    case "queued": return "queued";
+    case "delivered": return "delivered";
+    case "processing": return "working";
+    case "complete": return "completed";
+    default: return "failed";
+  }
+}
+
+function peerDetailFor(message: { status: string; error: string | null }) {
+  switch (message.status) {
+    case "queued": return "Message is queued in the peer inbox";
+    case "delivered": return "Agent picked up the message";
+    case "processing": return "Agent is processing the message";
+    case "complete": return "Agent completed the message";
+    default: return message.error || "Agent could not complete the message";
+  }
+}
+
+function App() {
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(EMPTY_SNAPSHOT);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [order, setOrder] = useState<string[]>([]);
+  const [command, setCommand] = useState("");
+  const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntry[]>([]);
+  const [feedbackVisible, setFeedbackVisible] = useState(true);
+  const [confirmation, setConfirmation] = useState<{ handle: string; text: string } | null>(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [selectedSuggestion, setSelectedSuggestion] = useState(0);
+  const [projectName, setProjectName] = useState("");
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [dockMenu, setDockMenu] = useState<"project" | "plus" | null>(null);
+  const [snapshotLoaded, setSnapshotLoaded] = useState(false);
+  const [wallpaperValue, setWallpaperValue] = useState<string | null>(null);
+  const [customWallpaperSrc, setCustomWallpaperSrc] = useState<string | null>(null);
+  const [scrim, setScrim] = useState(0.14);
+  const [ghosts, setGhosts] = useState<CardGhost[]>([]);
+  // Focus frames are laid out against the live viewport — tracking it in
+  // state keeps the memo honest across window resizes.
+  const [viewport, setViewport] = useState(() => ({
+    width: typeof window === "undefined" ? 1280 : window.innerWidth,
+    height: typeof window === "undefined" ? 800 : window.innerHeight,
+  }));
+
+  const [lastCommand, setLastCommand] = useState("");
+  const commandRef = useRef<HTMLInputElement>(null);
+  const chromeRef = useRef<HTMLDivElement>(null);
+  const lastCardsRef = useRef<Map<string, CardGhost>>(new Map());
+  const feedbackSeq = useRef(0);
+  const pendingFeedbackId = useRef<string | null>(null);
+  const commandHistory = useRef<string[]>([]);
+  const historyIndex = useRef<number | null>(null);
+  const historyDraft = useRef("");
+
+  const pushFeedback = (state: string, detail: string, opts?: { input?: string; source?: string; targetName?: string }) => {
+    const entry: FeedbackEntry = { id: `fb-${++feedbackSeq.current}`, input: opts?.input ?? "", source: opts?.source ?? "TEXT", state, detail, targetName: opts?.targetName, createdAt: Date.now() };
+    setFeedbackEntries((current) => [entry, ...current].slice(0, 40));
+    return entry.id;
+  };
+  const updateFeedback = (id: string | null | undefined, state: string, detail: string, targetName?: string, peerMessageID?: string) => {
+    if (!id) { pushFeedback(state, detail, { targetName }); return; }
+    setFeedbackEntries((current) => current.map((entry) => (entry.id === id ? { ...entry, state, detail, ...(targetName ? { targetName } : {}), ...(peerMessageID ? { peerMessageID } : {}) } : entry)));
+  };
+  const setFeedback = (text: string): string => {
+    const parts = text.split("·").map((part) => part.trim()).filter(Boolean);
+    const index = parts.findIndex((part) => FEEDBACK_STATE_WORDS.has(part.toLowerCase()));
+    if (index < 0) return pushFeedback("info", text);
+    return pushFeedback(stateForStatus(parts[index]), parts.filter((_, i) => i !== index).join("  ·  ") || text);
+  };
+
+  useEffect(() => {
+    // Dev-only: `?onboarding` previews the first-run card without a Tauri host,
+    // `?search` previews the dock suggestion panel.
+    if (import.meta.env.DEV) {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("onboarding")) setShowOnboarding(true);
+      if (params.has("search")) setSearchOpen(true);
+      if (params.has("settings")) setShowSettings(true);
+      if (params.has("feedback")) {
+        const now = Date.now();
+        setFeedbackEntries([
+          { id: "demo-3", input: "open codex", source: "TEXT", state: "failed", detail: "Terminal sessions are not supported on this platform.", createdAt: now - 2_000 },
+          { id: "demo-2", input: "tell Piko: check the build", source: "TEXT", state: "delivered", detail: "Agent picked up the message", targetName: "Piko", createdAt: now - 46_000 },
+          { id: "demo-1", input: "arrange windows", source: "TEXT", state: "completed", detail: "Windows arranged.", createdAt: now - 190_000 },
+        ]);
+      }
+    }
+    if (!isTauri()) return;
+    let disposed = false;
+    // The host lays out cards against the real canvas (Swift's
+    // `workspaceVisibleFrame`), so keep it posted on viewport changes.
+    const reportViewportSize = () => { void reportViewport(window.innerWidth, window.innerHeight).catch(() => undefined); };
+    reportViewportSize();
+    window.addEventListener("resize", reportViewportSize);
+    void getConfig().then((config) => {
+      if (disposed) return;
+      setWallpaperValue(typeof config.wallpaper === "string" ? config.wallpaper : null);
+      if (typeof config.scrim === "number" && Number.isFinite(config.scrim)) setScrim(Math.min(0.38, Math.max(0.08, config.scrim)));
+      if (typeof config.feedbackStripEnabled === "boolean") setFeedbackVisible(config.feedbackStripEnabled);
+    }).catch(() => undefined);
+    void workspaceSnapshot().then((value) => {
+      if (disposed) return;
+      setSnapshotLoaded(true);
+      setSnapshot(value);
+      setOrder(value.agents.map((agent) => agent.id));
+      setActiveId((current) => current ?? value.agents[0]?.id ?? null);
+      void getOnboardingState().then((state) => {
+        if (disposed) return;
+        if (!value.persistence_ok) { setShowOnboarding(false); return; }
+        if (value.agents.length > 0) {
+          // A restored workspace migrates the first-run state instead of
+          // re-presenting onboarding (OnboardingStartupPolicy / migrateExistingWorkspace).
+          if (!state || state.status === "unseen" || state.status === "inProgress") {
+            void setOnboardingState({
+              version: 2,
+              status: "skipped",
+              step: typeof state?.step === "string" ? state.step : "welcome",
+              selectedProviderId: typeof state?.selectedProviderId === "string" ? state.selectedProviderId : null,
+              selectedPermissionMode: typeof state?.selectedPermissionMode === "string" ? state.selectedPermissionMode : "normal",
+              voiceChoice: typeof state?.voiceChoice === "string" ? state.voiceChoice : "undecided",
+              agentId: null,
+              sampleMessageId: null,
+              updatedAt: Date.now() / 1000,
+            }).catch(() => undefined);
+          }
+          return;
+        }
+        setShowOnboarding(!state || state.status === "unseen");
+      });
+    });
+    const unlisteners: Array<() => void> = [];
+    void listenWorkspaceSnapshot((value) => {
+      setSnapshotLoaded(true);
+      setSnapshot(value);
+      setOrder((current) => {
+        const live = new Set([...value.agents.map((agent) => agent.id), ...value.browsers.map((browser) => browser.id)]);
+        return [...current.filter((id) => live.has(id)), ...[...value.agents.map((agent) => agent.id), ...value.browsers.map((browser) => browser.id)].filter((id) => !current.includes(id))];
+      });
+      setActiveId((current) => current && value.agents.some((agent) => agent.id === current) ? current : value.agents[0]?.id ?? null);
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenConfirmation((question) => setConfirmation({ handle: question.handle, text: question.text })).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenConfirmationExpired(() => { setConfirmation(null); updateFeedback(pendingFeedbackId.current, "expired", "Safety confirmation timed out."); pendingFeedbackId.current = null; }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenMenuAction((id) => {
+      if (id === "command-search") { setSelectedSuggestion(0); setSearchOpen(true); commandRef.current?.focus(); }
+      else if (id === "settings") setShowSettings(true);
+      else if (id === "onboarding") reopenOnboarding();
+      else if (id === "new-project") setNewProjectOpen(true);
+      else if (id === "open-project") openProjectFolder();
+      else if (id === "choose-wallpaper") chooseWallpaperFile();
+      else if (id === "remove-wallpaper") applyWallpaper(null);
+      else if (id.startsWith("wallpaper:")) applyWallpaper(id.slice("wallpaper:".length));
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    // Peer lifecycle events keep typed sends on the same entry as they move
+    // queued → delivered → working → complete (CommandFeedbackCenter.update).
+    void listenPeerMessage((message) => {
+      setFeedbackEntries((current) => current.map((entry) => entry.peerMessageID === message.id
+        ? { ...entry, state: peerStateFor(message.status), detail: peerDetailFor(message), targetName: message.target_name }
+        : entry));
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    return () => { disposed = true; window.removeEventListener("resize", reportViewportSize); for (const unlisten of unlisteners) unlisten(); };
+  }, []);
+
+  // Custom wallpapers live in the data root; the webview renders them via a
+  // host-provided data URL (the asset protocol stays disabled).
+  useEffect(() => {
+    if (wallpaperValue !== "custom") return;
+    let disposed = false;
+    void wallpaperData().then((data) => { if (!disposed) setCustomWallpaperSrc(data); }).catch(() => undefined);
+    return () => { disposed = true; };
+  }, [wallpaperValue]);
+
+  useEffect(() => {
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Cards that vanish from the snapshot stay mounted one beat as inert ghost
+  // shells so closing animates out instead of the node disappearing instantly.
+  useEffect(() => {
+    const prev = lastCardsRef.current;
+    const next = new Map<string, CardGhost>();
+    for (const agent of snapshot.agents) next.set(agent.id, { id: agent.id, name: agent.name, frame: agent.frame, zIndex: 2 + Math.max(0, order.indexOf(agent.id)) });
+    for (const browser of snapshot.browsers) next.set(browser.id, { id: browser.id, name: browser.title, frame: { x: browser.x, y: browser.y, width: browser.width, height: browser.height }, zIndex: 2 + Math.max(0, order.indexOf(browser.id)) });
+    for (const editor of snapshot.editors) next.set(editor.id, { id: editor.id, name: editor.title, frame: editor.frame, zIndex: 6 });
+    const gone = [...prev.keys()].filter((id) => !next.has(id));
+    if (gone.length > 0 && prev.size > 0) {
+      setGhosts((current) => [...current, ...gone.map((id) => prev.get(id)!)]);
+      window.setTimeout(() => setGhosts((current) => current.filter((ghost) => !gone.includes(ghost.id))), 300);
+    }
+    lastCardsRef.current = next;
+  }, [snapshot, order]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        event.preventDefault();
+        setShowSettings(true);
+        return;
+      }
+      if (event.altKey && event.code === "Space") {
+        event.preventDefault();
+        setSearchOpen(true);
+        commandRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Dismiss the suggestion panel on Esc and outside pointer-down. These live
+  // on `window`: a `.workspace` keydown only fires while focus stays inside
+  // the workspace tree, so once the field blurs Escape targets <body> and
+  // never arrives — the panel was stuck open (CommandCenterPopup Esc parity).
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setSearchOpen(false);
+      commandRef.current?.blur();
+      if (activeId) focusTerminal(activeId);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && chromeRef.current?.contains(event.target)) return;
+      setSearchOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [searchOpen, activeId]);
+
+  // Host health surfaces through the quiet feedback line, like the macOS
+  // command bar — there is no persistent status chrome.
+  useEffect(() => {
+    if (!snapshotLoaded) return;
+    if (!snapshot.persistence_ok) {
+      setFeedback("PERSISTENCE  ·  Local storage is unavailable — changes will not be saved.");
+    } else if (!snapshot.pty_supported) {
+      setFeedback("PTY  ·  Terminal sessions are not supported on this platform.");
+    }
+  }, [snapshotLoaded, snapshot.persistence_ok, snapshot.pty_supported]);
+
+  // Activation (raise/z-order) is local — the host `focus_agent` command is
+  // the spotlight mode, not a click (WindowManager lastFocused vs focusTarget).
+  const activate = (id: string) => { setActiveId(id); setOrder((current) => [...current.filter((item) => item !== id), id]); };
+  // Browser cards share the window stack: a click raises them without
+  // entering spotlight focus (Swift windows raise on activation).
+  const raiseBrowser = (id: string) => setOrder((current) => [...current.filter((item) => item !== id), id]);
+  const updateFrame = (id: string, frame: WorldFrame) => {
+    setSnapshot((current) => ({ ...current, agents: current.agents.map((agent) => agent.id === id ? { ...agent, frame } : agent) }));
+    // While spotlighted the card shows a computed focus frame — dragging it
+    // must not overwrite the persisted layout (focus_exit restores it).
+    if (isTauri() && !focusedId) void updateLayout(id, frame);
+  };
+  const updateBrowserFrame = (id: string, frame: WorldFrame) => { setSnapshot((current) => ({ ...current, browsers: current.browsers.map((browser) => browser.id === id ? { ...browser, ...frame } : browser) })); if (isTauri() && !focusedId) void updateBrowserLayout(id, frame); };
+  // Editor cards join the same host-owned frame model: drag/resize updates
+  // the host snapshot so the card keeps its place like every other card.
+  const updateEditorFrame = (id: string, frame: WorldFrame) => { setSnapshot((current) => ({ ...current, editors: current.editors.map((editor) => editor.id === id ? { ...editor, frame } : editor) })); if (isTauri() && !focusedId) void updateEditorLayout(id, frame); };
+  const applyStatus = (id: string, status: AgentStatusEvent) => setSnapshot((current) => ({ ...current, agents: current.agents.map((agent) => agent.id === id ? { ...agent, lifecycle: lifecycleFromStatus(status), detail: status.detail } : agent) }));
+  const openProvider = (provider: string, name?: string) => { void agentSpawn(provider, name).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const openTerminal = () => { void agentSpawn("terminal").then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const addProject = () => { const name = projectName.trim(); if (!name) return; void createProject(name).then((project) => { setProjectName(""); setNewProjectOpen(false); setFeedback(`Project ${project.name} created.`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const openProjectFolder = () => {
+    void openDialog({ directory: true, multiple: false, title: "Choose a project folder — new agents start there." })
+      .then((picked) => (typeof picked === "string" ? openProject(picked) : null))
+      .then((project) => { if (project) setFeedback(`Project ${project.name} opened.`); })
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
+  const openEditorCard = () => { void openEditor({}).then(() => setFeedback("Editor card opened.")).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
+  const closeAgent = (id: string) => { void agentClose(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  // ProjectWindowScope::is_visible parity: the default page shows every card;
+  // a selected project page shows only cards whose workspace resolves to it.
+  const visibleAgents = useMemo(() => snapshot.agents.filter((agent) => agentVisibleInProject(agent.workspace, snapshot.current_project_path)), [snapshot.agents, snapshot.current_project_path]);
+  const focused = visibleAgents.find((agent) => agent.id === snapshot.focused_agent) ?? null;
+  const focusedBrowserCard = snapshot.browsers.find((browser) => browser.id === snapshot.focused_browser) ?? null;
+  const focusedId = focused?.id ?? focusedBrowserCard?.id ?? null;
+  // FocusLayout.metrics parity over the same canvas `arrange_canvas` uses:
+  // 32px margins, an 88px dock inset, then a 22px inset and a 22px gap. The
+  // rail rect comes from the same computation so both always align.
+  const focus = useMemo(() => {
+    if (!focusedId) return null;
+    return focusFrames(visibleAgents.length + snapshot.browsers.length, viewport.width, viewport.height);
+  }, [focusedId, visibleAgents.length, snapshot.browsers.length, viewport]);
+  // Native page views always paint above the DOM, so modal surfaces (the
+  // confirmation card, project dialog, onboarding, settings) park every
+  // research-card view while they are open.
+  const browserViewsSuppressed = showSettings || showOnboarding || newProjectOpen || confirmation !== null;
+  const openBrowserCard = () => { void openPreview({ url: "https://www.google.com" }).then((result) => setFeedback(`${result.kind.toUpperCase()}  ·  ${result.title}`)).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
+  const reopenOnboarding = () => {
+    void getConfig().then((config) => setOnboardingState({
+      version: 2,
+      status: "unseen",
+      step: "welcome",
+      selectedProviderId: null,
+      selectedPermissionMode: typeof config.agentPermissionMode === "string" ? config.agentPermissionMode : "normal",
+      voiceChoice: "undecided",
+      agentId: null,
+      sampleMessageId: null,
+      updatedAt: Date.now() / 1000,
+    })).catch(() => undefined).finally(() => setShowOnboarding(true));
+  };
+  const applyWallpaper = (value: string | null) => {
+    // Unset (`null` in config) renders the bundled default; removal persists
+    // the explicit "none" sentinel so off survives a restart.
+    const stored = value ?? "none";
+    void getConfig()
+      .then((config) => setConfig({ ...config, wallpaper: stored }))
+      .then(() => { setWallpaperValue(stored); setFeedback(value ? "Wallpaper updated." : "Wallpaper removed."); })
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
+  const chooseWallpaperFile = () => {
+    void openDialog({ multiple: false, directory: false, filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }] })
+      .then((path) => {
+        if (typeof path !== "string" || !path) return;
+        void wallpaperImport(path).then((marker) => applyWallpaper(marker)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+      })
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
+  /// VoiceCoordinator.resolve parity: an intent name resolves to a visible
+  /// agent card first, then a browser card; a match on a hidden project page
+  /// is reported separately so the failure stays honest.
+  const resolveFocusTarget = (raw: string) => {
+    const needle = raw.trim().toLocaleLowerCase();
+    const agent = visibleAgents.find((agent) => agent.id === raw.trim() || agent.name.toLocaleLowerCase() === needle);
+    const browser = snapshot.browsers.find((card) => card.id === raw.trim() || card.title.toLocaleLowerCase() === needle);
+    const hidden = agent || browser ? undefined : snapshot.agents.find((agent) => agent.name.toLocaleLowerCase() === needle);
+    return { agent, browser, hidden };
+  };
+  /// VoiceCoordinator.missingAgentMessage parity — name the open agents so
+  /// the user can correct the command instead of guessing.
+  const missingAgentMessage = (name: string) => {
+    const open = snapshot.agents.map((agent) => agent.name);
+    return open.length === 0
+      ? `${name} is not open — no agents are running.`
+      : `${name} is not open. Open agents: ${open.join(", ")}.`;
+  };
+  const deliverTask = (targetName: string, body: string, entryId: string) => {
+    void sendPeer(targetName, body).then((result) => {
+      if (result.confirmation) { updateFeedback(entryId, "confirmation", result.message, targetName, result.message_id ?? undefined); pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); }
+      else updateFeedback(entryId, result.message_id ? peerStateFor(result.status) : stateForStatus(result.status), result.message, targetName, result.message_id ?? undefined);
+      setCommand("");
+    }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error), targetName));
+  };
+  const runSearchAction = (raw: string) => {
+    const value = raw.trim();
+    if (!value) return;
+    const lower = value.toLocaleLowerCase();
+    if (lower === "settings" || lower === "open settings") { setShowSettings(true); setSearchOpen(false); setCommand(""); return; }
+    if (lower === "onboarding" || lower === "open onboarding" || lower === "open onboarding again") {
+      reopenOnboarding();
+      setSearchOpen(false); setCommand(""); return;
+    }
+    if (lower === "editor" || lower === "open editor") { openEditorCard(); setSearchOpen(false); setCommand(""); return; }
+    if (lower === "browser" || lower === "open browser") { openBrowserCard(); setSearchOpen(false); setCommand(""); return; }
+    // App-surface phrase the intent parser does not claim; the German
+    // equivalents ("zeig alle") are covered by its showAll intent.
+    if (lower === "exit focus") { void exitFocus(); setSearchOpen(false); setCommand(""); return; }
+    submitCommand(value);
+  };
+  const submitCommand = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    setLastCommand(text);
+    commandHistory.current.push(text);
+    if (commandHistory.current.length > 20) commandHistory.current.shift();
+    historyIndex.current = null;
+    // A pending safety gate owns the typed line first: yes/no resolves it,
+    // anything else cancels without ever reaching a PTY (dispatch step 1).
+    // The answer updates the original entry — no second row for "yes"/"no".
+    if (confirmation) {
+      const entryId = pendingFeedbackId.current;
+      pendingFeedbackId.current = null;
+      void confirmAnswer(text)
+        .then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); })
+        .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)))
+        .finally(() => setConfirmation(null));
+      setCommand("");
+      return;
+    }
+    const entryId = pushFeedback("routing", "Processing", { input: text });
+    if (/^preview\s+/i.test(text)) {
+      const value = text.replace(/^preview\s+/i, "");
+      void openPreview(value.startsWith("http://") || value.startsWith("https://") ? { url: value } : { path: value }).then((result) => updateFeedback(entryId, "completed", `${result.kind.toUpperCase()} PREVIEW  ·  ${result.title}`)).catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+      setCommand("");
+      return;
+    }
+    if (/^(?:open\s+)?browser\s+/i.test(text)) {
+      // The card's address field shares `BrowserNavigation.resolve`
+      // semantics: bare names become https://…, plain language a query.
+      const value = text.replace(/^(?:open\s+)?browser\s+/i, "").trim();
+      const resolved = resolveBrowserInput(value);
+      if (!resolved) {
+        updateFeedback(entryId, "failed", "That is not a web address.");
+      } else {
+        void openPreview({ url: resolved }).then((result) => updateFeedback(entryId, "completed", `${result.kind.toUpperCase()} PREVIEW  ·  ${result.title}`)).catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+      }
+      setCommand("");
+      return;
+    }
+    // IntentParser dispatch parity (VoiceCoordinator step 2): German and
+    // English commands resolve to an intent before the structured
+    // `Name: body` form and the typed fallback.
+    const knownNames = [
+      ...snapshot.agents.map((agent) => agent.name),
+      ...snapshot.browsers.map((browser) => browser.title),
+    ];
+    const intent = parseDockIntent(text, knownNames);
+    if (intent) {
+      switch (intent.kind) {
+        case "cancelled":
+          updateFeedback(entryId, "cancelled", "Okay, I won't do that.");
+          break;
+        case "send": {
+          const agent = snapshot.agents.find((a) => a.name.toLocaleLowerCase() === intent.name.toLocaleLowerCase());
+          if (agent) deliverTask(agent.name, intent.text, entryId);
+          else updateFeedback(entryId, "failed", missingAgentMessage(intent.name));
+          break;
+        }
+        case "sendFocused": {
+          const agent = snapshot.agents.find((a) => a.id === activeId)
+            ?? (snapshot.agents.length === 1 ? snapshot.agents[0] : undefined);
+          if (agent) deliverTask(agent.name, intent.text, entryId);
+          else updateFeedback(entryId, "failed", "That did not name an agent, and no agent is focused.");
+          break;
+        }
+        case "open": {
+          const provider = intent.provider ?? DOCK_PROVIDERS[0].id;
+          if (provider === PLAIN_TERMINAL_ID) openTerminal();
+          else openProvider(provider, intent.name ?? undefined);
+          updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[provider] ?? "Terminal"}${intent.name ? ` as ${intent.name}` : ""}`);
+          break;
+        }
+        case "openBrowser":
+          openBrowserCard();
+          updateFeedback(entryId, "completed", "Opening a research card.");
+          break;
+        case "focus": {
+          const { agent, browser, hidden } = resolveFocusTarget(intent.name);
+          if (agent) { void focusAgent(agent.id); updateFeedback(entryId, "completed", `${agent.name} is the primary focus card.`); }
+          else if (browser) { void focusBrowser(browser.id); updateFeedback(entryId, "completed", `${browser.title} is the primary focus card.`); }
+          else updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : `${intent.name} is not open.`);
+          break;
+        }
+        case "close": {
+          const { agent, browser, hidden } = resolveFocusTarget(intent.name);
+          if (agent) { closeAgent(agent.id); updateFeedback(entryId, "completed", `Close requested for ${agent.name}`); }
+          else if (browser) { closeBrowserCard(browser.id); updateFeedback(entryId, "completed", `Close requested for ${browser.title}`); }
+          else updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : `${intent.name} is not open.`);
+          break;
+        }
+        case "showAll":
+          void exitFocus();
+          updateFeedback(entryId, "completed", "Showing all cards.");
+          break;
+        case "arrange":
+          void arrangeNow()
+            .then(() => updateFeedback(entryId, "completed", "Windows arranged."))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
+      }
+      setSearchOpen(false);
+      setCommand("");
+      return;
+    }
+    // Structured form: `send|ask|tell {Name}: {body}` or a bare
+    // `{Name}: {body}` when the head is name-like (IntentParser tell-form).
+    const routed = text.match(/^(?:(send|ask|tell)\s+)?([^:\n]{1,80}?):\s+(.+)$/is);
+    let target: string | undefined;
+    let body = text;
+    if (routed) {
+      const head = routed[2].trim();
+      const named = snapshot.agents.find((agent) => agent.name.toLocaleLowerCase() === head.toLocaleLowerCase());
+      if (named) {
+        target = named.name;
+        body = routed[3].trim();
+      } else if (routed[1] || /^[a-z][a-z ]*$/i.test(head)) {
+        // Explicit verb prefix or a name-like head that did not resolve —
+        // fail the row rather than typing into a random PTY.
+        updateFeedback(entryId, "failed", `No open PaintADE agent named ${head} was found.`);
+        setCommand("");
+        return;
+      }
+    }
+    if (!target) {
+      // ProviderShortcut parity (dispatch step 3): a bare provider word
+      // opens its card; a plain-shell alias opens a terminal.
+      const shortcut = resolveProviderShortcut(text);
+      if (shortcut) {
+        if (shortcut === PLAIN_TERMINAL_ID) openTerminal();
+        else openProvider(shortcut);
+        updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[shortcut] ?? "Terminal"}`);
+        setSearchOpen(false);
+        setCommand("");
+        return;
+      }
+      // typedFallback (dispatch step 5): plain text goes to the focused
+      // agent — or the only open one — as a task.
+      target = snapshot.agents.find((agent) => agent.id === activeId)?.name
+        ?? (snapshot.agents.length === 1 ? snapshot.agents[0].name : undefined);
+    }
+    if (!target) { updateFeedback(entryId, "failed", "Choose an agent before sending a command."); return; }
+    deliverTask(target, body, entryId);
+  };
+
+  const suggestions = useMemo<Suggestion[]>(() => {
+    const items: Suggestion[] = [];
+    for (const agent of visibleAgents) {
+      items.push({
+        kind: "agent",
+        title: agent.name,
+        subtitle: `${PROVIDER_LABEL[agent.provider] ?? agent.provider} · ${agent.capability} · ${agent.lifecycle}`,
+        hint: "↵ focus",
+        accent: PROVIDER_ACCENT[agent.provider],
+        run: () => void focusAgent(agent.id),
+      });
+    }
+    for (const browser of snapshot.browsers) {
+      items.push({ kind: "agent", title: browser.title, subtitle: "Research card", hint: "↵ focus", run: () => void focusBrowser(browser.id) });
+    }
+    items.push({ kind: "action", title: "Open browser", subtitle: "Research card", hint: "↵ open", run: openBrowserCard });
+    items.push({ kind: "action", title: "Editor", subtitle: "Session-only workspace card", hint: "↵ open", run: openEditorCard });
+    const projects = [...snapshot.projects].sort((a, b) => (a.id === snapshot.current_project ? -1 : b.id === snapshot.current_project ? 1 : a.name.localeCompare(b.name)));
+    for (const project of projects) {
+      items.push({
+        kind: "project",
+        title: project.name,
+        subtitle: project.id === snapshot.current_project ? "Current project" : "Switch project",
+        hint: "↵ switch",
+        run: () => void selectProject(project.id).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)),
+      });
+    }
+    for (const provider of [...DOCK_PROVIDERS, { id: "terminal", label: "Terminal", command: "shell" }]) {
+      items.push({
+        kind: "provider",
+        title: `Open ${provider.label}`,
+        subtitle: `New window · ${provider.command}`,
+        hint: "↵ open",
+        accent: PROVIDER_ACCENT[provider.id],
+        run: () => (provider.id === "terminal" ? openTerminal() : openProvider(provider.id)),
+      });
+    }
+    items.push({ kind: "action", title: "New project…", subtitle: "Create a project folder", hint: "↵ open", run: () => setNewProjectOpen(true) });
+    items.push({ kind: "action", title: "Open project…", subtitle: "Use an existing folder", hint: "↵ open", run: openProjectFolder });
+    items.push({ kind: "action", title: "Arrange windows now", subtitle: "Auto-arrange all cards", hint: "↵ run", run: () => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); } });
+    items.push({ kind: "action", title: "Settings", subtitle: "Security · Layout · Brightness", hint: "↵ open", run: () => setShowSettings(true) });
+    items.push({ kind: "action", title: "Open onboarding again", subtitle: "Replay the first-run setup", hint: "↵ open", run: reopenOnboarding });
+    if (focusedId) {
+      items.push({ kind: "action", title: "Show all cards", subtitle: "Leave focus mode", hint: "↵ run", run: () => void exitFocus() });
+    }
+    return items;
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.browsers, snapshot.projects, snapshot.current_project, visibleAgents, focusedId]);
+  const matchingSuggestions = useMemo(() => fuzzyRank(command, suggestions, (item) => `${item.title} ${item.subtitle}`), [command, suggestions]);
+  const visibleSuggestions = useMemo(() => matchingSuggestions.slice(0, MAX_SUGGESTION_ROWS), [matchingSuggestions]);
+  const projectLabel = snapshot.projects.find((project) => project.id === snapshot.current_project)?.name ?? "";
+  const wallpaperSrc = wallpaperValue === "none" ? null : wallpaperValue === "custom" ? customWallpaperSrc : resolveWallpaper(wallpaperValue).src;
+  const wallpaperStyle = { "--workspace-wallpaper": wallpaperSrc ? `url("${wallpaperSrc}")` : "none", "--workspace-scrim": scrim } as CSSProperties;
+  const currentProject = snapshot.projects.find((project) => project.id === snapshot.current_project) ?? null;
+  const projectMenuEntries: DockMenuEntry[] = [
+    { type: "item", id: "", label: "(Default)", checked: !snapshot.current_project },
+    ...snapshot.projects.map((project): DockMenuEntry => ({ type: "item", id: project.id, label: project.name.length > 24 ? `${project.name.slice(0, 24)}…` : project.name, checked: project.id === snapshot.current_project })),
+    { type: "separator" },
+    { type: "item", id: "__new", label: "New project…" },
+    { type: "item", id: "__open", label: "Open project…" },
+    ...(currentProject ? [{ type: "separator" } as DockMenuEntry, { type: "item", id: "__forget", label: `Remove «${currentProject.name}» from list` } as DockMenuEntry] : []),
+  ];
+  const plusMenuEntries: DockMenuEntry[] = [
+    ...DOCK_PROVIDERS.map((provider): DockMenuEntry => ({ type: "item", id: provider.id, label: provider.label, dot: PROVIDER_ACCENT[provider.id] })),
+    { type: "separator" },
+    { type: "item", id: "terminal", label: "Terminal", dot: PROVIDER_ACCENT.terminal },
+    { type: "separator" },
+    { type: "item", id: "__browser", label: "Open browser" },
+  ];
+  const pickProjectMenu = (id: string) => {
+    if (id === "__new") { setNewProjectOpen(true); return; }
+    if (id === "__open") { openProjectFolder(); return; }
+    if (id === "__forget") {
+      if (!currentProject) return;
+      void forgetProject(currentProject.id).then(() => setFeedback(`Project ${currentProject.name} removed from the list.`)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+      return;
+    }
+    void selectProject(id).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
+  const pickSuggestion = (item: Suggestion) => { setSearchOpen(false); setCommand(""); item.run(); };
+  const pickPlusMenu = (id: string) => {
+    if (id === "terminal") { openTerminal(); return; }
+    if (id === "__browser") { void openPreview({ url: "https://www.google.com" }).then((result) => setFeedback(`${result.kind.toUpperCase()}  ·  ${result.title}`)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); return; }
+    openProvider(id);
+  };
+  // Esc closes the panel and hands keyboard focus back to the last agent's
+  // terminal without entering spotlight mode (CommandCenterPopup Esc parity).
+  return <div className="workspace">
+    <h1 className="pa-sr-only">PaintADE</h1>
+    <div className="workspace-photo" style={wallpaperStyle} aria-hidden="true" />
+    <div className="workspace-scrim" aria-hidden="true" />
+    <div className="workspace-grid" aria-hidden="true" />
+    <div className={`world ${focusedId ? "is-focused" : ""}`}>
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
+      {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseBrowser} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
+      {ghosts.map((ghost) => (
+        <article key={`ghost-${ghost.id}`} className="pa-card pa-card-ghost" style={{ left: ghost.frame.x, top: ghost.frame.y, width: ghost.frame.width, height: ghost.frame.height, zIndex: ghost.zIndex }} aria-hidden="true">
+          <header className="pa-card-header"><span className="pa-t-name">{ghost.name}</span></header>
+        </article>
+      ))}
+      {focus?.rail ? <aside className="focus-rail" style={{ left: focus.rail.x, top: focus.rail.y, width: focus.rail.width, height: focus.rail.height }} aria-label="Focused workspace">
+        <div className="focus-rail-heading"><span>FOCUS MODE</span><strong>{visibleAgents.length + snapshot.browsers.length} cards</strong></div>
+        <div className="focus-rail-list">
+          {visibleAgents.filter((agent) => agent.id !== focused?.id).map((agent) => <button type="button" key={agent.id} onClick={() => void focusAgent(agent.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[agent.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" />{agent.name}</span><small>{agent.lifecycle}<br />{agent.task_status}</small></button>)}
+          {snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id).map((browser) => <button type="button" key={browser.id} onClick={() => void focusBrowser(browser.id)}><span className="focus-rail-name">{browser.title}</span><small>Research card</small></button>)}
+        </div>
+        <button type="button" className="focus-exit" onClick={() => void exitFocus()}>Show all cards <span aria-hidden="true">↗</span></button>
+      </aside> : null}
+    </div>
+    <div className="chrome" ref={chromeRef}>
+      {feedbackVisible ? <FeedbackStrip entries={feedbackEntries} initiallyExpanded={import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("feedback")} /> : null}
+      {searchOpen ? (
+        <div className="command-suggestions" role="listbox" aria-label="Command suggestions">
+          <div className="command-suggestions-header">{command.trim() ? "SUGGESTIONS" : "COMMAND SEARCH"}</div>
+          {matchingSuggestions.length === 0 ? (
+            <span className="command-suggestions-empty">No matching command</span>
+          ) : visibleSuggestions.map((item, index) => (
+            <button type="button" key={`${item.kind}:${item.title}`} role="option" aria-selected={index === selectedSuggestion} className={`command-suggestion${index === selectedSuggestion ? " is-selected" : ""}`} onMouseDown={(event) => event.preventDefault()} onClick={() => pickSuggestion(item)}>
+              <span className="command-suggestion-dot" style={{ background: item.accent ?? "transparent" }} aria-hidden="true" />
+              <span className="command-suggestion-text">
+                <span className="command-suggestion-title">{item.title}</span>
+                <span className="command-suggestion-subtitle">{item.subtitle}</span>
+              </span>
+              <span className="command-suggestion-hint">{item.hint}</span>
+            </button>
+          ))}
+          <div className="command-suggestions-footer">{matchingSuggestions.length > MAX_SUGGESTION_ROWS ? `${visibleSuggestions.length} shown · keep typing to narrow · Return open · ${SEND_KEY_HINT} send` : `Return open · ${SEND_KEY_HINT} send · Esc close`}</div>
+        </div>
+      ) : null}
+      <CommandDock
+        value={command}
+        placeholder={lastCommand ? `Last: ${lastCommand}` : undefined}
+        onChange={(value) => { setCommand(value); setSelectedSuggestion(0); setSearchOpen(true); }}
+        onSubmit={(value) => {
+          if (!value.trim()) { setSearchOpen(true); return; }
+          if (searchOpen && matchingSuggestions[selectedSuggestion]) { pickSuggestion(matchingSuggestions[selectedSuggestion]); return; }
+          setSearchOpen(false);
+          runSearchAction(value);
+        }}
+        inputRef={commandRef}
+        onSearch={() => { setSelectedSuggestion(0); setSearchOpen(true); commandRef.current?.focus(); }}
+        onPlus={() => setDockMenu((current) => current === "plus" ? null : "plus")}
+        onSettings={() => setShowSettings(true)}
+        onFocus={() => setSearchOpen(true)}
+        projectLabel={projectLabel || "(Standard)"}
+        onProjectTrigger={() => setDockMenu((current) => current === "project" ? null : "project")}
+        onArrange={() => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}
+        projectMenu={dockMenu === "project" ? <DockMenu align="left" label="Projects" entries={projectMenuEntries} onSelect={pickProjectMenu} onClose={() => setDockMenu(null)} /> : null}
+        plusMenu={dockMenu === "plus" ? <DockMenu label="New window" entries={plusMenuEntries} onSelect={pickPlusMenu} onClose={() => setDockMenu(null)} /> : null}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            if (searchOpen && visibleSuggestions.length > 0) {
+              setSelectedSuggestion((current) => event.key === "ArrowDown" ? (current + 1) % visibleSuggestions.length : (current - 1 + visibleSuggestions.length) % visibleSuggestions.length);
+              return;
+            }
+            // Suggestions hidden: arrows walk the session input history,
+            // like the Swift command field's history recall.
+            const history = commandHistory.current;
+            if (history.length === 0) return;
+            if (event.key === "ArrowUp") {
+              const index = (historyIndex.current ?? history.length) - 1;
+              if (index < 0) return;
+              if (historyIndex.current === null) historyDraft.current = command;
+              historyIndex.current = index;
+              setCommand(history[index]);
+            } else {
+              if (historyIndex.current === null) return;
+              const next = historyIndex.current + 1;
+              if (next >= history.length) { historyIndex.current = null; setCommand(historyDraft.current); return; }
+              historyIndex.current = next;
+              setCommand(history[next]);
+            }
+            return;
+          }
+          if (event.key === "Tab" && matchingSuggestions[selectedSuggestion]) {
+            event.preventDefault();
+            setCommand(matchingSuggestions[selectedSuggestion].title);
+            return;
+          }
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            setSearchOpen(false);
+            submitCommand(command);
+          }
+        }}
+      />
+    </div>
+    {newProjectOpen ? <div className="project-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setNewProjectOpen(false); }}>
+      <section className="project-dialog" role="dialog" aria-modal="true" aria-label="New project">
+        <h3>New project</h3>
+        <p>Project folder name (under ~/Documents/PaintADE-Projekte):</p>
+        <form onSubmit={(event) => { event.preventDefault(); addProject(); }}>
+          <input autoFocus className="project-dialog-input" value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="e.g. Website Relaunch" aria-label="Project name" />
+          <div className="project-dialog-actions">
+            <button type="button" className="onboarding-secondary" onClick={() => setNewProjectOpen(false)}>Cancel</button>
+            <button type="submit" className="onboarding-primary" disabled={!projectName.trim()}>Create</button>
+          </div>
+        </form>
+      </section>
+    </div> : null}
+    {confirmation ? <div className="confirmation-card" role="dialog" aria-label="Safety confirmation"><div className="confirmation-card-head"><span className="confirmation-card-dot" aria-hidden="true" />CONFIRMATION</div><p>{confirmation.text}</p><div className="confirmation-actions"><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>Yes</button><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>No</button></div></div> : null}
+    {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => setShowOnboarding(false)} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text })} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} /> : null}
+  </div>;
+}
+
+export default App;

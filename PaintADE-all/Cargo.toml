@@ -1,0 +1,32 @@
+[workspace]
+members = [
+  "apps/desktop/src-tauri",
+  "crates/paintade-core",
+  "crates/paintade-pty",
+  "crates/paintade-bridge",
+  "crates/paintade-acp",
+  "crates/paintade-cli",
+  "crates/paintade-mcp",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+
+[workspace.dependencies]
+paintade-acp = { path = "crates/paintade-acp" }
+paintade-bridge = { path = "crates/paintade-bridge" }
+paintade-core = { path = "crates/paintade-core" }
+paintade-pty = { path = "crates/paintade-pty" }
+
+# Keep the generated Tauri size profile at the workspace root so members
+# do not declare ignored [profile] tables.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

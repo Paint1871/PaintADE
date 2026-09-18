@@ -1,0 +1,304 @@
+import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { MIN_CARD_SIZE, type Capability, type WorldFrame } from "./theme";
+
+export type GlassCardProps = {
+  id: string;
+  name: string;
+  provider: string;
+  capability: Capability;
+  permission: string;
+  lifecycle: string;
+  taskStatus?: string;
+  taskDetail?: string;
+  accent: string;
+  frame: WorldFrame;
+  zIndex: number;
+  active?: boolean;
+  detail?: string;
+  children?: ReactNode;
+  onActivate: (id: string) => void;
+  onFrameChange: (id: string, frame: WorldFrame) => void;
+  onClose?: (id: string) => void;
+};
+
+type DragKind = "move" | "resize";
+
+type DragState = {
+  kind: DragKind;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  origin: WorldFrame;
+};
+
+function capabilityClass(capability: Capability): string {
+  switch (capability) {
+    case "native-mcp":
+      return "pa-cap-native";
+    case "unavailable":
+      return "pa-cap-unavailable";
+    default:
+      return "pa-cap-fallback";
+  }
+}
+
+/// ProviderDelivery.capabilityGuidance parity — risk detail lives on the
+/// tooltip so the chip stays a whisper.
+function capabilityTooltip(provider: string, capability: Capability): string | undefined {
+  if (capability === "cli-fallback") {
+    return provider === "opencode"
+      ? "CLI fallback is active. OpenCode needs a structured PaintADE MCP server for native-mcp."
+      : "CLI fallback is active. Native MCP is not configured for this card.";
+  }
+  if (capability === "unavailable") {
+    return provider === "opencode"
+      ? "Peer channel unavailable. OpenCode needs a structured PaintADE MCP server and a working CLI fallback."
+      : "Peer channel unavailable. Configure the provider CLI or PaintADE MCP helper.";
+  }
+  return undefined;
+}
+
+function permissionTooltip(permission: string): string {
+  return permission.startsWith("yolo")
+    ? "CLI-YOLO · provider confirmations skipped"
+    : `Agent permissions: ${permission}`;
+}
+
+/// AgentCardStatusTone parity: the single trailing status run is colored by
+/// tone, whispered at 0.52 alpha (failed reads louder at 0.84).
+function statusTone(value: string): string {
+  const status = value.toLocaleUpperCase();
+  if (status.includes("ERROR") || status.includes("FAIL") || status.includes("EXITED") || status.includes("MISSING") || status.includes("UNAVAILABLE")) return "failed";
+  if (status.includes("COMPLETE")) return "complete";
+  if (status.includes("IN PROGRESS") || status.includes("PROCESSING") || status.includes("WORKING")) return "processing";
+  if (status.includes("DELIVERED")) return "delivered";
+  if (status.includes("CREATED") || status.includes("QUEUED")) return "queued";
+  if (status.includes("STARTING") || status.includes("WAITING")) return "starting";
+  return "ready";
+}
+
+/// Swift `compactStatusTitle`: known agent lines collapse to their state word
+/// ("AGENT · READY" → "ready"), task lines keep their "task ·" prefix and the
+/// peer channel error compacts to "peer error".
+function compactStatusTitle(line: string): string {
+  const trimmed = line.trim();
+  const upper = trimmed.toLocaleUpperCase();
+  if (upper.startsWith("PEER CHANNEL")) return "peer error";
+  if (upper.startsWith("AGENT ·")) return trimmed.slice(7).trim().toLowerCase();
+  return trimmed.toLowerCase();
+}
+
+/// AgentCardStatus.primary parity: a launch failure owns the line; an
+/// unavailable peer channel is `PEER CHANNEL · ERROR`, never folded into
+/// `AGENT · ERROR` — the provider itself still runs. An active peer task
+/// outranks the plain lifecycle line.
+function primaryStatus(lifecycle: string, provider: string, capability: Capability, taskStatus: string | undefined, taskDetail: string | undefined): { line: string; detail: string | undefined } {
+  if (lifecycle.toLocaleUpperCase().includes("ERROR")) {
+    return { line: lifecycle, detail: undefined };
+  }
+  if (capability === "unavailable") {
+    return { line: "PEER CHANNEL · ERROR", detail: capabilityTooltip(provider, capability) };
+  }
+  if (taskStatus && !/^TASK\s*·\s*IDLE$/i.test(taskStatus.trim())) {
+    return { line: taskStatus, detail: taskDetail };
+  }
+  return { line: lifecycle, detail: undefined };
+}
+
+export function GlassCard({
+  id,
+  name,
+  provider,
+  capability,
+  permission,
+  lifecycle,
+  taskStatus = "TASK · IDLE",
+  taskDetail,
+  accent,
+  frame,
+  zIndex,
+  active = false,
+  detail,
+  children,
+  onActivate,
+  onFrameChange,
+  onClose,
+}: GlassCardProps) {
+  const drag = useRef<DragState | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const primary = primaryStatus(lifecycle, provider, capability, taskStatus, taskDetail);
+  const detailText = primary.detail ?? taskDetail ?? detail;
+  // Swift keeps risk/status detail off the chrome: the tooltip carries it.
+  const tooltip = [
+    permission.startsWith("yolo") ? permissionTooltip(permission) : undefined,
+    detailText ? `${primary.line} · ${detailText}` : primary.line,
+    capabilityTooltip(provider, capability),
+  ].filter(Boolean).join("\n");
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}`;
+  const cardStyle = {
+    left: frame.x,
+    top: frame.y,
+    width: frame.width,
+    height: frame.height,
+    zIndex,
+    "--pa-card-accent": accent,
+  } as CSSProperties;
+
+  const beginDrag = (event: PointerEvent<HTMLElement>, kind: DragKind) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = {
+      kind,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origin: frame,
+    };
+    setDragging(true);
+    onActivate(id);
+  };
+
+  const onPointerMove = (event: PointerEvent<HTMLElement>) => {
+    const state = drag.current;
+    if (!state || state.pointerId !== event.pointerId) return;
+    const dx = event.clientX - state.startX;
+    const dy = event.clientY - state.startY;
+    if (state.kind === "move") {
+      onFrameChange(id, {
+        ...state.origin,
+        x: state.origin.x + dx,
+        y: state.origin.y + dy,
+      });
+      return;
+    }
+    onFrameChange(id, {
+      ...state.origin,
+      width: Math.max(MIN_CARD_SIZE.width, state.origin.width + dx),
+      height: Math.max(MIN_CARD_SIZE.height, state.origin.height + dy),
+    });
+  };
+
+  const endDrag = (event: PointerEvent<HTMLElement>) => {
+    if (!drag.current || drag.current.pointerId !== event.pointerId) return;
+    drag.current = null;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const step = event.shiftKey ? 24 : 8;
+    let next: WorldFrame | null = null;
+    switch (event.key) {
+      case "ArrowLeft":
+        next = { ...frame, x: frame.x - step };
+        break;
+      case "ArrowRight":
+        next = { ...frame, x: frame.x + step };
+        break;
+      case "ArrowUp":
+        next = { ...frame, y: frame.y - step };
+        break;
+      case "ArrowDown":
+        next = { ...frame, y: frame.y + step };
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    onActivate(id);
+    onFrameChange(id, next);
+  };
+
+  const className = [
+    "pa-card",
+    active ? "is-active" : "",
+    dragging ? "is-dragging" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <article
+      className={className}
+      data-agent-id={id}
+      role="group"
+      aria-label={label}
+      tabIndex={0}
+      draggable={false}
+      onPointerDown={() => onActivate(id)}
+      onKeyDown={onKeyDown}
+      style={cardStyle}
+    >
+      <header
+        className="pa-card-header"
+        onPointerDown={(event) => beginDrag(event, "move")}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        title={tooltip}
+      >
+        <span className="pa-card-dot" aria-hidden="true" />
+        <span className="pa-card-title">
+          <span className="pa-t-name">{name}</span>
+          <i className="pa-t-sep" aria-hidden="true">·</i>
+          <span className="pa-t-provider">{provider}</span>
+          <i className="pa-t-sep" aria-hidden="true">·</i>
+          <span className={`pa-t-cap ${capabilityClass(capability)}`}>{capability}</span>
+          <i className="pa-t-sep" aria-hidden="true">·</i>
+          <span className={`pa-t-perm${permission.startsWith("yolo") ? " is-yolo" : ""}`}>{permission}</span>
+          <i className="pa-t-sep" aria-hidden="true">·</i>
+          <span className={`pa-t-status is-${statusTone(primary.line)}`}>{compactStatusTitle(primary.line)}</span>
+        </span>
+        {onClose ? (
+          <button
+            type="button"
+            className="pa-card-close"
+            aria-label={`Close ${name}`}
+            title={`Close ${name}`}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              onClose(id);
+            }}
+          >
+            <svg viewBox="0 0 8 8" aria-hidden="true">
+              <path
+                d="M1 1 L7 7 M7 1 L1 7"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+              />
+            </svg>
+          </button>
+        ) : null}
+      </header>
+      <div className="pa-card-rule" aria-hidden="true" />
+      <div className="pa-card-body">{children}</div>
+      <button
+        type="button"
+        className="pa-card-resize"
+        aria-label={`Resize ${name}`}
+        title={`Resize ${name}`}
+        onPointerDown={(event) => beginDrag(event, "resize")}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <path
+            d="M0 12 L12 0 M5 12 L12 5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+          />
+        </svg>
+      </button>
+    </article>
+  );
+}
+
+export type { WorldFrame };
