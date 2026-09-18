@@ -220,7 +220,7 @@ fn process_identity_table() -> Option<Vec<ProcessRecord>> {
     }
     #[cfg(target_os = "linux")]
     {
-        return Some(linux_proc_table());
+        Some(linux_proc_table())
     }
     #[cfg(not(target_os = "linux"))]
     {

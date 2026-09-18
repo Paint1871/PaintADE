@@ -112,9 +112,17 @@ fn test_provider_launch_waits_for_provider_prompt_after_command_echo() {
 
 #[test]
 fn test_provider_handoff_replaces_bootstrap_shell_with_exec() {
+    #[cfg(unix)]
     assert_eq!(
         command_for_pty(Some("codex --help")),
         Some("exec codex --help".to_string())
+    );
+    // Windows ConPTY roots the provider directly — no bootstrap shell exists,
+    // so the command passes through unchanged (see command.rs cfg gate).
+    #[cfg(windows)]
+    assert_eq!(
+        command_for_pty(Some("codex --help")),
+        Some("codex --help".to_string())
     );
     assert_eq!(command_for_pty(None), None);
     assert_eq!(command_for_pty(Some("  ")), Some("  ".to_string()));
