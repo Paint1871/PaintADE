@@ -6364,6 +6364,8 @@ fn probe_agenda() -> Option<String> {
     Some(line.chars().take(80).collect())
 }
 
+/// Windows and other targets have no dependency-free calendar text source —
+/// the chip hides.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn probe_agenda() -> Option<String> {
     None
@@ -6371,16 +6373,9 @@ fn probe_agenda() -> Option<String> {
 
 #[tauri::command]
 pub async fn agenda_next() -> Result<Option<String>, String> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        Ok(tokio::task::spawn_blocking(probe_agenda)
-            .await
-            .unwrap_or_default())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Ok(None)
-    }
+    Ok(tokio::task::spawn_blocking(probe_agenda)
+        .await
+        .unwrap_or_default())
 }
 
 /// Long-lived watcher behind `media_watch` — emits `media://now-playing`

@@ -739,6 +739,8 @@ fn close_reports_queued_bodies_as_undelivered() {
         &provider,
         r#"#!/bin/sh
 printf 'Grok Build 1.0.0 [stable]\n'
+read line
+printf 'processing\n'
 exec sleep 30
 "#,
     );
@@ -764,6 +766,16 @@ exec sleep 30
         .deliver_programmatic(b"first\r", Some("msg-close-1"), None)
         .unwrap();
     assert_eq!(first, paintade_pty::ProgrammaticOutcome::Written);
+    // The provider's `read` unblocks on the delivered line and prints fresh
+    // output; once that chunk is recorded the session is provably `Busy` —
+    // the only state where a body queues deterministically. A provider that
+    // went quiet would instead be force-woken by policy and report
+    // `Written`, which is what made this test timing-flaky on slow runners.
+    recv_until(
+        &rx,
+        Duration::from_secs(4),
+        |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
+    );
     let (flush_tx, flush_rx) = std::sync::mpsc::channel();
     let queued = session
         .deliver_programmatic(
