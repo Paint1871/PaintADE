@@ -22,7 +22,7 @@ const exe = process.platform === "win32" ? "paintade-desktop.exe" : "paintade-de
 // (PaintADE-all/target), not src-tauri/target — e2e/ → apps/desktop → root.
 const appPath = process.env.PAINTADE_APP
   ? resolve(process.env.PAINTADE_APP)
-  : resolve(here, "../../target/debug", exe);
+  : resolve(here, "../../../target/debug", exe);
 const DRIVER_PORT = 4444;
 const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
 
