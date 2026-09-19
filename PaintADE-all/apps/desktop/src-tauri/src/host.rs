@@ -6064,20 +6064,32 @@ fn parse_now_playing(stdout: &[u8], micros: bool) -> Option<NowPlayingInfo> {
 
 #[cfg(target_os = "macos")]
 fn probe_now_playing() -> Option<NowPlayingInfo> {
-    // The script lives in a real file so CI can execute it on macOS —
-    // `osascript scripts/now-playing.applescript` — instead of trusting an
-    // inline string that only a Mac can compile. See the file's header
-    // comment for the `is running`/`as integer` invariants.
-    const SCRIPT: &str = include_str!("../scripts/now-playing.applescript");
-    let output = probe_output_bounded(
-        std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(SCRIPT),
-    )?;
-    if !output.status.success() {
-        return None;
+    // One script per player: `tell application` compiles against the app's
+    // dictionary, so a Mac without Spotify could not compile a combined
+    // script at all — Music would silently lose now-playing too. Per-player
+    // files keep each probe independent; a compile failure is just no data.
+    // CI executes the Music file on every macos push (the dictionary is
+    // always present) and the Spotify file when the app is installed.
+    const SCRIPTS: [&str; 2] = [
+        include_str!("../scripts/now-playing-spotify.applescript"),
+        include_str!("../scripts/now-playing-music.applescript"),
+    ];
+    for script in SCRIPTS {
+        let Some(output) = probe_output_bounded(
+            std::process::Command::new("osascript")
+                .arg("-e")
+                .arg(script),
+        ) else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        if let Some(info) = parse_now_playing(&output.stdout, false) {
+            return Some(info);
+        }
     }
-    parse_now_playing(&output.stdout, false)
+    None
 }
 
 #[cfg(target_os = "linux")]

@@ -84,15 +84,24 @@ jobs:
             patchelf
 
       # The now-playing probe scripts ship as real files (include_str! into
-      # host.rs) precisely so CI can execute them: macOS runs the
-      # AppleScript for real (empty output, exit 0 = compiled and ran),
+      # host.rs) precisely so CI can execute them. AppleScript compiles
+      # `tell application` blocks against the target app's dictionary, so
+      # the Music probe runs on every macOS runner (Music.app always
+      # exists) while the Spotify probe is gated on the app being
+      # installed — a runner without Spotify cannot compile it at all.
       # Windows runs the GSMTC PowerShell against a real WinRT session
       # manager (no media session = clean exit), Linux proves playerctl
       # understands the exact metadata format when present.
       - name: now-playing probe smoke (AppleScript)
         if: runner.os == 'macOS'
         working-directory: PaintADE-all/apps/desktop/src-tauri
-        run: osascript scripts/now-playing.applescript
+        run: |
+          osascript scripts/now-playing-music.applescript
+          if [ -d "/Applications/Spotify.app" ]; then
+            osascript scripts/now-playing-spotify.applescript
+          else
+            echo "::notice::Spotify not installed — its tell block cannot compile here"
+          fi
 
       - name: now-playing probe smoke (GSMTC)
         if: runner.os == 'Windows'

@@ -10,7 +10,7 @@ deeper checks by hand.
 | Rust unit/contract tests | `cargo test --workspace` (~256 tests) | Config validation, schema v12, inbox CAS, SafetyGate, readiness/activity heuristics, spawn rollback, audit retention, media-control argv safety |
 | Frontend tests | `pnpm --filter @paintade/desktop test` (vitest + jsdom) | Intent parsing, card ordering, focus layout, search, NowPlayingChip behaviour |
 | Typecheck / lints | `pnpm typecheck`, `cargo clippy -D warnings`, `cargo fmt --check` | Whole workspace, all three OS legs |
-| Probe-script smoke | CI `desktop` job | `scripts/now-playing.applescript` executes on macos-14, `scripts/now-playing.ps1` executes on windows-latest (real GSMTC session manager, no session = clean exit), `playerctl` format parse on Ubuntu |
+| Probe-script smoke | CI `desktop` job | `scripts/now-playing-music.applescript` executes on every macos-14 run (Music.app's dictionary is always present — the Spotify probe only compiles where Spotify is installed, so it runs gated), `scripts/now-playing.ps1` executes on windows-latest (real GSMTC session manager, no session = clean exit), `playerctl` format parse on Ubuntu |
 | WebDriver E2E | CI `e2e` job (Ubuntu) | The real built binary boots under xvfb, the dock renders, a typed `terminal` command spawns a real PTY and a card appears |
 
 ## Running the E2E smoke locally
