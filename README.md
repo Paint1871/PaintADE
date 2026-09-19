@@ -40,9 +40,10 @@ and reports every step in the command-feedback strip above the dock.
 - Desktop shell: Tauri 2
 - UI: React 19 + TypeScript + Vite
 - Host: Rust control plane with SQLite, file-RPC bridge, and peer lifecycle
-- Terminal surface: xterm.js attached to host-owned Unix PTY / Windows ConPTY sessions
+- Terminal surface: xterm.js attached to host-owned Unix PTY / Windows ConPTY
+  sessions, with a per-card find bar (⌘F / Ctrl+F) over scrollback
 - Shared packages: `packages/protocol` and `packages/ui`
-- CI: `.github/workflows/desktop.yml` (fmt / clippy / tests on Ubuntu, Windows, macOS)
+- CI: `.github/workflows/desktop.yml` (fmt / clippy / tests on Ubuntu, Windows, macOS) plus a signed release job on `desktop-v*` tags (`tauri-action`, `TAURI_SIGNING_PRIVATE_KEY` secret) — the in-app updater checks GitHub Releases `latest.json`
 
 **`PaintADE-mac/`** — the Swift/AppKit reference:
 
@@ -80,9 +81,22 @@ Product language is English-only.
   spoken commands drive the same bridge dispatch as typed input (spawn,
   assign, focus, previews, memory, peer messages) and share the single 20 s
   confirmation slot; a standalone TTS engine speaks short status lines such
-  as "Rumi needs your attention" while Realtime is off. Microphone capture
-  and tokens stay in the native host; the webview only sees transcripts and
-  playback blobs.
+  as "Rumi needs your attention" while Realtime is off. A configurable global
+  **push-to-talk** key (default F6, Settings → Voice) runs the same
+  start/stop path — hold anywhere to talk, release to stop. Microphone
+  capture and tokens stay in the native host; the webview only sees
+  transcripts and playback blobs.
+- **Now-playing mini-player**: an ambient pill in the canvas corner shows the
+  current track (Spotify/Music on macOS, any MPRIS player on Linux, GSMTC on
+  Windows) with album artwork; hover or focus expands it into previous /
+  play-pause / next plus a scrub-able seek bar. The host pushes changes on an
+  adaptive cadence — track switches appear near-instantly.
+- **Terminal find**: ⌘F (Ctrl+F on Linux/Windows) opens a per-card search bar
+  over the scrollback — incremental highlights, Enter/Shift+Enter or the
+  buttons cycle matches, Esc returns focus to the shell.
+- **Signed auto-updates**: Settings → Overview → Updates checks GitHub
+  Releases, downloads and installs in place, and reports status; release
+  builds are signed in CI — the private key never enters the repository.
 - **Projects**: a project is a folder under `~/Documents/PaintADE-Projekte/<name>`;
   switching keeps each project's live terminal cards on its own page.
 - **Focus mode**: one enlarged card with a right-side rail of the remaining
@@ -119,8 +133,8 @@ Product language is English-only.
   messages older than 90 days and memory older than 180 days follow the
   documented retention policy; audit logging is content-free.
 - **Swift-only extras** (`PaintADE-mac`): Fusion push-to-talk (hold Control),
-  Pixel-Buddy with image inventory, global hotkeys, macOS Spaces anchoring,
-  Mission Control overlay.
+  Pixel-Buddy with image inventory, macOS Spaces anchoring, Mission Control
+  overlay. (The Tauri port has its own configurable push-to-talk hotkey.)
 
 ## Run
 
