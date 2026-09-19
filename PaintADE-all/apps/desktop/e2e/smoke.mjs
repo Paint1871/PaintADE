@@ -66,7 +66,24 @@ try {
     .build();
 
   // The dock is the app — its input proves the webview loaded React.
-  const dock = await driver.wait(until.elementLocated(By.css(".pa-dock-field")), 30_000);
+  let dock;
+  try {
+    dock = await driver.wait(until.elementLocated(By.css(".pa-dock-field")), 30_000);
+  } catch (error) {
+    // Diagnostics before the generic fail — the interesting question is
+    // whether the page loaded at all (blank) or mounted without the dock.
+    try {
+      const [title, url, source] = await Promise.all([
+        driver.getTitle(),
+        driver.getCurrentUrl(),
+        driver.getPageSource(),
+      ]);
+      console.error(`diag — title="${title}" url=${url} source=${source.slice(0, 800)}`);
+    } catch (diag) {
+      console.error(`diag — could not read page state: ${diag?.message ?? diag}`);
+    }
+    throw error;
+  }
   console.log("ok — window opened, command dock present");
 
   // A fresh CI HOME presents onboarding; dismiss it so the dock is usable.
