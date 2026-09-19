@@ -200,10 +200,13 @@ jobs:
       - name: pnpm install
         run: pnpm install --frozen-lockfile
 
-      - name: Build frontend + debug binary
+      - name: Build frontend + release binary
         run: |
           pnpm --filter @paintade/desktop build
-          cargo build -p paintade-desktop
+          # Release profile matters: debug builds serve tauri.conf.json's
+          # devUrl (a vite server that does not exist in CI), so the webview
+          # would show "connection refused" instead of the app.
+          cargo build -p paintade-desktop --release
 
       - name: Run smoke test
         # WebKitGTK's DMABuf renderer cannot bring up a GL context under

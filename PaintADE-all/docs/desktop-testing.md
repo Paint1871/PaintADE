@@ -21,7 +21,7 @@ Needs a debug binary, `tauri-driver`, and the platform WebDriver:
 cd PaintADE-all
 pnpm install
 pnpm --filter @paintade/desktop build          # frontend dist (embedded at build)
-cargo build -p paintade-desktop                # debug binary in target/debug/
+cargo build -p paintade-desktop --release      # release: debug builds serve the vite devUrl
 cargo install tauri-driver --locked            # once
 # Linux: apt install webkit2gtk-driver xvfb    → xvfb-run -a pnpm --filter @paintade/desktop e2e
 # Windows: msedgedriver on PATH                → pnpm --filter @paintade/desktop e2e

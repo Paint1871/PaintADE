@@ -3,10 +3,12 @@
 // binary boots, webview renders the dock, a dock command spawns a real PTY
 // and the card lands on the canvas.
 //
-// Requirements: a built debug binary + `tauri-driver` on PATH (or
+// Requirements: a built RELEASE binary + `tauri-driver` on PATH (or
 // TAURI_DRIVER env) + the platform webdriver (webkit2gtk-driver on Linux,
-// msedgedriver on Windows). tauri-driver has no macOS support — WKWebView
-// exposes no WebDriver endpoint, so this smoke is Linux/Windows only.
+// msedgedriver on Windows). Debug builds serve tauri.conf.json's devUrl
+// (a vite server) — without it the webview shows "connection refused".
+// tauri-driver has no macOS support — WKWebView exposes no WebDriver
+// endpoint, so this smoke is Linux/Windows only.
 //
 //   PAINTADE_APP=/path/to/binary node e2e/smoke.mjs
 
@@ -19,11 +21,12 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const exe = process.platform === "win32" ? "paintade-desktop.exe" : "paintade-desktop";
-// `cargo build -p paintade-desktop` lands in the workspace target dir
-// (PaintADE-all/target), not src-tauri/target — e2e/ → apps/desktop → root.
+// `cargo build --release -p paintade-desktop` lands in the workspace target
+// dir (PaintADE-all/target), not src-tauri/target — e2e/ → apps/desktop →
+// root. Release profile, because debug builds serve the vite devUrl.
 const appPath = process.env.PAINTADE_APP
   ? resolve(process.env.PAINTADE_APP)
-  : resolve(here, "../../../target/debug", exe);
+  : resolve(here, "../../../target/release", exe);
 const DRIVER_PORT = 4444;
 const DRIVER_URL = `http://127.0.0.1:${DRIVER_PORT}`;
 
