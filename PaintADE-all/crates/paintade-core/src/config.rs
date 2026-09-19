@@ -27,6 +27,12 @@ pub struct AppConfig {
     /// global-shortcut plugin.
     pub voice_ptt_enabled: bool,
     pub voice_ptt_key: String,
+    /// xterm `screenReaderMode` — exposes terminal content to assistive
+    /// tech. Off by default since it adds a live-region mirror per card.
+    pub screen_reader_enabled: bool,
+    /// A short chime when a task reaches a terminal state while the window
+    /// is unfocused — the audible half of the attention notification.
+    pub completion_sound_enabled: bool,
     pub tts_engine: String,
     /// xAI voice id shared by Realtime Voice and standalone Grok TTS
     /// (Swift `grokRealtimeVoice` parity; `grokRealtimeVoices` allowlist).
@@ -54,6 +60,8 @@ impl Default for AppConfig {
             now_playing_enabled: true,
             voice_ptt_enabled: false,
             voice_ptt_key: "F6".into(),
+            screen_reader_enabled: false,
+            completion_sound_enabled: true,
             tts_engine: "off".into(),
             grok_realtime_voice: "eve".into(),
             grok_realtime_model: "grok-voice-latest".into(),

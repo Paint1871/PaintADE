@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AgentActivityEvent,
   AgentCard,
   AgentStatusEvent,
   CommandResult,
@@ -174,6 +175,10 @@ export async function writeEditor(editorId: string, content: string): Promise<vo
   await invoke("editor_write", { args: { editorId, content } });
 }
 
+export async function loadEditor(editorId: string, path: string): Promise<import("@paintade/protocol").EditorCard> {
+  return invoke("editor_load", { args: { editorId, path } });
+}
+
 export async function closeEditor(editorId: string): Promise<void> {
   await invoke("editor_close", { editorId });
 }
@@ -219,6 +224,12 @@ export async function listenAgentStatus(
   handler: (event: AgentStatusEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<AgentStatusEvent>(AGENT_STATUS_EVENT, (event) => handler(event.payload));
+}
+
+export async function listenAgentActivity(
+  handler: (event: AgentActivityEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AgentActivityEvent>("agent://activity", (event) => handler(event.payload));
 }
 
 export async function listenWorkspaceSnapshot(
@@ -305,6 +316,19 @@ export async function mediaControl(
   positionSecs?: number,
 ): Promise<void> {
   return invoke("media_control", { player, action, positionSecs: positionSecs ?? null });
+}
+
+/// Bring the probed player's app window forward (macOS `open -a`, Linux
+/// MPRIS `Raise`). Fails quietly on platforms without support — the chip
+/// treats it as a no-op.
+export async function mediaOpenPlayer(player: string): Promise<void> {
+  return invoke("media_open_player", { player });
+}
+
+/// Next calendar event line from `icalBuddy` (macOS/Linux); `null` when the
+/// tool is absent or nothing is scheduled. Ambient agenda chip source.
+export async function agendaNext(): Promise<string | null> {
+  return invoke<string | null>("agenda_next");
 }
 
 // Voice surface — Grok OAuth state, Realtime session control and the

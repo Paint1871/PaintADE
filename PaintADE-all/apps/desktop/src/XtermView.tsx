@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import type { AgentStatusEvent } from "@paintade/protocol";
-import { decodePtyData, listenAgentStatus, listenPtyData, ptyResize, ptyScrollback, ptyWrite } from "./pty";
+import { decodePtyData, listenAgentStatus, listenPtyData, openPreview, ptyResize, ptyScrollback, ptyWrite } from "./pty";
 
 type XtermViewProps = {
   agentId: string;
   onStatus: (status: AgentStatusEvent) => void;
+  /// xterm `screenReaderMode` — a live-region mirror so assistive tech can
+  /// read terminal output. Toggled live via `term.options`.
+  screenReader?: boolean;
 };
 
 /// Live terminals by agent id so the shell can hand keyboard focus back to
@@ -35,6 +39,7 @@ const FIND_DECORATIONS = {
 export function XtermView({
   agentId,
   onStatus,
+  screenReader = false,
 }: XtermViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -62,12 +67,18 @@ export function XtermView({
         cursorAccent: "#09141d",
       },
       scrollback: 5000,
+      screenReaderMode: screenReader,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
     const search = new SearchAddon();
     term.loadAddon(search);
     searchRef.current = search;
+    // URLs in terminal output open as in-app research cards — the host's
+    // `preview_open` allowlist (http/https only) gates what a link can do.
+    term.loadAddon(new WebLinksAddon((_event, uri) => {
+      void openPreview({ url: uri }).catch(() => undefined);
+    }));
     term.open(host);
     termRef.current = term;
     terminalRegistry.set(agentId, term);
@@ -176,6 +187,12 @@ export function XtermView({
   useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus();
   }, [searchOpen, agentId]);
+
+  // `screenReaderMode` is a live xterm option — toggling it swaps the
+  // hidden live-region without remounting the terminal.
+  useEffect(() => {
+    if (termRef.current) termRef.current.options.screenReaderMode = screenReader;
+  }, [screenReader]);
 
   const findNext = () => {
     if (searchQuery) searchRef.current?.findNext(searchQuery, { incremental: true, decorations: FIND_DECORATIONS });

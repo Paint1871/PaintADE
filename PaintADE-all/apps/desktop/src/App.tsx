@@ -3,10 +3,12 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
+import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
-import type { AgentCard, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
+import type { AgentActivity, AgentCard, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
+import { AgendaChip } from "./AgendaChip";
 import { BrowserCard } from "./BrowserCard";
 import { Onboarding } from "./Onboarding";
 import { Settings } from "./Settings";
@@ -14,7 +16,7 @@ import { EditorView } from "./EditorView";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -105,6 +107,46 @@ const attentionNotify = (title: string, body: string) => {
   })();
 };
 
+/// Lazy AudioContext for the completion chime — created on first use so
+/// autoplay policies see it after a user gesture exists.
+let chimeContext: AudioContext | null = null;
+
+/// POSIX single-quote a dropped path — safe to type into any shell without
+/// executing: the path lands as literal text, the user presses Enter.
+const shellQuote = (path: string) => `'${path.replace(/'/g, "'\\''")}'`;
+
+/// Short two-tone chime for terminal task transitions while the user is
+/// elsewhere — the audible half of `attentionNotify`. WebAudio-oscillator
+/// based, so no audio asset ships; fires only unfocused.
+const completionChime = (enabled: boolean) => {
+  if (!enabled || !isTauri()) return;
+  void (async () => {
+    try {
+      if (await getCurrentWindow().isFocused()) return;
+      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = (chimeContext ??= new Ctx());
+      if (ctx.state === "suspended") await ctx.resume();
+      const start = ctx.currentTime;
+      for (const [freq, at] of [[660, 0], [880, 0.09]] as const) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = freq;
+        osc.type = "sine";
+        gain.gain.setValueAtTime(0.0001, start + at);
+        gain.gain.exponentialRampToValueAtTime(0.08, start + at + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + at + 0.28);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start + at);
+        osc.stop(start + at + 0.3);
+      }
+    } catch {
+      // Audio is a garnish — a denied or missing context must not break the
+      // notification path it accompanies.
+    }
+  })();
+};
+
 /// Fallback TTL only — the card counts down the `ttl_secs` the host armed
 /// (`ConfirmationCoordinator::DEFAULT_TTL_SECS`), so the displayed expiry
 /// can never drift from the real slot lifetime.
@@ -131,12 +173,19 @@ function ConfirmationCard({ text, ttl, onYes, onNo }: { text: string; ttl: numbe
 
 function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(EMPTY_SNAPSHOT);
+  const [agentActivity, setAgentActivity] = useState<Record<string, AgentActivity>>({});
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [order, setOrder] = useState<string[]>([]);
   const [command, setCommand] = useState("");
   const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntry[]>([]);
   const [feedbackVisible, setFeedbackVisible] = useState(true);
   const [nowPlayingEnabled, setNowPlayingEnabled] = useState(true);
+  const [screenReaderEnabled, setScreenReaderEnabled] = useState(false);
+  const [completionSoundEnabled, setCompletionSoundEnabled] = useState(true);
+  /// A downloaded-not-yet-installed update the background check found —
+  /// Settings turns it into an "Install" action.
+  const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
   const [confirmation, setConfirmation] = useState<{ handle: string; text: string; ttl: number } | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -173,6 +222,19 @@ function App() {
   const ttsAudio = useRef<{ element: HTMLAudioElement; url: string } | null>(null);
   const voiceTranscriptEntry = useRef<{ role: string; id: string; text: string } | null>(null);
   const notifiedFailures = useRef(new Set<string>());
+  /// One "waiting for input" notification per waiting episode — cleared
+  /// when the agent leaves `waiting` so the next stall can alert again.
+  const notifiedWaiting = useRef(new Set<string>());
+  const completionSoundRef = useRef(true);
+  /// Live snapshot mirror for event handlers — listeners subscribe once and
+  /// would otherwise read a stale closure.
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  completionSoundRef.current = completionSoundEnabled;
+  /// Focus-mode frame + id mirrors for the drop hit-test (the listener
+  /// subscribes once and reads these instead of stale state).
+  const focusedIdRef = useRef<string | null>(null);
+  const focusFrameRef = useRef<WorldFrame | null>(null);
 
   const stopTtsPlayback = () => {
     if (!ttsAudio.current) return;
@@ -316,6 +378,8 @@ function App() {
       if (typeof config.scrim === "number" && Number.isFinite(config.scrim)) setScrim(Math.min(0.38, Math.max(0.08, config.scrim)));
       if (typeof config.feedbackStripEnabled === "boolean") setFeedbackVisible(config.feedbackStripEnabled);
       if (typeof config.nowPlayingEnabled === "boolean") setNowPlayingEnabled(config.nowPlayingEnabled);
+      if (typeof config.screenReaderEnabled === "boolean") setScreenReaderEnabled(config.screenReaderEnabled);
+      if (typeof config.completionSoundEnabled === "boolean") setCompletionSoundEnabled(config.completionSoundEnabled);
       if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
       const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : "F6";
       void voicePttBind(config.voicePttEnabled === true, pttKey).catch(() => undefined);
@@ -357,6 +421,22 @@ function App() {
       setOrder((current) => mergeCardOrder(current, value));
       setActiveId((current) => current && value.agents.some((agent) => agent.id === current) ? current : value.agents[0]?.id ?? null);
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    // Agent activity transitions — `waiting` means a provider is silent at
+    // a prompt. The badge shows on every provider card; the OS notification
+    // fires only while a task is in flight, so an agent idling at its own
+    // prompt stays quiet.
+    void listenAgentActivity((event) => {
+      setAgentActivity((current) => ({ ...current, [event.agent_id]: event.activity }));
+      if (event.activity !== "waiting") {
+        notifiedWaiting.current.delete(event.agent_id);
+        return;
+      }
+      const agent = snapshotRef.current.agents.find((entry) => entry.id === event.agent_id);
+      if (!agent || agent.provider === "terminal" || notifiedWaiting.current.has(event.agent_id)) return;
+      if (!/^TASK · (CREATED|DELIVERED|IN PROGRESS)/i.test(agent.task_status.trim())) return;
+      notifiedWaiting.current.add(event.agent_id);
+      attentionNotify(`${agent.name} is waiting for input`, "The agent is sitting at a prompt — it may be blocked on a decision.");
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenConfirmation((question) => {
       setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS });
       attentionNotify("PaintADE needs a decision", question.text.length > 140 ? `${question.text.slice(0, 140)}…` : question.text);
@@ -390,6 +470,7 @@ function App() {
           `${message.target_name} ${message.status === "complete" ? "completed the task" : "could not complete the task"}`,
           peerDetailFor(message),
         );
+        completionChime(completionSoundRef.current);
       }
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     // Voice surface — session lifecycle, transcripts into the same feedback
@@ -436,7 +517,51 @@ function App() {
         voiceCtlRef.current.stop();
       }
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
-    return () => { disposed = true; window.removeEventListener("resize", reportViewportSize); stopTtsPlayback(); for (const unlisten of unlisteners) unlisten(); };
+    // OS file drop onto a card — the path is typed into the terminal (no
+    // Enter), so a dropped file can never auto-execute behind the user's
+    // back. `over`/`drop` report physical pixels; card frames are CSS px.
+    const cardAtPoint = (x: number, y: number): string | null => {
+      const snap = snapshotRef.current;
+      for (const agent of snap.agents) {
+        if (!agentVisibleInProject(agent.workspace, snap.current_project_path)) continue;
+        const f = focusedIdRef.current === agent.id && focusFrameRef.current ? focusFrameRef.current : agent.frame;
+        if (x >= f.x && x <= f.x + f.width && y >= f.y && y <= f.y + f.height) return agent.id;
+      }
+      return null;
+    };
+    void getCurrentWindow().onDragDropEvent((event) => {
+      const factor = window.devicePixelRatio || 1;
+      const payload = event.payload;
+      if (payload.type === "over") {
+        setDropTarget(cardAtPoint(payload.position.x / factor, payload.position.y / factor));
+      } else if (payload.type === "drop") {
+        const hit = cardAtPoint(payload.position.x / factor, payload.position.y / factor);
+        setDropTarget(null);
+        if (!hit || payload.paths.length === 0) return;
+        activate(hit);
+        focusTerminal(hit);
+        const typed = payload.paths.map(shellQuote).join(" ") + " ";
+        void ptyWrite(hit, typed).catch(() => undefined);
+        const name = snapshotRef.current.agents.find((agent) => agent.id === hit)?.name ?? "the agent";
+        setFeedback(`FILE  ·  path typed into ${name} — press Enter in the terminal to run.`);
+      } else if (payload.type === "leave") {
+        setDropTarget(null);
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); }).catch(() => undefined);
+    // One silent update check ~30s after launch — an available update lands
+    // as a quiet feedback line plus an "Install" action in Settings, never
+    // a modal.
+    const updateTimer = window.setTimeout(() => {
+      if (!isTauri()) return;
+      void checkForUpdate()
+        .then((update) => {
+          if (!update || disposed) return;
+          setPendingUpdate(update);
+          pushFeedback("info", `Update v${update.version} is available — install it from Settings → Overview.`, { source: "APP" });
+        })
+        .catch(() => undefined);
+    }, 30_000);
+    return () => { disposed = true; window.clearTimeout(updateTimer); window.removeEventListener("resize", reportViewportSize); stopTtsPlayback(); for (const unlisten of unlisteners) unlisten(); };
   }, []);
 
   // Custom wallpapers live in the data root; the webview renders them via a
@@ -584,6 +709,7 @@ function App() {
   const focused = visibleAgents.find((agent) => agent.id === snapshot.focused_agent) ?? null;
   const focusedBrowserCard = snapshot.browsers.find((browser) => browser.id === snapshot.focused_browser) ?? null;
   const focusedId = focused?.id ?? focusedBrowserCard?.id ?? null;
+  focusedIdRef.current = focusedId;
   // FocusLayout.metrics parity over the same canvas `arrange_canvas` uses:
   // 32px margins, an 88px dock inset, then a 22px inset and a 22px gap. The
   // rail rect comes from the same computation so both always align.
@@ -591,6 +717,35 @@ function App() {
     if (!focusedId) return null;
     return focusFrames(visibleAgents.length + snapshot.browsers.length, viewport.width, viewport.height);
   }, [focusedId, visibleAgents.length, snapshot.browsers.length, viewport]);
+  focusFrameRef.current = focus?.primary ?? null;
+
+  // Ctrl+Tab cycles agent cards — browser-tab muscle memory. Capture phase
+  // so it works while a terminal is focused (xterm's helper textarea is a
+  // real <textarea>, hence the class check instead of a blanket editable
+  // guard). Shift reverses; in focus mode it switches the focused card.
+  useEffect(() => {
+    if (!isTauri()) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Tab" || !event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const editable = target?.closest("input, textarea, [contenteditable=true], select");
+      if (editable && !editable.classList.contains("xterm-helper-textarea")) return;
+      const ids = visibleAgents.map((agent) => agent.id);
+      if (ids.length < 2) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const current = activeId ? ids.indexOf(activeId) : -1;
+      const next = ids[(current + (event.shiftKey ? -1 : 1) + ids.length) % ids.length];
+      if (focusedId) {
+        void focusAgent(next).catch(() => undefined);
+      } else {
+        activate(next);
+        focusTerminal(next);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [visibleAgents, activeId, focusedId]);
   // Native page views always paint above the DOM, so modal surfaces (the
   // confirmation card, project dialog, onboarding, settings) park every
   // research-card view while they are open.
@@ -932,7 +1087,7 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} workspace={agent.workspace} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} /> : <StaticTerminal supported={false} />}</GlassCard>)}
       {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
       {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (
@@ -958,6 +1113,7 @@ function App() {
       </div>
     ) : null}
     <NowPlayingChip enabled={nowPlayingEnabled} />
+    <AgendaChip />
     <div className="chrome" ref={chromeRef}>
       {feedbackVisible ? <FeedbackStrip entries={feedbackEntries} initiallyExpanded={import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("feedback")} /> : null}
       {searchOpen ? (
@@ -1053,7 +1209,7 @@ function App() {
     </div> : null}
     {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
-    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
   </div>;
 }
 

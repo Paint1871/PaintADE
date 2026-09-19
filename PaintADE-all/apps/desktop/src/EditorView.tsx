@@ -4,7 +4,7 @@ import { javascript } from "@codemirror/lang-javascript";
 import { EditorState } from "@codemirror/state";
 import { drawSelection, EditorView as CodeMirrorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import type { EditorCard, WorldFrame } from "@paintade/protocol";
-import { closeEditor, writeEditor } from "./pty";
+import { closeEditor, loadEditor, writeEditor } from "./pty";
 
 const MIN_WIDTH = 320;
 const MIN_HEIGHT = 220;
@@ -36,6 +36,9 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
   const [dirty, setDirty] = useState(false);
   const [discardArmed, setDiscardArmed] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [pathEditing, setPathEditing] = useState(false);
+  const [pathDraft, setPathDraft] = useState("");
+  const [switchArmed, setSwitchArmed] = useState(false);
   const frame = editor.frame;
 
   useEffect(() => {
@@ -118,6 +121,30 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
   };
 
+  // Retarget the card onto another workspace file. A dirty buffer needs a
+  // second Enter — the unsaved content cannot be recovered once swapped.
+  const submitPath = () => {
+    const path = pathDraft.trim();
+    if (!path) { setPathEditing(false); return; }
+    if (dirty && !switchArmed) {
+      setSwitchArmed(true);
+      window.setTimeout(() => setSwitchArmed(false), DISCARD_ARM_MS);
+      return;
+    }
+    setSwitchArmed(false);
+    void loadEditor(editor.id, path)
+      .then((card) => {
+        const view = viewRef.current;
+        if (view) {
+          view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: card.content } });
+        }
+        setDirty(false);
+        setPathEditing(false);
+        onFeedback(`Editor switched to ${card.path ?? card.title}.`);
+      })
+      .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
+  };
+
   // Closing with unsaved edits arms a short confirm window first — the card
   // is session-only, so a discarded buffer cannot be recovered.
   const requestClose = () => {
@@ -146,7 +173,42 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       title={editor.path ?? "Untitled session note"}
     >
       <span className="editor-card-dot" aria-hidden="true" />
-      <span className="editor-card-title">{editor.title}</span>
+      {pathEditing ? (
+        <input
+          className="editor-path-input"
+          type="text"
+          spellCheck={false}
+          autoFocus
+          aria-label={switchArmed ? "Unsaved changes — press Enter again to discard" : "Workspace-relative path to open"}
+          title={switchArmed ? "Unsaved changes — press Enter again to discard them" : "Enter opens the file, Escape cancels"}
+          placeholder={editor.path ?? "path/in/workspace.txt"}
+          defaultValue={editor.path ?? ""}
+          onChange={(event) => setPathDraft(event.target.value)}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === "Enter") submitPath();
+            else if (event.key === "Escape") { setPathEditing(false); setSwitchArmed(false); }
+          }}
+          onBlur={() => { setPathEditing(false); setSwitchArmed(false); }}
+          onPointerDown={(event) => event.stopPropagation()}
+        />
+      ) : (
+        <button
+          type="button"
+          className="editor-card-title"
+          title={`${editor.path ?? "Untitled session note"} — click to open a different file`}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            setPathDraft(editor.path ?? "");
+            setSwitchArmed(false);
+            setPathEditing(true);
+          }}
+        >
+          {editor.title}
+          {dirty ? <i className="editor-dirty-dot" aria-hidden="true" /> : null}
+        </button>
+      )}
       <span className={`editor-state${dirty ? " is-dirty" : ""}`}>{dirty ? "Edited" : "Saved"}</span>
       <button
         type="button"

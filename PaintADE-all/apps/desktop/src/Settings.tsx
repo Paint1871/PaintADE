@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
+import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { getConfig, isTauri, providerProbe, setConfig, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
 import type { ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
@@ -18,6 +18,8 @@ type Config = {
   nowPlayingEnabled: boolean;
   voicePttEnabled: boolean;
   voicePttKey: string;
+  screenReaderEnabled: boolean;
+  completionSoundEnabled: boolean;
   ttsEngine: string;
   grokRealtimeVoice: string;
   grokRealtimeModel: string;
@@ -38,6 +40,8 @@ const DEFAULT_CONFIG: Config = {
   nowPlayingEnabled: true,
   voicePttEnabled: false,
   voicePttKey: "F6",
+  screenReaderEnabled: false,
+  completionSoundEnabled: true,
   ttsEngine: "off",
   grokRealtimeVoice: "eve",
   grokRealtimeModel: "grok-voice-latest",
@@ -70,6 +74,12 @@ type Props = {
   onNowPlayingChange: (value: boolean) => void;
   onVoiceEnabledChange: (value: boolean) => void;
   onPttChange: (enabled: boolean, key: string) => void;
+  onScreenReaderChange: (value: boolean) => void;
+  onCompletionSoundChange: (value: boolean) => void;
+  /// An update the background check already fetched — the row switches to
+  /// a direct install instead of re-checking.
+  pendingUpdate: Update | null;
+  onUpdateInstalled: () => void;
 };
 
 type SegOption<V extends string | number = string | number> = { value: V; title: string; detail?: string; destructive?: boolean };
@@ -135,6 +145,7 @@ const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; t
       { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
       { key: "⌥⌘ V", title: "Toggle voice", detail: "Start or stop a Realtime session" },
       { key: "F6", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, configurable on the Voice page" },
+      { key: "CTRL TAB", title: "Next agent card", detail: "Cycle cards — works even while a terminal is focused; Shift reverses" },
       { key: "⌘ T", title: "New terminal", detail: "Open a plain shell card" },
       { key: "⌘ B", title: "New browser", detail: "Open a research card" },
       { key: "⌃⌘ F", title: "Full screen", detail: "Toggle the window" },
@@ -192,6 +203,64 @@ function idleTitle(seconds: number): string {
   return IDLE_ROWS.find((row) => row.value === seconds)?.title ?? `${Math.round(seconds)} s`;
 }
 
+/// DOM `KeyboardEvent.code` → global-shortcut accelerator token. `code` is
+/// layout-stable (KeyA stays KeyA on a German keyboard), which is what the
+/// host-side `hotkey` parser expects.
+const ACCELERATOR_KEYS: Record<string, string> = (() => {
+  const map: Record<string, string> = {};
+  for (let n = 1; n <= 24; n += 1) map[`F${n}`] = `F${n}`;
+  for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") map[`Key${c}`] = c;
+  for (let n = 0; n <= 9; n += 1) map[`Digit${n}`] = `${n}`;
+  Object.assign(map, {
+    Space: "Space", Enter: "Enter", Tab: "Tab", Backspace: "Backspace",
+    Delete: "Delete", Insert: "Insert", Home: "Home", End: "End",
+    PageUp: "PageUp", PageDown: "PageDown",
+    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
+    Minus: "Minus", Equal: "Equal", Comma: "Comma", Period: "Period",
+    Slash: "Slash", Backslash: "Backslash", Semicolon: "Semicolon",
+    Quote: "Quote", Backquote: "Backquote",
+    BracketLeft: "BracketLeft", BracketRight: "BracketRight",
+  });
+  return map;
+})();
+
+/// Click-to-capture shortcut field: press the combo, the accelerator string
+/// is written for you — no hotkey grammar to guess. Esc cancels.
+function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerator: string) => void }) {
+  const [capturing, setCapturing] = useState(false);
+  return (
+    <button
+      type="button"
+      className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
+      aria-label={capturing ? "Press a key combination — Escape cancels" : `Push-to-talk key, currently ${value}. Activate to record a new one.`}
+      onClick={() => setCapturing(true)}
+      onBlur={() => setCapturing(false)}
+      onKeyDown={(event) => {
+        if (!capturing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+          setCapturing(false);
+          return;
+        }
+        const key = ACCELERATOR_KEYS[event.code];
+        // Bare modifier presses keep listening — the combo completes when
+        // the main key lands.
+        if (!key) return;
+        const mods: string[] = [];
+        if (event.ctrlKey) mods.push("Control");
+        if (event.metaKey) mods.push("CommandOrControl");
+        if (event.altKey) mods.push("Alt");
+        if (event.shiftKey) mods.push("Shift");
+        onPick([...mods, key].join("+"));
+        setCapturing(false);
+      }}
+    >
+      {capturing ? "Press a key…" : value}
+    </button>
+  );
+}
+
 function oauthBadge(status: VoiceStatus | null): string {
   if (!status) return "Checking…";
   return { connected: "Connected", missing: "Missing", expired: "Expired", invalid: "Invalid" }[status.oauth] ?? status.oauth;
@@ -211,7 +280,7 @@ function withCustom<V extends string | number>(options: SegOption<V>[], current:
   return rows;
 }
 
-export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange }: Props) {
+export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange, onScreenReaderChange, onCompletionSoundChange, pendingUpdate, onUpdateInstalled }: Props) {
   const [page, setPage] = useState<Page>(() => {
     // Dev-only: `?settings=<page>` deep-links a page for visual preview.
     const requested = import.meta.env.DEV
@@ -275,6 +344,8 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         if (key === "nowPlayingEnabled" && typeof value === "boolean") onNowPlayingChange(value);
         if (key === "voiceInterfaceEnabled" && typeof value === "boolean") onVoiceEnabledChange(value);
         if (key === "voicePttEnabled" || key === "voicePttKey") onPttChange(next.voicePttEnabled, next.voicePttKey);
+        if (key === "screenReaderEnabled" && typeof value === "boolean") onScreenReaderChange(value);
+        if (key === "completionSoundEnabled" && typeof value === "boolean") onCompletionSoundChange(value);
         onFeedback("Settings saved.");
       })
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
@@ -497,13 +568,20 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                   <section className="settings-section">
                     <SectionLabel title="App" subtitle="Signed updates over GitHub Releases" />
                     <Rows>
-                      <Row title="Updates" desc={updateStatus ?? "Check the latest release and install it in place."}>
+                      <Row title="Updates" desc={updateStatus ?? (pendingUpdate ? `v${pendingUpdate.version} is ready to install.` : "Check the latest release and install it in place.")}>
                         <button
                           type="button"
                           className="settings-row-btn"
                           disabled={updateStatus === "Checking…" || updateStatus?.endsWith("downloading…")}
                           onClick={() => {
                             if (!isTauri()) { setUpdateStatus("Only the desktop build can self-update."); return; }
+                            if (pendingUpdate) {
+                              setUpdateStatus(`v${pendingUpdate.version} downloading…`);
+                              void pendingUpdate.downloadAndInstall()
+                                .then(() => { setUpdateStatus(`v${pendingUpdate.version} installed — restart PaintADE to finish.`); onUpdateInstalled(); })
+                                .catch((error: unknown) => setUpdateStatus(`Install failed: ${String(error)}`));
+                              return;
+                            }
                             setUpdateStatus("Checking…");
                             void checkForUpdate()
                               .then(async (update) => {
@@ -515,7 +593,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                               .catch((error: unknown) => setUpdateStatus(`Check failed: ${String(error)}`));
                           }}
                         >
-                          Check
+                          {pendingUpdate ? "Install" : "Check"}
                         </button>
                       </Row>
                     </Rows>
@@ -549,16 +627,10 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                         <Toggle on={config.voicePttEnabled} onChange={(value) => update("voicePttEnabled", value)} label="Push-to-talk" />
                       </Row>
                       {config.voicePttEnabled ? (
-                        <Row title="Talk key" desc="Accelerator syntax — e.g. F6, F9 or CommandOrControl+Alt+V. Blur or Enter applies; a taken key reports an error in the feedback strip.">
-                          <input
-                            className="settings-text-input"
-                            type="text"
-                            spellCheck={false}
-                            aria-label="Push-to-talk key"
-                            key={config.voicePttKey}
-                            defaultValue={config.voicePttKey}
-                            onBlur={(event) => { const value = event.target.value.trim(); if (value && value !== config.voicePttKey) update("voicePttKey", value); }}
-                            onKeyDown={(event) => { if (event.key === "Enter") (event.target as HTMLInputElement).blur(); }}
+                        <Row title="Talk key" desc="Click, then press the key or combo you want — e.g. F6 or Ctrl+Alt+V. Esc cancels; a taken key reports an error in the feedback strip.">
+                          <ShortcutCapture
+                            value={config.voicePttKey}
+                            onPick={(accelerator) => { if (accelerator !== config.voicePttKey) update("voicePttKey", accelerator); }}
                           />
                         </Row>
                       ) : null}
@@ -629,6 +701,12 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                       </Row>
                       <Row title="Now playing chip" desc="Shows the current track — Spotify, Music or an MPRIS player — in the canvas corner.">
                         <Toggle on={config.nowPlayingEnabled} onChange={(value) => update("nowPlayingEnabled", value)} label="Now playing chip" />
+                      </Row>
+                      <Row title="Completion chime" desc="A short tone when an agent finishes or fails a task while the window is unfocused.">
+                        <Toggle on={config.completionSoundEnabled} onChange={(value) => update("completionSoundEnabled", value)} label="Completion chime" />
+                      </Row>
+                      <Row title="Screen reader" desc="Mirrors terminal output into an accessible live region so VoiceOver and friends can read it. Applies to every card.">
+                        <Toggle on={config.screenReaderEnabled} onChange={(value) => update("screenReaderEnabled", value)} label="Screen reader" />
                       </Row>
                     </Rows>
                     <p className="settings-footnote">Arrange remains available from the command dock.</p>

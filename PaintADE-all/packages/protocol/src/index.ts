@@ -28,6 +28,15 @@ export type AgentStatusEvent = {
   detail: string;
 };
 
+/// `agent://activity` — busy/waiting/idle derived host-side from terminal
+/// output; emitted only on transitions. `waiting` means the agent is
+/// sitting at a prompt and producing nothing.
+export type AgentActivity = "busy" | "waiting" | "idle";
+export type AgentActivityEvent = {
+  agent_id: string;
+  activity: AgentActivity;
+};
+
 export type PtyDataEvent = {
   agent_id: string;
   data: string;

@@ -25,8 +25,8 @@ pub use process::{
     ProcessRecord,
 };
 pub use readiness::{
-    has_interactive_prompt, is_missing_provider_command_output, LaunchEvent, ProviderInputPermit,
-    ProviderLaunchReadiness, ProviderPromptEvidence,
+    has_interactive_prompt, is_missing_provider_command_output, AgentActivity, LaunchEvent,
+    ProviderInputPermit, ProviderLaunchReadiness, ProviderPromptEvidence,
 };
 pub use session::{
     bootstrap_shell, spawn, unix_pty_supported, ProgrammaticOutcome, PtyEvent, PtySession,

@@ -87,6 +87,13 @@
   transition: none;
 }
 
+/* A dragged file hovering the card — stronger accent ring than active so
+   the drop target is unmistakable. */
+.pa-card.is-drop-target {
+  border-color: color-mix(in srgb, var(--pa-card-accent) 70%, white 16%);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.28), 0 0 26px color-mix(in srgb, var(--pa-card-accent) 22%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--pa-card-accent) 45%, transparent);
+}
+
 /* A task in flight breathes the accent dot — the single ambient motion cue
    on an otherwise still canvas. */
 .pa-card.is-busy .pa-card-dot {
@@ -177,6 +184,13 @@
 .pa-t-status.is-processing { color: rgba(168, 130, 199, 0.52); }
 .pa-t-status.is-complete { color: rgba(121, 176, 140, 0.52); }
 .pa-t-status.is-failed { color: rgba(179, 98, 98, 0.84); }
+/* Host-derived "sitting at a prompt" signal — amber, slightly louder than
+   a whispered status run so a stuck permission prompt reads at a glance. */
+.pa-t-activity {
+  font-size: 9px;
+  font-weight: 500;
+  color: rgba(201, 163, 92, 0.8);
+}
 
 .pa-card-close {
   display: grid;

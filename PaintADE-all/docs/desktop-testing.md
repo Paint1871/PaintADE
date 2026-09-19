@@ -1,0 +1,78 @@
+# PaintADE Desktop — testing & validation
+
+What CI proves on every push, what it structurally cannot, and how to run the
+deeper checks by hand.
+
+## Layers
+
+| Layer | Where | What it covers |
+| --- | --- | --- |
+| Rust unit/contract tests | `cargo test --workspace` (~256 tests) | Config validation, schema v12, inbox CAS, SafetyGate, readiness/activity heuristics, spawn rollback, audit retention, media-control argv safety |
+| Frontend tests | `pnpm --filter @paintade/desktop test` (vitest + jsdom) | Intent parsing, card ordering, focus layout, search, NowPlayingChip behaviour |
+| Typecheck / lints | `pnpm typecheck`, `cargo clippy -D warnings`, `cargo fmt --check` | Whole workspace, all three OS legs |
+| Probe-script smoke | CI `desktop` job | `scripts/now-playing.applescript` executes on macos-14, `scripts/now-playing.ps1` executes on windows-latest (real GSMTC session manager, no session = clean exit), `playerctl` format parse on Ubuntu |
+| WebDriver E2E | CI `e2e` job (Ubuntu) | The real built binary boots under xvfb, the dock renders, a typed `terminal` command spawns a real PTY and a card appears |
+
+## Running the E2E smoke locally
+
+Needs a debug binary, `tauri-driver`, and the platform WebDriver:
+
+```bash
+cd PaintADE-all
+pnpm install
+pnpm --filter @paintade/desktop build          # frontend dist (embedded at build)
+cargo build -p paintade-desktop                # debug binary in target/debug/
+cargo install tauri-driver --locked            # once
+# Linux: apt install webkit2gtk-driver xvfb    → xvfb-run -a pnpm --filter @paintade/desktop e2e
+# macOS: sudo safaridriver --enable            → pnpm --filter @paintade/desktop e2e
+# Windows: msedgedriver on PATH                → pnpm --filter @paintade/desktop e2e
+```
+
+Override locations with `PAINTADE_APP=/path/to/binary` and
+`TAURI_DRIVER=/path/to/tauri-driver`.
+
+The smoke asserts: window boots → `.pa-dock-field` present → onboarding
+dismissed → `terminal` typed + Return → `.pa-card` appears with a live
+status line. It uses a plain shell card deliberately — no provider CLI has
+to exist on the machine.
+
+## Windows real-hardware runbook
+
+CI validates compilation, shared-crate behaviour and the GSMTC script on a
+headless runner. It does **not** prove interactive ConPTY fidelity or a real
+media session. Once per release-cadence (or after touching `command.rs`,
+`pty_host.rs` Windows paths, or `scripts/now-playing.ps1`), run on a real
+Windows machine:
+
+1. `pnpm --filter @paintade/desktop tauri dev` (or install a release build).
+2. Dock → `terminal` → a cmd/PowerShell card spawns; type `dir`, confirm
+   output renders and the prompt sits correctly.
+3. Spawn a provider card (Codex/Claude if installed) — confirm the TUI
+   paints, accepts input, and resizes cleanly (ConPTY reflow check).
+4. Play music in Spotify/any GSMTC app → the now-playing chip shows
+   player/status/position within ~2s; pause → chip stays, controls resume.
+   Windows artwork is `None` by design (GSMTC exposes a stream, not a URL)
+   — the equalizer fallback should render.
+5. `media_control`: click ◀ ▶ ⏯ and scrub — GSMTC verbs should act on the
+   live session.
+6. Push-to-talk (if configured) and the waiting badge: start a provider
+   task that ends in a permission prompt → the card shows `waiting` and an
+   unfocused window raises a notification.
+7. Drag a file from Explorer onto a card → the quoted path is typed, not
+   executed.
+
+Known structural gap: the desktop host test binary does not load on the
+GitHub Windows image (`STATUS_ENTRYPOINT_NOT_FOUND`), so `cargo test -p
+paintade-desktop` runs on macOS/Ubuntu only. Windows coverage is compile +
+shared crates + the GSMTC script step.
+
+## Known platform limits
+
+- **Notification action buttons** (approve/deny inside the OS notification):
+  `tauri-plugin-notification`'s action API is mobile-only on current
+  releases. Desktop confirmations stay in-app — the confirmation strip is
+  the single path, which also keeps the shared 20s coordinator as the only
+  gate. Do not fake per-action notifications.
+- **GSMTC artwork**: Windows reports no artwork URL (stream reference only);
+  the chip renders the animated-bars fallback.
+- **Music.app artwork**: bytes, not a URL — same fallback.

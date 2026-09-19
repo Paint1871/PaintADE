@@ -4,6 +4,7 @@ import {
   listenNowPlaying,
   mediaControl,
   mediaNowPlaying,
+  mediaOpenPlayer,
   mediaWatch,
   type MediaAction,
   type NowPlaying,
@@ -123,12 +124,20 @@ export function NowPlayingChip({ enabled }: { enabled: boolean }) {
     <div className="now-playing" role="group" aria-label={`Now playing on ${track.player}: ${text}`}>
       <div className="now-playing-main" title={`${track.player} · ${text}`}>
         {artwork ? (
-          <img
-            className={`now-playing-art${track.playing ? "" : " is-paused"}`}
-            src={artwork}
-            alt=""
-            onError={() => setBadArt(track.artwork_url)}
-          />
+          <button
+            type="button"
+            className="now-playing-art-btn"
+            title={`Open ${track.player}`}
+            aria-label={`Open ${track.player}`}
+            onClick={() => void mediaOpenPlayer(track.player).catch(() => undefined)}
+          >
+            <img
+              className={`now-playing-art${track.playing ? "" : " is-paused"}`}
+              src={artwork}
+              alt=""
+              onError={() => setBadArt(track.artwork_url)}
+            />
+          </button>
         ) : (
           <span className={`now-playing-bars${track.playing ? "" : " is-paused"}`} aria-hidden="true"><i /><i /><i /></span>
         )}

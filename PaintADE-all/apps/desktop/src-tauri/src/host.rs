@@ -42,6 +42,7 @@ const EVENT_CONFIRMATION: &str = "confirm://ask";
 const EVENT_PREVIEW: &str = "preview://opened";
 const EVENT_PEER_MESSAGE: &str = "peer://message";
 const EVENT_MENU: &str = "menu://action";
+const EVENT_AGENT_ACTIVITY: &str = "agent://activity";
 const CONFIG_FILE: &str = "config.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -99,6 +100,14 @@ pub struct EditorCard {
     pub title: String,
     pub content: String,
     pub frame: WorldFrame,
+}
+
+/// `agent://activity` payload — emitted on transitions only, so a card
+/// going quiet at a prompt surfaces exactly once.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentActivityEvent {
+    pub agent_id: String,
+    pub activity: paintade_pty::AgentActivity,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +200,12 @@ pub struct EditorOpenArgs {
 pub struct EditorWriteArgs {
     pub editor_id: String,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EditorLoadArgs {
+    pub editor_id: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -450,9 +465,49 @@ impl DesktopHost {
         *self.inner.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
         self.install_menu(&app)?;
         self.start_bridge()?;
+        self.start_activity_monitor(&app);
         self.restore_windows();
         self.emit_snapshot(&app);
         Ok(())
+    }
+
+    /// Periodic activity sweep — `agent://activity` emits only on
+    /// transitions so a quiet workspace costs nothing. A closed session
+    /// reports `idle` once so the frontend can drop its badge.
+    fn start_activity_monitor(&self, app: &AppHandle) {
+        let inner = Arc::clone(&self.inner);
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let mut last: HashMap<String, paintade_pty::AgentActivity> = HashMap::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let current: HashMap<String, paintade_pty::AgentActivity> =
+                    inner.pty.activities().into_iter().collect();
+                for (id, activity) in &current {
+                    if last.get(id) != Some(activity) {
+                        let _ = app.emit(
+                            EVENT_AGENT_ACTIVITY,
+                            AgentActivityEvent {
+                                agent_id: id.clone(),
+                                activity: *activity,
+                            },
+                        );
+                    }
+                }
+                for id in last.keys() {
+                    if !current.contains_key(id) {
+                        let _ = app.emit(
+                            EVENT_AGENT_ACTIVITY,
+                            AgentActivityEvent {
+                                agent_id: id.clone(),
+                                activity: paintade_pty::AgentActivity::Idle,
+                            },
+                        );
+                    }
+                }
+                last = current;
+            }
+        });
     }
 
     /// Short status phrase through standalone Grok TTS — the non-realtime
@@ -3387,6 +3442,57 @@ impl DesktopHost {
         Ok(())
     }
 
+    /// Retarget an open editor card onto another workspace file. The card
+    /// keeps its frame and id — only the backing file (and title) swap.
+    /// Untitled cards bind to the current workspace on first load.
+    pub fn editor_load(&self, args: EditorLoadArgs) -> Result<EditorCard, String> {
+        if !self.editor_cards_allowed() {
+            return Err("Editor cards are disabled in Settings.".into());
+        }
+        let mut editors = self.inner.editors.lock().unwrap_or_else(|e| e.into_inner());
+        let editor = editors
+            .get_mut(&args.editor_id)
+            .ok_or_else(|| "Editor card is not open.".to_string())?;
+        let root = match editor.workspace.clone() {
+            Some(root) => root,
+            None => self
+                .current_workspace()
+                .map(PathBuf::from)
+                .ok_or_else(|| "Editor files require an active project workspace.".to_string())?,
+        };
+        let (root, path) = resolve_editor_path(&root, &args.path)?;
+        let content = fs::read_to_string(&path)
+            .map_err(|_| "The editor file could not be read.".to_string())?;
+        if content.len() > 2 * 1024 * 1024 {
+            return Err("The editor document is too large.".into());
+        }
+        let relative = path
+            .strip_prefix(&root)
+            .ok()
+            .map(|value| value.to_string_lossy().replace('\\', "/"));
+        editor.card.path = relative;
+        editor.card.title = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .and_then(|name| clean(Some(name.as_str()), 160))
+            .unwrap_or_else(|| "Untitled editor".into());
+        editor.card.content = content;
+        editor.workspace = Some(root);
+        let card = editor.card.clone();
+        drop(editors);
+        if let Some(app) = self
+            .inner
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            self.emit_snapshot(&app);
+        }
+        Ok(card)
+    }
+
     pub fn editor_close(&self, id: &str) -> Result<(), String> {
         if !self.editor_cards_allowed() {
             return Err("Editor cards are disabled in Settings.".into());
@@ -5744,6 +5850,14 @@ pub async fn editor_write(
 }
 
 #[tauri::command]
+pub async fn editor_load(
+    host: State<'_, DesktopHost>,
+    args: EditorLoadArgs,
+) -> Result<EditorCard, String> {
+    host.editor_load(args)
+}
+
+#[tauri::command]
 pub async fn editor_close(host: State<'_, DesktopHost>, editor_id: String) -> Result<(), String> {
     host.editor_close(&editor_id)
 }
@@ -5950,69 +6064,11 @@ fn parse_now_playing(stdout: &[u8], micros: bool) -> Option<NowPlayingInfo> {
 
 #[cfg(target_os = "macos")]
 fn probe_now_playing() -> Option<NowPlayingInfo> {
-    // `with timeout` bounds a wedged player's AppleEvent replies; the
-    // `is running` guard never launches an app that is not already open.
-    // Each player block sits in its own `try` so a trackless or wedged
-    // Spotify cannot shadow a healthy Music. Positions coerce `as integer`
-    // — `round` inside `tell` would be sent to the player, which does not
-    // implement it, and integers always parse regardless of the locale's
-    // decimal separator ("44,03" on German systems).
-    const SCRIPT: &str = concat!(
-        "set sep to character id 30\n",
-        "with timeout of 4 seconds\n",
-        "if application \"Spotify\" is running then\n",
-        "try\n",
-        "tell application \"Spotify\"\n",
-        "set pState to (player state as text)\n",
-        "if pState is \"playing\" or pState is \"paused\" then\n",
-        "set tArtist to \"\"\n",
-        "set tTitle to \"\"\n",
-        "set tArt to \"\"\n",
-        "try\n",
-        "set tArtist to (artist of current track)\n",
-        "set tTitle to (name of current track)\n",
-        "set tArt to (artwork url of current track)\n",
-        "end try\n",
-        "set tPos to 0\n",
-        "set tDur to 0\n",
-        "try\n",
-        "set tPos to ((player position) as integer)\n",
-        "set tDur to (((duration of current track) / 1000) as integer)\n",
-        "end try\n",
-        "if tTitle is not \"\" then\n",
-        "return \"Spotify\" & sep & pState & sep & tPos & sep & tDur & sep & tArtist & sep & tTitle & sep & tArt\n",
-        "end if\n",
-        "end if\n",
-        "end tell\n",
-        "end try\n",
-        "end if\n",
-        "if application \"Music\" is running then\n",
-        "try\n",
-        "tell application \"Music\"\n",
-        "set pState to (player state as text)\n",
-        "if pState is \"playing\" or pState is \"paused\" then\n",
-        "set tArtist to \"\"\n",
-        "set tTitle to \"\"\n",
-        "try\n",
-        "set tArtist to (artist of current track)\n",
-        "set tTitle to (name of current track)\n",
-        "end try\n",
-        "set tPos to 0\n",
-        "set tDur to 0\n",
-        "try\n",
-        "set tPos to ((player position) as integer)\n",
-        "set tDur to ((duration of current track) as integer)\n",
-        "end try\n",
-        "if tTitle is not \"\" then\n",
-        "return \"Music\" & sep & pState & sep & tPos & sep & tDur & sep & tArtist & sep & tTitle & sep & \"\"\n",
-        "end if\n",
-        "end if\n",
-        "end tell\n",
-        "end try\n",
-        "end if\n",
-        "end timeout\n",
-        "return \"\"\n",
-    );
+    // The script lives in a real file so CI can execute it on macOS —
+    // `osascript scripts/now-playing.applescript` — instead of trusting an
+    // inline string that only a Mac can compile. See the file's header
+    // comment for the `is running`/`as integer` invariants.
+    const SCRIPT: &str = include_str!("../scripts/now-playing.applescript");
     let output = probe_output_bounded(
         std::process::Command::new("osascript")
             .arg("-e")
@@ -6042,27 +6098,12 @@ fn probe_now_playing() -> Option<NowPlayingInfo> {
 /// Windows PowerShell. WinRT async ops have no direct PowerShell await, so
 /// the script uses the standard `AsTask` reflection shim. The session's
 /// AppUserModelId doubles as the player name; artwork is a stream reference
-/// rather than a URL, so the field is omitted entirely.
+/// rather than a URL, so the field is omitted entirely. The script lives in
+/// a real file (`scripts/now-playing.ps1`) so the Windows CI leg executes
+/// it on a real runner every push.
 #[cfg(target_os = "windows")]
 fn probe_now_playing() -> Option<NowPlayingInfo> {
-    const SCRIPT: &str = concat!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8\n",
-        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n",
-        "$m=[System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'}|select -First 1\n",
-        "function Await-Op($op,$t){$m.MakeGenericMethod($t).Invoke($null,@($op)).GetAwaiter().GetResult()}\n",
-        "$mgr=Await-Op ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])\n",
-        "$s=$mgr.GetCurrentSession()\n",
-        "if($null -eq $s){exit 0}\n",
-        "$i=$s.GetPlaybackInfo()\n",
-        "$n=[int]$i.PlaybackStatus\n",
-        // 4=Playing, 5=Paused — Stopped/Closed/Changing stay hidden.
-        "if($n -ne 4 -and $n -ne 5){exit 0}\n",
-        "$p=Await-Op ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])\n",
-        "$tl=$s.GetTimelineProperties()\n",
-        "$st=if($n -eq 4){'playing'}else{'paused'}\n",
-        "$f=@($s.SourceAppUserModelId,$st,[long][math]::Floor($tl.Position.TotalSeconds),[long][math]::Floor($tl.EndTime.TotalSeconds),($p.Artist -replace '[\\r\\n]+',' '),($p.Title -replace '[\\r\\n]+',' '))\n",
-        "[Console]::WriteLine($f -join [char]30)\n"
-    );
+    const SCRIPT: &str = include_str!("../scripts/now-playing.ps1");
     let output = probe_output_bounded(std::process::Command::new("powershell").args([
         "-NoProfile",
         "-NonInteractive",
@@ -6227,6 +6268,109 @@ pub async fn media_control(
         .unwrap_or_else(|_| Err("Media control failed.".into()))
 }
 
+/// "Bring the player forward" behind the artwork click. Deliberately *not*
+/// guarded by `is running` — clicking the chip is an explicit request to
+/// open the app. Player names stay allowlisted (macOS) or argv-passed
+/// (Linux MPRIS `Raise`), so no shell interpolation is possible.
+#[cfg(target_os = "macos")]
+fn media_open_command(player: &str) -> Result<std::process::Command, String> {
+    let app = match player {
+        "Spotify" => "Spotify",
+        "Music" => "Music",
+        _ => return Err("Unknown player.".into()),
+    };
+    let mut command = std::process::Command::new("open");
+    command.arg("-a").arg(app);
+    Ok(command)
+}
+
+/// MPRIS `Raise` via busctl — best effort; not every player implements the
+/// root interface's Raise method.
+#[cfg(target_os = "linux")]
+fn media_open_command(player: &str) -> Result<std::process::Command, String> {
+    if player.is_empty() || player.chars().any(|c| c.is_whitespace() || c == '/') {
+        return Err("Unknown player.".into());
+    }
+    let mut command = std::process::Command::new("busctl");
+    command.args([
+        "--user",
+        "call",
+        &format!("org.mpris.MediaPlayer2.{player}"),
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2",
+        "Raise",
+    ]);
+    Ok(command)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn media_open_command(_player: &str) -> Result<std::process::Command, String> {
+    Err("Opening the player is not supported on this platform.".into())
+}
+
+#[tauri::command]
+pub async fn media_open_player(player: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        media_open_command(&player)?
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|_| "The player could not be opened.".to_string())?;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err("The player could not be opened.".into()))
+}
+
+/// Next calendar event for the ambient agenda chip. `icalBuddy` is the one
+/// dependency-free text source that works on macOS and Linux alike — when
+/// it is not installed the probe simply returns `None` and the chip hides.
+/// `-n` drops bullets, `-nc` drops calendar names, `-ea` skips all-day
+/// entries, `-df ""`/`-tf "%H:%M"` keeps times bare.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn probe_agenda() -> Option<String> {
+    let output = probe_output_bounded(std::process::Command::new("icalBuddy").args([
+        "-n",
+        "-nc",
+        "-ea",
+        "-b",
+        "",
+        "-df",
+        "",
+        "-tf",
+        "%H:%M",
+        "eventsToday",
+    ]))?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("• No events"))?;
+    Some(line.chars().take(80).collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn probe_agenda() -> Option<String> {
+    None
+}
+
+#[tauri::command]
+pub async fn agenda_next() -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Ok(tokio::task::spawn_blocking(probe_agenda)
+            .await
+            .unwrap_or_default())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Ok(None)
+    }
+}
+
 /// Long-lived watcher behind `media_watch` — emits `media://now-playing`
 /// only when the probed record actually changes, on an adaptive cadence
 /// (2s while playing so the progress bar stays fresh, 3s paused, 8s idle).
@@ -6237,9 +6381,9 @@ static MEDIA_WATCH: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>
 
 #[tauri::command]
 pub fn media_watch(app: AppHandle, enabled: bool) -> Result<(), String> {
-    let mut guard = MEDIA_WATCH
-        .lock()
-        .map_err(|_| "Media watcher is unavailable.".to_string())?;
+    // `into_inner` over poison — a panicked watcher must not brick every
+    // later bind (same recovery the rest of the host uses).
+    let mut guard = MEDIA_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(task) = guard.take() {
         task.abort();
     }
@@ -6282,9 +6426,7 @@ static PTT_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Short
 pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
-    let mut current = PTT_SHORTCUT
-        .lock()
-        .map_err(|_| "Push-to-talk state is unavailable.".to_string())?;
+    let mut current = PTT_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = current.take() {
         let _ = manager.unregister(existing);
     }

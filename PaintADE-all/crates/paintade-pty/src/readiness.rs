@@ -358,7 +358,8 @@ impl ProviderInputPermit {
 /// What an agent is currently doing, derived from its terminal output.
 /// `TerminalRecorder.activity` parity: busy = output within 5s, waiting =
 /// silent with a prompt-like last line, idle = silent without a prompt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AgentActivity {
     Busy,
     Waiting,

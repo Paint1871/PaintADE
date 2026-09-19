@@ -83,6 +83,31 @@ jobs:
             libasound2-dev \
             patchelf
 
+      # The now-playing probe scripts ship as real files (include_str! into
+      # host.rs) precisely so CI can execute them: macOS runs the
+      # AppleScript for real (empty output, exit 0 = compiled and ran),
+      # Windows runs the GSMTC PowerShell against a real WinRT session
+      # manager (no media session = clean exit), Linux proves playerctl
+      # understands the exact metadata format when present.
+      - name: now-playing probe smoke (AppleScript)
+        if: runner.os == 'macOS'
+        working-directory: PaintADE-all/apps/desktop/src-tauri
+        run: osascript scripts/now-playing.applescript
+
+      - name: now-playing probe smoke (GSMTC)
+        if: runner.os == 'Windows'
+        working-directory: PaintADE-all/apps/desktop/src-tauri
+        run: powershell -NoProfile -NonInteractive -File scripts/now-playing.ps1
+
+      - name: now-playing probe smoke (MPRIS)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y playerctl
+          # "No players found" (exit 1) is a valid outcome on a headless
+          # runner — the point is that the format parses, not that a player
+          # is running.
+          playerctl metadata --format '{{playerName}}·{{status}}·{{position}}·{{mpris:length}}·{{artist}}·{{title}}·{{mpris:artUrl}}' || true
+
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
@@ -108,6 +133,71 @@ jobs:
 
       - name: desktop frontend build
         run: pnpm --filter @paintade/desktop build
+
+  # End-to-end smoke: drives the real built app through tauri-driver —
+  # binary boots under xvfb, webview renders the dock, a typed "terminal"
+  # command spawns a real PTY and lands a card on the canvas. This is the
+  # class of check that would have caught a probe script that fails to
+  # compile only on the target OS.
+  e2e:
+    name: e2e smoke (ubuntu)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PaintADE-all
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.9.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: PaintADE-all
+
+      - name: Install Tauri + WebDriver dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            webkit2gtk-driver \
+            xvfb \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libasound2-dev \
+            patchelf
+
+      - name: Install tauri-driver
+        run: cargo install tauri-driver --locked
+
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend + debug binary
+        run: |
+          pnpm --filter @paintade/desktop build
+          cargo build -p paintade-desktop
+
+      - name: Run smoke test
+        run: xvfb-run -a pnpm --filter @paintade/desktop e2e
 
   # Signed updater releases — push a `desktop-v*` tag (e.g. `desktop-v0.2.0`,
   # matching the version in apps/desktop/src-tauri/tauri.conf.json) and

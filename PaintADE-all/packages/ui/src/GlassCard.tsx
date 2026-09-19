@@ -15,6 +15,12 @@ export type GlassCardProps = {
   zIndex: number;
   active?: boolean;
   detail?: string;
+  /// Host-derived terminal activity (`agent://activity`). `waiting` means
+  /// the provider is silent at a prompt — surfaced as an amber run so a
+  /// stuck permission prompt is visible without opening the card.
+  activity?: "busy" | "waiting" | "idle";
+  /// A dragged file is hovering this card — accent outline affordance.
+  dropTarget?: boolean;
   // Resolved workspace dir — shown on the tooltip so the user can tell
   // where this agent actually works without opening the card.
   workspace?: string | null;
@@ -122,6 +128,8 @@ export function GlassCard({
   zIndex,
   active = false,
   detail,
+  activity,
+  dropTarget = false,
   workspace,
   children,
   onActivate,
@@ -139,7 +147,7 @@ export function GlassCard({
     capabilityTooltip(provider, capability),
     workspace ? `Workspace: ${workspace}` : undefined,
   ].filter(Boolean).join("\n");
-  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}`;
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}`;
   const cardStyle = {
     left: frame.x,
     top: frame.y,
@@ -225,6 +233,7 @@ export function GlassCard({
     active ? "is-active" : "",
     dragging ? "is-dragging" : "",
     busy ? "is-busy" : "",
+    dropTarget ? "is-drop-target" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -260,6 +269,12 @@ export function GlassCard({
           <span className={`pa-t-perm${permission.startsWith("yolo") ? " is-yolo" : ""}`}>{permission}</span>
           <i className="pa-t-sep" aria-hidden="true">·</i>
           <span className={`pa-t-status is-${statusTone(primary.line)}`}>{compactStatusTitle(primary.line)}</span>
+          {activity === "waiting" ? (
+            <>
+              <i className="pa-t-sep" aria-hidden="true">·</i>
+              <span className="pa-t-activity">waiting</span>
+            </>
+          ) : null}
         </span>
         {onClose ? (
           <button

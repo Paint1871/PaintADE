@@ -131,6 +131,17 @@ impl PtyRegistry {
             session.close();
         }
     }
+
+    /// Snapshot of every live session's derived activity — the activity
+    /// monitor diffs this between sweeps and emits only transitions.
+    pub(crate) fn activities(&self) -> Vec<(String, paintade_pty::AgentActivity)> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, session)| (id.clone(), session.activity()))
+            .collect()
+    }
 }
 
 impl Drop for PtyRegistry {

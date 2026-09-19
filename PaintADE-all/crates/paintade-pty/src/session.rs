@@ -351,6 +351,16 @@ impl PtySession {
     pub fn identity(&self) -> ProcessIdentity {
         self.inner.identity.lock().unwrap().clone()
     }
+
+    /// Busy/Waiting/Idle derived from recent output — the same signal the
+    /// wake policy uses, exposed so the host can surface "agent is sitting
+    /// at a prompt" on the card chrome.
+    pub fn activity(&self) -> crate::readiness::AgentActivity {
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            return crate::readiness::AgentActivity::Idle;
+        }
+        self.inner.recorder.lock().unwrap().activity()
+    }
 }
 
 impl Drop for PtySession {

@@ -63,6 +63,11 @@ Product language is English-only.
 - **Floating agent cards**: freely draggable and resizable, each running a real
   PTY shell; closing asks for confirmation unless disabled in the safety
   settings, and a missing provider CLI is shown quietly in the card title.
+  An amber **waiting** badge marks an agent that has gone quiet at a prompt —
+  with an OS notification while a task is in flight and the window is
+  unfocused. **Ctrl+Tab** cycles keyboard focus across cards (Shift reverses);
+  dropping a file onto a card types its quoted path into the terminal without
+  executing it.
 - **Command dock** at the bottom: the canonical typed-command field, project
   picker, Spotlight-style search trigger, a **+** menu for the provider CLIs
   plus plain terminals and the research browser, and access to safety settings.
@@ -82,21 +87,33 @@ Product language is English-only.
   assign, focus, previews, memory, peer messages) and share the single 20 s
   confirmation slot; a standalone TTS engine speaks short status lines such
   as "Rumi needs your attention" while Realtime is off. A configurable global
-  **push-to-talk** key (default F6, Settings → Voice) runs the same
+  **push-to-talk** key (default F6, Settings → Voice — press-to-capture
+  field, no accelerator syntax to type) runs the same
   start/stop path — hold anywhere to talk, release to stop. Microphone
   capture and tokens stay in the native host; the webview only sees
   transcripts and playback blobs.
 - **Now-playing mini-player**: an ambient pill in the canvas corner shows the
   current track (Spotify/Music on macOS, any MPRIS player on Linux, GSMTC on
-  Windows) with album artwork; hover or focus expands it into previous /
-  play-pause / next plus a scrub-able seek bar. The host pushes changes on an
-  adaptive cadence — track switches appear near-instantly.
+  Windows) with album artwork — clicking it opens the player app; hover or
+  focus expands it into previous / play-pause / next plus a scrub-able seek
+  bar. The host pushes changes on an adaptive cadence — track switches appear
+  near-instantly. A matching **agenda chip** shows the next calendar event
+  (icalBuddy where available) at the same ambient cadence.
 - **Terminal find**: ⌘F (Ctrl+F on Linux/Windows) opens a per-card search bar
   over the scrollback — incremental highlights, Enter/Shift+Enter or the
-  buttons cycle matches, Esc returns focus to the shell.
-- **Signed auto-updates**: Settings → Overview → Updates checks GitHub
-  Releases, downloads and installs in place, and reports status; release
-  builds are signed in CI — the private key never enters the repository.
+  buttons cycle matches, Esc returns focus to the shell. HTTP/HTTPS URLs in
+  terminal output are clickable and open as research cards; an optional
+  screen-reader mode (Settings → Workspace → Accessibility) mirrors the
+  buffer for assistive tech.
+- **Editor cards** (optional, `editorCardsEnabled`): session-only CodeMirror
+  cards over workspace files — click the header title to switch files, a dot
+  marks unsaved changes, and switching or closing dirty asks first. They
+  intentionally do not persist across restarts.
+- **Signed auto-updates**: a quiet check runs ~30s after launch and manual
+  checks live in Settings → Overview → Updates — download and install in
+  place with a status line; release builds are signed in CI — the private
+  key never enters the repository. A subtle completion chime (Settings →
+  Workspace) sounds when a task finishes while the window is unfocused.
 - **Projects**: a project is a folder under `~/Documents/PaintADE-Projekte/<name>`;
   switching keeps each project's live terminal cards on its own page.
 - **Focus mode**: one enlarged card with a right-side rail of the remaining
@@ -158,6 +175,11 @@ pnpm --filter @paintade/desktop test
 pnpm --filter @paintade/desktop build
 ```
 
+A WebDriver end-to-end smoke drives the real binary (boots, dock renders,
+`terminal` spawns a card) — see
+[`PaintADE-all/docs/desktop-testing.md`](./PaintADE-all/docs/desktop-testing.md)
+for setup and the Windows hardware runbook.
+
 Voice (optional): sign in to the Grok CLI once (`grok` → OAuth), then pick
 **Settings → Voice → Voice controls**. PaintADE reuses `~/.grok/auth.json`
 read-only and refreshes it in place — see
@@ -189,6 +211,7 @@ open PaintADE.app
 
 - [Tauri port design](./PaintADE-all/docs/cross-platform-tauri-port.md) — accepted architecture
 - [Remaining PRs / parity tracking](./PaintADE-all/docs/cross-platform-remaining-prs.md)
+- [Desktop testing & validation](./PaintADE-all/docs/desktop-testing.md) — E2E smoke, Windows hardware runbook, known platform limits
 
 **Swift reference (`PaintADE-mac/docs/`)**
 
