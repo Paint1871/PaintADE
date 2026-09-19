@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
-import { EditorState } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { drawSelection, EditorView as CodeMirrorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import type { EditorCard, WorldFrame } from "@paintade/protocol";
 import { closeEditor, loadEditor, writeEditor } from "./pty";
@@ -9,6 +9,15 @@ import { closeEditor, loadEditor, writeEditor } from "./pty";
 const MIN_WIDTH = 320;
 const MIN_HEIGHT = 220;
 const DISCARD_ARM_MS = 3200;
+
+/// Syntax mode by file extension — JS-family languages get CodeMirror's
+/// javascript pack, everything else stays plain text.
+function codeLanguageFor(path: string) {
+  const lower = path.toLocaleLowerCase();
+  return /\.(c|m)?js|jsx|ts|tsx|json|jsonc$/.test(lower)
+    ? javascript({ jsx: /jsx|tsx$/.test(lower), typescript: /tsx?|jsonc?$/.test(lower) })
+    : [];
+}
 
 type Props = {
   editor: EditorCard;
@@ -31,6 +40,9 @@ type DragState = {
 export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, onFrameChange }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<CodeMirrorView | null>(null);
+  // Language lives in a compartment so a file switch can reconfigure
+  // highlighting without rebuilding the view (selection and undo survive).
+  const languageConf = useRef(new Compartment());
   const drag = useRef<DragState | null>(null);
   const discardTimer = useRef<number | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -44,11 +56,6 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    const path = editor.path ?? "";
-    const lowerPath = path.toLocaleLowerCase();
-    const codeLanguage = /\.(c|m)?js|jsx|ts|tsx|json|jsonc$/.test(lowerPath)
-      ? javascript({ jsx: /jsx|tsx$/.test(lowerPath), typescript: /tsx?|jsonc?$/.test(lowerPath) })
-      : [];
     const state = EditorState.create({
       doc: editor.content,
       extensions: [
@@ -57,7 +64,7 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
         drawSelection(),
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-        codeLanguage,
+        languageConf.current.of(codeLanguageFor(editor.path ?? "")),
         CodeMirrorView.updateListener.of((update) => {
           if (update.docChanged) setDirty(true);
         }),
@@ -70,6 +77,14 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       viewRef.current = null;
     };
   }, [editor.id]);
+
+  // A file switch changes `editor.path` but not `editor.id` — reconfigure
+  // the language compartment so highlighting follows the new file.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: languageConf.current.reconfigure(codeLanguageFor(editor.path ?? "")) });
+  }, [editor.path]);
 
   useEffect(() => () => {
     if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);

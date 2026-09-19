@@ -325,8 +325,9 @@ export async function mediaOpenPlayer(player: string): Promise<void> {
   return invoke("media_open_player", { player });
 }
 
-/// Next calendar event line from `icalBuddy` (macOS/Linux); `null` when the
-/// tool is absent or nothing is scheduled. Ambient agenda chip source.
+/// Next calendar event line — EventKit via `osascript` on macOS, `khal`
+/// on Linux; `null` when no source exists or nothing is scheduled.
+/// Ambient agenda chip source, polled only while `agendaEnabled` is on.
 export async function agendaNext(): Promise<string | null> {
   return invoke<string | null>("agenda_next");
 }

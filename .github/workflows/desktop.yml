@@ -102,6 +102,9 @@ jobs:
           else
             echo "::notice::Spotify not installed — its tell block cannot compile here"
           fi
+          # The agenda probe is JXA/EventKit — it compiles and exits clean
+          # (bounded ~5s) on a runner with no calendar permission.
+          osascript -l JavaScript scripts/agenda-macos.js
 
       - name: now-playing probe smoke (GSMTC)
         if: runner.os == 'Windows'

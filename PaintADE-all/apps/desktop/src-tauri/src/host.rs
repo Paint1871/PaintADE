@@ -196,13 +196,18 @@ pub struct EditorOpenArgs {
     pub title: Option<String>,
 }
 
+// `args` payloads arrive verbatim — Tauri renames only the command's own
+// parameter names, so nested structs need `camelCase` to match the JS call
+// site (`{ args: { editorId, ... } }`).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditorWriteArgs {
     pub editor_id: String,
     pub content: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EditorLoadArgs {
     pub editor_id: String,
     pub path: String,
@@ -6334,13 +6339,39 @@ pub async fn media_open_player(player: String) -> Result<(), String> {
     .unwrap_or_else(|_| Err("The player could not be opened.".into()))
 }
 
-/// Next calendar event for the ambient agenda chip. `icalBuddy` is the one
-/// dependency-free text source that works on macOS and Linux alike — when
-/// it is not installed the probe simply returns `None` and the chip hides.
+/// Next calendar event for the ambient agenda chip. On macOS the stock
+/// source is EventKit via `osascript -l JavaScript` (the JXA probe lives in
+/// `scripts/agenda-macos.js` so CI can syntax-check it); it asks TCC for
+/// Calendar access once, bounded, and prints nothing while access is
+/// missing. `icalBuddy` remains as a fallback for setups that already
+/// installed it. Every failure path is quiet — the chip just hides.
+#[cfg(target_os = "macos")]
+fn probe_agenda() -> Option<String> {
+    probe_agenda_eventkit().or_else(probe_agenda_icalbuddy)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_agenda_eventkit() -> Option<String> {
+    const SCRIPT: &str = include_str!("../scripts/agenda-macos.js");
+    let output = probe_output_bounded(
+        std::process::Command::new("osascript")
+            .arg("-l")
+            .arg("JavaScript")
+            .arg("-e")
+            .arg(SCRIPT),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(80).collect())
+}
+
 /// `-n` drops bullets, `-nc` drops calendar names, `-ea` skips all-day
 /// entries, `-df ""`/`-tf "%H:%M"` keeps times bare.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn probe_agenda() -> Option<String> {
+#[cfg(target_os = "macos")]
+fn probe_agenda_icalbuddy() -> Option<String> {
     let output = probe_output_bounded(std::process::Command::new("icalBuddy").args([
         "-n",
         "-nc",
@@ -6360,7 +6391,27 @@ fn probe_agenda() -> Option<String> {
     let line = text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("• No events"))?;
+        .find(|line| !line.is_empty() && !line.to_lowercase().contains("no events"))?;
+    Some(line.chars().take(80).collect())
+}
+
+/// Linux has no stock calendar CLI — `khal` is the common frontend for
+/// vdirsyncer/CalDAV setups. When it is not installed the probe returns
+/// `None` and the chip hides. Output lines are picked by their `HH:MM`
+/// time so locale-dependent date headers are skipped.
+#[cfg(target_os = "linux")]
+fn probe_agenda() -> Option<String> {
+    let output = probe_output_bounded(std::process::Command::new("khal").arg("list").arg("today"))?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().map(str::trim).find(|line| {
+        !line.is_empty()
+            && line.chars().any(|c| c.is_ascii_digit())
+            && line.contains(':')
+            && !line.to_lowercase().contains("no events")
+    })?;
     Some(line.chars().take(80).collect())
 }
 
@@ -6454,6 +6505,19 @@ pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tauri camelCases only top-level command params — the nested `args`
+    /// object arrives verbatim, so these structs must deserialize the
+    /// camelCase the webview actually sends.
+    #[test]
+    fn editor_args_accept_nested_camel_case() {
+        let write: EditorWriteArgs =
+            serde_json::from_str(r#"{"editorId":"e1","content":"hi"}"#).unwrap();
+        assert_eq!(write.editor_id, "e1");
+        let load: EditorLoadArgs =
+            serde_json::from_str(r#"{"editorId":"e1","path":"src/main.ts"}"#).unwrap();
+        assert_eq!(load.path, "src/main.ts");
+    }
 
     #[test]
     fn now_playing_parses_playing_and_paused_tracks() {

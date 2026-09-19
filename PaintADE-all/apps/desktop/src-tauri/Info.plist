@@ -4,5 +4,9 @@
 <dict>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>PaintADE uses the microphone for Grok Realtime Voice so you can speak commands to your agents.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>PaintADE reads your next upcoming event for the optional agenda chip on the canvas.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>PaintADE reads your next upcoming event for the optional agenda chip on the canvas.</string>
 </dict>
 </plist>

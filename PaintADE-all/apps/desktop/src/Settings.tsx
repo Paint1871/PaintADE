@@ -6,6 +6,7 @@ import { getConfig, isTauri, providerProbe, setConfig, voiceSpeak, voiceStatus, 
 import type { ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
+import { acceleratorFromKeyEvent } from "./accelerator";
 
 type Config = {
   confirmMode: string;
@@ -20,6 +21,7 @@ type Config = {
   voicePttKey: string;
   screenReaderEnabled: boolean;
   completionSoundEnabled: boolean;
+  agendaEnabled: boolean;
   ttsEngine: string;
   grokRealtimeVoice: string;
   grokRealtimeModel: string;
@@ -42,6 +44,7 @@ const DEFAULT_CONFIG: Config = {
   voicePttKey: "F6",
   screenReaderEnabled: false,
   completionSoundEnabled: true,
+  agendaEnabled: false,
   ttsEngine: "off",
   grokRealtimeVoice: "eve",
   grokRealtimeModel: "grok-voice-latest",
@@ -76,6 +79,7 @@ type Props = {
   onPttChange: (enabled: boolean, key: string) => void;
   onScreenReaderChange: (value: boolean) => void;
   onCompletionSoundChange: (value: boolean) => void;
+  onAgendaChange: (value: boolean) => void;
   /// An update the background check already fetched — the row switches to
   /// a direct install instead of re-checking.
   pendingUpdate: Update | null;
@@ -145,7 +149,7 @@ const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; t
       { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
       { key: "⌥⌘ V", title: "Toggle voice", detail: "Start or stop a Realtime session" },
       { key: "F6", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, configurable on the Voice page" },
-      { key: "CTRL TAB", title: "Next agent card", detail: "Cycle cards — works even while a terminal is focused; Shift reverses" },
+      { key: "CTRL TAB", title: "Next card", detail: "Cycle agent, browser, and editor cards — works even while a terminal is focused; Shift reverses" },
       { key: "⌘ T", title: "New terminal", detail: "Open a plain shell card" },
       { key: "⌘ B", title: "New browser", detail: "Open a research card" },
       { key: "⌃⌘ F", title: "Full screen", detail: "Toggle the window" },
@@ -203,27 +207,6 @@ function idleTitle(seconds: number): string {
   return IDLE_ROWS.find((row) => row.value === seconds)?.title ?? `${Math.round(seconds)} s`;
 }
 
-/// DOM `KeyboardEvent.code` → global-shortcut accelerator token. `code` is
-/// layout-stable (KeyA stays KeyA on a German keyboard), which is what the
-/// host-side `hotkey` parser expects.
-const ACCELERATOR_KEYS: Record<string, string> = (() => {
-  const map: Record<string, string> = {};
-  for (let n = 1; n <= 24; n += 1) map[`F${n}`] = `F${n}`;
-  for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZ") map[`Key${c}`] = c;
-  for (let n = 0; n <= 9; n += 1) map[`Digit${n}`] = `${n}`;
-  Object.assign(map, {
-    Space: "Space", Enter: "Enter", Tab: "Tab", Backspace: "Backspace",
-    Delete: "Delete", Insert: "Insert", Home: "Home", End: "End",
-    PageUp: "PageUp", PageDown: "PageDown",
-    ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
-    Minus: "Minus", Equal: "Equal", Comma: "Comma", Period: "Period",
-    Slash: "Slash", Backslash: "Backslash", Semicolon: "Semicolon",
-    Quote: "Quote", Backquote: "Backquote",
-    BracketLeft: "BracketLeft", BracketRight: "BracketRight",
-  });
-  return map;
-})();
-
 /// Click-to-capture shortcut field: press the combo, the accelerator string
 /// is written for you — no hotkey grammar to guess. Esc cancels.
 function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerator: string) => void }) {
@@ -243,16 +226,11 @@ function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerato
           setCapturing(false);
           return;
         }
-        const key = ACCELERATOR_KEYS[event.code];
-        // Bare modifier presses keep listening — the combo completes when
-        // the main key lands.
-        if (!key) return;
-        const mods: string[] = [];
-        if (event.ctrlKey) mods.push("Control");
-        if (event.metaKey) mods.push("CommandOrControl");
-        if (event.altKey) mods.push("Alt");
-        if (event.shiftKey) mods.push("Shift");
-        onPick([...mods, key].join("+"));
+        const accelerator = acceleratorFromKeyEvent(event);
+        // Bare modifier presses and unmappable keys keep listening — the
+        // combo completes when a mappable main key lands.
+        if (!accelerator) return;
+        onPick(accelerator);
         setCapturing(false);
       }}
     >
@@ -280,7 +258,7 @@ function withCustom<V extends string | number>(options: SegOption<V>[], current:
   return rows;
 }
 
-export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange, onScreenReaderChange, onCompletionSoundChange, pendingUpdate, onUpdateInstalled }: Props) {
+export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange, onScreenReaderChange, onCompletionSoundChange, onAgendaChange, pendingUpdate, onUpdateInstalled }: Props) {
   const [page, setPage] = useState<Page>(() => {
     // Dev-only: `?settings=<page>` deep-links a page for visual preview.
     const requested = import.meta.env.DEV
@@ -346,6 +324,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         if (key === "voicePttEnabled" || key === "voicePttKey") onPttChange(next.voicePttEnabled, next.voicePttKey);
         if (key === "screenReaderEnabled" && typeof value === "boolean") onScreenReaderChange(value);
         if (key === "completionSoundEnabled" && typeof value === "boolean") onCompletionSoundChange(value);
+        if (key === "agendaEnabled" && typeof value === "boolean") onAgendaChange(value);
         onFeedback("Settings saved.");
       })
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
@@ -701,6 +680,9 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                       </Row>
                       <Row title="Now playing chip" desc="Shows the current track — Spotify, Music or an MPRIS player — in the canvas corner.">
                         <Toggle on={config.nowPlayingEnabled} onChange={(value) => update("nowPlayingEnabled", value)} label="Now playing chip" />
+                      </Row>
+                      <Row title="Agenda chip" desc="Shows your next calendar event in the canvas corner — macOS Calendar (EventKit) or khal on Linux. Turning this on asks for calendar access on macOS.">
+                        <Toggle on={config.agendaEnabled} onChange={(value) => update("agendaEnabled", value)} label="Agenda chip" />
                       </Row>
                       <Row title="Completion chime" desc="A short tone when an agent finishes or fails a task while the window is unfocused.">
                         <Toggle on={config.completionSoundEnabled} onChange={(value) => update("completionSoundEnabled", value)} label="Completion chime" />

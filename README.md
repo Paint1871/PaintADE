@@ -97,8 +97,9 @@ Product language is English-only.
   Windows) with album artwork — clicking it opens the player app; hover or
   focus expands it into previous / play-pause / next plus a scrub-able seek
   bar. The host pushes changes on an adaptive cadence — track switches appear
-  near-instantly. A matching **agenda chip** shows the next calendar event
-  (icalBuddy where available) at the same ambient cadence.
+  near-instantly. An opt-in **agenda chip** (Settings → Workspace) shows
+  the next calendar event — EventKit via `osascript` on macOS, `khal` on
+  Linux — at the same ambient cadence.
 - **Terminal find**: ⌘F (Ctrl+F on Linux/Windows) opens a per-card search bar
   over the scrollback — incremental highlights, Enter/Shift+Enter or the
   buttons cycle matches, Esc returns focus to the shell. HTTP/HTTPS URLs in

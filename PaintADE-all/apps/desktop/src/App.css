@@ -114,6 +114,8 @@ button { -webkit-tap-highlight-color: transparent; }
 .focus-rail-list { display: flex; flex: 1; flex-direction: column; gap: 6px; overflow: auto; }
 .focus-rail-list button { display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 10px; color: #e0ebf0; text-align: left; background: rgba(164, 209, 222, 0.055); border: 1px solid rgba(164, 209, 222, 0.1); border-radius: 10px; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; animation: pa-row-in 170ms ease-out backwards; }
 .focus-rail-list button:hover { background: rgba(111, 179, 199, 0.14); border-color: rgba(164, 209, 222, 0.23); }
+/* A dragged file hovering a rail entry — same affordance as the card ring. */
+.focus-rail-list button.is-drop-target { background: rgba(111, 179, 199, 0.2); border-color: rgba(164, 209, 222, 0.55); }
 .focus-rail-name { display: flex; align-items: center; gap: 6px; overflow: hidden; font-size: 10px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .focus-rail-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; }
 .focus-rail-list small { color: rgba(170, 194, 207, 0.57); font-family: var(--pa-mono); font-size: 8px; line-height: 1.5; }
@@ -163,7 +165,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .now-playing-extra-inner { min-height: 0; overflow: hidden; display: flex; align-items: center; gap: 8px; padding-top: 7px; padding-bottom: 2px; }
 .now-playing-art-btn { display: grid; flex: 0 0 auto; padding: 0; place-items: center; background: transparent; border: 0; cursor: pointer; border-radius: 5px; }
 /* Ambient agenda chip — bottom-right mirror of the now-playing pill;
-   renders only when `icalBuddy` reports an upcoming event. */
+   renders only while enabled and the calendar probe reports an event. */
 .agenda-chip { position: fixed; z-index: 54; right: 16px; bottom: 21px; display: flex; align-items: center; gap: 7px; max-width: 300px; height: 24px; padding: 0 12px; color: rgba(214, 226, 236, 0.78); background: linear-gradient(140deg, rgba(22, 34, 47, 0.88), rgba(9, 17, 28, 0.8)); border: 1px solid rgba(111, 179, 199, 0.22); border-radius: 14px; box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35); -webkit-backdrop-filter: blur(18px) saturate(1.2); backdrop-filter: blur(18px) saturate(1.2); font-family: var(--pa-mono); font-size: 9px; letter-spacing: 0.04em; animation: pa-pop-up 220ms cubic-bezier(0.34, 1.56, 0.64, 1); }
 .agenda-chip-icon { color: rgba(201, 163, 92, 0.85); font-size: 11px; }
 .agenda-chip-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -33,6 +33,10 @@ pub struct AppConfig {
     /// A short chime when a task reaches a terminal state while the window
     /// is unfocused — the audible half of the attention notification.
     pub completion_sound_enabled: bool,
+    /// Ambient "next event" chip — reads the local calendar (EventKit on
+    /// macOS, `khal` on Linux). Off by default: enabling it asks macOS for
+    /// Calendar access, which should only happen on explicit opt-in.
+    pub agenda_enabled: bool,
     pub tts_engine: String,
     /// xAI voice id shared by Realtime Voice and standalone Grok TTS
     /// (Swift `grokRealtimeVoice` parity; `grokRealtimeVoices` allowlist).
@@ -62,6 +66,7 @@ impl Default for AppConfig {
             voice_ptt_key: "F6".into(),
             screen_reader_enabled: false,
             completion_sound_enabled: true,
+            agenda_enabled: false,
             tts_engine: "off".into(),
             grok_realtime_voice: "eve".into(),
             grok_realtime_model: "grok-voice-latest".into(),

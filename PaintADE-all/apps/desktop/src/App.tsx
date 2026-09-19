@@ -183,6 +183,7 @@ function App() {
   const [nowPlayingEnabled, setNowPlayingEnabled] = useState(true);
   const [screenReaderEnabled, setScreenReaderEnabled] = useState(false);
   const [completionSoundEnabled, setCompletionSoundEnabled] = useState(true);
+  const [agendaEnabled, setAgendaEnabled] = useState(false);
   /// A downloaded-not-yet-installed update the background check found —
   /// Settings turns it into an "Install" action.
   const [pendingUpdate, setPendingUpdate] = useState<Update | null>(null);
@@ -231,10 +232,6 @@ function App() {
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
   completionSoundRef.current = completionSoundEnabled;
-  /// Focus-mode frame + id mirrors for the drop hit-test (the listener
-  /// subscribes once and reads these instead of stale state).
-  const focusedIdRef = useRef<string | null>(null);
-  const focusFrameRef = useRef<WorldFrame | null>(null);
 
   const stopTtsPlayback = () => {
     if (!ttsAudio.current) return;
@@ -380,6 +377,7 @@ function App() {
       if (typeof config.nowPlayingEnabled === "boolean") setNowPlayingEnabled(config.nowPlayingEnabled);
       if (typeof config.screenReaderEnabled === "boolean") setScreenReaderEnabled(config.screenReaderEnabled);
       if (typeof config.completionSoundEnabled === "boolean") setCompletionSoundEnabled(config.completionSoundEnabled);
+      if (typeof config.agendaEnabled === "boolean") setAgendaEnabled(config.agendaEnabled);
       if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
       const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : "F6";
       void voicePttBind(config.voicePttEnabled === true, pttKey).catch(() => undefined);
@@ -520,14 +518,18 @@ function App() {
     // OS file drop onto a card — the path is typed into the terminal (no
     // Enter), so a dropped file can never auto-execute behind the user's
     // back. `over`/`drop` report physical pixels; card frames are CSS px.
+    // DOM hit-test against the real layout — the stored world frames do
+    // not describe focus-mode positions (primary + rail entries) or
+    // overlapping z-order, while `elementFromPoint` always resolves the
+    // card actually under the cursor. Rail buttons carry `data-agent-id`
+    // so a drop onto a railed card still finds its agent.
     const cardAtPoint = (x: number, y: number): string | null => {
+      const id = document.elementFromPoint(x, y)?.closest("[data-agent-id]")?.getAttribute("data-agent-id");
+      if (!id) return null;
       const snap = snapshotRef.current;
-      for (const agent of snap.agents) {
-        if (!agentVisibleInProject(agent.workspace, snap.current_project_path)) continue;
-        const f = focusedIdRef.current === agent.id && focusFrameRef.current ? focusFrameRef.current : agent.frame;
-        if (x >= f.x && x <= f.x + f.width && y >= f.y && y <= f.y + f.height) return agent.id;
-      }
-      return null;
+      const agent = snap.agents.find((entry) => entry.id === id);
+      if (!agent || !agentVisibleInProject(agent.workspace, snap.current_project_path)) return null;
+      return agent.id;
     };
     void getCurrentWindow().onDragDropEvent((event) => {
       const factor = window.devicePixelRatio || 1;
@@ -709,7 +711,6 @@ function App() {
   const focused = visibleAgents.find((agent) => agent.id === snapshot.focused_agent) ?? null;
   const focusedBrowserCard = snapshot.browsers.find((browser) => browser.id === snapshot.focused_browser) ?? null;
   const focusedId = focused?.id ?? focusedBrowserCard?.id ?? null;
-  focusedIdRef.current = focusedId;
   // FocusLayout.metrics parity over the same canvas `arrange_canvas` uses:
   // 32px margins, an 88px dock inset, then a 22px inset and a 22px gap. The
   // rail rect comes from the same computation so both always align.
@@ -717,12 +718,15 @@ function App() {
     if (!focusedId) return null;
     return focusFrames(visibleAgents.length + snapshot.browsers.length, viewport.width, viewport.height);
   }, [focusedId, visibleAgents.length, snapshot.browsers.length, viewport]);
-  focusFrameRef.current = focus?.primary ?? null;
 
-  // Ctrl+Tab cycles agent cards — browser-tab muscle memory. Capture phase
+
+  // Ctrl+Tab cycles all cards — browser-tab muscle memory. Capture phase
   // so it works while a terminal is focused (xterm's helper textarea is a
   // real <textarea>, hence the class check instead of a blanket editable
-  // guard). Shift reverses; in focus mode it switches the focused card.
+  // guard). Shift reverses. The cycle order is the snapshot order —
+  // agents, then research cards, then editors — stable while cycling.
+  // Editor cards sit out focus mode entirely, so they join the cycle only
+  // while unfocused.
   useEffect(() => {
     if (!isTauri()) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
@@ -730,22 +734,32 @@ function App() {
       const target = event.target as HTMLElement | null;
       const editable = target?.closest("input, textarea, [contenteditable=true], select");
       if (editable && !editable.classList.contains("xterm-helper-textarea")) return;
-      const ids = visibleAgents.map((agent) => agent.id);
-      if (ids.length < 2) return;
+      const cards: { id: string; kind: "agent" | "browser" | "editor" }[] = [
+        ...visibleAgents.map((agent) => ({ id: agent.id, kind: "agent" as const })),
+        ...snapshot.browsers.map((browser) => ({ id: browser.id, kind: "browser" as const })),
+        ...(focusedId ? [] : snapshot.editors.map((editor) => ({ id: editor.id, kind: "editor" as const }))),
+      ];
+      if (cards.length < 2) return;
       event.preventDefault();
       event.stopPropagation();
-      const current = activeId ? ids.indexOf(activeId) : -1;
-      const next = ids[(current + (event.shiftKey ? -1 : 1) + ids.length) % ids.length];
+      const dir = event.shiftKey ? -1 : 1;
+      const current = cards.findIndex((card) => card.id === (focusedId ?? activeId));
+      const next = cards[current < 0 ? (dir > 0 ? 0 : cards.length - 1) : (current + dir + cards.length) % cards.length];
       if (focusedId) {
-        void focusAgent(next).catch(() => undefined);
+        // Focus mode has no editor cards — the primary swaps between
+        // agents and research cards.
+        if (next.kind === "browser") void focusBrowser(next.id).catch(() => undefined);
+        else void focusAgent(next.id).catch(() => undefined);
+      } else if (next.kind === "agent") {
+        activate(next.id);
+        focusTerminal(next.id);
       } else {
-        activate(next);
-        focusTerminal(next);
+        raiseCard(next.id);
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [visibleAgents, activeId, focusedId]);
+  }, [visibleAgents, snapshot.browsers, snapshot.editors, activeId, focusedId]);
   // Native page views always paint above the DOM, so modal surfaces (the
   // confirmation card, project dialog, onboarding, settings) park every
   // research-card view while they are open.
@@ -1098,7 +1112,7 @@ function App() {
       {focus?.rail ? <aside className="focus-rail" style={{ left: focus.rail.x, top: focus.rail.y, width: focus.rail.width, height: focus.rail.height }} aria-label="Focused workspace">
         <div className="focus-rail-heading"><span>FOCUS MODE</span><strong>{visibleAgents.length + snapshot.browsers.length} cards</strong></div>
         <div className="focus-rail-list">
-          {visibleAgents.filter((agent) => agent.id !== focused?.id).map((agent) => <button type="button" key={agent.id} onClick={() => void focusAgent(agent.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[agent.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" />{agent.name}</span><small>{agent.lifecycle}<br />{agent.task_status}</small></button>)}
+          {visibleAgents.filter((agent) => agent.id !== focused?.id).map((agent) => <button type="button" key={agent.id} data-agent-id={agent.id} className={dropTarget === agent.id ? "is-drop-target" : undefined} onClick={() => void focusAgent(agent.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[agent.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" />{agent.name}</span><small>{agent.lifecycle}<br />{agent.task_status}</small></button>)}
           {snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id).map((browser) => <button type="button" key={browser.id} onClick={() => void focusBrowser(browser.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT.terminal }} aria-hidden="true" />{browser.title}</span><small>Research card</small></button>)}
         </div>
         <button type="button" className="focus-exit" onClick={() => void exitFocus()}>Show all cards <span aria-hidden="true">↗</span></button>
@@ -1113,7 +1127,7 @@ function App() {
       </div>
     ) : null}
     <NowPlayingChip enabled={nowPlayingEnabled} />
-    <AgendaChip />
+    <AgendaChip enabled={agendaEnabled} />
     <div className="chrome" ref={chromeRef}>
       {feedbackVisible ? <FeedbackStrip entries={feedbackEntries} initiallyExpanded={import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("feedback")} /> : null}
       {searchOpen ? (
@@ -1209,7 +1223,7 @@ function App() {
     </div> : null}
     {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
-    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} onAgendaChange={setAgendaEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
   </div>;
 }
 
