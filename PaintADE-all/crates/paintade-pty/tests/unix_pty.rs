@@ -775,9 +775,11 @@ exec sleep 30
         // `Busy` — the only state where a body queues deterministically. A
         // provider that went quiet would instead be force-woken by policy
         // and report `Written`, which is what made this test flaky.
-        recv_until(&rx, Duration::from_secs(4), |event| {
-            matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing"))
-        });
+        recv_until(
+            &rx,
+            Duration::from_secs(4),
+            |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
+        );
     }
     let (flush_tx, flush_rx) = std::sync::mpsc::channel();
     let queued = session
