@@ -2,8 +2,12 @@ name: PaintADE Desktop
 
 on:
   push:
-    # `desktop-v*` tags drive the signed release matrix below; the paths
-    # filter does not apply to tag pushes.
+    # `desktop-v*` tags drive the signed release matrix below. `branches`
+    # must be listed explicitly — once `tags` is defined, branch pushes only
+    # match when a `branches` filter is present too. `paths` is not evaluated
+    # for tag pushes.
+    branches:
+      - "**"
     tags:
       - "desktop-v*"
     paths:
