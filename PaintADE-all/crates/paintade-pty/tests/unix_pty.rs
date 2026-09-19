@@ -761,21 +761,24 @@ exec sleep 30
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
         )
     });
-    // Consume the launch-armed permit so the second body stays queued.
+    // The first body may take the launch-armed permit (Written) or, when a
+    // straggler output chunk lands between Ready and the consume, fall
+    // through to the queue — post-launch non-prompt output invalidates a
+    // live permit. Both are legal; only a rejection breaks the test's setup.
     let first = session
         .deliver_programmatic(b"first\r", Some("msg-close-1"), None)
         .unwrap();
-    assert_eq!(first, paintade_pty::ProgrammaticOutcome::Written);
-    // The provider's `read` unblocks on the delivered line and prints fresh
-    // output; once that chunk is recorded the session is provably `Busy` —
-    // the only state where a body queues deterministically. A provider that
-    // went quiet would instead be force-woken by policy and report
-    // `Written`, which is what made this test timing-flaky on slow runners.
-    recv_until(
-        &rx,
-        Duration::from_secs(4),
-        |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
-    );
+    assert_ne!(first, paintade_pty::ProgrammaticOutcome::Failed);
+    if first == paintade_pty::ProgrammaticOutcome::Written {
+        // The provider's `read` unblocked on the delivered line and printed
+        // fresh output; once that chunk is recorded the session is provably
+        // `Busy` — the only state where a body queues deterministically. A
+        // provider that went quiet would instead be force-woken by policy
+        // and report `Written`, which is what made this test flaky.
+        recv_until(&rx, Duration::from_secs(4), |event| {
+            matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing"))
+        });
+    }
     let (flush_tx, flush_rx) = std::sync::mpsc::channel();
     let queued = session
         .deliver_programmatic(

@@ -12,6 +12,13 @@ publish.workspace = true
 name = "paintade_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Embedded-assets production mode — `tauri::is_dev()` keys off this feature,
+# not the cargo profile, so the e2e job must build with it for the webview
+# to load ../dist instead of tauri.conf.json's devUrl. `tauri build` sets it
+# implicitly; plain `cargo build` needs `--features custom-protocol`.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

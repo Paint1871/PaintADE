@@ -203,10 +203,11 @@ jobs:
       - name: Build frontend + release binary
         run: |
           pnpm --filter @paintade/desktop build
-          # Release profile matters: debug builds serve tauri.conf.json's
-          # devUrl (a vite server that does not exist in CI), so the webview
-          # would show "connection refused" instead of the app.
-          cargo build -p paintade-desktop --release
+          # `custom-protocol` matters more than the profile: is_dev() keys
+          # off the tauri feature, not debug_assertions — without it the
+          # webview serves tauri.conf.json's devUrl (connection refused in
+          # CI) instead of the embedded dist.
+          cargo build -p paintade-desktop --release --features custom-protocol
 
       - name: Run smoke test
         # WebKitGTK's DMABuf renderer cannot bring up a GL context under

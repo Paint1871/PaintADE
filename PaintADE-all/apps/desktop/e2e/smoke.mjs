@@ -21,9 +21,10 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const exe = process.platform === "win32" ? "paintade-desktop.exe" : "paintade-desktop";
-// `cargo build --release -p paintade-desktop` lands in the workspace target
-// dir (PaintADE-all/target), not src-tauri/target — e2e/ → apps/desktop →
-// root. Release profile, because debug builds serve the vite devUrl.
+// `cargo build --release -p paintade-desktop --features custom-protocol`
+// lands in the workspace target dir (PaintADE-all/target), not
+// src-tauri/target — e2e/ → apps/desktop → root. custom-protocol is what
+// flips is_dev() off; without it even a release binary serves devUrl.
 const appPath = process.env.PAINTADE_APP
   ? resolve(process.env.PAINTADE_APP)
   : resolve(here, "../../../target/release", exe);
