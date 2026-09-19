@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, Webview};
+use tauri_plugin_opener::OpenerExt;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use uuid::Uuid;
 
@@ -105,6 +106,9 @@ pub struct ConfirmationQuestion {
     pub handle: String,
     pub text: String,
     pub target: Option<String>,
+    /// The armed slot's lifetime — the UI counts down the real TTL instead
+    /// of mirroring `ConfirmationCoordinator::DEFAULT_TTL_SECS` by hand.
+    pub ttl_secs: f64,
 }
 
 /// Slim wire view of a peer row for the `peer://message` event. The command
@@ -115,6 +119,15 @@ pub struct PeerMessagePayload {
     pub target_name: String,
     pub status: String,
     pub error: Option<String>,
+    /// `sender_agent_id.is_none()` — the row came from a user/voice task,
+    /// not agent-internal peer chatter. The webview needs the distinction
+    /// to decide which transitions deserve an attention signal.
+    pub user_origin: bool,
+    /// `true` only on the emit that first lands the row on a terminal
+    /// state — the webview's attention-notification trigger. An
+    /// idempotent `peer_complete` retry re-emits with `false`, so a
+    /// repeat can never double-announce.
+    pub terminal_transition: bool,
 }
 
 impl From<&PeerMessage> for PeerMessagePayload {
@@ -124,6 +137,8 @@ impl From<&PeerMessage> for PeerMessagePayload {
             target_name: message.target_name.clone(),
             status: message.status.as_str().into(),
             error: message.error.clone(),
+            user_origin: message.sender_agent_id.is_none(),
+            terminal_transition: false,
         }
     }
 }
@@ -395,6 +410,11 @@ impl DesktopHost {
             let _ = runtime.block_on(store.delete_meta("current_project"));
         }
         let audit = Arc::new(AuditRecorder::new(paintade_core::audit_log(&root)));
+        // Voice tasks spawn on the host runtime explicitly — bridge dispatch
+        // runs on a separate current-thread runtime where an ambient
+        // `tokio::spawn` would freeze as soon as the dispatch `block_on`
+        // returns.
+        let voice_runtime = runtime.handle().clone();
         let inner = Arc::new(HostInner {
             root,
             store,
@@ -419,7 +439,7 @@ impl DesktopHost {
             pending_browser_frames: Mutex::new(HashMap::new()),
             browser_views: Mutex::new(HashMap::new()),
             mcp_leases: crate::mcp::WorkspaceLeases::default(),
-            voice: crate::voice::manager::VoiceManager::new(),
+            voice: crate::voice::manager::VoiceManager::new(voice_runtime),
             audit,
             layout_failure_reported: std::sync::atomic::AtomicBool::new(false),
         });
@@ -925,7 +945,45 @@ impl DesktopHost {
         let _ = app.emit(EVENT_SNAPSHOT, self.snapshot());
     }
 
-    fn emit_peer_message(&self, message: &PeerMessage) {
+    /// Spoken line for a peer row reaching a terminal state, or `None`
+    /// while the transition stays silent. Only user/voice tasks announce —
+    /// agent-internal peer chatter must never read as product speech.
+    /// `SpeechFeedback` parity: a status phrase for work the user delegated
+    /// and walked away from.
+    fn task_terminal_phrase(message: &PeerMessage) -> Option<String> {
+        if message.sender_agent_id.is_some() {
+            return None;
+        }
+        match message.status {
+            PeerMessageStatus::Complete => {
+                Some(format!("{} completed the task", message.target_name))
+            }
+            PeerMessageStatus::Failed => Some(format!(
+                "{} could not complete the task",
+                message.target_name
+            )),
+            _ => None,
+        }
+    }
+
+    /// The phrase for the emit that first lands a peer row on a terminal
+    /// state. `prior` is the status the caller observed before its write:
+    /// a same-status `peer_complete` retry re-emits with `prior == status`,
+    /// and plain re-broadcasts pass `None` — neither may double the spoken
+    /// line or the OS notification.
+    fn announced_phrase(prior: Option<PeerMessageStatus>, message: &PeerMessage) -> Option<String> {
+        if prior.is_some_and(|prior| prior != message.status) {
+            Self::task_terminal_phrase(message)
+        } else {
+            None
+        }
+    }
+
+    fn emit_peer_message(&self, message: &PeerMessage, prior: Option<PeerMessageStatus>) {
+        // `terminal_transition` marks the single emit that first lands the
+        // row on a terminal state; the phrase and the webview's attention
+        // notification both key off it.
+        let phrase = Self::announced_phrase(prior, message);
         if let Some(app) = self
             .inner
             .app
@@ -933,7 +991,12 @@ impl DesktopHost {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = app.emit(EVENT_PEER_MESSAGE, PeerMessagePayload::from(message));
+            let mut payload = PeerMessagePayload::from(message);
+            payload.terminal_transition = phrase.is_some();
+            let _ = app.emit(EVENT_PEER_MESSAGE, payload);
+        }
+        if let Some(phrase) = phrase {
+            self.voice_notify(phrase);
         }
     }
 
@@ -1243,6 +1306,20 @@ impl DesktopHost {
         if provider_id != "terminal" && provider_command(&provider_id).is_none() {
             return Err(SpawnError::Peer(PeerError::InvalidArgs(
                 "Provider is missing or unknown.".into(),
+            )));
+        }
+        // A plain terminal has no peer inbox — `prepare_message` rejects it
+        // by design, which used to surface as a spawn-then-rollback. Refuse
+        // honestly before the card exists; the dock types the text into the
+        // shell directly instead.
+        if provider_id == "terminal"
+            && task
+                .as_deref()
+                .is_some_and(|text| !paintade_core::should_drop_invented_startup_task(text))
+        {
+            return Err(SpawnError::Peer(PeerError::InvalidArgs(
+                "A plain terminal cannot take a first task — it is typed into the shell instead."
+                    .into(),
             )));
         }
         if matches!(&origin, MessageOrigin::User)
@@ -2052,7 +2129,11 @@ impl DesktopHost {
                                 "User task written to the provider terminal",
                             );
                         }
-                        host.emit_peer_message(&updated);
+                        // Both update paths only return a row they actually
+                        // applied to a still-queued message — a raced
+                        // read/terminal row yields `None` and never reaches
+                        // this emit, so `Queued` is the statically known prior.
+                        host.emit_peer_message(&updated, Some(PeerMessageStatus::Queued));
                     }
                 })),
             ) {
@@ -2102,13 +2183,16 @@ impl DesktopHost {
                             &host.inner.runtime,
                             host.inner.store.load_peer_message(&flushed_id),
                         ) {
-                            host.emit_peer_message(&current);
+                            // Re-broadcast of current state, not a
+                            // transition — `None` keeps a raced terminal
+                            // row from re-announcing.
+                            host.emit_peer_message(&current, None);
                         }
                     } else if let Ok(Some(updated)) = host_block_on(
                         &host.inner.runtime,
                         host.inner.store.apply_wake_failure(&flushed_id),
                     ) {
-                        host.emit_peer_message(&updated);
+                        host.emit_peer_message(&updated, Some(PeerMessageStatus::Queued));
                     }
                 })),
             );
@@ -2132,7 +2216,7 @@ impl DesktopHost {
             PeerError::Persistence
         })
         .and_then(|m| m.ok_or(PeerError::Persistence))
-        .inspect(|loaded| self.emit_peer_message(loaded))
+        .inspect(|loaded| self.emit_peer_message(loaded, None))
     }
 
     fn arm_send(&self, message: PeerMessage) -> Result<CommandResult, PeerError> {
@@ -2184,6 +2268,7 @@ impl DesktopHost {
                     handle: handle_text.clone(),
                     text: question.clone(),
                     target: Some(message.target_name.clone()),
+                    ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
                 },
             );
         }
@@ -2196,6 +2281,7 @@ impl DesktopHost {
                 handle: handle_text,
                 text: question,
                 target: Some(message.target_name),
+                ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
             }),
         })
     }
@@ -2398,6 +2484,7 @@ impl DesktopHost {
                         handle: handle_text.clone(),
                         text: question.clone(),
                         target: Some(card.name.clone()),
+                        ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
                     },
                 );
             }
@@ -2410,6 +2497,7 @@ impl DesktopHost {
                     handle: handle_text,
                     text: question,
                     target: Some(card.name),
+                    ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
                 }),
             });
         }
@@ -2902,6 +2990,9 @@ impl DesktopHost {
             .unwrap_or_default()
     }
 
+    /// Shared-memory read for the voice tool — same surface contract as the
+    /// bridge: reserved `paintade.*` keys (sticky/progress/pins) stay hidden
+    /// so the model sees user notes, not UI machinery.
     pub(crate) async fn voice_memory_read(
         &self,
         query: Option<String>,
@@ -2924,6 +3015,9 @@ impl DesktopHost {
             .ok()
             .and_then(|result| result.ok())
             .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !paintade_core::is_reserved_memory_key(&entry.key))
+            .collect()
     }
 
     /// Shared-scope write with `"user"` authorship — same shape the bridge
@@ -3036,6 +3130,19 @@ impl DesktopHost {
         }
     }
 
+    /// `reveal <agent>` / `open <agent> folder` — the workspace path comes
+    /// from the host's own card record, so the webview never needs the
+    /// broad `open_path` permission for an arbitrary filesystem location.
+    pub fn reveal_workspace(&self, app: &AppHandle, id: &str) -> Result<(), String> {
+        let card = self.resolve_target(id).map_err(peer_error_text)?;
+        let Some(workspace) = card.workspace else {
+            return Err(format!("{} has no workspace folder to reveal.", card.name));
+        };
+        app.opener()
+            .open_path(workspace, None::<String>)
+            .map_err(|err| format!("The workspace folder could not be opened: {err}"))
+    }
+
     pub fn close_browser(&self, id: &str) -> Result<CommandResult, String> {
         self.expire_confirmation();
         let browser = self
@@ -3091,6 +3198,7 @@ impl DesktopHost {
                         handle: handle_text.clone(),
                         text: question.clone(),
                         target: Some(browser.title.clone()),
+                        ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
                     },
                 );
             }
@@ -3103,6 +3211,7 @@ impl DesktopHost {
                     handle: handle_text,
                     text: question,
                     target: Some(browser.title),
+                    ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
                 }),
             });
         }
@@ -4506,14 +4615,27 @@ impl DesktopHost {
             )
             .await
         {
-            Ok(updated) => {
+            Ok(outcome) => {
+                let updated = outcome.message;
                 let (status, detail) = match updated.status {
                     PeerMessageStatus::Complete => ("TASK · COMPLETE", "Peer task completed"),
                     PeerMessageStatus::Failed => ("TASK · ERROR", "Peer task failed"),
                     _ => ("TASK · IN PROGRESS", "Peer task is in progress"),
                 };
                 self.project_task_status(&updated.target_agent_id, status, detail);
-                self.emit_peer_message(&updated);
+                // Only a call whose guarded write actually ran may pass its
+                // observed prior status: a converged CAS miss means a
+                // concurrent completer already landed the transition, so
+                // this row is re-broadcast silently (`prior = None`)
+                // instead of double-announcing with the stale load.
+                self.emit_peer_message(
+                    &updated,
+                    if outcome.applied {
+                        Some(message.status)
+                    } else {
+                        None
+                    },
+                );
                 Response::ok(
                     request.id.clone(),
                     Some(format!("Message is {}.", updated.status.as_str())),
@@ -4720,7 +4842,9 @@ impl DesktopHost {
                 "Peer task is available in the inbox",
             );
             for message in &pulled {
-                self.emit_peer_message(message);
+                // Pulled rows are delivered at most — never terminal — so
+                // this emit is a plain status update, not an announce.
+                self.emit_peer_message(message, None);
             }
         }
         // Peek one unread row so a remainder — budget-truncated or beyond
@@ -5305,6 +5429,27 @@ pub async fn voice_speak(
     Ok(())
 }
 
+/// Shared-memory write from the typed dock (`remember: …`) — the same
+/// user-authored shared scope voice and the bridge produce, so agents read
+/// it through `paintade_memory_read` regardless of which surface wrote it.
+#[tauri::command]
+pub async fn memory_write(
+    host: State<'_, DesktopHost>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    // Same limits the bridge and voice paths enforce — the dock surface is
+    // not a way to smuggle an oversized entry into shared memory.
+    let key = paintade_core::clean(Some(key.as_str()), paintade_core::MAX_KEY_LENGTH);
+    let value = paintade_core::clean(Some(value.as_str()), paintade_core::MAX_MEMORY_VALUE_LENGTH);
+    let (Some(key), Some(value)) = (key, value) else {
+        return Err(
+            "Remember needs a non-empty key and value within the shared-memory limits.".into(),
+        );
+    };
+    host.voice_memory_write(key, value).await.map(|_| ())
+}
+
 #[tauri::command]
 pub fn pty_write(
     host: State<'_, DesktopHost>,
@@ -5566,6 +5711,15 @@ pub async fn exit_focus(host: State<'_, DesktopHost>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn reveal_workspace(
+    app: AppHandle,
+    host: State<'_, DesktopHost>,
+    agent_id: String,
+) -> Result<(), String> {
+    host.reveal_workspace(&app, &agent_id)
+}
+
+#[tauri::command]
 pub async fn close_browser(
     host: State<'_, DesktopHost>,
     browser_id: String,
@@ -5699,9 +5853,546 @@ pub async fn wallpaper_data(host: State<'_, DesktopHost>) -> Result<Option<Strin
     Ok(host.wallpaper_data())
 }
 
+/// One read of the OS "now playing" state for the ambient canvas chip.
+/// Read-only local probes only — no credentials, no network: macOS asks
+/// Spotify/Music via AppleScript, Linux asks MPRIS via playerctl. Paused
+/// tracks stay visible so the hover mini-player can resume them; only a
+/// stopped or trackless player hides the chip.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct NowPlayingInfo {
+    pub player: String,
+    pub artist: String,
+    pub title: String,
+    pub playing: bool,
+    /// Playback head and track length in seconds; `0` means "unknown" (live
+    /// streams, missing metadata) — the webview hides the seek bar then.
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    /// Artwork URL (Spotify `artwork url`, MPRIS `mpris:artUrl`); empty when
+    /// the player exposes none — Music.app keeps artwork as raw bytes and
+    /// Windows GSMTC hands out a stream, so both report none.
+    pub artwork_url: String,
+}
+
+/// ASCII 30 (record separator) — printed literally by both probes so
+/// artist/title text can never collide with the field boundary.
+const NOW_PLAYING_SEP: char = '\u{1e}';
+
+/// Bounded `Command::output`: a wedged probe binary (DBus stall, hung
+/// AppleEvent bootstrap) must not park a `spawn_blocking` thread forever —
+/// the caller polls on a ~9 s cadence, so stuck children would accumulate.
+/// The child is killed and reaped on timeout instead of being left to run.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn probe_output_bounded(command: &mut std::process::Command) -> Option<std::process::Output> {
+    use std::time::{Duration, Instant};
+    const TIMEOUT: Duration = Duration::from_secs(6);
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Shared wire shape for both probes: `player ␞ status ␞ position ␞
+/// duration ␞ artist ␞ title`. `micros` selects the unit of the two time
+/// fields — MPRIS reports microseconds, the AppleScript rounds to integer
+/// seconds so locale decimal separators (`12,5` on German systems) can
+/// never reach the parser.
+fn parse_now_playing(stdout: &[u8], micros: bool) -> Option<NowPlayingInfo> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut parts = text.trim_end().split(NOW_PLAYING_SEP);
+    let player = parts.next()?.trim();
+    let status = parts.next()?.trim();
+    let position: f64 = parts.next()?.trim().parse().unwrap_or(0.0);
+    let duration: f64 = parts.next()?.trim().parse().unwrap_or(0.0);
+    let artist = parts.next()?.trim();
+    let title = parts.next()?.trim();
+    // Artwork rides as an optional 7th field — probes that cannot expose a
+    // URL simply omit it.
+    let artwork = parts.next().unwrap_or("").trim();
+    let playing = match status.to_ascii_lowercase().as_str() {
+        "playing" => true,
+        "paused" => false,
+        _ => return None,
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let scale = if micros { 1_000_000.0 } else { 1.0 };
+    Some(NowPlayingInfo {
+        player: if player.is_empty() {
+            "Player".into()
+        } else {
+            player.into()
+        },
+        artist: artist.into(),
+        title: title.into(),
+        playing,
+        position_secs: (position / scale).max(0.0),
+        duration_secs: (duration / scale).max(0.0),
+        artwork_url: artwork.into(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn probe_now_playing() -> Option<NowPlayingInfo> {
+    // `with timeout` bounds a wedged player's AppleEvent replies; the
+    // `is running` guard never launches an app that is not already open.
+    // Each player block sits in its own `try` so a trackless or wedged
+    // Spotify cannot shadow a healthy Music. Positions coerce `as integer`
+    // — `round` inside `tell` would be sent to the player, which does not
+    // implement it, and integers always parse regardless of the locale's
+    // decimal separator ("44,03" on German systems).
+    const SCRIPT: &str = concat!(
+        "set sep to character id 30\n",
+        "with timeout of 4 seconds\n",
+        "if application \"Spotify\" is running then\n",
+        "try\n",
+        "tell application \"Spotify\"\n",
+        "set pState to (player state as text)\n",
+        "if pState is \"playing\" or pState is \"paused\" then\n",
+        "set tArtist to \"\"\n",
+        "set tTitle to \"\"\n",
+        "set tArt to \"\"\n",
+        "try\n",
+        "set tArtist to (artist of current track)\n",
+        "set tTitle to (name of current track)\n",
+        "set tArt to (artwork url of current track)\n",
+        "end try\n",
+        "set tPos to 0\n",
+        "set tDur to 0\n",
+        "try\n",
+        "set tPos to ((player position) as integer)\n",
+        "set tDur to (((duration of current track) / 1000) as integer)\n",
+        "end try\n",
+        "if tTitle is not \"\" then\n",
+        "return \"Spotify\" & sep & pState & sep & tPos & sep & tDur & sep & tArtist & sep & tTitle & sep & tArt\n",
+        "end if\n",
+        "end if\n",
+        "end tell\n",
+        "end try\n",
+        "end if\n",
+        "if application \"Music\" is running then\n",
+        "try\n",
+        "tell application \"Music\"\n",
+        "set pState to (player state as text)\n",
+        "if pState is \"playing\" or pState is \"paused\" then\n",
+        "set tArtist to \"\"\n",
+        "set tTitle to \"\"\n",
+        "try\n",
+        "set tArtist to (artist of current track)\n",
+        "set tTitle to (name of current track)\n",
+        "end try\n",
+        "set tPos to 0\n",
+        "set tDur to 0\n",
+        "try\n",
+        "set tPos to ((player position) as integer)\n",
+        "set tDur to ((duration of current track) as integer)\n",
+        "end try\n",
+        "if tTitle is not \"\" then\n",
+        "return \"Music\" & sep & pState & sep & tPos & sep & tDur & sep & tArtist & sep & tTitle & sep & \"\"\n",
+        "end if\n",
+        "end if\n",
+        "end tell\n",
+        "end try\n",
+        "end if\n",
+        "end timeout\n",
+        "return \"\"\n",
+    );
+    let output = probe_output_bounded(
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(SCRIPT),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_now_playing(&output.stdout, false)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_now_playing() -> Option<NowPlayingInfo> {
+    let output = probe_output_bounded(std::process::Command::new("playerctl").args([
+        "metadata",
+        "--format",
+        "{{playerName}}\u{1e}{{status}}\u{1e}}{{position}}\u{1e}}{{mpris:length}}\u{1e}{{artist}}\u{1e}{{title}}\u{1e}{{mpris:artUrl}}",
+    ]))?;
+    if !output.status.success() {
+        return None;
+    }
+    // MPRIS `position` and `mpris:length` are microseconds.
+    parse_now_playing(&output.stdout, true)
+}
+
+/// Windows media probe — GlobalSystemMediaTransportControls (GSMTC) through
+/// Windows PowerShell. WinRT async ops have no direct PowerShell await, so
+/// the script uses the standard `AsTask` reflection shim. The session's
+/// AppUserModelId doubles as the player name; artwork is a stream reference
+/// rather than a URL, so the field is omitted entirely.
+#[cfg(target_os = "windows")]
+fn probe_now_playing() -> Option<NowPlayingInfo> {
+    const SCRIPT: &str = concat!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8\n",
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n",
+        "$m=[System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'}|select -First 1\n",
+        "function Await-Op($op,$t){$m.MakeGenericMethod($t).Invoke($null,@($op)).GetAwaiter().GetResult()}\n",
+        "$mgr=Await-Op ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])\n",
+        "$s=$mgr.GetCurrentSession()\n",
+        "if($null -eq $s){exit 0}\n",
+        "$i=$s.GetPlaybackInfo()\n",
+        "$n=[int]$i.PlaybackStatus\n",
+        // 4=Playing, 5=Paused — Stopped/Closed/Changing stay hidden.
+        "if($n -ne 4 -and $n -ne 5){exit 0}\n",
+        "$p=Await-Op ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])\n",
+        "$tl=$s.GetTimelineProperties()\n",
+        "$st=if($n -eq 4){'playing'}else{'paused'}\n",
+        "$f=@($s.SourceAppUserModelId,$st,[long][math]::Floor($tl.Position.TotalSeconds),[long][math]::Floor($tl.EndTime.TotalSeconds),($p.Artist -replace '[\\r\\n]+',' '),($p.Title -replace '[\\r\\n]+',' '))\n",
+        "[Console]::WriteLine($f -join [char]30)\n"
+    );
+    let output = probe_output_bounded(std::process::Command::new("powershell").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        SCRIPT,
+    ]))?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_now_playing(&output.stdout, false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn probe_now_playing() -> Option<NowPlayingInfo> {
+    None
+}
+
+#[tauri::command]
+pub async fn media_now_playing() -> Result<Option<NowPlayingInfo>, String> {
+    Ok(tokio::task::spawn_blocking(probe_now_playing)
+        .await
+        .unwrap_or_default())
+}
+
+/// Transport for the hover mini-player — next / previous / play-pause /
+/// seek. Every value the webview can steer passes an allowlist: the macOS
+/// script interpolates only a `round`ed integer and a fixed app name, and
+/// on Linux the player name travels as one `playerctl -p` argv item — no
+/// shell or AppleScript injection is possible through this command.
+#[cfg(target_os = "macos")]
+fn media_control_command(
+    player: &str,
+    action: &str,
+    position_secs: f64,
+) -> Result<std::process::Command, String> {
+    let line = match action {
+        "next" => "next track".to_string(),
+        "previous" => "previous track".to_string(),
+        "toggle" => "playpause".to_string(),
+        "seek" => format!(
+            "set player position to {}",
+            position_secs.max(0.0).round() as u64
+        ),
+        _ => return Err("Unknown media action.".into()),
+    };
+    let app = match player {
+        "Spotify" | "Music" => player,
+        _ => return Err("Unknown player.".into()),
+    };
+    // The `is running` guard keeps the probe's invariant: a click on a stale
+    // pill must never relaunch a player the user just quit.
+    let mut command = std::process::Command::new("osascript");
+    command.arg("-e").arg(format!(
+        "if application \"{app}\" is running then tell application \"{app}\" to {line}"
+    ));
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn media_control_command(
+    player: &str,
+    action: &str,
+    position_secs: f64,
+) -> Result<std::process::Command, String> {
+    let mut command = std::process::Command::new("playerctl");
+    if !player.is_empty() {
+        command.arg("-p").arg(player);
+    }
+    match action {
+        "next" => {
+            command.arg("next");
+        }
+        "previous" => {
+            command.arg("previous");
+        }
+        "toggle" => {
+            command.arg("play-pause");
+        }
+        "seek" => {
+            command
+                .arg("position")
+                .arg(format!("{}", position_secs.max(0.0).round() as u64));
+        }
+        _ => return Err("Unknown media action.".into()),
+    }
+    Ok(command)
+}
+
+/// Windows transport — GSMTC verbs on the *current* session. The `player`
+/// name is ignored (GSMTC owns the notion of current); the webview value can
+/// never reach the script because only fixed verbs and a rounded integer are
+/// interpolated.
+#[cfg(target_os = "windows")]
+fn media_control_command(
+    player: &str,
+    action: &str,
+    position_secs: f64,
+) -> Result<std::process::Command, String> {
+    let _ = player;
+    let call = match action {
+        "next" => "TrySkipNextAsync()".to_string(),
+        "previous" => "TrySkipPreviousAsync()".to_string(),
+        "toggle" => "TryTogglePlayPauseAsync()".to_string(),
+        // The API takes 100ns ticks; `as i64` saturates instead of wrapping.
+        "seek" => format!(
+            "TryChangePlaybackPositionAsync({})",
+            (position_secs.max(0.0) * 10_000_000.0).round() as i64
+        ),
+        _ => return Err("Unknown media action.".into()),
+    };
+    let script = format!(
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n\
+         $m=[System.WindowsRuntimeSystemExtensions].GetMethods()|?{{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'}}|select -First 1\n\
+         function Await-Op($op,$t){{$m.MakeGenericMethod($t).Invoke($null,@($op)).GetAwaiter().GetResult()}}\n\
+         $mgr=Await-Op ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])\n\
+         $s=$mgr.GetCurrentSession()\n\
+         if($null -eq $s){{exit 1}}\n\
+         Await-Op ($s.{call}) ([bool])|Out-Null\n"
+    );
+    let mut command = std::process::Command::new("powershell");
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(script);
+    Ok(command)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn run_media_control(player: &str, action: &str, position_secs: Option<f64>) -> Result<(), String> {
+    match action {
+        "next" | "previous" | "toggle" | "seek" => {}
+        _ => return Err("Unknown media action.".into()),
+    }
+    if action == "seek" && !position_secs.is_some_and(|value| value.is_finite() && value >= 0.0) {
+        return Err("Seek needs a valid position.".into());
+    }
+    let mut command = media_control_command(player, action, position_secs.unwrap_or(0.0))?;
+    let output = probe_output_bounded(&mut command).ok_or("The player did not answer.")?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err("The player did not answer.".into())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn run_media_control(
+    _player: &str,
+    _action: &str,
+    _position_secs: Option<f64>,
+) -> Result<(), String> {
+    Err("Media controls are not supported on this platform.".into())
+}
+
+#[tauri::command]
+pub async fn media_control(
+    player: String,
+    action: String,
+    position_secs: Option<f64>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || run_media_control(&player, &action, position_secs))
+        .await
+        .unwrap_or_else(|_| Err("Media control failed.".into()))
+}
+
+/// Long-lived watcher behind `media_watch` — emits `media://now-playing`
+/// only when the probed record actually changes, on an adaptive cadence
+/// (2s while playing so the progress bar stays fresh, 3s paused, 8s idle).
+/// The chip subscribes instead of polling, so a track change shows up
+/// near-instantly rather than up to a poll interval late.
+static MEDIA_WATCH: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+#[tauri::command]
+pub fn media_watch(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let mut guard = MEDIA_WATCH
+        .lock()
+        .map_err(|_| "Media watcher is unavailable.".to_string())?;
+    if let Some(task) = guard.take() {
+        task.abort();
+    }
+    if !enabled {
+        return Ok(());
+    }
+    *guard = Some(tauri::async_runtime::spawn(async move {
+        use tauri::Emitter;
+        let mut last: Option<NowPlayingInfo> = None;
+        loop {
+            let info = tokio::task::spawn_blocking(probe_now_playing)
+                .await
+                .unwrap_or_default();
+            if info != last {
+                let _ = app.emit("media://now-playing", &info);
+                last = info;
+            }
+            let secs = match &last {
+                Some(info) if info.playing => 2,
+                Some(_) => 3,
+                None => 8,
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+        }
+    }));
+    Ok(())
+}
+
+/// The currently registered global push-to-talk accelerator, so re-binding
+/// unregisters exactly what we own instead of touching other shortcuts.
+static PTT_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> =
+    std::sync::Mutex::new(None);
+
+/// (Re)bind the hold-to-talk global shortcut. The webview only supplies an
+/// accelerator string ("F6", "CommandOrControl+Alt+V") — parsing,
+/// registration and the press/release events stay host-side, and a held
+/// shortcut emits `voice:ptt` `true`/`false` for the webview to start and
+/// stop the Realtime session.
+#[tauri::command]
+pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let manager = app.global_shortcut();
+    let mut current = PTT_SHORTCUT
+        .lock()
+        .map_err(|_| "Push-to-talk state is unavailable.".to_string())?;
+    if let Some(existing) = current.take() {
+        let _ = manager.unregister(existing);
+    }
+    if !enabled {
+        return Ok(());
+    }
+    let parsed: tauri_plugin_global_shortcut::Shortcut = shortcut
+        .trim()
+        .parse()
+        .map_err(|_| "Shortcut is not a valid accelerator.".to_string())?;
+    manager
+        .register(parsed)
+        .map_err(|_| "Shortcut is already taken by another app.".to_string())?;
+    *current = Some(parsed);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_playing_parses_playing_and_paused_tracks() {
+        // Both probes emit `player ␞ status ␞ position ␞ duration ␞ artist
+        // ␞ title` — the AppleScript in integer seconds, MPRIS in µs.
+        let info = parse_now_playing(
+            "Spotify\u{1e}playing\u{1e}42\u{1e}213\u{1e}Autechre\u{1e}Bloc\n".as_bytes(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(info.player, "Spotify");
+        assert!(info.playing);
+        assert_eq!(info.position_secs, 42.0);
+        assert_eq!(info.duration_secs, 213.0);
+        assert_eq!(info.artist, "Autechre");
+        assert_eq!(info.title, "Bloc");
+        // Paused stays visible — the hover controls can resume it.
+        let paused = parse_now_playing(
+            "spotify\u{1e}Paused\u{1e}42000000\u{1e}213000000\u{1e}A\u{1e}B".as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert!(!paused.playing);
+        assert_eq!(paused.position_secs, 42.0);
+        // Stopped players, trackless rows and garbage stay hidden.
+        assert!(parse_now_playing(
+            "spotify\u{1e}Stopped\u{1e}0\u{1e}0\u{1e}A\u{1e}B".as_bytes(),
+            true
+        )
+        .is_none());
+        assert!(parse_now_playing("".as_bytes(), false).is_none());
+        assert!(parse_now_playing(
+            "spotify\u{1e}Playing\u{1e}0\u{1e}0\u{1e}A\u{1e}".as_bytes(),
+            true
+        )
+        .is_none());
+        // Missing/odd position metadata degrades to 0 instead of hiding
+        // the track — controls still work, the seek bar just hides.
+        let no_meta = parse_now_playing(
+            "spotify\u{1e}Playing\u{1e}\u{1e}\u{1e}A\u{1e}B".as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(no_meta.duration_secs, 0.0);
+    }
+
+    #[test]
+    fn media_control_rejects_unknown_actions_and_bad_seeks() {
+        assert!(run_media_control("Spotify", "rm -rf /", None).is_err());
+        assert!(run_media_control("Spotify", "seek", None).is_err());
+        assert!(run_media_control("Spotify", "seek", Some(-3.0)).is_err());
+        assert!(run_media_control("Spotify", "seek", Some(f64::NAN)).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn media_control_never_interpolates_webview_strings() {
+        // Only the rounded integer position ever lands inside the script —
+        // the app name and verb come from fixed match arms.
+        let command = media_control_command("Spotify", "seek", 42.7).unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-e".to_string(),
+                "if application \"Spotify\" is running then tell application \"Spotify\" to set player position to 43".to_string()
+            ]
+        );
+        assert!(media_control_command("Spotify\" & do shell script \"id", "next", 0.0).is_err());
+        assert!(media_control_command("Music", "toggle", 0.0).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn media_control_player_travels_as_argv() {
+        let command = media_control_command("spotify", "next", 0.0).unwrap();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["-p".to_string(), "spotify".to_string(), "next".to_string()]
+        );
+    }
 
     fn probe_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -6159,8 +6850,13 @@ mod tests {
 
     #[test]
     fn capability_downgrades_when_launch_wiring_fails() {
-        let host = DesktopHost::new().unwrap();
+        // `DesktopHost::new` opens a store on the process-global env dir —
+        // without the guard it would bind to whichever parallel test's
+        // directory leaked in and lock its `sessions.db`.
         let dir = probe_temp_dir("capability-downgrade");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
         let workspace = dir.join("ws");
         fs::create_dir_all(&workspace).unwrap();
         let helper = dir.join("paintade-mcp");
@@ -6305,6 +7001,31 @@ mod tests {
             ))
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `voice_memory_read` parity with the bridge/index surfaces: reserved
+    /// `paintade.*` keys stay hidden from the voice model while user notes
+    /// remain readable.
+    #[test]
+    fn voice_memory_read_hides_reserved_keys() {
+        let dir = probe_temp_dir("voice-memory-read");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        host_block_on(
+            &host.inner.runtime,
+            host.voice_memory_write("paintade.sticky".into(), "sticky".into()),
+        )
+        .expect("reserved write");
+        host_block_on(
+            &host.inner.runtime,
+            host.voice_memory_write("note.tests".into(), "vitest".into()),
+        )
+        .expect("note write");
+        let entries = host_block_on(&host.inner.runtime, host.voice_memory_read(None, 20));
+        assert!(entries.iter().any(|e| e.key == "note.tests"));
+        assert!(!entries.iter().any(|e| e.key == "paintade.sticky"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6880,5 +7601,187 @@ mod tests {
         );
         assert_eq!(peer_error_code(&PeerError::Persistence), "persistence");
         assert_eq!(peer_error_code(&PeerError::Delivery("x")), "unavailable");
+    }
+
+    /// Spoken terminal phrases only cover user/voice tasks — agent-internal
+    /// peer chatter and non-terminal transitions stay silent.
+    #[test]
+    fn task_terminal_phrase_only_speaks_user_task_outcomes() {
+        let message = |sender: Option<&str>, status: PeerMessageStatus| PeerMessage {
+            id: "m1".into(),
+            sender_agent_id: sender.map(str::to_string),
+            sender_name: "user".into(),
+            target_agent_id: "agent-1".into(),
+            target_name: "Keno".into(),
+            body: "task".into(),
+            conversation_id: None,
+            reply_to_id: None,
+            status,
+            created_at: 0.0,
+            delivered_at: None,
+            inbox_read_at: None,
+            completed_at: None,
+            error: None,
+        };
+        assert_eq!(
+            DesktopHost::task_terminal_phrase(&message(None, PeerMessageStatus::Complete)),
+            Some("Keno completed the task".to_string())
+        );
+        assert_eq!(
+            DesktopHost::task_terminal_phrase(&message(None, PeerMessageStatus::Failed)),
+            Some("Keno could not complete the task".to_string())
+        );
+        for status in [
+            PeerMessageStatus::Queued,
+            PeerMessageStatus::Delivered,
+            PeerMessageStatus::Processing,
+        ] {
+            assert_eq!(
+                DesktopHost::task_terminal_phrase(&message(None, status)),
+                None
+            );
+            assert_eq!(
+                DesktopHost::task_terminal_phrase(&message(Some("agent-2"), status)),
+                None
+            );
+        }
+        assert_eq!(
+            DesktopHost::task_terminal_phrase(&message(
+                Some("agent-2"),
+                PeerMessageStatus::Complete
+            )),
+            None
+        );
+    }
+
+    /// The announce fires exactly once: only the emit that first lands the
+    /// row on a terminal state speaks. A same-status `peer_complete`
+    /// retry (`prior == status`) and plain re-broadcasts (`prior = None`)
+    /// must stay silent or every retry would double the phrase and the
+    /// OS notification.
+    #[test]
+    fn announced_phrase_only_fires_on_the_real_transition() {
+        let message = |status: PeerMessageStatus| PeerMessage {
+            id: "m1".into(),
+            sender_agent_id: None,
+            sender_name: "user".into(),
+            target_agent_id: "agent-1".into(),
+            target_name: "Keno".into(),
+            body: "task".into(),
+            conversation_id: None,
+            reply_to_id: None,
+            status,
+            created_at: 0.0,
+            delivered_at: None,
+            inbox_read_at: None,
+            completed_at: None,
+            error: None,
+        };
+        let complete = message(PeerMessageStatus::Complete);
+        // Genuine transitions announce.
+        assert_eq!(
+            DesktopHost::announced_phrase(Some(PeerMessageStatus::Processing), &complete),
+            Some("Keno completed the task".to_string())
+        );
+        assert_eq!(
+            DesktopHost::announced_phrase(Some(PeerMessageStatus::Delivered), &complete),
+            Some("Keno completed the task".to_string())
+        );
+        // The same-status retry and the re-broadcast stay silent.
+        assert_eq!(
+            DesktopHost::announced_phrase(Some(PeerMessageStatus::Complete), &complete),
+            None
+        );
+        assert_eq!(DesktopHost::announced_phrase(None, &complete), None);
+        // Non-terminal rows never announce regardless of prior.
+        assert_eq!(
+            DesktopHost::announced_phrase(
+                Some(PeerMessageStatus::Queued),
+                &message(PeerMessageStatus::Delivered)
+            ),
+            None
+        );
+    }
+
+    /// A repeated `peer_complete` on an already-terminal row is an
+    /// idempotent no-op: it reports success but must not rewrite the row —
+    /// in particular it must not clobber a stored `error`.
+    #[test]
+    fn complete_peer_message_same_status_is_a_noop() {
+        // Store-level regression — bound to an explicit path instead of the
+        // process-global env dir so no parallel host can share the file.
+        let dir = probe_temp_dir("peer-complete-idempotent");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = runtime.block_on(SessionStore::open(paintade_core::sessions_db(&dir)));
+        let saved = runtime.block_on(store.save_peer_message(&PeerMessage {
+            id: "msg-1".into(),
+            sender_agent_id: Some("agent-2".into()),
+            sender_name: "Keno".into(),
+            target_agent_id: "agent-1".into(),
+            target_name: "Nemi".into(),
+            body: "task".into(),
+            conversation_id: None,
+            reply_to_id: None,
+            status: PeerMessageStatus::Delivered,
+            created_at: 1_700.0,
+            delivered_at: Some(1_701.0),
+            inbox_read_at: Some(1_702.0),
+            completed_at: None,
+            error: None,
+        }));
+        assert!(saved);
+        let first = runtime
+            .block_on(store.complete_peer_message(
+                "msg-1",
+                PeerMessageStatus::Failed,
+                PeerMessageStatus::Delivered,
+                Some("provider crashed"),
+                1_703.0,
+            ))
+            .expect("first completion");
+        assert!(first.applied);
+        assert_eq!(first.message.status, PeerMessageStatus::Failed);
+        assert_eq!(first.message.error.as_deref(), Some("provider crashed"));
+        // The same-status retry succeeds without touching the row.
+        let second = runtime
+            .block_on(store.complete_peer_message(
+                "msg-1",
+                PeerMessageStatus::Failed,
+                PeerMessageStatus::Failed,
+                None,
+                1_704.0,
+            ))
+            .expect("idempotent retry");
+        assert_eq!(second.message.status, PeerMessageStatus::Failed);
+        assert_eq!(second.message.error.as_deref(), Some("provider crashed"));
+        assert_eq!(second.message.completed_at, first.message.completed_at);
+        // A stale-observed retry converges through the CAS-miss path: it
+        // reports success and the row, but `applied` is false — the caller
+        // did not land the transition and must not announce it.
+        let raced = runtime
+            .block_on(store.complete_peer_message(
+                "msg-1",
+                PeerMessageStatus::Failed,
+                PeerMessageStatus::Delivered,
+                None,
+                1_705.0,
+            ))
+            .expect("converged retry");
+        assert!(!raced.applied);
+        assert_eq!(raced.message.status, PeerMessageStatus::Failed);
+        assert_eq!(raced.message.error.as_deref(), Some("provider crashed"));
+        // A *different* terminal status is still rejected by the CAS.
+        let conflict = runtime.block_on(store.complete_peer_message(
+            "msg-1",
+            PeerMessageStatus::Complete,
+            PeerMessageStatus::Failed,
+            None,
+            1_706.0,
+        ));
+        assert!(conflict.is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -15,6 +15,9 @@ export type GlassCardProps = {
   zIndex: number;
   active?: boolean;
   detail?: string;
+  // Resolved workspace dir — shown on the tooltip so the user can tell
+  // where this agent actually works without opening the card.
+  workspace?: string | null;
   children?: ReactNode;
   onActivate: (id: string) => void;
   onFrameChange: (id: string, frame: WorldFrame) => void;
@@ -119,6 +122,7 @@ export function GlassCard({
   zIndex,
   active = false,
   detail,
+  workspace,
   children,
   onActivate,
   onFrameChange,
@@ -133,6 +137,7 @@ export function GlassCard({
     permission.startsWith("yolo") ? permissionTooltip(permission) : undefined,
     detailText ? `${primary.line} · ${detailText}` : primary.line,
     capabilityTooltip(provider, capability),
+    workspace ? `Workspace: ${workspace}` : undefined,
   ].filter(Boolean).join("\n");
   const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}`;
   const cardStyle = {
@@ -213,10 +218,13 @@ export function GlassCard({
     onFrameChange(id, next);
   };
 
+  const tone = statusTone(primary.line);
+  const busy = tone === "processing" || tone === "delivered" || tone === "queued" || tone === "starting";
   const className = [
     "pa-card",
     active ? "is-active" : "",
     dragging ? "is-dragging" : "",
+    busy ? "is-busy" : "",
   ]
     .filter(Boolean)
     .join(" ");

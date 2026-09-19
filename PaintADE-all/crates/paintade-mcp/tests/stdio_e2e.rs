@@ -305,11 +305,14 @@ impl FakeHost {
             request.args.get("error").map(String::as_str),
             unix_now(),
         )) {
-            Ok(updated) => Response::ok(
-                &request.id,
-                Some(format!("Message is {}.", updated.status.as_str())),
-                Some(message_object(&updated)),
-            ),
+            Ok(outcome) => {
+                let updated = outcome.message;
+                Response::ok(
+                    &request.id,
+                    Some(format!("Message is {}.", updated.status.as_str())),
+                    Some(message_object(&updated)),
+                )
+            }
             Err(PeerError::Conflict(text)) => {
                 Response::fail(&request.id, ErrorCode::Conflict, text, None)
             }

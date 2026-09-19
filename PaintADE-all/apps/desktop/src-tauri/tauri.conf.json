@@ -24,11 +24,20 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' http://127.0.0.1:*; font-src 'self' data:; img-src 'self' data:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' http://127.0.0.1:*; font-src 'self' data:; img-src 'self' data: https: file:; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/Paint1871/PaintADE/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE3N0E4QzUzOUE0ODcwNDcKUldSSGNFaWFVNHg2cDBPUzJ2RnhMUDJraWtyTEl3TTFRNUdiWjBVdGxVZGtzMHlBN09DR29aOWQK"
     }
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "macOS": {
       "infoPlist": "Info.plist"
     },

@@ -2,6 +2,10 @@ name: PaintADE Desktop
 
 on:
   push:
+    # `desktop-v*` tags drive the signed release matrix below; the paths
+    # filter does not apply to tag pushes.
+    tags:
+      - "desktop-v*"
     paths:
       - "PaintADE-all/apps/**"
       - "PaintADE-all/crates/**"
@@ -72,6 +76,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             libgtk-3-dev \
+            libasound2-dev \
             patchelf
 
       - name: cargo fmt
@@ -99,3 +104,69 @@ jobs:
 
       - name: desktop frontend build
         run: pnpm --filter @paintade/desktop build
+
+  # Signed updater releases — push a `desktop-v*` tag (e.g. `desktop-v0.2.0`,
+  # matching the version in apps/desktop/src-tauri/tauri.conf.json) and
+  # tauri-action builds every target, signs the updater artifacts with the
+  # repo's TAURI_SIGNING_PRIVATE_KEY secret and opens a draft GitHub Release
+  # containing `latest.json`. Publishing the draft makes
+  # releases/latest/download/latest.json live for the in-app updater.
+  # The private key never enters the repository.
+  release:
+    name: signed release (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.9.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libasound2-dev \
+            patchelf
+
+      - name: pnpm install
+        working-directory: PaintADE-all
+        run: pnpm install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: PaintADE-all/apps/desktop
+          tagName: desktop-v__VERSION__
+          releaseName: "PaintADE Desktop v__VERSION__"
+          releaseDraft: true
+          prerelease: false

@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
 import type { AgentCard, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
+import { NowPlayingChip } from "./NowPlayingChip";
 import { BrowserCard } from "./BrowserCard";
 import { Onboarding } from "./Onboarding";
 import { Settings } from "./Settings";
@@ -11,10 +14,11 @@ import { EditorView } from "./EditorView";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenWorkspaceSnapshot, openEditor, openPreview, openProject, reportViewport, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
+import { cardIds, mergeCardOrder } from "./cardOrder";
 import "./App.css";
 
 const EMPTY_SNAPSHOT: WorkspaceSnapshot = { agents: [], browsers: [], editors: [], projects: [], current_project: null, current_project_path: null, focused_agent: null, focused_browser: null, persistence_ok: true, pty_supported: false };
@@ -84,6 +88,47 @@ function peerDetailFor(message: { status: string; error: string | null }) {
   }
 }
 
+/// OS notification for events that need the user while they are elsewhere —
+/// the visual half of the spoken "needs your attention" path. Fires only
+/// while the window is unfocused, so it never doubles as noise.
+const attentionNotify = (title: string, body: string) => {
+  if (!isTauri()) return;
+  void (async () => {
+    try {
+      if (await getCurrentWindow().isFocused()) return;
+      const granted = (await isPermissionGranted()) || (await requestPermission()) === "granted";
+      if (granted) await sendNotification({ title, body });
+    } catch {
+      // Best-effort surface — a denied or unsupported notification must
+      // never break the event path that produced it.
+    }
+  })();
+};
+
+/// Fallback TTL only — the card counts down the `ttl_secs` the host armed
+/// (`ConfirmationCoordinator::DEFAULT_TTL_SECS`), so the displayed expiry
+/// can never drift from the real slot lifetime.
+const CONFIRM_TTL_SECS = 20;
+
+function ConfirmationCard({ text, ttl, onYes, onNo }: { text: string; ttl: number; onYes: () => void; onNo: () => void }) {
+  const [remaining, setRemaining] = useState(ttl);
+  useEffect(() => {
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setRemaining(Math.max(0, ttl - (Date.now() - started) / 1000));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [ttl]);
+  return (
+    <div className="confirmation-card" role="dialog" aria-label="Safety confirmation">
+      <div className="confirmation-card-head"><span className="confirmation-card-dot" aria-hidden="true" />CONFIRMATION<span className="confirmation-ttl-text">expires in {Math.ceil(remaining)}s</span></div>
+      <p>{text}</p>
+      <div className="confirmation-ttl" aria-hidden="true"><i style={{ width: `${ttl > 0 ? (remaining / ttl) * 100 : 0}%` }} /></div>
+      <div className="confirmation-actions"><button type="button" onClick={onYes}>Yes</button><button type="button" onClick={onNo}>No</button></div>
+    </div>
+  );
+}
+
 function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(EMPTY_SNAPSHOT);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -91,7 +136,8 @@ function App() {
   const [command, setCommand] = useState("");
   const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntry[]>([]);
   const [feedbackVisible, setFeedbackVisible] = useState(true);
-  const [confirmation, setConfirmation] = useState<{ handle: string; text: string } | null>(null);
+  const [nowPlayingEnabled, setNowPlayingEnabled] = useState(true);
+  const [confirmation, setConfirmation] = useState<{ handle: string; text: string; ttl: number } | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -126,6 +172,7 @@ function App() {
   const historyDraft = useRef("");
   const ttsAudio = useRef<{ element: HTMLAudioElement; url: string } | null>(null);
   const voiceTranscriptEntry = useRef<{ role: string; id: string; text: string } | null>(null);
+  const notifiedFailures = useRef(new Set<string>());
 
   const stopTtsPlayback = () => {
     if (!ttsAudio.current) return;
@@ -157,14 +204,7 @@ function App() {
     if (!id) { pushFeedback(state, detail, { targetName }); return; }
     setFeedbackEntries((current) => current.map((entry) => (entry.id === id ? { ...entry, state, detail, ...(targetName ? { targetName } : {}), ...(peerMessageID ? { peerMessageID } : {}) } : entry)));
   };
-  const toggleVoice = () => {
-    if (voiceActive) {
-      void voiceStop().catch((error: unknown) => pushFeedback("error", `Voice could not stop: ${String(error)}`, { source: "VOICE" }));
-      setVoiceActive(false);
-      setVoiceSpeaking(false);
-      setVoiceLabel("Start voice");
-      return;
-    }
+  const startVoice = () => {
     setVoiceActive(true);
     setVoiceLabel("Connecting …");
     void voiceStart().catch((error: unknown) => {
@@ -172,6 +212,16 @@ function App() {
       setVoiceLabel("Start voice");
       pushFeedback("error", String(error), { source: "VOICE" });
     });
+  };
+  const stopVoice = () => {
+    void voiceStop().catch((error: unknown) => pushFeedback("error", `Voice could not stop: ${String(error)}`, { source: "VOICE" }));
+    setVoiceActive(false);
+    setVoiceSpeaking(false);
+    setVoiceLabel("Start voice");
+  };
+  const toggleVoice = () => {
+    if (voiceActive) stopVoice();
+    else startVoice();
   };
 
   const dockVoice: VoiceDockState = {
@@ -185,6 +235,17 @@ function App() {
   // ⌥⌘V always sees the current session state instead of a stale closure.
   const toggleVoiceRef = useRef(toggleVoice);
   toggleVoiceRef.current = toggleVoice;
+  // Same for the global push-to-talk listener: it must see the live voice
+  // flags and the current start/stop closures, not the mount-time ones.
+  const voiceEnabledRef = useRef(voiceEnabled);
+  voiceEnabledRef.current = voiceEnabled;
+  const voiceActiveRef = useRef(voiceActive);
+  voiceActiveRef.current = voiceActive;
+  const voiceCtlRef = useRef({ start: startVoice, stop: stopVoice });
+  voiceCtlRef.current = { start: startVoice, stop: stopVoice };
+  /// True while a session was started by holding the PTT key — releasing the
+  /// key must not kill a session the user opened through the dock.
+  const pttOwnsRef = useRef(false);
 
   const setFeedback = (text: string): string => {
     const parts = text.split("·").map((part) => part.trim()).filter(Boolean);
@@ -201,6 +262,38 @@ function App() {
       if (params.has("onboarding")) setShowOnboarding(true);
       if (params.has("search")) setSearchOpen(true);
       if (params.has("settings")) setShowSettings(true);
+      // `?demo` seeds a populated workspace so card surfaces can be
+      // screenshotted without a Tauri host — dev builds only.
+      if (params.has("demo")) {
+        setSnapshotLoaded(true);
+        setSnapshot({
+          agents: [
+            { id: "demo-piko", name: "Piko", provider: "codex", capability: "native-mcp", permission: "normal", lifecycle: "AGENT · READY", detail: "", task_status: "TASK · COMPLETE", task_detail: "Inspect the workspace and name three files", workspace: "~/Documents/PaintADE-Projekte/Website", frame: { x: 48, y: 64, width: 620, height: 420 } },
+            { id: "demo-rumi", name: "Rumi", provider: "claude", capability: "cli-fallback", permission: "auto", lifecycle: "AGENT · READY", detail: "", task_status: "TASK · IN PROGRESS", task_detail: "Refactor the onboarding flow", workspace: "~/Documents/PaintADE-Projekte/Website", frame: { x: 712, y: 88, width: 560, height: 380 } },
+            { id: "demo-term", name: "Vega", provider: "terminal", capability: "cli-fallback", permission: "normal", lifecycle: "AGENT · READY", detail: "", task_status: "TASK · IDLE", task_detail: "", workspace: null, frame: { x: 744, y: 512, width: 520, height: 300 } },
+          ],
+          browsers: [
+            { id: "demo-browser", url: "https://docs.rs", title: "docs.rs", source_name: "Piko", is_local_preview: false, x: 88, y: 516, width: 560, height: 330, world_x: null, world_y: null, world_width: null, world_height: null },
+          ],
+          editors: [
+            { id: "demo-editor", path: "notes.md", title: "notes.md", content: "# Scratch\n\nSession-only notes.\n", frame: { x: 400, y: 300, width: 380, height: 280 } },
+          ],
+          projects: [{ id: "demo-project", name: "Website", path: "~/Documents/PaintADE-Projekte/Website" }],
+          current_project: null,
+          current_project_path: null,
+          focused_agent: params.has("focus") ? "demo-piko" : null,
+          focused_browser: null,
+          persistence_ok: true,
+          pty_supported: true,
+        });
+        setOrder(["demo-piko", "demo-browser", "demo-editor", "demo-rumi", "demo-term"]);
+        setActiveId("demo-piko");
+      }
+      // `?empty` previews the no-cards compass, `?confirm` the safety card.
+      if (params.has("empty")) setSnapshotLoaded(true);
+      if (params.has("confirm")) {
+        setConfirmation({ handle: "demo", text: "This would send «run sudo rm -rf /tmp/test» as a peer message to Piko. Should I send it?", ttl: 20 });
+      }
       if (params.has("feedback")) {
         const now = Date.now();
         setFeedbackEntries([
@@ -222,13 +315,16 @@ function App() {
       setWallpaperValue(typeof config.wallpaper === "string" ? config.wallpaper : null);
       if (typeof config.scrim === "number" && Number.isFinite(config.scrim)) setScrim(Math.min(0.38, Math.max(0.08, config.scrim)));
       if (typeof config.feedbackStripEnabled === "boolean") setFeedbackVisible(config.feedbackStripEnabled);
+      if (typeof config.nowPlayingEnabled === "boolean") setNowPlayingEnabled(config.nowPlayingEnabled);
       if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
+      const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : "F6";
+      void voicePttBind(config.voicePttEnabled === true, pttKey).catch(() => undefined);
     }).catch(() => undefined);
     void workspaceSnapshot().then((value) => {
       if (disposed) return;
       setSnapshotLoaded(true);
       setSnapshot(value);
-      setOrder(value.agents.map((agent) => agent.id));
+      setOrder(cardIds(value));
       setActiveId((current) => current ?? value.agents[0]?.id ?? null);
       void getOnboardingState().then((state) => {
         if (disposed) return;
@@ -258,13 +354,13 @@ function App() {
     void listenWorkspaceSnapshot((value) => {
       setSnapshotLoaded(true);
       setSnapshot(value);
-      setOrder((current) => {
-        const live = new Set([...value.agents.map((agent) => agent.id), ...value.browsers.map((browser) => browser.id)]);
-        return [...current.filter((id) => live.has(id)), ...[...value.agents.map((agent) => agent.id), ...value.browsers.map((browser) => browser.id)].filter((id) => !current.includes(id))];
-      });
+      setOrder((current) => mergeCardOrder(current, value));
       setActiveId((current) => current && value.agents.some((agent) => agent.id === current) ? current : value.agents[0]?.id ?? null);
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
-    void listenConfirmation((question) => setConfirmation({ handle: question.handle, text: question.text })).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenConfirmation((question) => {
+      setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS });
+      attentionNotify("PaintADE needs a decision", question.text.length > 140 ? `${question.text.slice(0, 140)}…` : question.text);
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenConfirmationExpired(() => { setConfirmation(null); updateFeedback(pendingFeedbackId.current, "expired", "Safety confirmation timed out."); pendingFeedbackId.current = null; }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenMenuAction((id) => {
       if (id === "command-search") { setSelectedSuggestion(0); setSearchOpen(true); commandRef.current?.focus(); }
@@ -283,6 +379,18 @@ function App() {
       setFeedbackEntries((current) => current.map((entry) => entry.peerMessageID === message.id
         ? { ...entry, state: peerStateFor(message.status), detail: peerDetailFor(message), targetName: message.target_name }
         : entry));
+      // Terminal states on user/voice tasks are attention events — even for
+      // messages this webview did not send (voice/bridge sends track no
+      // peerMessageID here). The host marks exactly the emit that first
+      // lands the row on a terminal state, so an idempotent `peer_complete`
+      // retry cannot double the notification; agent-internal chatter stays
+      // silent.
+      if (message.terminal_transition) {
+        attentionNotify(
+          `${message.target_name} ${message.status === "complete" ? "completed the task" : "could not complete the task"}`,
+          peerDetailFor(message),
+        );
+      }
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     // Voice surface — session lifecycle, transcripts into the same feedback
     // channel as typed commands, and standalone-TTS playback. A webview
@@ -318,6 +426,16 @@ function App() {
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenVoiceTts((clip) => playTtsClip(clip.audio)).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenVoiceTtsStop(() => stopTtsPlayback()).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    void listenVoicePtt((pressed) => {
+      if (!voiceEnabledRef.current) return;
+      if (pressed && !voiceActiveRef.current) {
+        pttOwnsRef.current = true;
+        voiceCtlRef.current.start();
+      } else if (!pressed && pttOwnsRef.current) {
+        pttOwnsRef.current = false;
+        voiceCtlRef.current.stop();
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     return () => { disposed = true; window.removeEventListener("resize", reportViewportSize); stopTtsPlayback(); for (const unlisten of unlisteners) unlisten(); };
   }, []);
 
@@ -343,7 +461,7 @@ function App() {
     const next = new Map<string, CardGhost>();
     for (const agent of snapshot.agents) next.set(agent.id, { id: agent.id, name: agent.name, frame: agent.frame, zIndex: 2 + Math.max(0, order.indexOf(agent.id)) });
     for (const browser of snapshot.browsers) next.set(browser.id, { id: browser.id, name: browser.title, frame: { x: browser.x, y: browser.y, width: browser.width, height: browser.height }, zIndex: 2 + Math.max(0, order.indexOf(browser.id)) });
-    for (const editor of snapshot.editors) next.set(editor.id, { id: editor.id, name: editor.title, frame: editor.frame, zIndex: 6 });
+    for (const editor of snapshot.editors) next.set(editor.id, { id: editor.id, name: editor.title, frame: editor.frame, zIndex: 2 + Math.max(0, order.indexOf(editor.id)) });
     const gone = [...prev.keys()].filter((id) => !next.has(id));
     if (gone.length > 0 && prev.size > 0) {
       setGhosts((current) => [...current, ...gone.map((id) => prev.get(id)!)]);
@@ -404,12 +522,20 @@ function App() {
     }
   }, [snapshotLoaded, snapshot.persistence_ok, snapshot.pty_supported]);
 
+  // The window title carries a dot while anything needs the user — visible
+  // in the task switcher even when the window itself is covered.
+  const attentionPending = confirmation !== null || snapshot.agents.some((agent) => agent.lifecycle.toUpperCase().includes("ERROR"));
+  useEffect(() => {
+    document.title = attentionPending ? "• PaintADE" : "PaintADE";
+    return () => { document.title = "PaintADE"; };
+  }, [attentionPending]);
+
   // Activation (raise/z-order) is local — the host `focus_agent` command is
   // the spotlight mode, not a click (WindowManager lastFocused vs focusTarget).
   const activate = (id: string) => { setActiveId(id); setOrder((current) => [...current.filter((item) => item !== id), id]); };
   // Browser cards share the window stack: a click raises them without
   // entering spotlight focus (Swift windows raise on activation).
-  const raiseBrowser = (id: string) => setOrder((current) => [...current.filter((item) => item !== id), id]);
+  const raiseCard = (id: string) => setOrder((current) => [...current.filter((item) => item !== id), id]);
   const updateFrame = (id: string, frame: WorldFrame) => {
     setSnapshot((current) => ({ ...current, agents: current.agents.map((agent) => agent.id === id ? { ...agent, frame } : agent) }));
     // While spotlighted the card shows a computed focus frame — dragging it
@@ -420,9 +546,28 @@ function App() {
   // Editor cards join the same host-owned frame model: drag/resize updates
   // the host snapshot so the card keeps its place like every other card.
   const updateEditorFrame = (id: string, frame: WorldFrame) => { setSnapshot((current) => ({ ...current, editors: current.editors.map((editor) => editor.id === id ? { ...editor, frame } : editor) })); if (isTauri() && !focusedId) void updateEditorLayout(id, frame); };
-  const applyStatus = (id: string, status: AgentStatusEvent) => setSnapshot((current) => ({ ...current, agents: current.agents.map((agent) => agent.id === id ? { ...agent, lifecycle: lifecycleFromStatus(status), detail: status.detail } : agent) }));
-  const openProvider = (provider: string, name?: string) => { void agentSpawn(provider, name).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
-  const openTerminal = () => { void agentSpawn("terminal").then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const applyStatus = (id: string, status: AgentStatusEvent) => {
+    setSnapshot((current) => ({ ...current, agents: current.agents.map((agent) => agent.id === id ? { ...agent, lifecycle: lifecycleFromStatus(status), detail: status.detail } : agent) }));
+    // An unexpected provider exit is an attention event even with the
+    // window unfocused — same trigger class as the spoken notice. Each
+    // failure notifies once; a recovered card can notify again.
+    if (status.launch_state === "failed") {
+      if (!notifiedFailures.current.has(id)) {
+        notifiedFailures.current.add(id);
+        const name = snapshot.agents.find((agent) => agent.id === id)?.name ?? "An agent";
+        attentionNotify(`${name} stopped unexpectedly`, status.detail || "The provider session ended.");
+      }
+    } else {
+      notifiedFailures.current.delete(id);
+    }
+  };
+  const openProvider = (provider: string, name?: string, task?: string) => { void agentSpawn(provider, name, task).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  // A plain terminal has no peer inbox — a "first task" is literal shell
+  // input typed at the prompt (no ⏎): the user reviews and runs it, so a
+  // dangerous command can never auto-execute behind the confirmation gate.
+  // Embedded newlines are flattened for the same reason — a pasted `\n`
+  // would otherwise submit the line without the review beat.
+  const openTerminal = (task?: string, name?: string) => { void agentSpawn("terminal", name).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); if (task) void ptyWrite(agent.id, task.replace(/[\r\n]+/g, " ")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   const addProject = () => { const name = projectName.trim(); if (!name) return; void createProject(name).then((project) => { setProjectName(""); setNewProjectOpen(false); setFeedback(`Project ${project.name} created.`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   const openProjectFolder = () => {
     void openDialog({ directory: true, multiple: false, title: "Choose a project folder — new agents start there." })
@@ -431,8 +576,8 @@ function App() {
       .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   };
   const openEditorCard = () => { void openEditor({}).then(() => setFeedback("Editor card opened.")).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
-  const closeAgent = (id: string) => { void agentClose(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
-  const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const closeAgent = (id: string) => { void agentClose(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   // ProjectWindowScope::is_visible parity: the default page shows every card;
   // a selected project page shows only cards whose workspace resolves to it.
   const visibleAgents = useMemo(() => snapshot.agents.filter((agent) => agentVisibleInProject(agent.workspace, snapshot.current_project_path)), [snapshot.agents, snapshot.current_project_path]);
@@ -501,7 +646,7 @@ function App() {
   };
   const deliverTask = (targetName: string, body: string, entryId: string) => {
     void sendPeer(targetName, body).then((result) => {
-      if (result.confirmation) { updateFeedback(entryId, "confirmation", result.message, targetName, result.message_id ?? undefined); pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text }); }
+      if (result.confirmation) { updateFeedback(entryId, "confirmation", result.message, targetName, result.message_id ?? undefined); pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); }
       else updateFeedback(entryId, result.message_id ? peerStateFor(result.status) : stateForStatus(result.status), result.message, targetName, result.message_id ?? undefined);
       setCommand("");
     }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error), targetName));
@@ -590,11 +735,36 @@ function App() {
         }
         case "open": {
           const provider = intent.provider ?? DOCK_PROVIDERS[0].id;
-          if (provider === PLAIN_TERMINAL_ID) openTerminal();
-          else openProvider(provider, intent.name ?? undefined);
-          updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[provider] ?? "Terminal"}${intent.name ? ` as ${intent.name}` : ""}`);
+          if (provider === PLAIN_TERMINAL_ID) openTerminal(intent.task ?? undefined, intent.name ?? undefined);
+          else openProvider(provider, intent.name ?? undefined, intent.task ?? undefined);
+          // "requested" — a gated first task still waits on its
+          // confirmation card instead of being delivered already.
+          updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[provider] ?? "Terminal"}${intent.name ? ` as ${intent.name}` : ""}${intent.task ? (provider === PLAIN_TERMINAL_ID ? ` — typed “${intent.task}”` : ` — requested task “${intent.task}”`) : ""}`);
           break;
         }
+        case "reveal": {
+          const { agent, browser, hidden } = resolveFocusTarget(intent.name);
+          if (agent) {
+            void revealWorkspace(agent.id)
+              .then(() => updateFeedback(entryId, "completed", `${agent.name}'s workspace is open in the file manager.`))
+              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          } else if (browser) {
+            updateFeedback(entryId, "failed", `${browser.title} is a research card — it has no workspace folder.`);
+          } else {
+            updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
+          }
+          break;
+        }
+        case "openEditor":
+          void openEditor(intent.path ? { path: intent.path } : {})
+            .then(() => updateFeedback(entryId, "completed", intent.path ? `Editing ${intent.path}.` : "Editor card opened."))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
+        case "remember":
+          void memoryWrite(intent.key, intent.value)
+            .then(() => updateFeedback(entryId, "completed", `Remembered — agents can read “${intent.key}” via shared memory.`))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
         case "openBrowser":
           openBrowserCard();
           updateFeedback(entryId, "completed", "Opening a research card.");
@@ -735,6 +905,7 @@ function App() {
     { type: "item", id: "terminal", label: "Terminal", dot: PROVIDER_ACCENT.terminal },
     { type: "separator" },
     { type: "item", id: "__browser", label: "Open browser" },
+    { type: "item", id: "__editor", label: "Open editor" },
   ];
   const pickProjectMenu = (id: string) => {
     if (id === "__new") { setNewProjectOpen(true); return; }
@@ -750,6 +921,7 @@ function App() {
   const pickPlusMenu = (id: string) => {
     if (id === "terminal") { openTerminal(); return; }
     if (id === "__browser") { void openPreview({ url: "https://www.google.com" }).then((result) => setFeedback(`${result.kind.toUpperCase()}  ·  ${result.title}`)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); return; }
+    if (id === "__editor") { openEditorCard(); return; }
     openProvider(id);
   };
   // Esc closes the panel and hands keyboard focus back to the last agent's
@@ -760,9 +932,9 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} /> : <StaticTerminal supported={false} />}</GlassCard>)}
-      {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
-      {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseBrowser} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} workspace={agent.workspace} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
+      {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (
         <article key={`ghost-${ghost.id}`} className="pa-card pa-card-ghost" style={{ left: ghost.frame.x, top: ghost.frame.y, width: ghost.frame.width, height: ghost.frame.height, zIndex: ghost.zIndex }} aria-hidden="true">
           <header className="pa-card-header"><span className="pa-t-name">{ghost.name}</span></header>
@@ -772,11 +944,20 @@ function App() {
         <div className="focus-rail-heading"><span>FOCUS MODE</span><strong>{visibleAgents.length + snapshot.browsers.length} cards</strong></div>
         <div className="focus-rail-list">
           {visibleAgents.filter((agent) => agent.id !== focused?.id).map((agent) => <button type="button" key={agent.id} onClick={() => void focusAgent(agent.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[agent.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" />{agent.name}</span><small>{agent.lifecycle}<br />{agent.task_status}</small></button>)}
-          {snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id).map((browser) => <button type="button" key={browser.id} onClick={() => void focusBrowser(browser.id)}><span className="focus-rail-name">{browser.title}</span><small>Research card</small></button>)}
+          {snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id).map((browser) => <button type="button" key={browser.id} onClick={() => void focusBrowser(browser.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT.terminal }} aria-hidden="true" />{browser.title}</span><small>Research card</small></button>)}
         </div>
         <button type="button" className="focus-exit" onClick={() => void exitFocus()}>Show all cards <span aria-hidden="true">↗</span></button>
       </aside> : null}
     </div>
+    {snapshotLoaded && visibleAgents.length === 0 && snapshot.browsers.length === 0 && snapshot.editors.length === 0 && !showOnboarding ? (
+      <div className="empty-hint" aria-hidden="true">
+        <span className="empty-hint-mark">▚</span>
+        <strong className="empty-hint-title">PAINTADE</strong>
+        <span className="empty-hint-line"><kbd>⌥ Space</kbd> command search</span>
+        <span className="empty-hint-line"><kbd>+</kbd> new card <i>·</i> <kbd>codex:</kbd> delegate a task</span>
+      </div>
+    ) : null}
+    <NowPlayingChip enabled={nowPlayingEnabled} />
     <div className="chrome" ref={chromeRef}>
       {feedbackVisible ? <FeedbackStrip entries={feedbackEntries} initiallyExpanded={import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("feedback")} /> : null}
       {searchOpen ? (
@@ -812,7 +993,7 @@ function App() {
         onPlus={() => setDockMenu((current) => current === "plus" ? null : "plus")}
         onSettings={() => setShowSettings(true)}
         onFocus={() => setSearchOpen(true)}
-        projectLabel={projectLabel || "(Standard)"}
+        projectLabel={projectLabel || "(Default)"}
         onProjectTrigger={() => setDockMenu((current) => current === "project" ? null : "project")}
         onArrange={() => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}
         voice={dockVoice}
@@ -870,9 +1051,9 @@ function App() {
         </form>
       </section>
     </div> : null}
-    {confirmation ? <div className="confirmation-card" role="dialog" aria-label="Safety confirmation"><div className="confirmation-card-head"><span className="confirmation-card-dot" aria-hidden="true" />CONFIRMATION</div><p>{confirmation.text}</p><div className="confirmation-actions"><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>Yes</button><button type="button" onClick={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }}>No</button></div></div> : null}
-    {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text })} /> : null}
-    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onVoiceEnabledChange={setVoiceEnabled} /> : null}
+    {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
+    {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} /> : null}
   </div>;
 }
 

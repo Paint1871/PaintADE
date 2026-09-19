@@ -39,6 +39,12 @@ export async function sendPeer(target: string, text: string): Promise<CommandRes
   return invoke<CommandResult>("peer_send_user", { args: { target, text } });
 }
 
+/// "remember: …" from the dock — same user-authored shared-memory write
+/// voice and the bridge produce.
+export async function memoryWrite(key: string, value: string): Promise<void> {
+  await invoke("memory_write", { key, value });
+}
+
 export async function confirmYes(handle: string): Promise<CommandResult> {
   return invoke<CommandResult>("confirm_yes", { handle });
 }
@@ -126,6 +132,12 @@ export async function focusBrowser(browserId: string): Promise<void> {
 
 export async function exitFocus(): Promise<void> {
   await invoke("exit_focus");
+}
+
+/// "reveal <agent>" — the host resolves the workspace from its own card
+/// record and opens it in the file manager; no webview-side path grant.
+export async function revealWorkspace(agentId: string): Promise<void> {
+  await invoke("reveal_workspace", { agentId });
 }
 
 export async function closeBrowser(browserId: string): Promise<CommandResult> {
@@ -216,9 +228,9 @@ export async function listenWorkspaceSnapshot(
 }
 
 export async function listenConfirmation(
-  handler: (question: { handle: string; text: string; target?: string | null }) => void,
+  handler: (question: { handle: string; text: string; target?: string | null; ttl_secs?: number }) => void,
 ): Promise<UnlistenFn> {
-  return listen("confirm://ask", (event) => handler(event.payload as { handle: string; text: string; target?: string | null }));
+  return listen("confirm://ask", (event) => handler(event.payload as { handle: string; text: string; target?: string | null; ttl_secs?: number }));
 }
 
 export async function listenConfirmationExpired(handler: (handle: string) => void): Promise<UnlistenFn> {
@@ -232,9 +244,9 @@ export async function listenPreviewOpened(
 }
 
 export async function listenPeerMessage(
-  handler: (message: { id: string; target_name: string; status: string; error: string | null }) => void,
+  handler: (message: { id: string; target_name: string; status: string; error: string | null; user_origin: boolean; terminal_transition: boolean }) => void,
 ): Promise<UnlistenFn> {
-  return listen("peer://message", (event) => handler(event.payload as { id: string; target_name: string; status: string; error: string | null }));
+  return listen("peer://message", (event) => handler(event.payload as { id: string; target_name: string; status: string; error: string | null; user_origin: boolean; terminal_transition: boolean }));
 }
 
 export async function listenMenuAction(handler: (id: string) => void): Promise<UnlistenFn> {
@@ -247,6 +259,52 @@ export async function wallpaperImport(path: string): Promise<string> {
 
 export async function wallpaperData(): Promise<string | null> {
   return invoke<string | null>("wallpaper_data");
+}
+
+/// Read-only local media probe for the ambient chip — macOS Spotify/Music
+/// via AppleScript, Linux MPRIS via playerctl, `null` when nothing plays.
+/// `playing` distinguishes paused tracks (chip stays visible so the hover
+/// controls can resume them); `position_secs`/`duration_secs` are `0` when
+/// the player reports no usable metadata.
+export type NowPlaying = {
+  player: string;
+  artist: string;
+  title: string;
+  playing: boolean;
+  position_secs: number;
+  duration_secs: number;
+  artwork_url: string;
+};
+
+export async function mediaNowPlaying(): Promise<NowPlaying | null> {
+  return invoke<NowPlaying | null>("media_now_playing");
+}
+
+/// Host-side media watcher: while `enabled` it probes adaptively (2s playing
+/// / 3s paused / 8s idle) and emits `media://now-playing` on every change —
+/// replaces frontend polling so track changes surface almost instantly.
+export async function mediaWatch(enabled: boolean): Promise<void> {
+  return invoke("media_watch", { enabled });
+}
+
+export async function listenNowPlaying(
+  handler: (info: NowPlaying | null) => void,
+): Promise<UnlistenFn> {
+  return listen("media://now-playing", (event) => handler(event.payload as NowPlaying | null));
+}
+
+export type MediaAction = "next" | "previous" | "toggle" | "seek";
+
+/// Transport for the hover mini-player. `player` is the probed player name
+/// (`Spotify`/`Music` on macOS, the MPRIS name on Linux); the host maps it
+/// to a fixed script or a `playerctl -p` argv item, so nothing here can
+/// inject into AppleScript or a shell. `seek` needs `positionSecs`.
+export async function mediaControl(
+  player: string,
+  action: MediaAction,
+  positionSecs?: number,
+): Promise<void> {
+  return invoke("media_control", { player, action, positionSecs: positionSecs ?? null });
 }
 
 // Voice surface — Grok OAuth state, Realtime session control and the
@@ -298,4 +356,16 @@ export async function listenVoiceTts(
 
 export async function listenVoiceTtsStop(handler: () => void): Promise<UnlistenFn> {
   return listen("voice:tts-stop", handler);
+}
+
+/// (Re)bind the global hold-to-talk accelerator host-side. `enabled=false`
+/// unregisters whatever we registered; an invalid or taken shortcut comes
+/// back as an error string for the settings field to show.
+export async function voicePttBind(enabled: boolean, shortcut: string): Promise<void> {
+  return invoke("voice_ptt_bind", { enabled, shortcut });
+}
+
+/// `voice:ptt` — `true` while the global hold-to-talk key is held down.
+export async function listenVoicePtt(handler: (pressed: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("voice:ptt", (event) => handler(event.payload));
 }

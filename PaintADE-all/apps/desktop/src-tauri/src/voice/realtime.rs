@@ -7,17 +7,19 @@
 //! the webview; it only sees state, transcript and error events.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::audio::{MicCapture, PlaybackQueue, SpeakerPlayback};
 use super::oauth::GrokOAuthStore;
@@ -66,12 +68,16 @@ impl std::error::Error for VoiceError {}
 
 /// Port of `GrokToolBatchTracker`: several function calls may belong to one
 /// provider response; exactly one `response.create` follows the last output.
+/// The epoch mirrors Swift's `toolBatchGeneration`: a `response.created`
+/// supersedes still-running tool calls so their outputs are dropped instead
+/// of being sent against a dead response.
 #[derive(Default)]
 struct ToolBatch {
     pending_call_ids: HashSet<String>,
     response_finished: bool,
     response_requested: bool,
     has_calls: bool,
+    epoch: u64,
 }
 
 impl ToolBatch {
@@ -80,12 +86,18 @@ impl ToolBatch {
         self.response_finished = false;
         self.response_requested = false;
         self.has_calls = false;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
-    fn register_call(&mut self, call_id: &str) {
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn register_call(&mut self, call_id: &str) -> u64 {
         if self.pending_call_ids.insert(call_id.to_string()) {
             self.has_calls = true;
         }
+        self.epoch
     }
 
     fn mark_response_finished(&mut self) -> bool {
@@ -116,20 +128,50 @@ impl ToolBatch {
 
 /// Port of `GrokVoiceOutputGate`: while assistant audio is scheduled, mic
 /// frames are dropped locally so a weak echo-cancellation path can never
-/// upload PaintADE's own answer as a new user turn.
+/// upload PaintADE's own answer as a new user turn. The epoch plays the
+/// role of Swift's generation guards: a queued release must not re-open the
+/// mic after newer output or a barge-in superseded the turn it belonged to.
 struct OutputGate {
     blocked: AtomicBool,
+    epoch: AtomicU64,
 }
 
 impl OutputGate {
     fn new() -> Self {
         Self {
             blocked: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    /// First scheduled assistant chunk of a turn — mic frames drop from here.
+    fn block(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.blocked.store(true, Ordering::Relaxed);
+    }
+
+    /// Barge-in or cancelled response: the queued audio is dropped and the
+    /// microphone re-opens immediately (Swift `interruptPlayback` →
+    /// `assistantOutputFinished`).
+    fn interrupt(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        self.blocked.store(false, Ordering::Relaxed);
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Re-open the mic only when no newer block/interrupt superseded the
+    /// turn this release was scheduled for.
+    fn release_if_current(&self, epoch: u64) {
+        if self.epoch() == epoch {
+            self.blocked.store(false, Ordering::Relaxed);
         }
     }
 }
 
-fn emit_state(app: &AppHandle, state: &str) {
+pub(crate) fn emit_state(app: &AppHandle, state: &str) {
     let _ = app.emit(STATE_EVENT, json!({"state": state}));
 }
 
@@ -213,6 +255,196 @@ fn session_update(voice: &str) -> Value {
     })
 }
 
+/// `session.updated` gate before any audio device opens — Swift's
+/// `needsAudio` parity. A rejected `session.update` must never leave the
+/// microphone running, so `session.created` alone is not enough: it only
+/// proves a session exists, not that our configuration was accepted. The
+/// wait shares the socket connect's deadline (one handshake budget, not a
+/// second window). Events of other types cannot exist meaningfully before
+/// the session is configured, so they are skipped.
+async fn wait_for_session(
+    socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), VoiceError> {
+    let wait = async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let event: Value = match serde_json::from_str(&text) {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    };
+                    match event.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "session.updated" => return Ok(()),
+                        "error" => {
+                            let message = event
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Unknown Realtime error");
+                            return Err(VoiceError::Server(message.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => return Err(VoiceError::Closed),
+                Some(Ok(_)) => {}
+                Some(Err(_)) => return Err(VoiceError::Closed),
+            }
+        }
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .map_err(|_| VoiceError::HandshakeTimeout)?
+}
+
+/// Bounded playback-drain wait: returns once the queue holds ≤250 ms, the
+/// session ended, or ~60 s passed — a dead output path must not pin the
+/// task forever.
+async fn wait_for_playback(queue: &PlaybackQueue, device_rate: u32, active: &AtomicBool) {
+    for _ in 0..500 {
+        if !active.load(Ordering::Relaxed) || queue.buffered_ms(device_rate) <= 250 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+/// `releaseAssistantOutputAfterPlayback` parity: re-open the mic gate once
+/// locally queued speech has mostly played out. Runs as a task so the
+/// receive loop keeps handling barge-in and server events meanwhile.
+fn spawn_gate_release(
+    gate: Arc<OutputGate>,
+    queue: PlaybackQueue,
+    device_rate: u32,
+    active: Arc<AtomicBool>,
+) {
+    let epoch = gate.epoch();
+    tokio::spawn(async move {
+        wait_for_playback(&queue, device_rate, &active).await;
+        if active.load(Ordering::Relaxed) {
+            gate.release_if_current(epoch);
+        }
+    });
+}
+
+/// One outbound websocket message tagged with the `ToolBatch` epoch it
+/// belongs to. The receive loop drops a message whose epoch a newer
+/// `response.created` superseded before the socket send — the worker-side
+/// check alone leaves a window between its lock release and the channel
+/// landing.
+struct OutboundMessage {
+    text: String,
+    epoch: u64,
+}
+
+/// `sendResponseCreateAfterPlayback` parity: the continuation waits until
+/// most of the locally scheduled speech has played out so the model does
+/// not answer over its own still-playing words. Runs as a task so the
+/// receive loop keeps handling barge-in and server events meanwhile.
+fn spawn_response_create(
+    outbound: mpsc::Sender<OutboundMessage>,
+    queue: PlaybackQueue,
+    device_rate: u32,
+    active: Arc<AtomicBool>,
+    epoch: u64,
+) {
+    tokio::spawn(async move {
+        wait_for_playback(&queue, device_rate, &active).await;
+        if active.load(Ordering::Relaxed) {
+            let _ = outbound
+                .send(OutboundMessage {
+                    text: json!({"type": "response.create"}).to_string(),
+                    epoch,
+                })
+                .await;
+        }
+    });
+}
+
+/// One `response.function_call_arguments.done` handed to the serial tool
+/// worker. The epoch mirrors the batch's response generation so a queued
+/// job can be dropped after a newer `response.created` superseded it.
+struct ToolJob {
+    name: String,
+    call_id: String,
+    args: Value,
+    epoch: u64,
+}
+
+/// Serial tool-dispatch worker — parity with Swift's `toolQueue`, which is
+/// a serial `DispatchQueue`: calls in one batch run in order instead of
+/// racing each other's side effects and outputs. The receive loop only
+/// enqueues, so a multi-second `handle_voice_tool` (e.g. an agent spawn)
+/// can never freeze barge-in or server-event handling.
+#[allow(clippy::too_many_arguments)]
+fn spawn_tool_worker(
+    mut jobs: mpsc::Receiver<ToolJob>,
+    host: DesktopHost,
+    app: AppHandle,
+    outbound: mpsc::Sender<OutboundMessage>,
+    batch: Arc<Mutex<ToolBatch>>,
+    queue: PlaybackQueue,
+    device_rate: u32,
+    active: Arc<AtomicBool>,
+) {
+    tokio::spawn(async move {
+        while let Some(job) = jobs.recv().await {
+            let result = handle_voice_tool(&host, &app, &job.name, &job.args).await;
+            // A newer `response.created` superseded this batch — drop the
+            // output entirely (Swift `isCurrent`). The epoch check is
+            // repeated at the socket send so a reset racing the channel
+            // landing cannot slip a stale output through.
+            let current = batch.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+            if current != job.epoch {
+                continue;
+            }
+            let gated = result
+                .get("confirmationRequired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let output = json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": job.call_id,
+                    "output": result.to_string(),
+                }
+            });
+            let _ = outbound
+                .send(OutboundMessage {
+                    text: output.to_string(),
+                    epoch: job.epoch,
+                })
+                .await;
+            emit_state(
+                &app,
+                if gated {
+                    "Waiting for your confirmation …"
+                } else {
+                    "PaintADE is processing …"
+                },
+            );
+            let (request, epoch) = {
+                let mut batch = batch.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    batch.finish_call(&job.call_id).unwrap_or(false),
+                    batch.epoch(),
+                )
+            };
+            if request {
+                spawn_response_create(
+                    outbound.clone(),
+                    queue.clone(),
+                    device_rate,
+                    Arc::clone(&active),
+                    epoch,
+                );
+            }
+        }
+    });
+}
+
 /// Running session handle — `stop` aborts the task and drops cpal streams,
 /// which synchronously releases the microphone like the Swift teardown.
 pub struct RealtimeSession {
@@ -229,6 +461,7 @@ impl RealtimeSession {
 
 #[allow(clippy::too_many_arguments)]
 pub fn start(
+    runtime: &tokio::runtime::Handle,
     app: AppHandle,
     host: DesktopHost,
     oauth: Arc<GrokOAuthStore>,
@@ -238,7 +471,11 @@ pub fn start(
     idle_timeout_sec: f64,
 ) -> RealtimeSession {
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(run(
+    // Spawn on the host runtime, not the ambient one: callers are not
+    // guaranteed to run inside a driving Tokio context (bridge dispatch
+    // runs on a current-thread `block_on`), and `tokio::spawn` would panic
+    // or freeze there.
+    let task = runtime.spawn(run(
         app,
         host,
         oauth,
@@ -273,6 +510,7 @@ async fn run(
         model,
         voice,
         &mut cancel,
+        &active,
         idle_timeout_sec,
     )
     .await
@@ -283,6 +521,7 @@ async fn run(
     emit_state(&app, "Voice off");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     app: &AppHandle,
     host: DesktopHost,
@@ -290,6 +529,7 @@ async fn run_inner(
     model: String,
     voice: String,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
+    active: &Arc<AtomicBool>,
     idle_timeout_sec: f64,
 ) -> Result<(), VoiceError> {
     let bearer = oauth
@@ -311,19 +551,28 @@ async fn run_inner(
             .parse()
             .map_err(|_| VoiceError::Connect("invalid secret".into()))?,
     );
-    let (mut socket, _) =
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(request))
-            .await
-            .map_err(|_| VoiceError::HandshakeTimeout)?
-            .map_err(|e| VoiceError::Connect(e.to_string()))?;
+    // One deadline covers socket connect and session setup alike — Swift's
+    // single `handshakeTimeoutWork` budget, so a slow connect cannot grant
+    // the session wait a second full timeout window.
+    let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let (mut socket, _) = tokio::time::timeout_at(
+        handshake_deadline,
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .map_err(|_| VoiceError::HandshakeTimeout)?
+    .map_err(|e| VoiceError::Connect(e.to_string()))?;
 
     socket
         .send(Message::Text(session_update(&voice).to_string().into()))
         .await
         .map_err(|e| VoiceError::Connect(e.to_string()))?;
 
-    // Audio devices start only after the session is live — a failed socket
-    // must never leave the microphone open (Swift `needsAudio` gate).
+    // Audio devices start only after the session is confirmed live — a
+    // rejected session.update must never leave the microphone open
+    // (Swift `needsAudio` gate on session.updated).
+    wait_for_session(&mut socket, handshake_deadline).await?;
+
     let playback = SpeakerPlayback::start().map_err(|e| VoiceError::Audio(e.to_string()))?;
     let queue = playback.queue();
     let device_rate = playback.device_rate();
@@ -344,7 +593,23 @@ async fn run_inner(
     emit_state(app, "Connected · speak now");
     emit_speaking(app, false);
 
-    let mut batch = ToolBatch::default();
+    // Outbound channel: tool outputs and delayed `response.create` sends are
+    // produced by spawned tasks (Swift's `toolHandler` completion /
+    // `audioQueue.async` parity) so a multi-second tool dispatch or playback
+    // drain can never freeze the receive loop.
+    let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundMessage>(32);
+    let batch = Arc::new(Mutex::new(ToolBatch::default()));
+    let (tool_tx, tool_rx) = mpsc::channel::<ToolJob>(32);
+    spawn_tool_worker(
+        tool_rx,
+        host.clone(),
+        app.clone(),
+        outbound_tx.clone(),
+        Arc::clone(&batch),
+        queue.clone(),
+        device_rate,
+        Arc::clone(active),
+    );
     let mut assistant_transcript = String::new();
     let mut mic_buffer: Vec<i16> = Vec::with_capacity(MIC_CHUNK_SAMPLES * 2);
     let mut session_error: Option<VoiceError> = None;
@@ -368,39 +633,6 @@ async fn run_inner(
                     break;
                 }
             }
-            mic = mic_rx.recv() => {
-                let Some(chunk) = mic else { break };
-                mic_buffer.extend_from_slice(&chunk);
-                while mic_buffer.len() >= MIC_CHUNK_SAMPLES {
-                    let frame: Vec<i16> = mic_buffer.drain(..MIC_CHUNK_SAMPLES).collect();
-                    // Gate-blocked frames never reach this loop, so the RMS
-                    // check stays inside the same `!inputBlocked` scope as
-                    // Swift's capture callback.
-                    let energy: f64 = frame
-                        .iter()
-                        .map(|sample| (*sample as f64 / 32768.0).powi(2))
-                        .sum::<f64>()
-                        / frame.len() as f64;
-                    if energy.sqrt() >= 0.012 {
-                        last_speech = Instant::now();
-                    }
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(
-                        frame.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>(),
-                    );
-                    if socket
-                        .send(Message::Text(
-                            json!({"type": "input_audio_buffer.append", "audio": encoded})
-                                .to_string()
-                                .into(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        session_error = Some(VoiceError::Closed);
-                        break;
-                    }
-                }
-            }
             message = socket.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
@@ -412,7 +644,7 @@ async fn run_inner(
                         match event_type {
                             "response.output_audio.delta" | "response.audio.delta" => {
                                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                                    gate.blocked.store(true, Ordering::Relaxed);
+                                    gate.block();
                                     emit_speaking(app, true);
                                     if let Ok(pcm) = base64::engine::general_purpose::STANDARD
                                         .decode(delta)
@@ -456,25 +688,43 @@ async fn run_inner(
                                 }
                             }
                             "response.created" => {
-                                batch.reset();
+                                batch.lock().unwrap_or_else(|e| e.into_inner()).reset();
                                 assistant_transcript.clear();
                             }
                             "response.done" => {
                                 emit_speaking(app, false);
-                                if batch.mark_response_finished() {
-                                    send_response_create_after_playback(
-                                        &mut socket,
-                                        &queue,
+                                // `releaseAssistantOutputAfterPlayback`:
+                                // re-open the mic gate once the queued
+                                // answer has mostly played out.
+                                spawn_gate_release(
+                                    Arc::clone(&gate),
+                                    queue.clone(),
+                                    device_rate,
+                                    Arc::clone(active),
+                                );
+                                let (finished, epoch) = {
+                                    let mut batch =
+                                        batch.lock().unwrap_or_else(|e| e.into_inner());
+                                    (batch.mark_response_finished(), batch.epoch())
+                                };
+                                if finished {
+                                    spawn_response_create(
+                                        outbound_tx.clone(),
+                                        queue.clone(),
                                         device_rate,
-                                    )
-                                    .await;
+                                        Arc::clone(active),
+                                        epoch,
+                                    );
                                 }
                             }
                             "response.function_call_arguments.done" => {
                                 let name = event.get("name").and_then(Value::as_str);
                                 let call_id = event.get("call_id").and_then(Value::as_str);
                                 if let (Some(name), Some(call_id)) = (name, call_id) {
-                                    batch.register_call(call_id);
+                                    let epoch = batch
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .register_call(call_id);
                                     let raw_args = event
                                         .get("arguments")
                                         .and_then(Value::as_str)
@@ -482,51 +732,56 @@ async fn run_inner(
                                     let args: Value =
                                         serde_json::from_str(raw_args).unwrap_or(json!({}));
                                     emit_state(app, "PaintADE is processing …");
-                                    let result =
-                                        handle_voice_tool(&host, app, name, &args).await;
-                                    let gated = result
-                                        .get("confirmationRequired")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false);
-                                    let output = json!({
-                                        "type": "conversation.item.create",
-                                        "item": {
-                                            "type": "function_call_output",
-                                            "call_id": call_id,
-                                            "output": result.to_string(),
+                                    // Tool dispatch runs on the serial worker
+                                    // (Swift `toolQueue` parity): a multi-second
+                                    // spawn must not freeze the receive loop,
+                                    // and batched calls must not reorder.
+                                    let job = ToolJob {
+                                        name: name.to_string(),
+                                        call_id: call_id.to_string(),
+                                        args,
+                                        epoch,
+                                    };
+                                    if let Err(mpsc::error::SendError(job)) = tool_tx.send(job).await
+                                    {
+                                        // Worker gone (session teardown):
+                                        // release the pending slot so the
+                                        // batch can still close instead of
+                                        // hanging on a call that never runs.
+                                        let (request, epoch) = {
+                                            let mut batch = batch
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            (
+                                                batch.finish_call(&job.call_id).unwrap_or(false),
+                                                batch.epoch(),
+                                            )
+                                        };
+                                        if request {
+                                            spawn_response_create(
+                                                outbound_tx.clone(),
+                                                queue.clone(),
+                                                device_rate,
+                                                Arc::clone(active),
+                                                epoch,
+                                            );
                                         }
-                                    });
-                                    let _ = socket
-                                        .send(Message::Text(output.to_string().into()))
-                                        .await;
-                                    emit_state(
-                                        app,
-                                        if gated {
-                                            "Waiting for your confirmation …"
-                                        } else {
-                                            "PaintADE is processing …"
-                                        },
-                                    );
-                                    if batch.finish_call(call_id) == Some(true) {
-                                        send_response_create_after_playback(
-                                            &mut socket,
-                                            &queue,
-                                            device_rate,
-                                        )
-                                        .await;
                                     }
                                 }
                             }
                             "input_audio_buffer.speech_started" => {
                                 // Barge-in: drop locally queued answer audio
-                                // before the next response can talk over the
-                                // user (Swift `interruptPlayback`).
+                                // and re-open the mic immediately so the next
+                                // response cannot talk over the user (Swift
+                                // `interruptPlayback`).
                                 emit_speaking(app, false);
                                 queue.clear();
+                                gate.interrupt();
                             }
                             "response.cancelled" | "response.canceled" => {
                                 emit_speaking(app, false);
                                 queue.clear();
+                                gate.interrupt();
                             }
                             "error" => {
                                 let message = event
@@ -548,6 +803,56 @@ async fn run_inner(
                     }
                 }
             }
+            outbound = outbound_rx.recv() => {
+                let Some(message) = outbound else { break };
+                // A newer `response.created` already superseded the batch
+                // this output/continuation belongs to — drop it here at the
+                // send point so no stale wire message escapes.
+                let current = batch.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+                if current != message.epoch {
+                    continue;
+                }
+                if socket
+                    .send(Message::Text(message.text.into()))
+                    .await
+                    .is_err()
+                {
+                    session_error = Some(VoiceError::Closed);
+                }
+            }
+            mic = mic_rx.recv() => {
+                let Some(chunk) = mic else { break };
+                mic_buffer.extend_from_slice(&chunk);
+                while mic_buffer.len() >= MIC_CHUNK_SAMPLES {
+                    let frame: Vec<i16> = mic_buffer.drain(..MIC_CHUNK_SAMPLES).collect();
+                    // Gate-blocked frames never reach this loop, so the RMS
+                    // check stays inside the same `!inputBlocked` scope as
+                    // Swift's capture callback.
+                    let energy: f64 = frame
+                        .iter()
+                        .map(|sample| (*sample as f64 / 32768.0).powi(2))
+                        .sum::<f64>()
+                        / frame.len() as f64;
+                    if energy.sqrt() >= 0.012 {
+                        last_speech = Instant::now();
+                    }
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(
+                        frame.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>(),
+                    );
+                    if socket
+                        .send(Message::Text(
+                            json!({"type": "input_audio_buffer.append", "audio": encoded})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        session_error = Some(VoiceError::Closed);
+                        break;
+                    }
+                }
+            }
         }
         if session_error.is_some() {
             break;
@@ -557,32 +862,11 @@ async fn run_inner(
     // Release the mic gate and drop any queued speech — same teardown shape
     // as `stopAudioOnAudioQueue`.
     queue.clear();
-    gate.blocked.store(false, Ordering::Relaxed);
+    gate.interrupt();
     match session_error {
         Some(error) => Err(error),
         None => Ok(()),
     }
-}
-
-/// `sendResponseCreateAfterPlayback` parity: the continuation waits until
-/// most of the locally scheduled speech has played out so the model does
-/// not answer over its own still-playing words.
-async fn send_response_create_after_playback<S>(
-    socket: &mut S,
-    queue: &PlaybackQueue,
-    device_rate: u32,
-) where
-    S: SinkExt<Message> + Unpin,
-    S::Error: std::fmt::Debug,
-{
-    while queue.buffered_ms(device_rate) > 250 {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-    let _ = socket
-        .send(Message::Text(
-            json!({"type": "response.create"}).to_string().into(),
-        ))
-        .await;
 }
 
 #[cfg(test)]
@@ -607,6 +891,42 @@ mod tests {
     fn batch_without_calls_never_requests_response() {
         let mut batch = ToolBatch::default();
         assert!(!batch.mark_response_finished());
+    }
+
+    #[test]
+    fn batch_epoch_supersedes_stale_calls() {
+        let mut batch = ToolBatch::default();
+        let stale_epoch = batch.register_call("a");
+        // A new response resets the tracker — the captured epoch must now
+        // read as stale so the late tool output is dropped.
+        batch.reset();
+        assert_ne!(batch.epoch(), stale_epoch);
+        assert_eq!(batch.finish_call("a"), None);
+    }
+
+    #[test]
+    fn gate_reopens_only_for_current_epoch() {
+        let gate = OutputGate::new();
+        gate.block();
+        let epoch = gate.epoch();
+        // A newer block (next assistant turn) supersedes the queued release.
+        gate.block();
+        gate.release_if_current(epoch);
+        assert!(gate.blocked.load(Ordering::Relaxed));
+        // The current epoch's release still re-opens the mic.
+        gate.release_if_current(gate.epoch());
+        assert!(!gate.blocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn gate_interrupt_reopens_and_invalidates_releases() {
+        let gate = OutputGate::new();
+        gate.block();
+        let epoch = gate.epoch();
+        gate.interrupt();
+        assert!(!gate.blocked.load(Ordering::Relaxed));
+        gate.release_if_current(epoch);
+        assert!(!gate.blocked.load(Ordering::Relaxed));
     }
 
     #[test]

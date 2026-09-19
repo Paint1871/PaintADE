@@ -112,27 +112,46 @@ impl GrokTts {
         let _ = app.emit(TTS_STOP_EVENT, ());
     }
 
-    /// Synthesize `text` and push the MP3 to the frontend. Returns the
-    /// generation that was emitted, or `None` when a newer utterance or a
-    /// stop superseded this one (same contract as the Swift guard chain).
-    pub async fn speak(&self, app: &AppHandle, text: &str) -> Result<Option<u64>, TtsError> {
+    /// Reserve a generation for a queued utterance. Callers capture this at
+    /// enqueue time — before the async task exists — so a `stop` landing
+    /// between enqueue and the task's first poll still invalidates it.
+    pub fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether a reserved generation is still the newest — false once a
+    /// later `speak` reservation or a `stop` superseded it.
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Synthesize `text` and push the MP3 to the frontend. `generation` must
+    /// come from `next_generation` at enqueue time. Returns the generation
+    /// that was emitted, or `None` when a newer utterance or a stop
+    /// superseded this one (same contract as the Swift guard chain). A
+    /// stale generation skips the request entirely — no wasted synthesis.
+    pub async fn speak(
+        &self,
+        app: &AppHandle,
+        text: &str,
+        generation: u64,
+    ) -> Result<Option<u64>, TtsError> {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !self.is_current(generation) {
             return Ok(None);
         }
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let audio = self.synthesize(trimmed).await?;
-        if self.generation.load(Ordering::SeqCst) != gen {
+        if !self.is_current(generation) {
             return Ok(None);
         }
         let _ = app.emit(
             TTS_EVENT,
             json!({
-                "id": gen,
+                "id": generation,
                 "audio": base64::engine::general_purpose::STANDARD.encode(&audio),
             }),
         );
-        Ok(Some(gen))
+        Ok(Some(generation))
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, TtsError> {
@@ -177,6 +196,21 @@ mod tests {
         let long = "x".repeat(1_500);
         let payload = request_payload(&long, "eve");
         assert_eq!(payload["text"].as_str().unwrap().chars().count(), 1_000);
+    }
+
+    #[test]
+    fn reserved_generations_invalidate_earlier_utterances() {
+        // `speak` reserves at enqueue time — a later reservation or a
+        // stop's bump must retire every older utterance before it ever
+        // reaches the network, so nothing stale can play over a Realtime
+        // session or a newer line.
+        let tts = GrokTts::new(Arc::new(GrokOAuthStore::new()), "eve".into());
+        let first = tts.next_generation();
+        let second = tts.next_generation();
+        assert!(tts.is_current(second));
+        assert!(!tts.is_current(first));
+        tts.generation.fetch_add(1, Ordering::SeqCst); // a stop's bump
+        assert!(!tts.is_current(second));
     }
 
     #[test]

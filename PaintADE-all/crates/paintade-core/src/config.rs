@@ -17,6 +17,16 @@ pub struct AppConfig {
     /// preference; command submission and the suggestions surface keep
     /// working while it is off.
     pub feedback_strip_enabled: bool,
+    /// Ambient "now playing" chip in the corner of the canvas — a read-only
+    /// local media probe (Spotify/Music via AppleScript, MPRIS via
+    /// playerctl). No credentials or network access are involved.
+    pub now_playing_enabled: bool,
+    /// Global hold-to-talk: while the accelerator is held the webview starts
+    /// a Realtime session and stops it on release. The accelerator string
+    /// ("F6", "CommandOrControl+Alt+V") is parsed host-side by the
+    /// global-shortcut plugin.
+    pub voice_ptt_enabled: bool,
+    pub voice_ptt_key: String,
     pub tts_engine: String,
     /// xAI voice id shared by Realtime Voice and standalone Grok TTS
     /// (Swift `grokRealtimeVoice` parity; `grokRealtimeVoices` allowlist).
@@ -41,6 +51,9 @@ impl Default for AppConfig {
             editor_cards_enabled: false,
             canvas_navigation_enabled: false,
             feedback_strip_enabled: true,
+            now_playing_enabled: true,
+            voice_ptt_enabled: false,
+            voice_ptt_key: "F6".into(),
             tts_engine: "off".into(),
             grok_realtime_voice: "eve".into(),
             grok_realtime_model: "grok-voice-latest".into(),
@@ -60,6 +73,15 @@ impl AppConfig {
             && self.scrim.is_finite()
             && (0.0..=1.0).contains(&self.scrim)
             && ["off", "grok"].contains(&self.tts_engine.as_str())
+            // The accelerator string never leaves the host's shortcut parser
+            // — bound its shape anyway so a malformed config cannot smuggle
+            // odd bytes through `config_set`.
+            && self.voice_ptt_key.len() <= 64
+            && self
+                .voice_ptt_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ' '))
+            && (!self.voice_ptt_enabled || !self.voice_ptt_key.trim().is_empty())
             && GROK_REALTIME_VOICES.contains(&self.grok_realtime_voice.as_str())
             && !self.grok_realtime_model.trim().is_empty()
             && self.grok_realtime_model.len() <= 200

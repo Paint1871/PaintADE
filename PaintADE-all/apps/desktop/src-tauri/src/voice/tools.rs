@@ -1,16 +1,19 @@
 //! Grok Realtime tool surface — the `paintade_*` function set the voice model
-//! may call. Ported verbatim from `GrokRealtimeVoice.swift`; every handler
-//! funnels into the same host methods as typed commands and MCP, so the
-//! shared confirmation slot and all gates apply unchanged.
+//! may call. Ported from `GrokRealtimeVoice.swift` minus the image-tray
+//! surface, which is unsupported in this build; every handler funnels into
+//! the same host methods as typed commands and MCP, so the shared
+//! confirmation slot and all gates apply unchanged.
 
 use serde_json::{json, Map, Value};
 use tauri::AppHandle;
 
 use crate::host::{DesktopHost, PreviewArgs, SendArgs};
 
-/// Verbatim port of `GrokRealtimeVoiceController.sessionInstructions` — the
-/// model contract (never invent state, never self-approve, confirm gates).
-pub const SESSION_INSTRUCTIONS: &str = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. If the user wants to use a saved image as a reference for a voice task, call paintade_list_images first. For one matching image or an explicitly named image ID, call paintade_send with image_id; this explicitly copies the image into the target workspace and references it in the peer task. A manual image drop is not a task and must not be reported as sent by Voice. If multiple images match, ask for the display name or stable ID. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries.";
+/// Port of `GrokRealtimeVoiceController.sessionInstructions` — the model
+/// contract (never invent state, never self-approve, confirm gates), minus
+/// the image-tray sentences: image references are unsupported in this build
+/// and the schema no longer advertises them.
+pub const SESSION_INSTRUCTIONS: &str = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. Saved-image references are not supported in this build. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries.";
 
 /// The 18 function schemas, matching `Self.tools` field for field.
 pub fn tool_schemas() -> Value {
@@ -28,10 +31,10 @@ pub fn tool_schemas() -> Value {
         {"type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_close", "description": "May cancel a pending agent-close confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_inbox", "description": "Read new, unread peer-message metadata for currently open agents: sender, target, id, and status only. Never expect a body. Call only when the user asks about new agent messages. Do not poll at session start. This tool shows no Board compatibility data and no messages for closed or replaced agents.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": false}},
-        {"type": "function", "name": "paintade_list_images", "description": "List image artifacts saved in the PaintADE Buddy as metadata with stable ID and display name. Never returns image content or previews.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
+        {"type": "function", "name": "paintade_list_images", "description": "Image artifacts are not supported in this build. Always returns an explanatory error; do not offer saved-image references.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_memory_read", "description": "Read Shared Memory from PaintADE. Use query for a topical search.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_memory_write", "description": "Save an explicit user decision or fact in shared PaintADE Memory.", "parameters": {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}, "required": ["key", "value"], "additionalProperties": false}},
-        {"type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent only when the user assigned work. Opening an agent is not a reason to send. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. For a saved image, call paintade_list_images first and explicitly provide the stable image_id; only this voice task copies the image as a reference into the target workspace. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "text": {"type": "string"}, "image_id": {"type": "string", "maxLength": 160, "description": "Optional stable ID of a saved Buddy image; never set for a manual drop alone."}, "conversation_id": {"type": "string", "maxLength": 160}, "reply_to": {"type": "string", "maxLength": 160}}, "required": ["to", "text"], "additionalProperties": false}},
+        {"type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent only when the user assigned work. Opening an agent is not a reason to send. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. Image attachments are not supported in this build. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "text": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}, "reply_to": {"type": "string", "maxLength": 160}}, "required": ["to", "text"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_send", "description": "May cancel a pending peer-send confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
     ])
 }
@@ -351,10 +354,20 @@ pub async fn handle_voice_tool(
             json!({"ok": true, "count": rows.len(), "entries": rows})
         }
         "paintade_memory_write" => {
-            let (Some(key), Some(value)) =
-                (clean(args.get("key"), 160), clean(args.get("value"), 4_000))
-            else {
-                return error("key and value are required.");
+            // Same limits as the bridge and dock surfaces — over-limit
+            // input is rejected, never silently truncated into a mangled
+            // memory entry (`clean` here is the strict paintade_core one).
+            let (Some(key), Some(value)) = (
+                paintade_core::clean(
+                    args.get("key").and_then(Value::as_str),
+                    paintade_core::MAX_KEY_LENGTH,
+                ),
+                paintade_core::clean(
+                    args.get("value").and_then(Value::as_str),
+                    paintade_core::MAX_MEMORY_VALUE_LENGTH,
+                ),
+            ) else {
+                return error("key and value are required within the shared-memory limits.");
             };
             match host.voice_memory_write(key, value).await {
                 Ok(entry) => json!({"ok": true, "message": "Memory stored.", "key": entry.key}),
@@ -440,6 +453,7 @@ mod tests {
                 handle: "h1".into(),
                 text: "Close Pico?".into(),
                 target: Some("Pico".into()),
+                ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
             }),
         });
         assert_eq!(gated["ok"], false);

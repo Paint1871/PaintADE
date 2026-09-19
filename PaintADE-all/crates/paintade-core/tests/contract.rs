@@ -664,6 +664,76 @@ async fn after_user_direct_delivery_marks_delivered_and_read() {
     store.close().await;
 }
 
+/// `apply_wake_failure` returns `Some` only when the annotate actually ran:
+/// a read, running, terminal, or missing row comes back as `None` untouched.
+/// Callers emit the returned row with `prior = Queued` — an unchanged
+/// terminal row handed back here would re-announce a transition that already
+/// fired (duplicate OS notification and spoken line).
+#[tokio::test]
+async fn apply_wake_failure_only_returns_rows_it_annotated() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(db_path(&dir, "wake.db")).await;
+    // Eligible: still queued and unread — annotated, stays queued.
+    let queued = message("wake-queued", PeerMessageStatus::Queued, None);
+    assert!(store.save_peer_message(&queued).await);
+    let annotated = store
+        .apply_wake_failure("wake-queued")
+        .await
+        .unwrap()
+        .expect("queued unread row is annotated");
+    assert_eq!(annotated.status, PeerMessageStatus::Queued);
+    assert_eq!(
+        annotated.error.as_deref(),
+        Some(paintade_core::WAKE_FAILURE_MESSAGE)
+    );
+    // Delivered + read — the raced row the flush callback must not touch.
+    let mut read = message("wake-read", PeerMessageStatus::Delivered, None);
+    read.delivered_at = Some(1_900.0);
+    read.inbox_read_at = Some(2_000.0);
+    assert!(store.save_peer_message(&read).await);
+    assert!(store
+        .apply_wake_failure("wake-read")
+        .await
+        .unwrap()
+        .is_none());
+    // Queued but already read — exercises the `inbox_read_at` clause alone.
+    let mut queued_read = message("wake-qread", PeerMessageStatus::Queued, None);
+    queued_read.inbox_read_at = Some(2_000.0);
+    assert!(store.save_peer_message(&queued_read).await);
+    assert!(store
+        .apply_wake_failure("wake-qread")
+        .await
+        .unwrap()
+        .is_none());
+    // Terminal — the double-announce regression case.
+    let mut terminal = message("wake-terminal", PeerMessageStatus::Complete, None);
+    terminal.inbox_read_at = Some(2_000.0);
+    terminal.completed_at = Some(2_100.0);
+    assert!(store.save_peer_message(&terminal).await);
+    assert!(store
+        .apply_wake_failure("wake-terminal")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store
+        .apply_wake_failure("wake-missing")
+        .await
+        .unwrap()
+        .is_none());
+    // The raced rows were left untouched.
+    let terminal_row = store
+        .load_peer_message("wake-terminal")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal_row.status, PeerMessageStatus::Complete);
+    assert!(terminal_row.error.is_none());
+    let read_row = store.load_peer_message("wake-read").await.unwrap().unwrap();
+    assert_eq!(read_row.status, PeerMessageStatus::Delivered);
+    assert!(read_row.error.is_none());
+    store.close().await;
+}
+
 #[tokio::test]
 async fn layout_save_is_one_transaction() {
     let dir = TempDir::new().unwrap();

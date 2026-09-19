@@ -69,6 +69,19 @@ pub struct Project {
     pub path: String,
 }
 
+/// `complete_peer_message` result: the current row plus the guarded
+/// update's verdict. `applied` mirrors `update_peer_message`: `true` when
+/// the call was accepted (a real CAS write or an idempotent same-status
+/// terminal confirm), `false` only when the update missed and the row
+/// already held the requested status on reload — a concurrent caller
+/// landed the transition first. The loser may re-broadcast the row but
+/// must not treat it as its own transition (no terminal announce).
+#[derive(Debug, Clone)]
+pub struct PeerCompleteOutcome {
+    pub message: PeerMessage,
+    pub applied: bool,
+}
+
 struct ReadyStore {
     pool: SqlitePool,
     operational: bool,
@@ -359,13 +372,16 @@ impl SessionStore {
     /// still-queued, still-unread message (`canApplyWakeFailure` parity): the
     /// row stays `queued` so a later inbox pull still delivers it, but the
     /// wake-failure note explains why nothing reached the terminal.
+    /// `Ok(Some)` means the annotate actually ran — a read, running, or
+    /// terminal row (or a missing one) returns `Ok(None)` untouched, so a
+    /// late flush callback can never re-broadcast a row it did not change.
     pub async fn apply_wake_failure(&self, id: &str) -> Result<Option<PeerMessage>, StoreError> {
         with_conn!(self, conn, {
             let Some(current) = load_peer_message_conn(conn, id).await? else {
                 return Ok(None);
             };
             if !PeerMessageStatusMachine::can_apply_wake_failure(&current) {
-                return Ok(Some(current));
+                return Ok(None);
             }
             let ok = update_peer_message_conn(
                 conn,
@@ -393,7 +409,7 @@ impl SessionStore {
         expected_status: PeerMessageStatus,
         error: Option<&str>,
         completed_at: f64,
-    ) -> Result<PeerMessage, crate::error::PeerError> {
+    ) -> Result<PeerCompleteOutcome, crate::error::PeerError> {
         use crate::error::{PeerError, PeerStoreOutcome};
         if !self.is_operational().await {
             return Err(PeerError::Persistence);
@@ -413,13 +429,22 @@ impl SessionStore {
         match self.load_peer_message(id).await {
             Ok(current) => {
                 if updated {
-                    current.ok_or(PeerError::Persistence)
+                    current
+                        .ok_or(PeerError::Persistence)
+                        .map(|message| PeerCompleteOutcome {
+                            message,
+                            applied: true,
+                        })
                 } else {
                     PeerStoreOutcome::update_miss(
                         self.is_operational().await,
                         current.as_ref(),
                         status,
                     )
+                    .map(|message| PeerCompleteOutcome {
+                        message,
+                        applied: false,
+                    })
                 }
             }
             Err(_) => Err(PeerError::Persistence),
@@ -1404,6 +1429,14 @@ async fn update_peer_message_conn(
         && status == PeerMessageStatus::Delivered;
     if !PeerMessageStatusMachine::allows_transition(expected_status, status) && !is_inbox_delivery {
         return Ok(false);
+    }
+    // An idempotent terminal retry (`complete` on a completed row) already
+    // holds every COALESCE'd value — the write would only clobber `error`
+    // with the retry's args. Report the row as applied without touching
+    // it. Non-terminal self-transitions still write: `delivered`→`delivered`
+    // inbox pulls carry a fresh `inbox_read_at`.
+    if expected_status == status && status.is_terminal() {
+        return Ok(true);
     }
     let mut sql = String::from(
         "UPDATE peer_messages

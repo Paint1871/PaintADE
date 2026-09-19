@@ -1200,8 +1200,76 @@ PRs 1–5 are **already landed (working tree)** and are not work to do:
 - **OAuth (`oauth.rs`):** `GrokOAuthStore` port — reads the Grok CLI's `~/.grok/auth.json`, refreshes the bearer via OIDC discovery + token endpoint, rewrites the file through `atomic_write_restricted` (0600). No token is copied into `config.json` or exposed to the webview.
 - **TTS (`tts.rs`):** `POST https://api.x.ai/v1/tts` → MP3 → `voice:tts` event; the webview plays the blob. Generation counter invalidates in-flight speech on barge-in (`voice:tts-stop`). Host triggers: confirmation armed ("… needs your attention") and agent closed ("… closed"), gated by `ttsEngine=grok` and suspended while Realtime runs.
 - **Audio (`audio.rs`):** `cpal` mic → mono downmix → linear resample to 24 kHz s16le; speaker queue resamples wire PCM to the device rate. `buffered_ms` backs the delayed `response.create`.
-- **Realtime (`realtime.rs`):** `client_secrets` (300 s) → `wss://api.x.ai/v1/realtime?model=…` with the ephemeral token in the Authorization header; `session.update` carries `grok-transcribe`, server VAD, 24 kHz PCM in/out and the 18 `paintade_*` tools with the verbatim Swift instructions. `GrokToolBatchTracker` port batches tool outputs into one `response.create`. The output gate drops mic frames while assistant audio is scheduled. Completed user utterances resolve a pending confirmation through the same shared slot (`confirm_answer`).
+- **Realtime (`realtime.rs`):** `client_secrets` (300 s) → `wss://api.x.ai/v1/realtime?model=…` with the ephemeral token in the Authorization header; `session.update` carries `grok-transcribe`, server VAD, 24 kHz PCM in/out and the 18 `paintade_*` tools with the Swift instructions minus the image-tray sentences (unsupported here). Audio devices open only after `session.updated` confirms the sent `session.update` was applied (`session.created` alone only proves the socket is live). `GrokToolBatchTracker` port batches tool outputs into one `response.create`; tool dispatch runs on a serial worker queue (Swift `toolQueue` parity) and the delayed continuation as tasks off the receive loop. The output gate drops mic frames while assistant audio is scheduled and re-opens after playback drain, on barge-in, or on cancel. Completed user utterances resolve a pending confirmation through the same shared slot (`confirm_answer`).
 - **Tools (`tools.rs`):** dispatch into the same host methods as typed commands (`send_user`, `voice_spawn`, `close_agent`, `close_browser`, `focus_*`, `preview`, store-backed inbox/memory). Confirm tools may only cancel — `approved: true` is refused. `paintade_list_images` reports image artifacts as unsupported.
-- **Manager (`manager.rs`):** one OAuth store, at most one session, standalone-TTS gate. Commands: `voice_status`, `voice_start`, `voice_stop`, `voice_speak`.
+- **Manager (`manager.rs`):** one OAuth store, at most one session, standalone-TTS gate. The session's `active` flag is per-generation inside the slot, so a dying task's epilogue can never clear a newer session's liveness. TTS and session tasks spawn on the host runtime handle — never ambient `tokio::spawn` — so bridge-dispatch callers (current-thread `block_on`) cannot freeze or panic the speech path. Commands: `voice_status`, `voice_start`, `voice_stop`, `voice_speak`.
 - **Frontend:** mic button in the dock (visible when `voiceInterfaceEnabled`), state label + speaking pulse, transcripts and errors in the existing feedback strip (`source=VOICE`), hidden `<audio>` playback for TTS clips. Settings → Voice controls all of it live.
-- **Caveats:** no Buddy, no image tray, no Fusion PTT, no global hotkey. Onboarding offers Enable Voice only when OAuth is connected. `NSMicrophoneUsageDescription` set via `Info.plist`; CSP gained `media-src 'self' blob:`.
+- **Push-to-talk:** `tauri-plugin-global-shortcut` registers a configurable accelerator (`voicePttEnabled`/`voicePttKey`, default `F6`, Settings → Voice); while held the webview receives `voice:ptt` `true` and starts the same Realtime session the dock toggle would — release stops it. `voice_ptt_bind` keeps track of exactly the registered shortcut, re-binding unregisters it first, and an invalid or OS-taken accelerator returns an error string instead of breaking startup. PTT owns only sessions it started: releasing the key never kills a dock-started session.
+- **Caveats:** no Buddy, no image tray, no image inputs, Grok-only transport. Onboarding offers Enable Voice only when OAuth is connected. `NSMicrophoneUsageDescription` set via `Info.plist`; CSP gained `media-src 'self' blob:`.
+
+### Post-parity additions — attention surface and dock reach (shipped)
+
+Beyond the parity spec, the dock and attention surface gained a small set of
+additions that reuse existing plumbing only — no new trust boundaries.
+
+- **OS notifications for attention events** (`tauri-plugin-notification`,
+  `notification:default` + `core:window:allow-is-focused` for the focus
+  check): fires only while the window is unfocused — a
+  pending safety confirmation, a user/voice task reaching a terminal state
+  (`peer://message` with `user_origin`), or an unexpected provider exit.
+  With TTS `off` this is the only out-of-band attention signal; the OS
+  permission prompt is the gate. The window title gains a `•` marker while
+  a confirmation is pending or any card reads `AGENT · ERROR`.
+- **Spoken task outcomes** (`host.rs::task_terminal_phrase`): a peer row
+  reaching `complete`/`failed` with `sender_agent_id = NULL` announces
+  «X completed the task» / «X could not complete the task» through the
+  existing `voice_notify` path — the walk-away case standalone TTS exists
+  for. Agent-internal peer chatter stays silent. The announce is
+  exactly-once: `emit_peer_message` carries the row's prior status and
+  marks `terminal_transition` only when the status genuinely changed to
+  terminal. `complete_peer_message` reports `applied` — whether the
+  caller's guarded write ran — so an idempotent same-status retry **and**
+  a concurrent `peer_complete` that converges through the CAS-miss path
+  both re-emit the row silently instead of double-announcing, and the
+  store treats the retry as a no-op instead of clobbering `error`.
+- **Spawn with a first task from the dock:** `codex: fix the tests` or
+  `open grok named Rex: review the diff` parses as `open` with `task` and
+  flows through the existing `SpawnArgs.task` → `spawn_card` path — a
+  dangerous first task arms the same 20s confirmation slot like any user
+  send. Previously `provider: task` dead-ended in "No open agent named …".
+  A terminal head (`shell:`, `terminal:`, …) carries the task too, but a
+  plain terminal has no peer inbox — the host refuses `terminal` + task
+  upfront instead of spawning and rolling back, and the dock types the
+  text into the shell as literal input (no ⏎) so the user reviews and
+  runs it. `open <open agent>: task` and `focus <agent>: task` delegate
+  the task as a send — an already-open card is never silently re-spawned
+  and the task text is never dropped. A bare `Codex: task` with an open
+  card literally named "Codex" delegates too — `Name: body` addresses the
+  open card like any other name; spawning that provider uses
+  `open codex: task` or a bare `codex`. A word that heads a command
+  elsewhere stays task content inside the colon body — `codex: remember
+  the tests` delegates the text instead of storing a note. Every parser
+  reads its triggers from the spec before the colon only, so
+  `Keno: close the ticket` sends the task rather than closing Keno,
+  `Keno: check the browser console` does not open a research card, and
+  `Keno: arrange the fixtures` / `Keno: show all the logs` never fire
+  the canvas commands. `close <agent>: task` delegates like
+  `focus <agent>: task` does — the safer read wins and the task text is
+  never dropped.
+- **Reveal workspace:** `reveal <agent>` / `open <agent> folder` /
+  `zeig <agent> ordner` opens the card's workspace in the system file
+  manager. The `reveal_workspace` command resolves the path from the
+  host's own card record and calls the opener plugin Rust-side, so the
+  webview needs no `open_path` permission for an arbitrary location.
+  The resolved workspace path also shows on the card header tooltip.
+- **`edit <file>` dock intent:** opens a workspace file in an editor card
+  (`editor_open` resolves and validates the path host-side); a bare
+  trigger or pure filler opens an untitled card.
+- **`remember: …` / `remember key = value`:** writes a user-authored
+  shared-memory entry through the same `voice_memory_write` path voice
+  uses — agents read it via `paintade_memory_read`. German alias `merke`.
+- **Confirmation countdown:** the safety card counts down the TTL the
+  host armed (`ConfirmationQuestion.ttl_secs`, today
+  `ConfirmationCoordinator::DEFAULT_TTL_SECS`) as a shrinking bar plus
+  "expires in Ns" — the slot no longer expires without explanation, and
+  the displayed lifetime cannot drift from the real one.

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { getConfig, providerProbe, setConfig, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
-import type { ProviderProbeRow } from "./pty";
+import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
+import { getConfig, isTauri, providerProbe, setConfig, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
+import type { ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
 
@@ -13,9 +15,13 @@ type Config = {
   editorCardsEnabled: boolean;
   canvasNavigationEnabled: boolean;
   feedbackStripEnabled: boolean;
+  nowPlayingEnabled: boolean;
+  voicePttEnabled: boolean;
+  voicePttKey: string;
   ttsEngine: string;
   grokRealtimeVoice: string;
   grokRealtimeModel: string;
+  grokRealtimeIdleTimeoutSec: number;
   autoArrangeMode: string;
   scrim: number;
   wallpaper: string | null;
@@ -29,27 +35,28 @@ const DEFAULT_CONFIG: Config = {
   editorCardsEnabled: false,
   canvasNavigationEnabled: false,
   feedbackStripEnabled: true,
+  nowPlayingEnabled: true,
+  voicePttEnabled: false,
+  voicePttKey: "F6",
   ttsEngine: "off",
   grokRealtimeVoice: "eve",
   grokRealtimeModel: "grok-voice-latest",
+  grokRealtimeIdleTimeoutSec: 120,
   autoArrangeMode: "manual",
   scrim: 0.14,
   wallpaper: null,
 };
 
-type Page = "Overview" | "Connections" | "Voice" | "Agent rights" | "Workspace" | "Shortcuts" | "App safety" | "Activity";
-const PAGES: Page[] = ["Overview", "Connections", "Voice", "Agent rights", "Workspace", "Shortcuts", "App safety", "Activity"];
+type Page = "Overview" | "Voice & connections" | "Workspace" | "Safety" | "Shortcuts" | "Activity";
+const PAGES: Page[] = ["Overview", "Voice & connections", "Workspace", "Safety", "Shortcuts", "Activity"];
 
-// Swift SettingsPanel.SettingsCategory — same titles, order and grouping.
-const PAGE_META: Record<Page, { icon: string; subtitle: string; group: string }> = {
-  Overview: { icon: "▦", subtitle: "Your current mode, provider paths, and cost guidance.", group: "SETUP" },
-  Connections: { icon: "⌘", subtitle: "Provider access and local credentials.", group: "SETUP" },
-  Voice: { icon: "◖", subtitle: "Realtime Voice, speech output, and your pixel Buddy.", group: "SETUP" },
-  "Agent rights": { icon: "◇", subtitle: "Permissions for new provider windows and peer work.", group: "WORKSPACE" },
-  Workspace: { icon: "▱", subtitle: "Wallpaper, readability, and card arrangement.", group: "WORKSPACE" },
-  Shortcuts: { icon: "⌨", subtitle: "Keyboard shortcuts and command-center access.", group: "APP" },
-  "App safety": { icon: "⬡", subtitle: "PaintADE confirmations for risky actions.", group: "APP" },
-  Activity: { icon: "▤", subtitle: "A read-only view of this workspace.", group: "APP" },
+const PAGE_META: Record<Page, { icon: string; subtitle: string }> = {
+  Overview: { icon: "▦", subtitle: "Live status and quick jumps into each area." },
+  "Voice & connections": { icon: "◖", subtitle: "Provider access, Grok sign-in, and realtime voice." },
+  Workspace: { icon: "▱", subtitle: "Wallpaper, cards, and how the workspace behaves." },
+  Safety: { icon: "◇", subtitle: "Agent permissions and PaintADE confirmations." },
+  Shortcuts: { icon: "⌨", subtitle: "Keyboard access across the workspace." },
+  Activity: { icon: "▤", subtitle: "A read-only view of this workspace." },
 };
 
 type Tone = "cyan" | "mint" | "amber" | "violet" | "blue";
@@ -60,22 +67,26 @@ type Props = {
   onWallpaperChange: (value: string | null) => void;
   onScrimChange: (value: number) => void;
   onFeedbackStripChange: (value: boolean) => void;
+  onNowPlayingChange: (value: boolean) => void;
   onVoiceEnabledChange: (value: boolean) => void;
+  onPttChange: (enabled: boolean, key: string) => void;
 };
 
-const PERMISSION_ROWS: { value: string; title: string; detail: string }[] = [
-  { value: "normal", title: "Normal", detail: "Provider decides; safe default for new cards" },
-  { value: "auto", title: "Auto", detail: "Provider auto-accept mode for new cards" },
-  { value: "yolo", title: "CLI YOLO", detail: "Skip provider confirmations for new cards" },
+type SegOption<V extends string | number = string | number> = { value: V; title: string; detail?: string; destructive?: boolean };
+
+const PERMISSION_ROWS: SegOption<string>[] = [
+  { value: "normal", title: "Normal", detail: "Provider decides — the safe default" },
+  { value: "auto", title: "Auto", detail: "Provider auto-accept mode" },
+  { value: "yolo", title: "CLI YOLO", detail: "Skips provider confirmations", destructive: true },
 ];
 
-const ARRANGE_ROWS: { value: string; title: string; detail: string }[] = [
+const ARRANGE_ROWS: SegOption<string>[] = [
   { value: "manual", title: "Manual", detail: "Keep positions" },
   { value: "newCards", title: "New cards", detail: "Place new cards only" },
   { value: "automatic", title: "Automatic", detail: "On open/close" },
 ];
 
-const SCRIM_ROWS: { value: number; title: string; detail: string }[] = [
+const SCRIM_ROWS: SegOption<number>[] = [
   { value: 0.08, title: "Light", detail: "More wallpaper visible" },
   { value: 0.14, title: "Balanced", detail: "A readable middle ground" },
   { value: 0.24, title: "Dim", detail: "More contrast behind cards" },
@@ -85,14 +96,14 @@ const SCRIM_ROWS: { value: number; title: string; detail: string }[] = [
 // Swift SettingsPanel parity: three real modes. The legacy "never" file
 // value is a bypass alias the host normalizes to "yolo" on load — it is
 // never a distinct "decline" mode.
-const CONFIRM_ROWS: { value: string; title: string; detail: string; destructive?: boolean }[] = [
+const CONFIRM_ROWS: SegOption<string>[] = [
   { value: "dangerous", title: "Standard", detail: "Confirm dangerous actions only" },
   { value: "always", title: "Strict", detail: "Ask before every provider task" },
-  { value: "yolo", title: "YOLO", detail: "Skip confirmations entirely", destructive: true },
+  { value: "yolo", title: "YOLO", detail: "Skips confirmations entirely", destructive: true },
 ];
 
 // Swift `GrokRealtimeVoice` allowed voices — the host validates the same set.
-const GROK_VOICE_ROWS: { value: string; title: string; detail: string }[] = [
+const GROK_VOICE_ROWS: SegOption<string>[] = [
   { value: "eve", title: "Eve", detail: "Default Grok voice" },
   { value: "ara", title: "Ara", detail: "Warm alto" },
   { value: "leo", title: "Leo", detail: "Calm baritone" },
@@ -100,17 +111,62 @@ const GROK_VOICE_ROWS: { value: string; title: string; detail: string }[] = [
   { value: "sal", title: "Sal", detail: "Soft neutral" },
 ];
 
-const TTS_ROWS: { value: string; title: string; detail: string }[] = [
+const TTS_ROWS: SegOption<string>[] = [
   { value: "off", title: "Off", detail: "No spoken status output" },
-  { value: "grok", title: "Grok TTS", detail: "xAI voices for status phrases such as “Pico needs your attention”" },
+  { value: "grok", title: "Grok TTS", detail: "xAI voices for status phrases" },
 ];
 
-const SHORTCUTS: { key: string; title: string; detail: string }[] = [
-  { key: "⌥ SPACE", title: "Command search", detail: "Search agents and actions" },
-  { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
-  { key: "⌘ ↵", title: "Send raw text", detail: "Send the dock field to the active agent" },
-  { key: "TAB", title: "Autocomplete", detail: "Accept the highlighted suggestion" },
-  { key: "ESC", title: "Close overlay", detail: "Dismiss search, settings, and panels" },
+// `grok_realtime_idle_timeout_sec`: mic silence before a Realtime session
+// ends itself — 0 disables the guard. The host clamps to 0…3600 s.
+const IDLE_ROWS: SegOption<number>[] = [
+  { value: 60, title: "1 min", detail: "Aggressive — saves voice budget" },
+  { value: 120, title: "2 min", detail: "Default balance" },
+  { value: 300, title: "5 min", detail: "Relaxed pauses between turns" },
+  { value: 900, title: "15 min", detail: "Long thinking gaps" },
+  { value: 0, title: "Never", detail: "The session stays open until you stop it" },
+];
+
+const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; title: string; detail: string }[] }[] = [
+  {
+    title: "App-wide",
+    subtitle: "Works even when an agent card is active",
+    rows: [
+      { key: "⌥ SPACE", title: "Command search", detail: "Search agents and actions" },
+      { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
+      { key: "⌥⌘ V", title: "Toggle voice", detail: "Start or stop a Realtime session" },
+      { key: "F6", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, configurable on the Voice page" },
+      { key: "⌘ T", title: "New terminal", detail: "Open a plain shell card" },
+      { key: "⌘ B", title: "New browser", detail: "Open a research card" },
+      { key: "⌃⌘ F", title: "Full screen", detail: "Toggle the window" },
+    ],
+  },
+  {
+    title: "Terminal",
+    subtitle: "While an agent card is focused",
+    rows: [
+      { key: "⌘ F", title: "Find in scrollback", detail: "Search the terminal output" },
+      { key: "ESC", title: "Close find bar", detail: "Clear matches and refocus the shell" },
+    ],
+  },
+  {
+    title: "Command field",
+    subtitle: "While the dock field is focused",
+    rows: [
+      { key: "⌘ ↵", title: "Send raw text", detail: "Send the dock field to the active agent" },
+      { key: "TAB", title: "Autocomplete", detail: "Accept the highlighted suggestion" },
+      { key: "ESC", title: "Close overlay", detail: "Dismiss search, settings, and panels" },
+    ],
+  },
+];
+
+// Discoverable dock commands — the parser ships no help surface of its own,
+// so the settings panel is the one place that teaches the grammar.
+const DOCK_EXAMPLES: { key: string; detail: string }[] = [
+  { key: "codex: fix the tests", detail: "Open a provider with a first task" },
+  { key: "tell Keno: check the build", detail: "Send a task to an open agent" },
+  { key: "remember: builds use pnpm", detail: "Store a note agents can read" },
+  { key: "edit src/main.ts", detail: "Open a workspace file in an editor card" },
+  { key: "reveal Keno", detail: "Show an agent's folder in the file manager" },
 ];
 
 function permissionTitle(mode: string): string {
@@ -131,7 +187,31 @@ function wallpaperTitle(value: string | null): string {
   return resolveWallpaper(value).name;
 }
 
-export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onVoiceEnabledChange }: Props) {
+function idleTitle(seconds: number): string {
+  if (seconds === 0) return "Never";
+  return IDLE_ROWS.find((row) => row.value === seconds)?.title ?? `${Math.round(seconds)} s`;
+}
+
+function oauthBadge(status: VoiceStatus | null): string {
+  if (!status) return "Checking…";
+  return { connected: "Connected", missing: "Missing", expired: "Expired", invalid: "Invalid" }[status.oauth] ?? status.oauth;
+}
+
+// A stored value outside the preset list stays visible as its own segment
+// instead of silently showing nothing selected. Preset order is kept;
+// "Never"/last entries that are not plain numbers stay at the end.
+function withCustom<V extends string | number>(options: SegOption<V>[], current: V, title: string): SegOption<V>[] {
+  if (options.some((row) => row.value === current)) return options;
+  const custom: SegOption<V> = { value: current, title, detail: "Set outside the presets" };
+  const rows = [...options];
+  const insertAt = typeof current === "number" && current !== 0
+    ? rows.findIndex((row) => typeof row.value === "number" && row.value !== 0 && (row.value as number) > (current as number))
+    : -1;
+  rows.splice(insertAt === -1 ? rows.length - 1 : insertAt, 0, custom);
+  return rows;
+}
+
+export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange }: Props) {
   const [page, setPage] = useState<Page>(() => {
     // Dev-only: `?settings=<page>` deep-links a page for visual preview.
     const requested = import.meta.env.DEV
@@ -142,7 +222,8 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   const [config, setConfigState] = useState<Config>(DEFAULT_CONFIG);
   const [probes, setProbes] = useState<ProviderProbeRow[]>([]);
   const [activity, setActivity] = useState<{ agents: AgentCard[]; browsers: number; persistenceOk: boolean } | null | undefined>(undefined);
-  const [voice, setVoice] = useState<{ oauth: string; detail: string; realtime: boolean } | null>(null);
+  const [voice, setVoice] = useState<VoiceStatus | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [offset, setOffset] = useState<{ x: number; y: number } | null>(null);
   const cardRef = useRef<HTMLElement>(null);
   const dragRef = useRef<{ pointer: number; startX: number; startY: number; baseX: number; baseY: number } | null>(null);
@@ -165,8 +246,8 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
 
   useEffect(() => {
     let alive = true;
-    if (page === "Overview" || page === "Connections") void providerProbe().then((list) => { if (alive) setProbes(list); }).catch(() => {});
-    if (page === "Voice" || page === "Connections") void voiceStatus().then((status) => { if (alive) setVoice(status); }).catch(() => {});
+    if (page === "Overview" || page === "Voice & connections") void providerProbe().then((list) => { if (alive) setProbes(list); }).catch(() => {});
+    if (page === "Overview" || page === "Voice & connections") void voiceStatus().then((status) => { if (alive) setVoice(status); }).catch(() => {});
     if (page === "Activity") {
       setActivity(undefined);
       void workspaceSnapshot()
@@ -191,7 +272,9 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         if (key === "wallpaper") onWallpaperChange(typeof value === "string" ? value : null);
         if (key === "scrim" && typeof value === "number") onScrimChange(value);
         if (key === "feedbackStripEnabled" && typeof value === "boolean") onFeedbackStripChange(value);
+        if (key === "nowPlayingEnabled" && typeof value === "boolean") onNowPlayingChange(value);
         if (key === "voiceInterfaceEnabled" && typeof value === "boolean") onVoiceEnabledChange(value);
+        if (key === "voicePttEnabled" || key === "voicePttKey") onPttChange(next.voicePttEnabled, next.voicePttKey);
         onFeedback("Settings saved.");
       })
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
@@ -201,13 +284,10 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   const onDragStart = useCallback((event: React.PointerEvent) => {
     if ((event.target as HTMLElement).closest("button, a, input, select, textarea")) return;
     if (event.button !== 0) return;
-    const card = cardRef.current;
-    if (!card) return;
-    const rect = card.getBoundingClientRect();
+    if (!cardRef.current) return;
     const base = offset ?? { x: 0, y: 0 };
     dragRef.current = { pointer: event.pointerId, startX: event.clientX, startY: event.clientY, baseX: base.x, baseY: base.y };
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    void rect;
   }, [offset]);
 
   const onDragMove = useCallback((event: React.PointerEvent) => {
@@ -229,79 +309,90 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   }, []);
 
   const installedCount = probes.filter((probe) => probe.installed).length;
+  const shortcutCount = SHORTCUT_GROUPS.reduce((count, group) => count + group.rows.length, 0);
+  const arrangeTitle = ARRANGE_ROWS.find((row) => row.value === config.autoArrangeMode)?.title ?? config.autoArrangeMode;
 
-  // Swift `statusSummary(for:)` — one tinted strip per page.
+  // Per-page tinted strip — every value is derived from live config/status,
+  // so the strip never claims a state the workspace is not actually in.
   const summary = (() => {
     switch (page) {
-      case "Overview":
-        return { icon: "▦", title: "Text only", detail: "Speech output: Off · Realtime: Disabled", tone: "cyan" as Tone };
-      case "Connections": {
-        if (probes.length === 0) return { icon: "✓", title: "Checking provider paths…", detail: "Provider CLIs are probed on demand", tone: "cyan" as Tone };
-        const ok = installedCount > 0;
-        return {
-          icon: "✓",
-          title: ok ? "Provider access ready" : "No provider CLI found",
-          detail: `Cloud access is optional · ${installedCount}/${probes.length} provider CLIs on PATH`,
-          tone: (ok ? "mint" : "amber") as Tone,
-        };
+      case "Overview": {
+        const mode = config.voiceInterfaceEnabled ? "Voice controls on" : "Text only";
+        const tts = config.ttsEngine === "grok" ? "Grok TTS" : "TTS off";
+        const tone: Tone = voice?.realtime ? "mint" : config.confirmMode === "yolo" || config.agentPermissionMode === "yolo" ? "amber" : "cyan";
+        return { icon: "▦", title: mode, detail: `${tts} · ${installedCount}/${probes.length || "…"} providers · ${confirmTitle(config.confirmMode)} confirmations`, tone };
       }
-      case "Voice":
-        return { icon: "◖", title: "Text only", detail: "Speech input: Off · Output: Off · Realtime: Disabled · Buddy off", tone: "cyan" as Tone };
-      case "Agent rights": {
-        const mode = config.agentPermissionMode;
-        return {
-          icon: "◇",
-          title: `Agent rights: ${permissionTitle(mode)}`,
-          detail: "Session-scoped · applies to new provider cards only",
-          tone: (mode === "yolo" ? "amber" : "cyan") as Tone,
-        };
+      case "Voice & connections": {
+        const access = probes.length === 0 ? "Checking…" : `${installedCount}/${probes.length} provider CLIs`;
+        const mode = voice?.realtime ? "Realtime live" : config.voiceInterfaceEnabled ? "Voice controls" : "Text only";
+        const tone: Tone = voice?.realtime ? "mint" : voice && voice.oauth !== "connected" ? "amber" : "cyan";
+        return { icon: "◖", title: mode, detail: `${access} · Grok ${oauthBadge(voice).toLowerCase()}`, tone };
       }
       case "Workspace":
         return {
           icon: "▱",
-          title: "Workspace status",
-          detail: `Wallpaper: ${wallpaperTitle(config.wallpaper)} · Dimming: ${scrimTitle(config.scrim)} · Layout: ${{ manual: "Manual", newCards: "New cards", automatic: "Automatic" }[config.autoArrangeMode] ?? config.autoArrangeMode}`,
+          title: "Workspace",
+          detail: `Wallpaper: ${wallpaperTitle(config.wallpaper)} · Dimming: ${scrimTitle(config.scrim)} · Layout: ${arrangeTitle}`,
           tone: "cyan" as Tone,
         };
-      case "Shortcuts":
-        return { icon: "⌨", title: "2 active shortcuts", detail: "Voice controls off · ⌥Space Search · ⌘, Settings", tone: "blue" as Tone };
-      case "App safety":
+      case "Safety": {
+        const risky = config.confirmMode === "yolo" || config.agentPermissionMode === "yolo";
         return {
-          icon: "⬡",
-          title: `App confirmations: ${confirmTitle(config.confirmMode)}`,
-          detail: "PaintADE only · agent rights are configured separately",
-          tone: (config.confirmMode === "yolo" ? "amber" : "mint") as Tone,
+          icon: "◇",
+          title: "Two separate scopes",
+          detail: `Agent rights: ${permissionTitle(config.agentPermissionMode)} · Confirmations: ${confirmTitle(config.confirmMode)}`,
+          tone: (risky ? "amber" : "mint") as Tone,
         };
+      }
+      case "Shortcuts":
+        return { icon: "⌨", title: `${shortcutCount} shortcuts`, detail: "⌥Space Search · ⌘, Settings · ⌥⌘V Voice", tone: "blue" as Tone };
       case "Activity":
         return { icon: "▤", title: "Read-only workspace view", detail: "Visible agents and research cards", tone: "cyan" as Tone };
     }
   })();
 
-  const groups: { title: string; items: Page[] }[] = [];
-  for (const item of PAGES) {
-    const group = PAGE_META[item].group;
-    if (groups[groups.length - 1]?.title === group) groups[groups.length - 1].items.push(item);
-    else groups.push({ title: group, items: [item] });
-  }
+  // A group of related settings rendered as one card with hairline rows.
+  const Rows = ({ children }: { children: ReactNode }) => <div className="settings-rows">{children}</div>;
 
-  const OptionRow = ({ title, detail, selected, destructive, onPick, disabled }: { title: string; detail?: string; selected: boolean; destructive?: boolean; disabled?: boolean; onPick: () => void }) => (
-    <button
-      type="button"
-      className={`settings-option${selected ? " is-selected" : ""}${destructive ? " is-destructive" : ""}`}
-      role="radio"
-      aria-checked={selected}
-      disabled={disabled}
-      onClick={onPick}
-    >
-      <span className="settings-option-marker" aria-hidden="true">{selected ? "◉" : "○"}</span>
-      <span className="settings-option-text"><strong>{title}</strong>{detail ? <small>{detail}</small> : null}</span>
-    </button>
+  const Row = ({ title, desc, children }: { title: string; desc?: string; children?: ReactNode }) => (
+    <div className="settings-row">
+      <span className="settings-row-text"><strong>{title}</strong>{desc ? <small>{desc}</small> : null}</span>
+      {children}
+    </div>
   );
 
-  const InfoRow = ({ icon, tone: rowTone, title, detail }: { icon: string; tone?: Tone; title: string; detail: string }) => (
-    <div className="settings-info-row">
+  const Seg = ({ value, options, onPick, label }: { value: string | number; options: SegOption[]; onPick: (value: string | number) => void; label: string }) => (
+    <div className="settings-seg" role="radiogroup" aria-label={label}>
+      {options.map((option) => (
+        <button
+          type="button"
+          key={String(option.value)}
+          className={`settings-seg-item${option.value === value ? " is-selected" : ""}${option.destructive ? " is-destructive" : ""}`}
+          role="radio"
+          aria-checked={option.value === value}
+          onClick={() => onPick(option.value)}
+        >
+          {option.title}
+        </button>
+      ))}
+    </div>
+  );
+
+  // One row per setting: the description shows what the selected option does.
+  const SegRow = ({ title, desc, value, options, onPick }: { title: string; desc?: string; value: string | number; options: SegOption[]; onPick: (value: string | number) => void }) => {
+    const selected = options.find((option) => option.value === value);
+    return <Row title={title} desc={selected?.detail ?? desc}><Seg value={value} options={options} onPick={onPick} label={title} /></Row>;
+  };
+
+  const Toggle = ({ on, onChange, label }: { on: boolean; onChange: (value: boolean) => void; label: string }) => (
+    <button type="button" className={`settings-toggle${on ? " is-on" : ""}`} role="switch" aria-checked={on} aria-label={label} onClick={() => onChange(!on)}><i /></button>
+  );
+
+  const StatRow = ({ icon, tone: rowTone, title, detail, badge }: { icon: string; tone?: Tone; title: string; detail: string; badge?: string }) => (
+    <div className="settings-row">
       <span className={`settings-info-icon is-${rowTone ?? "cyan"}`} aria-hidden="true">{icon}</span>
-      <span className="settings-info-text"><strong>{title}</strong><small>{detail}</small></span>
+      <span className="settings-row-text"><strong>{title}</strong><small>{detail}</small></span>
+      {badge ? <span className="settings-badge">{badge}</span> : null}
     </div>
   );
 
@@ -332,22 +423,18 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
               <span>SETTINGS</span>
             </div>
             <div className="settings-side-scroll">
-              {groups.map((group) => (
-                <div className="settings-side-group" key={group.title}>
-                  <span className="settings-side-label">{group.title}</span>
-                  {group.items.map((item) => (
-                    <button
-                      type="button"
-                      className={`settings-side-item${page === item ? " is-selected" : ""}`}
-                      key={item}
-                      onClick={() => setPage(item)}
-                      aria-current={page === item ? "page" : undefined}
-                    >
-                      <span className="settings-side-icon" aria-hidden="true">{PAGE_META[item].icon}</span>
-                      {item}
-                    </button>
-                  ))}
-                </div>
+              {PAGES.map((item) => (
+                <button
+                  type="button"
+                  className={`settings-side-item${page === item ? " is-selected" : ""}`}
+                  key={item}
+                  onClick={() => setPage(item)}
+                  aria-current={page === item ? "page" : undefined}
+                >
+                  <span className="settings-side-icon" aria-hidden="true">{PAGE_META[item].icon}</span>
+                  {item}
+                  {item === "Voice & connections" && voice?.realtime ? <span className="settings-live-dot settings-side-live" title="Realtime session live" /> : null}
+                </button>
               ))}
             </div>
             <div className="settings-side-foot"><span className="settings-live-dot" /> LOCAL DESKTOP</div>
@@ -378,14 +465,17 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                   <section className="settings-section">
                     <SectionLabel title="Current setup" subtitle="A quick read of what PaintADE will use right now" />
                     <div className="settings-metric-grid">
-                      <div className="settings-metric"><span className="settings-info-icon is-cyan">⌘</span><strong>Interaction</strong><small>Text only · Buddy hidden</small></div>
-                      <div className="settings-metric"><span className="settings-info-icon is-mint">◍</span><strong>Speech output</strong><small>Off · visual feedback only</small></div>
+                      <div className="settings-metric"><span className="settings-info-icon is-cyan">⌘</span><strong>Interaction</strong><small>{config.voiceInterfaceEnabled ? (voice?.realtime ? "Voice · session live" : "Voice controls in the dock") : "Text only"}</small></div>
+                      <div className="settings-metric"><span className={`settings-info-icon ${config.ttsEngine === "grok" ? "is-mint" : "is-cyan"}`}>◍</span><strong>Speech output</strong><small>{TTS_ROWS.find((row) => row.value === config.ttsEngine)?.title ?? config.ttsEngine}</small></div>
                       <div className="settings-metric"><span className={`settings-info-icon ${installedCount > 0 ? "is-mint" : "is-amber"}`}>✓</span><strong>Provider CLIs</strong><small>{probes.length === 0 ? "Checking…" : `${installedCount}/${probes.length} on PATH`}</small></div>
-                      <div className="settings-metric"><span className="settings-info-icon is-cyan">▱</span><strong>Layout</strong><small>{ARRANGE_ROWS.find((row) => row.value === config.autoArrangeMode)?.title ?? config.autoArrangeMode} arrangement</small></div>
+                      <div className="settings-metric"><span className="settings-info-icon is-cyan">▱</span><strong>Layout</strong><small>{arrangeTitle} arrangement</small></div>
+                      <div className="settings-metric"><span className={`settings-info-icon ${config.confirmMode === "yolo" ? "is-amber" : "is-mint"}`}>⬡</span><strong>Confirmations</strong><small>{confirmTitle(config.confirmMode)}</small></div>
+                      <div className="settings-metric"><span className={`settings-info-icon ${config.agentPermissionMode === "yolo" ? "is-amber" : "is-mint"}`}>◇</span><strong>Agent rights</strong><small>{permissionTitle(config.agentPermissionMode)}</small></div>
                     </div>
                     <div className="settings-pill-row">
-                      <button type="button" className="settings-pill is-emphasis" onClick={() => setPage("Voice")}>Voice settings</button>
-                      <button type="button" className="settings-pill" onClick={() => setPage("Connections")}>Connections</button>
+                      <button type="button" className="settings-pill is-emphasis" onClick={() => setPage("Voice & connections")}>Voice & connections</button>
+                      <button type="button" className="settings-pill" onClick={() => setPage("Workspace")}>Workspace</button>
+                      <button type="button" className="settings-pill" onClick={() => setPage("Safety")}>Safety</button>
                     </div>
                   </section>
 
@@ -404,77 +494,90 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                     )}
                   </section>
 
-                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>About this port</strong><p>Realtime API-key voice is not connected in this desktop build. Voice and TTS stay off unless a later release adds their runtime.</p></div></div>
+                  <section className="settings-section">
+                    <SectionLabel title="App" subtitle="Signed updates over GitHub Releases" />
+                    <Rows>
+                      <Row title="Updates" desc={updateStatus ?? "Check the latest release and install it in place."}>
+                        <button
+                          type="button"
+                          className="settings-row-btn"
+                          disabled={updateStatus === "Checking…" || updateStatus?.endsWith("downloading…")}
+                          onClick={() => {
+                            if (!isTauri()) { setUpdateStatus("Only the desktop build can self-update."); return; }
+                            setUpdateStatus("Checking…");
+                            void checkForUpdate()
+                              .then(async (update) => {
+                                if (!update) { setUpdateStatus("You are on the latest version."); return; }
+                                setUpdateStatus(`v${update.version} available — downloading…`);
+                                await update.downloadAndInstall();
+                                setUpdateStatus(`v${update.version} installed — restart PaintADE to finish.`);
+                              })
+                              .catch((error: unknown) => setUpdateStatus(`Check failed: ${String(error)}`));
+                          }}
+                        >
+                          Check
+                        </button>
+                      </Row>
+                    </Rows>
+                  </section>
+
+                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>About this port</strong><p>Realtime voice runs over the Grok CLI OAuth session — there is no generic API-key voice transport in this build.</p></div></div>
                 </>
               ) : null}
 
-              {page === "Connections" ? (
+              {page === "Voice & connections" ? (
                 <>
                   <section className="settings-section">
                     <SectionLabel title="Provider access" subtitle="Sign-in and tokens stay in each provider's own setup" />
-                    <InfoRow icon="✓" tone={installedCount > 0 ? "mint" : "amber"} title="Provider CLIs" detail={probes.length === 0 ? "Checking provider paths…" : `${installedCount}/${probes.length} found on PATH — verified again when a card starts`} />
-                    <InfoRow icon="◍" tone="violet" title="Grok sign-in" detail="Managed by the Grok CLI; PaintADE does not copy tokens." />
-                    <OptionRow title="ACP adapter" detail="Provider-specific transport selection is still being verified. Standard PTY cards and the peer bridge remain active." selected={config.acpEnabled} disabled onPick={() => {}} />
-                  </section>
-                </>
-              ) : null}
-
-              {page === "Voice" ? (
-                <>
-                  <section className="settings-section">
-                    <SectionLabel title="Grok sign-in" subtitle="PaintADE uses the Grok CLI OAuth session — no separate token is stored" />
-                    <InfoRow
-                      icon={voice?.oauth === "connected" ? "✓" : voice?.oauth === "expired" ? "↻" : "◍"}
-                      tone={voice?.oauth === "connected" ? "mint" : voice ? "amber" : "violet"}
-                      title={voice?.realtime ? "Realtime active" : "Grok OAuth"}
-                      detail={voice ? voice.detail : "Checking the Grok session…"}
-                    />
+                    <Rows>
+                      <StatRow icon="✓" tone={installedCount > 0 ? "mint" : "amber"} title="Provider CLIs" detail={probes.length === 0 ? "Checking provider paths…" : "Verified again when a card starts"} badge={probes.length === 0 ? undefined : `${installedCount}/${probes.length} on PATH`} />
+                      <StatRow icon="◍" tone={voice?.oauth === "connected" ? "mint" : voice ? "amber" : "violet"} title="Grok sign-in" detail={voice ? voice.detail : "Managed by the Grok CLI; PaintADE does not copy tokens."} badge={oauthBadge(voice)} />
+                      <Row title="ACP adapter" desc="Provider-specific transport is still being verified — PTY cards and the peer bridge stay active."><span className="settings-badge">Later</span></Row>
+                    </Rows>
                     {voice && voice.oauth !== "connected" ? (
                       <p className="settings-footnote">Authorize once in the Grok CLI — PaintADE reads <code>~/.grok/auth.json</code> and refreshes it; expired sessions still recover via the refresh token.</p>
                     ) : null}
                   </section>
 
                   <section className="settings-section">
-                    <SectionLabel title="Interaction mode" subtitle="Voice is optional; the command field always remains available" />
-                    <OptionRow title="Text only" detail="No microphone, no Realtime session. The mic button stays hidden." selected={!config.voiceInterfaceEnabled} onPick={() => update("voiceInterfaceEnabled", false)} />
-                    <OptionRow title="Voice controls" detail="Mic button in the dock starts a Grok Realtime session that can assign tasks to agents." selected={config.voiceInterfaceEnabled} onPick={() => update("voiceInterfaceEnabled", true)} />
-                  </section>
-
-                  <section className="settings-section">
-                    <SectionLabel title="Speech output" subtitle="Standalone TTS speaks status phrases while Realtime is not running" />
-                    {TTS_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.ttsEngine === row.value} onPick={() => update("ttsEngine", row.value)} />
-                    ))}
-                    <button
-                      type="button"
-                      className="settings-pill"
-                      disabled={config.ttsEngine !== "grok" || voice?.oauth !== "connected"}
-                      title={config.ttsEngine !== "grok" ? "Pick the Grok TTS engine first" : voice?.oauth !== "connected" ? "Grok sign-in required" : "Play a short Grok TTS sample"}
-                      onClick={() => { void voiceSpeak("PaintADE. The voice is ready.").catch((error: unknown) => onFeedback(String(error))); }}
-                    >
-                      Test voice
-                    </button>
-                  </section>
-
-                  <section className="settings-section">
-                    <SectionLabel title="Grok voice" subtitle={`${config.grokRealtimeModel} · shared by Realtime and TTS`} />
-                    {GROK_VOICE_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.grokRealtimeVoice === row.value} onPick={() => update("grokRealtimeVoice", row.value)} />
-                    ))}
-                  </section>
-
-                  <p className="settings-footnote">Realtime asks for microphone permission on first start. Voice commands that need safety confirmation still wait for your spoken or typed yes — the voice layer can never approve its own requests.</p>
-                </>
-              ) : null}
-
-              {page === "Agent rights" ? (
-                <>
-                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>New cards only</strong><p>This setting is captured when a provider card opens. Existing cards keep their current permission mode.</p></div></div>
-                  <section className="settings-section">
-                    <SectionLabel title="Agent rights" subtitle="Provider permissions for new cards" />
-                    {PERMISSION_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.agentPermissionMode === row.value} destructive={row.value === "yolo"} onPick={() => update("agentPermissionMode", row.value)} />
-                    ))}
+                    <SectionLabel title="Voice" subtitle="Realtime runs over the Grok OAuth session — no separate token is stored" />
+                    <Rows>
+                      <Row title="Voice controls" desc="Mic button in the dock starts a Grok Realtime session that can assign tasks to agents.">
+                        <Toggle on={config.voiceInterfaceEnabled} onChange={(value) => update("voiceInterfaceEnabled", value)} label="Voice controls" />
+                      </Row>
+                      <Row title="Push-to-talk" desc="Hold the key anywhere — even outside the app — to run a Realtime session; releasing stops it. Needs voice controls on.">
+                        <Toggle on={config.voicePttEnabled} onChange={(value) => update("voicePttEnabled", value)} label="Push-to-talk" />
+                      </Row>
+                      {config.voicePttEnabled ? (
+                        <Row title="Talk key" desc="Accelerator syntax — e.g. F6, F9 or CommandOrControl+Alt+V. Blur or Enter applies; a taken key reports an error in the feedback strip.">
+                          <input
+                            className="settings-text-input"
+                            type="text"
+                            spellCheck={false}
+                            aria-label="Push-to-talk key"
+                            key={config.voicePttKey}
+                            defaultValue={config.voicePttKey}
+                            onBlur={(event) => { const value = event.target.value.trim(); if (value && value !== config.voicePttKey) update("voicePttKey", value); }}
+                            onKeyDown={(event) => { if (event.key === "Enter") (event.target as HTMLInputElement).blur(); }}
+                          />
+                        </Row>
+                      ) : null}
+                      <Row title="Speech output" desc={TTS_ROWS.find((row) => row.value === config.ttsEngine)?.detail}>
+                        <Seg value={config.ttsEngine} options={TTS_ROWS} onPick={(value) => update("ttsEngine", value)} label="Speech output" />
+                        <button
+                          type="button"
+                          className="settings-row-btn"
+                          disabled={config.ttsEngine !== "grok" || voice?.oauth !== "connected"}
+                          title={config.ttsEngine !== "grok" ? "Pick the Grok TTS engine first" : voice?.oauth !== "connected" ? "Grok sign-in required" : "Play a short Grok TTS sample"}
+                          onClick={() => { void voiceSpeak("PaintADE. The voice is ready.").catch((error: unknown) => onFeedback(String(error))); }}
+                        >
+                          Test
+                        </button>
+                      </Row>
+                      <SegRow title="Grok voice" desc={config.grokRealtimeModel} value={config.grokRealtimeVoice} options={GROK_VOICE_ROWS} onPick={(value) => update("grokRealtimeVoice", value)} />
+                      <SegRow title="Idle timeout" value={config.grokRealtimeIdleTimeoutSec} options={withCustom(IDLE_ROWS, config.grokRealtimeIdleTimeoutSec, idleTitle(config.grokRealtimeIdleTimeoutSec))} onPick={(value) => update("grokRealtimeIdleTimeoutSec", value)} />
+                    </Rows>
+                    <p className="settings-footnote">Realtime asks for microphone permission on first start. Gated actions still wait for your spoken or typed yes — the voice layer can never approve its own requests.</p>
                   </section>
                 </>
               ) : null}
@@ -482,14 +585,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
               {page === "Workspace" ? (
                 <>
                   <section className="settings-section">
-                    <SectionLabel title="Wallpaper dimming" subtitle="Adjust how much the wallpaper recedes behind the UI" />
-                    {SCRIM_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={Math.abs(config.scrim - row.value) < 0.035} onPick={() => update("scrim", row.value)} />
-                    ))}
-                  </section>
-
-                  <section className="settings-section">
-                    <SectionLabel title="Pixel wallpaper" subtitle="Choose a motif for the canvas" />
+                    <SectionLabel title="Wallpaper" subtitle="Choose a motif for the canvas" />
                     <div className="wallpaper-options" role="group" aria-label="Canvas wallpaper">
                       {WALLPAPERS.map((wallpaper) => (
                         <button
@@ -521,66 +617,91 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                   </section>
 
                   <section className="settings-section">
-                    <SectionLabel title="Card arrangement" subtitle="How new and existing agents are placed" />
-                    {ARRANGE_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.autoArrangeMode === row.value} onPick={() => update("autoArrangeMode", row.value)} />
-                    ))}
+                    <SectionLabel title="Cards & appearance" subtitle="How the canvas looks and arranges itself" />
+                    <Rows>
+                      <SegRow title="Wallpaper dimming" value={config.scrim} options={withCustom(SCRIM_ROWS, config.scrim, scrimTitle(config.scrim))} onPick={(value) => update("scrim", value)} />
+                      <SegRow title="Card arrangement" value={config.autoArrangeMode} options={ARRANGE_ROWS} onPick={(value) => update("autoArrangeMode", value)} />
+                      <Row title="Editor cards" desc="Session-only scratch documents — not restored after restart.">
+                        <Toggle on={config.editorCardsEnabled} onChange={(value) => update("editorCardsEnabled", value)} label="Editor cards" />
+                      </Row>
+                      <Row title="Command feedback strip" desc="Status line and short history above the dock — commands still run when hidden.">
+                        <Toggle on={config.feedbackStripEnabled} onChange={(value) => update("feedbackStripEnabled", value)} label="Command feedback strip" />
+                      </Row>
+                      <Row title="Now playing chip" desc="Shows the current track — Spotify, Music or an MPRIS player — in the canvas corner.">
+                        <Toggle on={config.nowPlayingEnabled} onChange={(value) => update("nowPlayingEnabled", value)} label="Now playing chip" />
+                      </Row>
+                    </Rows>
                     <p className="settings-footnote">Arrange remains available from the command dock.</p>
                   </section>
+                </>
+              ) : null}
 
+              {page === "Safety" ? (
+                <>
+                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>Two separate scopes</strong><p>Agent rights decide what provider CLIs may do on their own. App confirmations are PaintADE's own prompts for risky actions — one does not change the other.</p></div></div>
                   <section className="settings-section">
-                    <SectionLabel title="Editor cards" subtitle="Session-only scratch documents" />
-                    <OptionRow title="Session-only editor cards" detail="Editor documents are not restored after restart." selected={config.editorCardsEnabled} onPick={() => update("editorCardsEnabled", !config.editorCardsEnabled)} />
+                    <SectionLabel title="Agent rights" subtitle="Provider permissions — captured when a card opens; existing cards keep their mode" />
+                    <Rows>
+                      <SegRow title="New card permissions" value={config.agentPermissionMode} options={PERMISSION_ROWS} onPick={(value) => update("agentPermissionMode", value)} />
+                    </Rows>
                   </section>
-
                   <section className="settings-section">
-                    <SectionLabel title="Command feedback" subtitle="The status line and short history above the dock" />
-                    <OptionRow title="Command feedback strip" detail="When off, commands still run — the dock just stops showing the status line." selected={config.feedbackStripEnabled} onPick={() => update("feedbackStripEnabled", !config.feedbackStripEnabled)} />
+                    <SectionLabel title="App safety" subtitle="PaintADE confirmations for risky tasks and closing cards" />
+                    <Rows>
+                      <SegRow title="App confirmations" value={config.confirmMode} options={CONFIRM_ROWS} onPick={(value) => update("confirmMode", value)} />
+                    </Rows>
+                    <p className="settings-footnote">Gated actions share a single 20-second confirmation slot.</p>
                   </section>
                 </>
               ) : null}
 
               {page === "Shortcuts" ? (
-                <section className="settings-section">
-                  <SectionLabel title="Keyboard shortcuts" subtitle="Works even when an agent card is active" />
-                  {SHORTCUTS.map((row) => (
-                    <div className="settings-shortcut-row" key={row.key}>
-                      <kbd>{row.key}</kbd>
-                      <span className="settings-shortcut-text"><strong>{row.title}</strong><small>{row.detail}</small></span>
-                    </div>
-                  ))}
-                  <p className="settings-footnote">Shortcuts are collected here intentionally. Cross-platform builds use Ctrl where ⌘ is unavailable.</p>
-                </section>
-              ) : null}
-
-              {page === "App safety" ? (
                 <>
-                  <div className="settings-callout is-amber"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>PaintADE confirmations only</strong><p>These confirmations are separate from provider permissions. Configure new-agent rights under Agent rights.</p></div></div>
+                  {SHORTCUT_GROUPS.map((group) => (
+                    <section className="settings-section" key={group.title}>
+                      <SectionLabel title={group.title} subtitle={group.subtitle} />
+                      <Rows>
+                        {group.rows.map((row) => (
+                          <div className="settings-row" key={row.key}>
+                            <kbd className="settings-key">{row.key}</kbd>
+                            <span className="settings-row-text"><strong>{row.title}</strong><small>{row.detail}</small></span>
+                          </div>
+                        ))}
+                      </Rows>
+                    </section>
+                  ))}
                   <section className="settings-section">
-                    <SectionLabel title="App confirmations" subtitle="For risky tasks and closing cards" />
-                    {CONFIRM_ROWS.map((row) => (
-                      <OptionRow key={row.value} title={row.title} detail={row.detail} selected={config.confirmMode === row.value} destructive={row.destructive} onPick={() => update("confirmMode", row.value)} />
-                    ))}
-                    <p className="settings-footnote">Gated actions share a single 20-second confirmation slot.</p>
+                    <SectionLabel title="Try in the dock" subtitle="Things you can type straight into the command field" />
+                    <Rows>
+                      {DOCK_EXAMPLES.map((row) => (
+                        <div className="settings-row" key={row.key}>
+                          <span className="settings-row-text"><strong>{row.key}</strong><small>{row.detail}</small></span>
+                        </div>
+                      ))}
+                    </Rows>
                   </section>
+                  <p className="settings-footnote">Cross-platform builds use Ctrl where ⌘ is unavailable.</p>
                 </>
               ) : null}
 
               {page === "Activity" ? (
                 <section className="settings-section">
                   <SectionLabel title="Workspace status" subtitle="A read-only snapshot of the open workspace" />
-                  <InfoRow
-                    icon="◉"
-                    tone={activity && !activity.persistenceOk ? "amber" : "cyan"}
-                    title={activity === undefined ? "Loading…" : activity === null ? "Snapshot unavailable" : activity.persistenceOk ? "Persistence healthy" : "Persistence error"}
-                    detail="PaintADE Desktop uses its own data folder and does not open the Swift app's database."
-                  />
-                  {activity ? (
-                    <>
-                      <InfoRow icon="◈" title="Agent cards" detail={activity.agents.length === 0 ? "No active agents" : `${activity.agents.length} visible in this workspace`} />
-                      <InfoRow icon="▱" title="Research cards" detail={activity.browsers === 0 ? "No browser cards" : `${activity.browsers} browser card${activity.browsers === 1 ? "" : "s"}`} />
-                    </>
-                  ) : null}
+                  <Rows>
+                    <StatRow
+                      icon="◉"
+                      tone={activity && !activity.persistenceOk ? "amber" : "cyan"}
+                      title={activity === undefined ? "Loading…" : activity === null ? "Snapshot unavailable" : "Persistence"}
+                      detail="PaintADE Desktop uses its own data folder and does not open the Swift app's database."
+                      badge={activity ? (activity.persistenceOk ? "Healthy" : "Error") : undefined}
+                    />
+                    {activity ? (
+                      <>
+                        <StatRow icon="◈" title="Agent cards" detail={activity.agents.length === 0 ? "No active agents" : "Visible in this workspace"} badge={String(activity.agents.length)} />
+                        <StatRow icon="▱" title="Research cards" detail={activity.browsers === 0 ? "No browser cards" : "Browser card" + (activity.browsers === 1 ? "" : "s")} badge={String(activity.browsers)} />
+                      </>
+                    ) : null}
+                  </Rows>
                   {activity && activity.agents.length > 0 ? (
                     <div className="settings-activity-list">
                       {activity.agents.map((agent) => (

@@ -79,6 +79,15 @@ export function FeedbackStrip({ entries, initiallyExpanded = false }: FeedbackSt
     };
   }, [expanded]);
 
+  // Row ages read off Date.now() — re-render on a slow tick while the
+  // history is open so the "…s/…m" column cannot go stale.
+  const [, setAgeTick] = useState(0);
+  useEffect(() => {
+    if (!expanded) return;
+    const timer = window.setInterval(() => setAgeTick((tick) => tick + 1), 15_000);
+    return () => window.clearInterval(timer);
+  }, [expanded]);
+
   return (
     <div className={`pa-feedback-wrap${expanded ? " is-expanded" : ""}`} ref={wrapRef}>
       {expanded ? (

@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import type { AgentStatusEvent } from "@paintade/protocol";
@@ -18,12 +19,29 @@ export function focusTerminal(agentId: string): void {
   terminalRegistry.get(agentId)?.focus();
 }
 
+const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform ?? "");
+
+/// Scrollback find decorations — dim glass for matches, accent cyan for the
+/// active hit, so results read inside the dark terminal instead of fighting it.
+const FIND_DECORATIONS = {
+  matchBackground: "#3d56614d",
+  matchBorder: "#3d5661",
+  matchOverviewRuler: "#3d5661",
+  activeMatchBackground: "#6fb3c766",
+  activeMatchBorder: "#6fb3c7",
+  activeMatchColorOverviewRuler: "#6fb3c7",
+} as const;
+
 export function XtermView({
   agentId,
   onStatus,
 }: XtermViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
 
@@ -47,6 +65,9 @@ export function XtermView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon();
+    term.loadAddon(search);
+    searchRef.current = search;
     term.open(host);
     termRef.current = term;
     terminalRegistry.set(agentId, term);
@@ -61,6 +82,23 @@ export function XtermView({
     });
     const resizeDisposable = term.onResize(({ cols, rows }) => {
       void ptyResize(agentId, cols, rows).catch(() => undefined);
+    });
+
+    // ⌘F (Ctrl+F off-Mac) opens the find bar while this card's terminal is
+    // focused — the keystroke is eaten here so it never reaches the shell,
+    // where Ctrl+F would otherwise just be readline's forward-char.
+    term.attachCustomKeyEventHandler((event) => {
+      if (
+        event.type === "keydown" &&
+        event.key.toLowerCase() === "f" &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (IS_MAC ? event.metaKey : event.ctrlKey)
+      ) {
+        setSearchOpen(true);
+        return false;
+      }
+      return true;
     });
 
     const applyFit = () => {
@@ -80,6 +118,8 @@ export function XtermView({
       let lastSeq = 0;
       let replayed = false;
       const pending: { seq: number; bytes: Uint8Array }[] = [];
+      // Outside the Tauri host (dev preview, tests) the event bridge does
+      // not exist — a rejected listen must not abort the whole attach.
       const unlistenData = await listenPtyData((payload) => {
         if (payload.agent_id !== agentId) return;
         if (payload.seq > 0 && payload.seq <= lastSeq) return;
@@ -89,7 +129,7 @@ export function XtermView({
           return;
         }
         term.write(bytes);
-      });
+      }).catch(() => () => {});
       try {
         const scroll = await ptyScrollback(agentId);
         if (scroll.data) term.write(decodePtyData(scroll.data));
@@ -105,7 +145,7 @@ export function XtermView({
       const unlistenStatus = await listenAgentStatus((payload) => {
         if (payload.agent_id !== agentId) return;
         onStatusRef.current(payload);
-      });
+      }).catch(() => () => {});
       if (disposed) {
         unlistenData();
         unlistenStatus();
@@ -127,15 +167,64 @@ export function XtermView({
       if (terminalRegistry.get(agentId) === term) terminalRegistry.delete(agentId);
       term.dispose();
       termRef.current = null;
+      searchRef.current = null;
     };
   }, [agentId]);
 
+  // Focus the field when the bar opens — the terminal keeps its selection,
+  // so returning focus on close lands exactly where typing left off.
+  useEffect(() => {
+    if (searchOpen) searchInputRef.current?.focus();
+  }, [searchOpen, agentId]);
+
+  const findNext = () => {
+    if (searchQuery) searchRef.current?.findNext(searchQuery, { incremental: true, decorations: FIND_DECORATIONS });
+    else searchRef.current?.clearDecorations();
+  };
+  const findPrevious = () => {
+    if (searchQuery) searchRef.current?.findPrevious(searchQuery, { decorations: FIND_DECORATIONS });
+  };
+  const closeSearch = () => {
+    searchRef.current?.clearDecorations();
+    setSearchOpen(false);
+    setSearchQuery("");
+    termRef.current?.focus();
+  };
+
   return (
-    <div
-      ref={hostRef}
-      className="pty-view"
-      onKeyDown={(event) => event.stopPropagation()}
-    />
+    <div className="pty-wrap">
+      <div
+        ref={hostRef}
+        className="pty-view"
+        onKeyDown={(event) => event.stopPropagation()}
+      />
+      {searchOpen ? (
+        <div className="pty-search" role="search" onKeyDown={(event) => event.stopPropagation()}>
+          <input
+            ref={searchInputRef}
+            type="text"
+            value={searchQuery}
+            placeholder="Search scrollback"
+            aria-label="Search terminal scrollback"
+            spellCheck={false}
+            onChange={(event) => {
+              setSearchQuery(event.target.value);
+              if (event.target.value) {
+                searchRef.current?.findNext(event.target.value, { incremental: true, decorations: FIND_DECORATIONS });
+              } else {
+                searchRef.current?.clearDecorations();
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") { event.preventDefault(); if (event.shiftKey) findPrevious(); else findNext(); }
+              if (event.key === "Escape") { event.preventDefault(); closeSearch(); }
+            }}
+          />
+          <button type="button" aria-label="Previous match" title="Previous match (Shift+Enter)" onClick={findPrevious}>↑</button>
+          <button type="button" aria-label="Next match" title="Next match (Enter)" onClick={findNext}>↓</button>
+          <button type="button" aria-label="Close search" title="Close (Esc)" onClick={closeSearch}>×</button>
+        </div>
+      ) : null}
+    </div>
   );
 }
-

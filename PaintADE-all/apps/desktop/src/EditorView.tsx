@@ -8,8 +8,16 @@ import { closeEditor, writeEditor } from "./pty";
 
 const MIN_WIDTH = 320;
 const MIN_HEIGHT = 220;
+const DISCARD_ARM_MS = 3200;
 
-type Props = { editor: EditorCard; onClosed: () => void; onFeedback: (text: string) => void; onFrameChange: (id: string, frame: WorldFrame) => void };
+type Props = {
+  editor: EditorCard;
+  zIndex: number;
+  onActivate: (id: string) => void;
+  onClosed: () => void;
+  onFeedback: (text: string) => void;
+  onFrameChange: (id: string, frame: WorldFrame) => void;
+};
 
 type DragState = {
   kind: "move" | "resize";
@@ -20,11 +28,13 @@ type DragState = {
 };
 
 /** Session-only workspace editor.  The host owns file validation and writes. */
-export function EditorView({ editor, onClosed, onFeedback, onFrameChange }: Props) {
+export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, onFrameChange }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<CodeMirrorView | null>(null);
   const drag = useRef<DragState | null>(null);
+  const discardTimer = useRef<number | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [discardArmed, setDiscardArmed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const frame = editor.frame;
 
@@ -58,6 +68,10 @@ export function EditorView({ editor, onClosed, onFeedback, onFrameChange }: Prop
     };
   }, [editor.id]);
 
+  useEffect(() => () => {
+    if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);
+  }, []);
+
   const beginDrag = (event: PointerEvent<HTMLElement>, kind: DragState["kind"]) => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -71,6 +85,7 @@ export function EditorView({ editor, onClosed, onFeedback, onFrameChange }: Prop
       origin: frame,
     };
     setDragging(true);
+    onActivate(editor.id);
   };
 
   const onPointerMove = (event: PointerEvent<HTMLElement>) => {
@@ -103,28 +118,50 @@ export function EditorView({ editor, onClosed, onFeedback, onFrameChange }: Prop
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
   };
 
+  // Closing with unsaved edits arms a short confirm window first — the card
+  // is session-only, so a discarded buffer cannot be recovered.
+  const requestClose = () => {
+    if (dirty && !discardArmed) {
+      setDiscardArmed(true);
+      if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);
+      discardTimer.current = window.setTimeout(() => setDiscardArmed(false), DISCARD_ARM_MS);
+      return;
+    }
+    if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);
+    void closeEditor(editor.id).then(onClosed);
+  };
+
   return <section
     className={`editor-card${dragging ? " is-dragging" : ""}`}
-    style={{ left: frame.x, top: frame.y, width: frame.width, height: frame.height }}
+    style={{ left: frame.x, top: frame.y, width: frame.width, height: frame.height, zIndex }}
     aria-label={editor.title}
+    onPointerDown={() => onActivate(editor.id)}
   >
     <header
+      className="editor-card-header"
       onPointerDown={(event) => beginDrag(event, "move")}
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
+      title={editor.path ?? "Untitled session note"}
     >
-      <strong>{editor.title}</strong>
-      <span className="editor-state">{dirty ? "Unsaved" : "Saved"}</span>
+      <span className="editor-card-dot" aria-hidden="true" />
+      <span className="editor-card-title">{editor.title}</span>
+      <span className={`editor-state${dirty ? " is-dirty" : ""}`}>{dirty ? "Edited" : "Saved"}</span>
       <button
         type="button"
+        className={`editor-card-close${discardArmed ? " is-armed" : ""}`}
+        aria-label={discardArmed ? `Close ${editor.title} without saving` : `Close ${editor.title}`}
+        title={discardArmed ? "Unsaved changes — click again to discard" : `Close ${editor.title}`}
         onPointerDown={(event) => event.stopPropagation()}
-        onClick={() => void closeEditor(editor.id).then(onClosed)}
-      >×</button>
+        onClick={(event) => { event.stopPropagation(); requestClose(); }}
+      >{discardArmed ? "!" : "×"}</button>
     </header>
-    <p>Session only — this editor card will not come back after you restart PaintADE. Sticky text is saved; the window is not.</p>
     <div ref={hostRef} className="editor-surface" aria-label="Editor content" />
-    <footer><button type="button" onClick={save} disabled={!dirty}>Save</button></footer>
+    <footer>
+      <span className="editor-card-note">Session only — the card does not return after a restart.</span>
+      <button type="button" className="editor-card-save" onClick={save} disabled={!dirty}>Save</button>
+    </footer>
     <button
       type="button"
       className="editor-card-resize"

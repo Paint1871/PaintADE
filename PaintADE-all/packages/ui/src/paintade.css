@@ -87,6 +87,16 @@
   transition: none;
 }
 
+/* A task in flight breathes the accent dot — the single ambient motion cue
+   on an otherwise still canvas. */
+.pa-card.is-busy .pa-card-dot {
+  animation: pa-dot-breathe 1.8s ease-in-out infinite;
+}
+@keyframes pa-dot-breathe {
+  0%, 100% { opacity: 0.9; box-shadow: 0 0 0 0 transparent; }
+  50% { opacity: 1; box-shadow: 0 0 9px 1px var(--pa-card-accent, var(--pa-cursor)); }
+}
+
 /* Title bar: one 26px whispered metadata run (Swift `setWindowTitle`). */
 .pa-card-header {
   position: relative;
@@ -123,9 +133,10 @@
 }
 
 .pa-t-name {
-  color: rgba(223, 227, 233, 0.82);
+  color: rgba(226, 232, 238, 0.92);
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .pa-t-sep {
@@ -202,7 +213,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  background: rgba(9, 20, 29, 0.05);
+  background: rgba(9, 20, 29, 0.12);
 }
 
 .pa-card-resize {
@@ -222,6 +233,19 @@
 
 .pa-card-resize:focus-visible { color: var(--pa-cursor); outline: 1px solid var(--pa-cursor); border-radius: 4px; }
 .pa-card-resize svg { position: absolute; right: 4px; bottom: 4px; display: block; width: 11px; height: 11px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55)); }
+
+/* One accent pixel in the free corner — the same tick signature the dock
+   carries at its notched corners. */
+.pa-card::after {
+  content: "";
+  position: absolute;
+  left: 7px;
+  bottom: 7px;
+  width: 3px;
+  height: 3px;
+  background: color-mix(in srgb, var(--pa-card-accent, var(--pa-cursor)) 55%, transparent);
+  pointer-events: none;
+}
 
 /* Dock: retain the clipped pixel silhouette from the native app and add softer glass.
    The clipped/blurred fill lives on a descendant-free `.pa-dock-glass` layer:
@@ -282,7 +306,7 @@
 }
 
 .pa-dock-field::placeholder { color: rgba(205, 219, 229, 0.63); }
-.pa-dock-field:focus { background: rgba(5, 13, 21, 0.4); border-color: rgba(111, 179, 199, 0.36); box-shadow: inset 0 0 0 1px rgba(111, 179, 199, 0.06); }
+.pa-dock-field:focus { background: rgba(5, 13, 21, 0.44); border-color: rgba(111, 179, 199, 0.42); box-shadow: inset 0 0 0 1px rgba(111, 179, 199, 0.08), 0 0 16px rgba(111, 179, 199, 0.1); }
 .pa-dock-divider { width: 1px; height: 24px; flex: 0 0 1px; margin: 0 5px; background: rgba(220, 236, 246, 0.13); }
 .pa-dock-actions { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
 .pa-dock-btn { display: grid; width: 26px; height: 32px; padding: 0; place-items: center; color: rgba(213, 230, 239, 0.72); background: transparent; border: 0; border-radius: 6px; cursor: pointer; transition: background-color 120ms ease, color 120ms ease, transform 120ms ease; }

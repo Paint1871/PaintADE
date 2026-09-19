@@ -611,7 +611,7 @@ Automatic input: one permit per observed prompt (`ProviderInputPermit`). User/Vo
 
 Tree kill: §7 kill matrix. Identity captured right after spawn (`captureRootProcessIdentity`).
 
-**Frontend:** xterm.js (`@xterm/xterm`) + fit + webgl (fallback canvas). `TERM=xterm-256color`. PTY bytes stream **host → WebView via Tauri events** (`pty://data`), not `invoke` polling. Writes and resizes are `invoke` (`pty_write`, `pty_resize`). Do not persist scrollback.
+**Frontend:** xterm.js (`@xterm/xterm`) + fit + `@xterm/addon-search`; webgl renderer was evaluated and rejected (it rasterises default-bg cells opaque, breaking the transparent card glass — canvas renderer only). `TERM=xterm-256color`. PTY bytes stream **host → WebView via Tauri events** (`pty://data`), not `invoke` polling. Writes and resizes are `invoke` (`pty_write`, `pty_resize`). Do not persist scrollback. `⌘F` (macOS) / `Ctrl+F` opens a per-card find bar over the focused terminal — incremental search with match decorations, `Enter`/`Shift+Enter` or the ↑/↓ buttons cycle hits, `Esc` or × closes and returns focus; the keystroke is eaten by `attachCustomKeyEventHandler` so it never reaches the shell (where Ctrl+F is readline's forward-char).
 
 Unix PTY is PR 5. Windows ConPTY is PR 5b. Fake provider binary in CI; live ConPTY matrix is manual and **required** before claiming Windows PTY parity.
 
@@ -716,10 +716,12 @@ sequenceDiagram
 - Search button + in-window `Alt+Space` (Linux/Windows) / `⌥Space` (macOS, in-app — **not** a global hotkey in v1) focuses the field.
 - Suggestions grow **upward**, attached to the dock, clipped to the workspace frame.
 - `Return` opens the selected result; `Tab` autocompletes; `⌘/Ctrl+Return` sends raw text; `Esc` closes suggestions and returns focus to the last agent **without** entering spotlight.
-- Dispatch order (`VoiceCoordinator` parity): a pending confirmation owns the line first; then the bilingual (DE/EN) `IntentParser` port in `src/intent.ts` — send-task ("Gib Pico die Aufgabe zu …", "Tell X to …"), open/focus/close/show-all/arrange/browser intents and bare names, with fuzzy + Kölner-phonetic name matching and negation cancelling actionable intents; then the `send|ask|tell Name: body` structured form; then a bare provider word (`ProviderShortcut`); finally unmatched text goes to the focused agent — or the only open one — as a task. Named sends that do not resolve fail with the open-agent list instead of typing into a random PTY.
+- Dispatch order (`VoiceCoordinator` parity): a pending confirmation owns the line first; then the bilingual (DE/EN) `IntentParser` port in `src/intent.ts` — send-task ("Gib Pico die Aufgabe zu …", "Tell X to …"), open/focus/close/show-all/arrange/browser intents and bare names, with fuzzy + Kölner-phonetic name matching and negation cancelling actionable intents; then the `send|ask|tell Name: body` structured form; then a bare provider word (`ProviderShortcut`); finally unmatched text goes to the focused agent — or the only open one — as a task. Named sends that do not resolve fail with the open-agent list instead of typing into a random PTY. A colon ends the command spec: every intent reads its triggers only before the first colon, so `Keno: close the ticket` delegates the body as a task instead of closing Keno — and `close <name>: task` delegates like `focus <name>: task` does.
 - Session-only `CommandFeedbackEntry` (`InputDispatch.swift`): states `CHECKING / CONFIRMATION / QUEUED / DELIVERING / DELIVERED / WORKING / COMPLETE / FAILED / CANCELLED / EXPIRED`. Cap 40 entries. Never persisted or audited. Yes/No and expiry update the **original** row.
 
-**Settings:** starts on Overview; groups **SETUP** (Overview, Connections, Voice), **WORKSPACE** (Agent rights, Workspace), **APP** (Shortcuts, App safety, Activity). `⌘,` / `Ctrl+,`. Re-open returns to Overview. App safety and Agent rights remain separate (`confirmMode` vs `agentPermissionMode`). Voice page on Linux/Windows: visible explanation that Voice ships later; controls disabled. Overview still explains TTS/provider cost and that GPT/API-key Realtime is not wired.
+**Settings:** starts on Overview; six flat pages — **Overview**, **Voice & connections** (provider CLIs, Grok OAuth, voice/TTS/voice-picker/idle-timeout controls), **Workspace** (wallpaper, dimming, arrangement, editor cards, feedback strip, now-playing chip), **Safety** (agent rights and app confirmations as clearly separate scopes on one page), **Shortcuts**, **Activity**. `⌘,` / `Ctrl+,`. Re-open returns to Overview. App safety and Agent rights remain separate (`confirmMode` vs `agentPermissionMode`). Settings use compact rows — label plus segmented control or toggle. Overview is a live dashboard — interaction mode, speech output, provider PATH count, confirmations, and agent rights all derive from the current config — and states that Realtime runs over the Grok CLI OAuth session with no generic API-key transport. Overview also carries the **Updates** row (`tauri-plugin-updater` → `releases/latest/download/latest.json` on GitHub Releases): check → download/install → restart, with a status line for checking/current/failed/installed. Release signing is CI-only: a `desktop-v*` tag runs `tauri-action` with `TAURI_SIGNING_PRIVATE_KEY` from repo secrets into a draft release — the key never enters the repository and local dev builds need no signing material.
+
+**Now-playing chip:** an ambient pill in the canvas corner showing the current track with artwork, position and duration (`media_now_playing`, `nowPlayingEnabled`, default on). macOS asks Spotify/Music via AppleScript under a 4s timeout (Spotify also returns `artwork url`; Music keeps artwork as bytes and reports none); Linux asks MPRIS via `playerctl` including `mpris:artUrl`; Windows probes GSMTC via a bounded `powershell -Command` shim (WinRT `AsTask` reflection — playback status, timeline and media properties; artwork is a stream reference, not a URL, so Windows reports none). Stopped/trackless players return `null`, which hides the chip — paused tracks stay visible so the controls can resume them. While enabled, a host-side watcher (`media_watch`) probes adaptively — 2s playing, 3s paused, 8s idle — and pushes `media://now-playing` only on change; the webview interpolates the progress bar between events instead of polling. Hover or keyboard focus grows the pill into a mini-player: previous/play-pause/next plus a drag-to-scrub progress bar (click, pointer scrub with live preview and release-commit, `←`/`→` ±5s, `Home`/`End`) with `role="slider"` ARIA values (`media_control` — fixed `osascript` verbs under an `is running` guard on macOS, `playerctl -p` argv on Linux, fixed GSMTC verbs on Windows; the player name and seek position pass an allowlist, so nothing from the webview reaches a shell, PowerShell or AppleScript string). Narrow windows drop the player tag instead of hiding the chip. No credentials, no network — the probe is local process state only; the only remote fetch is the artwork image itself (`img-src https: file:` in the CSP).
 
 **Onboarding:** 7 English steps (`OnboardingStep`): Orientation, Provider (read-only PATH check), Workspace, Permissions (`Normal` / `Auto` / `CLI-YOLO` with extra confirm), Optional voice (**Text only default**; Enable Voice disabled or “coming later” on Linux/Windows), First task (real PeerMessage + PTY write), Ready. Interrupted run does not auto-repeat; “Open onboarding again…” is explicit. Existing workspace restore skips onboarding. Version 2 navigation state only.
 
@@ -750,9 +752,11 @@ Port `SafetyGate.swift` and `ConfirmationCoordinator.swift`. **Rust tests ported
 
 Text-only peer desktop. Voice is a **later RFC**, not a numbered PR here.
 
-Out of this program: Grok Realtime WebSocket, Fusion PTT, Buddy, image tray, `⌥⌘V`, Control-hold-to-talk, macOS Spaces, global hotkeys.
+Grok Realtime + standalone TTS have since shipped (dock mic, `⌥⌘V`, `voice_*` commands, `voice:*` events). A configurable global **push-to-talk** key (`voice_ptt_enabled`/`voice_ptt_key`, default `F6`, `tauri-plugin-global-shortcut` + `voice_ptt_bind`) starts a Realtime session while held and stops it on release — press/release reach the webview as `voice:ptt` bools and run the identical start/stop path as the dock toggle, so PTT can never bypass the confirmation slot.
 
-When a Voice RFC exists: reuse the same Rust SafetyGate, confirmation slot, PeerMessage paths, and command feedback. Do not grow a second send path in React.
+Still out of this program: Buddy, image tray, image inputs, non-Grok transports, macOS Spaces.
+
+Voice reuses the same Rust SafetyGate, confirmation slot, PeerMessage paths, and command feedback. Do not grow a second send path in React.
 
 Grok credentials stay wherever the **Grok CLI** stores them; PaintADE never copies them. Do not assume `~/.grok/auth.json` exists on Linux.
 
@@ -792,16 +796,19 @@ PR 3 implements codec, lock, identity, and **non-mutating** verbs only (`agents`
 | `pty://data` | agent_id, bytes (terminal; not audited) |
 | `pty://exit` | agent_id, exit code |
 | `agent://status` | AgentCardStatus projection |
-| `peer://message` | ids, names, status, optional truncated preview |
+| `peer://message` | ids, names, status, optional truncated preview, `user_origin`, `terminal_transition` (only on the emit that first lands the row on a terminal state) |
 | `feedback://update` | CommandFeedbackEntry (session-only input text stays in UI state, not audit) |
-| `confirm://ask` | handle id, quoted **final** task text, target name |
+| `confirm://ask` | handle id, quoted **final** task text, target name, `ttl_secs` |
 | `layout://changed` | content-free |
+| `media://now-playing` | `NowPlayingInfo \| null` — player, artist, title, playing, position/duration secs, artwork URL; emitted by the watcher only on change |
+| `voice:ptt` | bool — global hold-to-talk key pressed/released (no audio, no transcript) |
+| `voice:state` / `voice:transcript` / `voice:error` / `voice:tts` / `voice:tts-stop` | Realtime session state, transcript lines, error string, TTS clip id+base64 audio, stop signal |
 
 The WebView cannot: read `session.json` or tokens; mint USER tokens; mark inbox rows read; open arbitrary files; spawn processes except through spawn/preview commands.
 
 PR 6 tests: second gated action from CLI is `conflict` while a dock confirmation is armed, and vice versa.
 
-CSP: default-src self; connect-src ipc; no remote script.
+CSP: `default-src 'self'; connect-src ipc: http://ipc.localhost; frame-src 'self' http://127.0.0.1:*; img-src 'self' data: https: file:` (album artwork is the only remote image); `media-src 'self' blob:` (TTS playback); `script-src 'self'` — no remote script or unsafe-eval anywhere.
 
 ### 14. Coexistence with Swift
 

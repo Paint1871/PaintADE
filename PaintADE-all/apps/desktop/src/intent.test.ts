@@ -83,36 +83,56 @@ describe("parseDockIntent — negation", () => {
     expect(parseDockIntent("Tell Chase to never push", []))
       .toEqual({ kind: "send", name: "Chase", text: "never push" });
   });
+
+  it("does not treat 'whenever' as a negation", () => {
+    // Word-boundary matching: "whenever" embeds "never" but is not one.
+    expect(parseDockIntent("Tell Chase whenever you can fix it", ["Chase"]))
+      .toEqual({ kind: "send", name: "Chase", text: "whenever you can fix it" });
+  });
+
+  it("keeps a negation after the spec colon as task content", () => {
+    // The colon ends the command spec — "don't" inside the body is what the
+    // user wants sent or stored, not a cancel signal.
+    expect(parseDockIntent("Tell Keno: don't push", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "don't push" });
+    expect(parseDockIntent("remember: don't push on Fridays", []))
+      .toEqual({ kind: "remember", key: "note.don-t-push-on-fridays", value: "don't push on Fridays" });
+  });
+
+  it("still cancels a negation before the spec colon", () => {
+    expect(parseDockIntent("don't tell Keno: push", ["Keno"]))
+      .toEqual({ kind: "cancelled" });
+  });
 });
 
 describe("parseDockIntent — open / focus / close / layout", () => {
   it("opens a provider in German and English", () => {
-    expect(parseDockIntent("öffne codex", [])).toEqual({ kind: "open", provider: "codex", name: null });
-    expect(parseDockIntent("open claude", [])).toEqual({ kind: "open", provider: "claude", name: null });
+    expect(parseDockIntent("öffne codex", [])).toEqual({ kind: "open", provider: "codex", name: null, task: null });
+    expect(parseDockIntent("open claude", [])).toEqual({ kind: "open", provider: "claude", name: null, task: null });
   });
 
   it("opens a provider under an explicit name", () => {
     expect(parseDockIntent("open claude named Rumi", []))
-      .toEqual({ kind: "open", provider: "claude", name: "Rumi" });
+      .toEqual({ kind: "open", provider: "claude", name: "Rumi", task: null });
     expect(parseDockIntent("öffne codex als Zephyrus", []))
-      .toEqual({ kind: "open", provider: "codex", name: "Zephyrus" });
+      .toEqual({ kind: "open", provider: "codex", name: "Zephyrus", task: null });
   });
 
   it("opens a plain terminal for the terminal noun", () => {
     expect(parseDockIntent("starte ein neues terminal", []))
-      .toEqual({ kind: "open", provider: "terminal", name: null });
+      .toEqual({ kind: "open", provider: "terminal", name: null, task: null });
     expect(parseDockIntent("open terminal", []))
-      .toEqual({ kind: "open", provider: "terminal", name: null });
+      .toEqual({ kind: "open", provider: "terminal", name: null, task: null });
   });
 
   it("treats 'mach X auf' as open only when the provider is the target", () => {
     expect(parseDockIntent("mach codex auf", []))
-      .toEqual({ kind: "open", provider: "codex", name: null });
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null });
     expect(parseDockIntent("mach das im terminal", [])).toBeNull();
   });
 
   it("opens a pool-named agent without a provider word", () => {
-    expect(parseDockIntent("open Skye", [])).toEqual({ kind: "open", provider: null, name: "Skye" });
+    expect(parseDockIntent("open Skye", [])).toEqual({ kind: "open", provider: null, name: "Skye", task: null });
   });
 
   it("focuses an open agent instead of opening when named", () => {
@@ -148,6 +168,317 @@ describe("parseDockIntent — open / focus / close / layout", () => {
   it("opens a browser card", () => {
     expect(parseDockIntent("browser", [])).toEqual({ kind: "openBrowser" });
     expect(parseDockIntent("öffne den browser", [])).toEqual({ kind: "openBrowser" });
+  });
+});
+
+describe("parseDockIntent — spawn with first task", () => {
+  it("parses 'provider: task' as spawn with an initial assignment", () => {
+    expect(parseDockIntent("codex: fix the failing tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "fix the failing tests" });
+    expect(parseDockIntent("claude: review the diff", []))
+      .toEqual({ kind: "open", provider: "claude", name: null, task: "review the diff" });
+  });
+
+  it("parses 'open provider: task' the same way", () => {
+    expect(parseDockIntent("open grok: summarize the logs", []))
+      .toEqual({ kind: "open", provider: "grok", name: null, task: "summarize the logs" });
+  });
+
+  it("keeps the explicit name with a task", () => {
+    expect(parseDockIntent("open codex named Rex: check the build", []))
+      .toEqual({ kind: "open", provider: "codex", name: "Rex", task: "check the build" });
+  });
+
+  it("accepts provider aliases and the terminal head", () => {
+    expect(parseDockIntent("kodex: run lint", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "run lint" });
+    expect(parseDockIntent("shell: ls -la", []))
+      .toEqual({ kind: "open", provider: "terminal", name: null, task: "ls -la" });
+  });
+
+  it("does not steal 'tell <open agent>: task' from the send path", () => {
+    expect(parseDockIntent("tell Keno: check the build", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "check the build" });
+  });
+
+  it("delegates 'provider: task' to an open agent literally named like the provider", () => {
+    // `Name: body` addresses an open agent everywhere in this grammar — a
+    // card named "Codex" keeps that meaning instead of being shadowed by
+    // the provider-spawn interpretation (matches `open Codex: fix it`).
+    expect(parseDockIntent("Codex: fix the failing tests", ["Codex"]))
+      .toEqual({ kind: "send", name: "Codex", text: "fix the failing tests" });
+    expect(parseDockIntent("codex: fix the failing tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "fix the failing tests" });
+  });
+
+  it("delegates 'open <open agent>: task' as a send instead of dropping it", () => {
+    // The card is already open — there is nothing to spawn, so the colon
+    // task routes to the agent like a typed send.
+    expect(parseDockIntent("open Keno: fix the build", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "fix the build" });
+  });
+
+  it("delegates 'focus <agent>: task' the same way", () => {
+    expect(parseDockIntent("focus Keno: fix the build", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "fix the build" });
+  });
+
+  it("still only focuses for a colon before the name", () => {
+    expect(parseDockIntent("focus: Keno", ["Keno"]))
+      .toEqual({ kind: "focus", name: "Keno" });
+  });
+
+  it("still fails a non-provider colon head honestly", () => {
+    // "keno: fix it" stays on the Name: body fallback (null intent), not a
+    // guessed provider.
+    expect(parseDockIntent("zephyrus: fix it", [])).toBeNull();
+  });
+
+  it("folds a lone spec word after the colon back into the spec", () => {
+    // "open: codex" is "open codex" with a stray colon — the provider word
+    // must not double as the first task's text.
+    expect(parseDockIntent("open: codex", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null });
+    expect(parseDockIntent("open: terminal", []))
+      .toEqual({ kind: "open", provider: "terminal", name: null, task: null });
+    expect(parseDockIntent("open: Skye", ["Skye"]))
+      .toEqual({ kind: "focus", name: "Skye" });
+  });
+
+  it("keeps a real multi-word task after an empty spec", () => {
+    // "open: fix the tests" is the colon grammar with an implied default
+    // provider — the body stays the task.
+    expect(parseDockIntent("open: fix the tests", []))
+      .toEqual({ kind: "open", provider: null, name: null, task: "fix the tests" });
+  });
+
+  it("cancels a negated spawn-with-task", () => {
+    expect(parseDockIntent("don't open codex: rm -rf build", []))
+      .toEqual({ kind: "cancelled" });
+  });
+});
+
+describe("parseDockIntent — reveal workspace", () => {
+  it("parses 'reveal <name>'", () => {
+    expect(parseDockIntent("reveal Keno", ["Keno"]))
+      .toEqual({ kind: "reveal", name: "Keno" });
+  });
+
+  it("parses folder/workspace phrasings", () => {
+    expect(parseDockIntent("open Keno folder", ["Keno"]))
+      .toEqual({ kind: "reveal", name: "Keno" });
+    expect(parseDockIntent("zeig Keno ordner", ["Keno"]))
+      .toEqual({ kind: "reveal", name: "Keno" });
+    expect(parseDockIntent("show Piko workspace", ["Piko"]))
+      .toEqual({ kind: "reveal", name: "Piko" });
+  });
+
+  it("does not claim a plain 'open <name>' without a folder noun", () => {
+    expect(parseDockIntent("open Skye", []))
+      .toEqual({ kind: "open", provider: null, name: "Skye", task: null });
+  });
+});
+
+describe("parseDockIntent — editor", () => {
+  it("parses 'edit <file>' with a workspace path", () => {
+    expect(parseDockIntent("edit src/main.ts", []))
+      .toEqual({ kind: "openEditor", path: "src/main.ts" });
+    expect(parseDockIntent("editor notes.md", []))
+      .toEqual({ kind: "openEditor", path: "notes.md" });
+  });
+
+  it("opens an untitled editor for a bare trigger", () => {
+    expect(parseDockIntent("editor", []))
+      .toEqual({ kind: "openEditor", path: null });
+  });
+
+  it("strips article/politeness noise but keeps literal paths", () => {
+    expect(parseDockIntent("edit a file", []))
+      .toEqual({ kind: "openEditor", path: null });
+    expect(parseDockIntent("edit the config", []))
+      .toEqual({ kind: "openEditor", path: "config" });
+    expect(parseDockIntent("edit Makefile", []))
+      .toEqual({ kind: "openEditor", path: "Makefile" });
+  });
+
+  it("strips German articles the same way", () => {
+    expect(parseDockIntent("bearbeite die datei", []))
+      .toEqual({ kind: "openEditor", path: null });
+    expect(parseDockIntent("bearbeite die config", []))
+      .toEqual({ kind: "openEditor", path: "config" });
+  });
+
+  it("keeps noise words that are part of the filename", () => {
+    // A leading noise word only strips as a standalone token — inside a
+    // filename it is the path, not an article.
+    expect(parseDockIntent("edit die-hard.md", []))
+      .toEqual({ kind: "openEditor", path: "die-hard.md" });
+    expect(parseDockIntent("edit the.config", []))
+      .toEqual({ kind: "openEditor", path: "the.config" });
+    expect(parseDockIntent("edit ~/the file", []))
+      .toEqual({ kind: "openEditor", path: "~/the file" });
+  });
+});
+
+describe("parseDockIntent — remember", () => {
+  it("parses 'remember: <note>' under a content-derived note key", () => {
+    expect(parseDockIntent("remember: the build uses pnpm", []))
+      .toEqual({ kind: "remember", key: "note.the-build-uses-pnpm", value: "the build uses pnpm" });
+  });
+
+  it("splits an explicit 'key = value' pair", () => {
+    expect(parseDockIntent("remember deploy = npm run deploy", []))
+      .toEqual({ kind: "remember", key: "deploy", value: "npm run deploy" });
+    expect(parseDockIntent("remember deploy command = npm run deploy", []))
+      .toEqual({ kind: "remember", key: "deploy command", value: "npm run deploy" });
+  });
+
+  it("keeps a sentence containing '=' as one note instead of a mangled key", () => {
+    expect(parseDockIntent("remember the url is x?a=b", []))
+      .toEqual({ kind: "remember", key: "note.the-url-is-x-a-b", value: "the url is x?a=b" });
+  });
+
+  it("gives distinct bare notes distinct keys so they accumulate", () => {
+    const first = parseDockIntent("remember: tests use vitest", []);
+    const second = parseDockIntent("remember: deploy is friday", []);
+    if (first?.kind !== "remember" || second?.kind !== "remember") throw new Error("expected remember");
+    expect(first.key).not.toBe(second.key);
+    // Repeating the same sentence dedupes onto the same key.
+    expect(parseDockIntent("remember: tests use vitest", [])).toEqual(first);
+  });
+
+  it("parses 'remember that …' and the German alias", () => {
+    expect(parseDockIntent("remember that the release is friday", []))
+      .toEqual({ kind: "remember", key: "note.the-release-is-friday", value: "the release is friday" });
+    expect(parseDockIntent("merke: tests laufen mit vitest", []))
+      .toEqual({ kind: "remember", key: "note.tests-laufen-mit-vitest", value: "tests laufen mit vitest" });
+  });
+});
+
+describe("parseDockIntent — colon body is task content, not a command", () => {
+  // A trigger word inside the `X: body` task slot must not fire its own
+  // command — the same boundary parseOpen/isNegated/parseFocus use.
+  it("keeps 'remember' inside a provider task a task, not a memory write", () => {
+    expect(parseDockIntent("codex: remember to run the tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "remember to run the tests" });
+    expect(parseDockIntent("open codex: remember the api is v2", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "remember the api is v2" });
+  });
+
+  it("keeps 'remember' inside a delegated task to an open agent", () => {
+    expect(parseDockIntent("focus Keno: remember to push", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "remember to push" });
+    // `Name: body` falls through to the routed send in submitCommand.
+    expect(parseDockIntent("Keno: remember the deploy", ["Keno"])).toBeNull();
+  });
+
+  it("keeps 'edit' inside a provider or delegated task", () => {
+    expect(parseDockIntent("open codex: edit src/main.ts", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "edit src/main.ts" });
+    expect(parseDockIntent("focus Keno: edit the config", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "edit the config" });
+    expect(parseDockIntent("Keno: edit the config", ["Keno"])).toBeNull();
+  });
+
+  it("keeps 'reveal' and folder words inside a delegated task", () => {
+    expect(parseDockIntent("focus Keno: reveal the folder", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "reveal the folder" });
+    expect(parseDockIntent("open Keno: reveal the folder", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "reveal the folder" });
+    expect(parseDockIntent("Keno: reveal the folder", ["Keno"])).toBeNull();
+    expect(parseDockIntent("open codex: reveal the folder", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "reveal the folder" });
+  });
+
+  it("still parses the trigger when it leads the spec", () => {
+    expect(parseDockIntent("reveal: Keno", ["Keno"]))
+      .toEqual({ kind: "reveal", name: "Keno" });
+    expect(parseDockIntent("editor: notes.md", []))
+      .toEqual({ kind: "openEditor", path: "notes.md" });
+    expect(parseDockIntent("remember: the build uses pnpm", []))
+      .toEqual({ kind: "remember", key: "note.the-build-uses-pnpm", value: "the build uses pnpm" });
+  });
+
+  it("keeps close/arrange/browser triggers inside a delegated task", () => {
+    // Regression: these parsers read the whole input, so a command word in
+    // the body fired its action — "Keno: close the ticket" closed Keno.
+    // Now every trigger is spec-side and `Name: body` returns null so the
+    // routed send in submitCommand delivers the task instead.
+    for (const input of [
+      "Keno: close the ticket",
+      "Keno: stop the watcher",
+      "Keno: kill the orphan process",
+      "Keno: check the browser console",
+      "Keno: arrange the fixtures",
+      "Keno: ordne die fixtures an",
+    ]) {
+      expect(parseDockIntent(input, ["Keno"])).toBeNull();
+    }
+  });
+
+  it("delegates a 'show all' body as a task, never as the show-all command", () => {
+    // "show" is also a focus trigger, so parseFocus's name+colon rule turns
+    // the input into a send — either way the body reaches Keno and
+    // exitFocus never fires.
+    expect(parseDockIntent("Keno: show all the failing tests", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "show all the failing tests" });
+    expect(parseDockIntent("Keno: zeig alle fehler", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "zeig alle fehler" });
+  });
+
+  it("converts 'close <name>: <task>' into a send like 'focus' does", () => {
+    expect(parseDockIntent("close Keno: fix the build", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "fix the build" });
+    expect(parseDockIntent("schließe Keno: fix den build", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "fix den build" });
+    // Bare and spec-leading closes still close.
+    expect(parseDockIntent("close Keno", ["Keno"]))
+      .toEqual({ kind: "close", name: "Keno" });
+    expect(parseDockIntent("close: Keno", ["Keno"]))
+      .toEqual({ kind: "close", name: "Keno" });
+    expect(parseDockIntent("close Keno:", ["Keno"]))
+      .toEqual({ kind: "close", name: "Keno" });
+  });
+
+  it("keeps send verbs inside a delegated task from rerouting the send", () => {
+    // Regression: the send-task trigger scanned the whole input, so
+    // "Pico: tell Keno to show all" sliced a send to Keno out of the body.
+    // With the trigger spec-side, "show" (a focus trigger) converts the
+    // input to a send to the addressed agent — Pico gets the whole body.
+    expect(parseDockIntent("Pico: tell Keno to show all", ["Pico", "Keno"]))
+      .toEqual({ kind: "send", name: "Pico", text: "tell Keno to show all" });
+    // Without a focus trigger in the body the intent is null and the
+    // routed `Name: body` fallback delivers the task to Pico.
+    for (const input of [
+      "Pico: tell Keno the results",
+      "Pico: sag Keno die Tests",
+      "Pico: ask Keno about the build",
+    ]) {
+      expect(parseDockIntent(input, ["Pico", "Keno"])).toBeNull();
+    }
+    // A spec-led send keeps working — the recipient may sit in the body.
+    expect(parseDockIntent("tell: Keno run the tests", ["Keno"]))
+      .toEqual({ kind: "send", name: "Keno", text: "run the tests" });
+  });
+
+  it("does not focus a body name when the spec addresses another agent", () => {
+    // Regression: parseFocus resolved its name over the whole input, so
+    // "Deploy: show Skye the logs" focused Skye and dropped the task.
+    // Deploy is not open — the routed fallback reports it instead.
+    expect(parseDockIntent("Deploy: show Skye the logs", ["Skye"])).toBeNull();
+    expect(parseDockIntent("Deploy: zeig Skye die logs", ["Skye"])).toBeNull();
+    // Spec-led focus still reads its name from the body.
+    expect(parseDockIntent("focus: Keno", ["Keno"]))
+      .toEqual({ kind: "focus", name: "Keno" });
+  });
+
+  it("requires a body name to stand alone for spec-led close/focus", () => {
+    // "close: nicht Keno" must not close Keno — the body is not just the
+    // name, so nothing fires and the line falls through harmlessly.
+    expect(parseDockIntent("close: nicht Keno", ["Keno"])).toBeNull();
+    expect(parseDockIntent("focus: nicht Skye", ["Skye"])).toBeNull();
+    expect(parseDockIntent("close: bitte Keno", ["Keno"]))
+      .toEqual({ kind: "close", name: "Keno" });
   });
 });
 

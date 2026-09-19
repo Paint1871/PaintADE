@@ -42,8 +42,8 @@ pub use safety::{
     ConfirmationHandle, ConfirmationOwner, Danger, PendingConfirmation,
 };
 pub use store::{
-    unix_now, Project, SessionStore, StoredBrowser, StoredWindow, BUSY_TIMEOUT_MS,
-    CURRENT_SCHEMA_VERSION, LAYOUT_SAVE_DEBOUNCE_MS,
+    unix_now, PeerCompleteOutcome, Project, SessionStore, StoredBrowser, StoredWindow,
+    BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, LAYOUT_SAVE_DEBOUNCE_MS,
 };
 
 pub fn name() -> &'static str {

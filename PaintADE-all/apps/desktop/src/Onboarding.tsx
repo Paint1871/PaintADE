@@ -46,7 +46,7 @@ type Props = {
   snapshot: WorkspaceSnapshot;
   onFinished: () => void;
   onFeedback: (text: string) => void;
-  onConfirm: (question: { handle: string; text: string; target?: string | null }) => void;
+  onConfirm: (question: { handle: string; text: string; target?: string | null; ttl_secs?: number }) => void;
 };
 
 function stepIndex(key: string): number {

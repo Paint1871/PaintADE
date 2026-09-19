@@ -9,10 +9,12 @@ use host::{
     browser_view_history, browser_view_navigate, browser_view_reload, browser_view_sync,
     canvas_viewport, close_browser, config_get, config_set, confirm_answer, confirm_no,
     confirm_yes, editor_close, editor_layout_update, editor_open, editor_write, exit_focus,
-    focus_agent, focus_browser, layout_update, onboarding_set, onboarding_state, peer_send_user,
-    preview_open, project_create, project_forget, project_list, project_open, project_select,
-    provider_probe, pty_platform, pty_resize, pty_scrollback, pty_write, voice_speak, voice_start,
-    voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot, DesktopHost,
+    focus_agent, focus_browser, layout_update, media_control, media_now_playing, media_watch,
+    memory_write, onboarding_set, onboarding_state, peer_send_user, preview_open, project_create,
+    project_forget, project_list, project_open, project_select, provider_probe, pty_platform,
+    pty_resize, pty_scrollback, pty_write, reveal_workspace, voice_ptt_bind, voice_speak,
+    voice_start, voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot,
+    DesktopHost,
 };
 use tauri::Manager;
 
@@ -31,11 +33,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            // Global hold-to-talk: press/release reach the webview as a
+            // `voice:ptt` bool — starting/stopping the Realtime session is
+            // the frontend's call so the same toggle path runs for both.
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    use tauri::Emitter;
+                    let _ = app.emit(
+                        "voice:ptt",
+                        event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed,
+                    );
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             agent_spawn,
             agent_close,
             workspace_snapshot,
             peer_send_user,
+            memory_write,
             confirm_yes,
             confirm_no,
             confirm_answer,
@@ -59,6 +78,7 @@ pub fn run() {
             focus_agent,
             focus_browser,
             exit_focus,
+            reveal_workspace,
             close_browser,
             editor_open,
             editor_write,
@@ -73,6 +93,10 @@ pub fn run() {
             provider_probe,
             wallpaper_import,
             wallpaper_data,
+            media_now_playing,
+            media_control,
+            media_watch,
+            voice_ptt_bind,
             voice_status,
             voice_start,
             voice_stop,

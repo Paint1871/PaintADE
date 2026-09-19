@@ -69,11 +69,7 @@ impl ConnectionState {
             ConnectionState::Connected {
                 expires_at: Some(at),
             } => {
-                let secs = at
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                format!("Connected · token until {secs}")
+                format!("Connected · token until {} UTC", short_date_label(*at))
             }
             ConnectionState::Connected { expires_at: None } => "Connected".to_string(),
             ConnectionState::Missing => "Not connected · Grok OAuth missing".to_string(),
@@ -139,29 +135,86 @@ struct TokenResponse {
     expires_in: Option<i64>,
 }
 
+/// `MMM d, HH:mm` label matching the Swift `shortDate` shape — rendered in
+/// UTC (the caller says so) since std offers no local-offset lookup.
+fn short_date_label(time: SystemTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (_, month, day) = unix_to_civil(days);
+    let month = MONTHS[(month.clamp(1, 12) - 1) as usize];
+    format!(
+        "{} {}, {:02}:{:02}",
+        month,
+        day,
+        rem / 3_600,
+        (rem % 3_600) / 60
+    )
+}
+
 /// Parse an ISO-8601 timestamp with or without fractional seconds — the CLI
-/// writes both spellings (Swift `isoFormatter` + fallback parity).
+/// writes both spellings (Swift `isoFormatter` + fallback parity). Numeric
+/// `±HH[:MM]` offsets are applied like `ISO8601DateFormatter` instead of
+/// silently treated as UTC.
 fn parse_iso8601(raw: &str) -> Option<SystemTime> {
-    // Accept `Z`, numeric offsets and sub-second precision via a small manual
-    // scan instead of pulling in a date crate for one field.
     let trimmed = raw.trim();
     let (date_part, time_part) = trimmed.split_once('T')?;
     let mut date = date_part.split('-');
     let year: i64 = date.next()?.parse().ok()?;
     let month: i64 = date.next()?.parse().ok()?;
     let day: i64 = date.next()?.parse().ok()?;
-    let time_part = time_part.trim_end_matches('Z');
-    let time_part = time_part
-        .split_once('+')
-        .map(|(head, _)| head)
-        .or_else(|| time_part.split_once('-').map(|(head, _)| head))
-        .unwrap_or(time_part);
-    let (hms, _frac) = time_part.split_once('.').unwrap_or((time_part, ""));
+    // Split the wall-clock part from an explicit `Z`/`z` or numeric offset.
+    let (hms_part, offset_secs) = match time_part.strip_suffix(|c| c == 'Z' || c == 'z') {
+        Some(head) => (head, 0i64),
+        None => match time_part.find(['+', '-']) {
+            Some(idx) => (&time_part[..idx], parse_tz_offset(&time_part[idx..])?),
+            None => (time_part, 0),
+        },
+    };
+    let (hms, _frac) = hms_part.split_once('.').unwrap_or((hms_part, ""));
     let mut hms_parts = hms.split(':');
     let hour: i64 = hms_parts.next()?.parse().ok()?;
     let minute: i64 = hms_parts.next()?.parse().ok()?;
     let second: i64 = hms_parts.next().unwrap_or("0").parse().ok()?;
-    Some(civil_to_unix(year, month, day, hour, minute, second))
+    let local = civil_to_unix(year, month, day, hour, minute, second);
+    // `12:00+02:00` means UTC = local − 2 h; `12:00−05:00` means UTC = local + 5 h.
+    if offset_secs >= 0 {
+        local.checked_sub(Duration::from_secs(offset_secs as u64))
+    } else {
+        local.checked_add(Duration::from_secs((-offset_secs) as u64))
+    }
+}
+
+/// Signed seconds for `±HH:MM`, `±HHMM` or `±HH` zone offsets.
+fn parse_tz_offset(raw: &str) -> Option<i64> {
+    let (sign, digits) = match raw.as_bytes().first()? {
+        b'+' => (1i64, &raw[1..]),
+        b'-' => (-1i64, &raw[1..]),
+        _ => return None,
+    };
+    // Offsets are ASCII digits; without this guard the byte-index slice of
+    // `±HHMM` below panics on a multi-byte char straddling the split.
+    if !digits.is_ascii() {
+        return None;
+    }
+    let (hours, minutes): (i64, i64) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse().ok()?, m.parse().ok()?),
+        None => match digits.len() {
+            2 => (digits.parse().ok()?, 0),
+            4 => (digits[..2].parse().ok()?, digits[2..].parse().ok()?),
+            _ => return None,
+        },
+    };
+    if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
 }
 
 /// Days-from-civil conversion (Howard Hinnant's algorithm) so the OAuth store
@@ -200,6 +253,26 @@ fn iso8601_of(time: SystemTime) -> String {
         (rem % 3_600) / 60,
         rem % 60
     )
+}
+
+/// Merge refreshed token fields into the session entry of a freshly read
+/// `auth.json` root — sibling entries and every other key are preserved.
+/// Returns `None` when the session entry no longer exists (e.g. the user
+/// logged the provider out while the refresh was in flight).
+fn merge_refresh(
+    root: &mut Map<String, Value>,
+    root_key: &str,
+    access_token: &str,
+    refresh_token: Option<&str>,
+    expires_at: SystemTime,
+) -> Option<()> {
+    let entry = root.get_mut(root_key)?.as_object_mut()?;
+    entry.insert("key".into(), json!(access_token));
+    if let Some(refresh) = refresh_token.filter(|t| !t.is_empty()) {
+        entry.insert("refresh_token".into(), json!(refresh));
+    }
+    entry.insert("expires_at".into(), json!(iso8601_of(expires_at)));
+    Some(())
 }
 
 fn unix_to_civil(days: i64) -> (i64, i64, i64) {
@@ -263,7 +336,7 @@ impl GrokOAuthStore {
     /// Fresh xAI bearer token — refreshes with a 60s safety margin so an
     /// ephemeral client-secret request never starts on a dying token.
     pub async fn bearer_token(&self) -> Result<String, OAuthError> {
-        let (session, root) = self.load_session().ok_or_else(|| {
+        let (session, _root) = self.load_session().ok_or_else(|| {
             if self.path.exists() {
                 OAuthError::InvalidAuthFile
             } else {
@@ -282,7 +355,7 @@ impl GrokOAuthStore {
         if still_fresh {
             return Ok(token.to_string());
         }
-        self.refresh(&session, root).await
+        self.refresh(&session).await
     }
 
     fn load_session(&self) -> Option<(Session, Map<String, Value>)> {
@@ -292,11 +365,7 @@ impl GrokOAuthStore {
         Session::from_json(&json)
     }
 
-    async fn refresh(
-        &self,
-        session: &Session,
-        mut root: Map<String, Value>,
-    ) -> Result<String, OAuthError> {
+    async fn refresh(&self, session: &Session) -> Result<String, OAuthError> {
         let refresh_token = session.refresh_token.as_deref().filter(|t| !t.is_empty());
         let issuer = session.issuer.as_deref().filter(|t| !t.is_empty());
         let client_id = session.client_id.as_deref().filter(|t| !t.is_empty());
@@ -364,18 +433,27 @@ impl GrokOAuthStore {
             .filter(|t| !t.is_empty())
             .ok_or(OAuthError::RefreshFailed("Refresh was rejected".into()))?;
 
+        // Merge into a FRESH read, not the snapshot from `load_session` —
+        // that one predates the network call, and writing it back would
+        // clobber any auth.json rewrite that landed meanwhile (e.g. the
+        // Grok CLI updating a sibling entry or rotating the same session).
         let _guard = self.lock.lock().map_err(|_| OAuthError::InvalidResponse)?;
-        let entry = root
-            .get_mut(&session.root_key)
-            .and_then(Value::as_object_mut)
+        let data = std::fs::read(&self.path).map_err(|_| OAuthError::InvalidAuthFile)?;
+        let file: Value = serde_json::from_slice(&data).map_err(|_| OAuthError::InvalidAuthFile)?;
+        let mut root = file
+            .as_object()
+            .cloned()
             .ok_or(OAuthError::InvalidAuthFile)?;
-        entry.insert("key".into(), json!(access_token));
-        if let Some(refresh) = token_response.refresh_token.filter(|t| !t.is_empty()) {
-            entry.insert("refresh_token".into(), json!(refresh));
-        }
         let expiry = SystemTime::now()
             + Duration::from_secs(token_response.expires_in.unwrap_or(604_800).max(0) as u64);
-        entry.insert("expires_at".into(), json!(iso8601_of(expiry)));
+        merge_refresh(
+            &mut root,
+            &session.root_key,
+            &access_token,
+            token_response.refresh_token.as_deref(),
+            expiry,
+        )
+        .ok_or(OAuthError::InvalidAuthFile)?;
         let encoded = serde_json::to_vec_pretty(&Value::Object(root))
             .map_err(|_| OAuthError::InvalidResponse)?;
         if !atomic_write_restricted(&encoded, &self.path) {
@@ -433,6 +511,63 @@ mod tests {
         assert_eq!(a, b);
         assert!(parse_iso8601("not a date").is_none());
         assert!(parse_iso8601("2030-06-15").is_none());
+    }
+
+    #[test]
+    fn parses_iso_numeric_offsets_as_absolute_instants() {
+        // `ISO8601DateFormatter` parity: the offset moves the instant instead
+        // of being silently dropped.
+        let utc = parse_iso8601("2030-06-15T10:30:45Z").expect("utc");
+        assert_eq!(
+            parse_iso8601("2030-06-15T12:30:45+02:00").expect("+02:00"),
+            utc
+        );
+        assert_eq!(
+            parse_iso8601("2030-06-15T05:30:45-05:00").expect("-05:00"),
+            utc
+        );
+        assert_eq!(
+            parse_iso8601("2030-06-15T13:00:45+0230").expect("+0230"),
+            utc
+        );
+        assert_eq!(
+            parse_iso8601("2030-06-15T12:30:45.500+02:00").expect("frac+offset"),
+            utc
+        );
+        assert!(parse_iso8601("2030-06-15T12:30:45+99:00").is_none());
+    }
+
+    #[test]
+    fn tz_offset_rejects_non_ascii_instead_of_panicking() {
+        // Regression: a 4-byte `±HHMM` offset with a multi-byte char
+        // straddling the byte-index split used to panic the parser.
+        assert!(parse_iso8601("2030-06-15T12:30:45+1²3").is_none());
+        assert!(parse_iso8601("2030-06-15T12:30:45-0²3").is_none());
+    }
+
+    #[test]
+    fn merge_refresh_preserves_siblings_and_extra_keys() {
+        let mut root = json!({
+            "oauth:auth.x.ai": {"key": "old", "oidc_issuer": "https://auth.x.ai"},
+            "oauth:auth.other.example": {"key": "sibling"}
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        assert!(
+            merge_refresh(&mut root, "oauth:auth.x.ai", "new", Some("rt-new"), expiry).is_some()
+        );
+        let entry = root["oauth:auth.x.ai"].as_object().unwrap();
+        assert_eq!(entry["key"], json!("new"));
+        assert_eq!(entry["refresh_token"], json!("rt-new"));
+        assert_eq!(entry["oidc_issuer"], json!("https://auth.x.ai"));
+        assert_eq!(root["oauth:auth.other.example"]["key"], json!("sibling"));
+        // An empty refresh token keeps the stored one.
+        assert!(merge_refresh(&mut root, "oauth:auth.x.ai", "n2", Some(""), expiry).is_some());
+        assert_eq!(root["oauth:auth.x.ai"]["refresh_token"], json!("rt-new"));
+        // A vanished session entry fails rather than recreating it.
+        assert!(merge_refresh(&mut root, "oauth:gone", "x", None, expiry).is_none());
     }
 
     #[test]

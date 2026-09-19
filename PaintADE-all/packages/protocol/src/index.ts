@@ -107,5 +107,5 @@ export type CommandResult = {
   status: string;
   message: string;
   message_id: string | null;
-  confirmation: { handle: string; text: string; target?: string | null } | null;
+  confirmation: { handle: string; text: string; target?: string | null; ttl_secs?: number } | null;
 };

@@ -36,8 +36,19 @@ export type DockIntent =
   | { kind: "send"; name: string; text: string }
   /// "Tell them to …" — address the most recently focused/open agent.
   | { kind: "sendFocused"; text: string }
-  | { kind: "open"; provider: string | null; name: string | null }
+  /// `task` carries an optional first assignment ("codex: fix the tests",
+  /// "open grok named Rex: review the diff") — the peer spawn contract
+  /// accepts it and safety-gates it like any user send.
+  | { kind: "open"; provider: string | null; name: string | null; task: string | null }
   | { kind: "openBrowser" }
+  /// Reveal an agent's workspace folder in the system file manager.
+  | { kind: "reveal"; name: string }
+  /// Open an editor card — `path` is a workspace-relative file or `null`
+  /// for an untitled session-only card.
+  | { kind: "openEditor"; path: string | null }
+  /// "remember: …" — write a user-authored shared-memory entry agents can
+  /// read back through `paintade_memory_read`.
+  | { kind: "remember"; key: string; value: string }
   | { kind: "focus"; name: string }
   | { kind: "close"; name: string }
   | { kind: "showAll" }
@@ -85,6 +96,18 @@ const ARRANGE_TRIGGERS = new Set([
   "arrange", "arrangiere", "arrangieren", "anordnen", "ordne", "ordnen", "neuordnen", "tile", "kacheln",
 ]);
 
+/// Folder/workspace nouns that disambiguate "open Keno folder" (reveal the
+/// workspace) from "open Keno" (spawn a card named Keno).
+const FOLDER_WORDS = new Set([
+  "folder", "ordner", "verzeichnis", "directory", "workspace", "arbeitsordner",
+  "finder", "dateimanager", "files", "dateien",
+]);
+const REVEAL_TRIGGERS = new Set([
+  "reveal", "show", "zeig", "zeige", "open", "öffne", "offne",
+]);
+const EDITOR_TRIGGERS = new Set(["edit", "editor", "editiere", "bearbeite", "bearbeiten"]);
+const REMEMBER_TRIGGERS = new Set(["remember", "merke", "merk", "notiere"]);
+
 /// ProviderShortcut parity — typed only, exact match on the whole input.
 /// A bare provider word ("codex", "gemini", "shell") opens its card.
 export function resolveProviderShortcut(rawText: string): string | null {
@@ -128,6 +151,11 @@ const STOP_WORDS = new Set([
   "ask", "tell", "send", "give", "have",
   // arrange
   "arrange", "arrangiere", "arrangieren", "anordnen", "ordne", "ordnen", "neuordnen", "tile", "kacheln",
+  // reveal / editor / remember
+  "reveal", "folder", "ordner", "verzeichnis", "directory", "workspace", "arbeitsordner",
+  "finder", "dateimanager", "files", "dateien",
+  "edit", "editor", "editiere", "bearbeite", "bearbeiten",
+  "remember", "merke", "merk", "notiere",
   // status / showAll
   "zeig", "zeige", "show", "alle", "all", "agenten", "agents", "agent", "status",
   "working", "done", "complete", "completed", "macht", "doing", "fertig", "what", "which", "who", "are", "is", "does", "how", "was", "wer", "ist", "wie", "soll", "sollte", "sollten",
@@ -148,6 +176,17 @@ const STOP_WORDS = new Set([
   "ihm", "ihn", "ihr", "sie", "him", "her", "them", "it", "they",
   // fillers
   "hey", "ok", "okay",
+]);
+
+/// Dock-command nouns and verbs that must never fuzzy-match an agent name,
+/// so they sit in STOP_WORDS — but unlike pure function words they ARE
+/// task content: "focus Keno: reveal the folder" must not collapse to an
+/// empty task just because every word heads a command.
+const COMMAND_WORDS = new Set([
+  "reveal", "folder", "ordner", "verzeichnis", "directory", "workspace", "arbeitsordner",
+  "finder", "dateimanager", "files", "dateien",
+  "edit", "editor", "editiere", "bearbeite", "bearbeiten",
+  "remember", "merke", "merk", "notiere",
 ]);
 
 /// Fillers that may surround a bare-name invocation ("Sky bitte", "hey Marshall").
@@ -419,6 +458,27 @@ function findName(words: string[], knownNames: string[]): string | null {
   return null;
 }
 
+/// The addressed agent of a `trigger …` command sits in the spec before
+/// the colon. A spec with content beyond command/filler words addresses
+/// something — resolvable or not — so a body name must not rescue it:
+/// "close Deploy: Skye" reports the unresolvable Deploy through the
+/// routed fallback instead of silently closing Skye. Only a spec of pure
+/// triggers and fillers leaves the name slot to the body ("focus: Keno"),
+/// and then only when the body IS the name plus fillers — "close: nicht
+/// Keno" is not a close command.
+function commandName(words: string[], specWords: string[], knownNames: string[]): string | null {
+  const specName = findName(specWords, knownNames);
+  if (specName) return specName;
+  if (specWords.some((w) => !STOP_WORDS.has(w))) return null;
+  const bodyWords = words.slice(specWords.length);
+  const name = findName(bodyWords, knownNames);
+  if (name === null) return null;
+  const nameWords = new Set(wordsOf(name.toLowerCase()));
+  return bodyWords.every((w) => nameWords.has(w) || STOP_WORDS.has(w) || BARE_NAME_FILLERS.has(w))
+    ? name
+    : null;
+}
+
 // MARK: - Task slicing
 
 /// The task slice starting after the LEFTMOST connector in the sentence
@@ -544,7 +604,10 @@ function cleanTask(raw: string): string {
   task = stripOrphanBeforeBareScaffold(task);
   task = stripScaffolding(task);
   const rest = wordsOf(task).map((w) => w.toLowerCase());
-  if (rest.length === 0 || !rest.some((w) => !STOP_WORDS.has(w) && !PRONOUNS.has(w) && !TASK_SCAFFOLD_WORDS.has(w))) {
+  const hasContent = rest.some(
+    (w) => (!STOP_WORDS.has(w) || COMMAND_WORDS.has(w)) && !PRONOUNS.has(w) && !TASK_SCAFFOLD_WORDS.has(w),
+  );
+  if (rest.length === 0 || !hasContent) {
     return "";
   }
   return task;
@@ -558,12 +621,19 @@ function cleanTask(raw: string): string {
 function isNegated(transcript: string): boolean {
   const lower = transcript.toLowerCase();
   const negations = ["nicht", "kein", "keine", "keinen", "niemals", "never", "don't", "dont"];
+  // Whole-word matching only — "whenever" embeds "never" and must not
+  // cancel a command it merely sits inside of.
   let first: number | null = null;
   for (const word of negations) {
-    const index = lower.indexOf(word);
-    if (index !== -1 && (first === null || index < first)) first = index;
+    const range = wordRange(word, lower);
+    if (range && (first === null || range[0] < first)) first = range[0];
   }
   if (first === null) return false;
+  // An explicit colon ends the command spec everywhere in this grammar —
+  // a negation inside the body is task content, not a command-level cancel
+  // ("remember: don't push on Fridays" stores the note as written).
+  const colon = lower.indexOf(":");
+  if (colon !== -1 && colon < first) return false;
   for (const connector of ["er soll", " soll ", " to ", "dass ", "daß "]) {
     const index = lower.indexOf(connector);
     if (index !== -1 && index < first) return false;
@@ -573,15 +643,18 @@ function isNegated(transcript: string): boolean {
 
 // MARK: - Sub-parsers
 
-function parseSendTask(original: string, words: string[], knownNames: string[]): DockIntent | null {
-  // Locate the trigger. Separable verbs ("Du tippst das bei Chase rein")
-  // are recognized as prefix + tippen-form anywhere in the sentence.
-  let triggerIndex = words.findIndex((w) => SEND_TRIGGERS.has(w));
+function parseSendTask(original: string, words: string[], specWords: string[], knownNames: string[]): DockIntent | null {
+  // Locate the trigger in the spec before the first colon — a send verb
+  // inside the body is task content, not a command: "Pico: tell Keno to
+  // show all" delegates the whole body to Pico instead of slicing a send
+  // to Keno out of it. Separable verbs ("Du tippst das bei Chase rein")
+  // are recognized as prefix + tippen-form anywhere in the spec.
+  let triggerIndex = specWords.findIndex((w) => SEND_TRIGGERS.has(w));
   if (triggerIndex === -1) {
     const prefixes = new Set(["rein", "ein", "los"]);
     const tippForms = new Set(["tipp", "tippe", "tippst", "tippt", "tippen", "getippt"]);
-    if (words.some((w) => prefixes.has(w))) {
-      const tippIndex = words.findIndex((w) => tippForms.has(w));
+    if (specWords.some((w) => prefixes.has(w))) {
+      const tippIndex = specWords.findIndex((w) => tippForms.has(w));
       if (tippIndex !== -1) triggerIndex = tippIndex;
     }
   }
@@ -734,9 +807,154 @@ function parseSendTask(original: string, words: string[], knownNames: string[]):
   return { kind: "send", name, text: task };
 }
 
-function parseOpen(words: string[], knownNames: string[]): DockIntent | null {
-  const machTrigger = words.some((w) => w === "mach" || w === "mache");
-  const hasOpenTrigger = words.some((w) => OPEN_TRIGGERS.has(w));
+/// "codex: fix the tests" — a bare provider word heading the `Name: body`
+/// shape spawns that provider WITH the colon body as its first task (peer
+/// spawn contract: the initial task is optional on spawn). Without this
+/// rule the input dead-ended in "No open agent named codex".
+function parseProviderTask(original: string, knownNames: string[]): DockIntent | null {
+  const match = original.match(/^([^\s:]{1,40})\s*:\s*(.+)$/is);
+  if (!match) return null;
+  const head = match[1].toLowerCase();
+  const provider =
+    PROVIDERS.find((p) => p.id === head || p.label.toLowerCase() === head || p.command === head)?.id ??
+    PROVIDER_WORD_ALIASES[head] ??
+    (TERMINAL_ALIASES.has(head) ? PLAIN_TERMINAL_ID : null);
+  if (!provider) return null;
+  const task = cleanTask(match[2]);
+  if (!task) return null;
+  // `Name: body` addresses an open agent everywhere in this grammar, so a
+  // card literally named like its provider keeps that meaning: "Codex:
+  // fix it" delegates to the open Codex card (like `open Codex: fix it`)
+  // instead of spawning a second one.
+  const openName = knownNames.find((known) => known.toLowerCase() === head);
+  if (openName) return { kind: "send", name: openName, text: task };
+  return { kind: "open", provider, name: null, task };
+}
+
+/// `key = value` only counts as a pair when the left side looks like a
+/// memory key — letters, digits, dots, dashes, underscores and spaces. A
+/// bare sentence that happens to contain "=" ("the url is x?a=b") stays a
+/// single note instead of producing a mangled key.
+const MEMORY_KEY_LIKE = /^[\p{L}\p{N}_.\- ]{1,80}$/u;
+
+/// Bare sentences get a content-derived `note.<slug>` key so successive
+/// notes accumulate instead of silently overwriting one fixed "note" row —
+/// `peer_memory` upserts on (scope, scope_id, memory_key). Repeating the
+/// same sentence dedupes onto the same key; non-Latin text falls back to a
+/// stable content hash.
+function noteKey(text: string): string {
+  const slug = text
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{Diacritic}/gu, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/g, "");
+  return slug ? `note.${slug}` : `note.${stableHash(text)}`;
+}
+
+/// FNV-1a — deterministic and dependency-free; only used as a key suffix
+/// when a sentence yields no usable slug characters.
+function stableHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/// "remember: the build uses pnpm" / "remember deploy = npm run deploy" /
+/// "merke …" — a user-authored shared-memory write. `key = value` splits an
+/// explicit pair; a bare sentence lands under a content-derived `note.*`
+/// key that `paintade_memory_read` query search still finds. The trigger
+/// must sit in the spec before the first colon — "codex: remember X"
+/// delegates the body as a task instead of silently storing a note.
+function parseRemember(original: string, specWords: string[]): DockIntent | null {
+  const trigger = specWords.find((w) => REMEMBER_TRIGGERS.has(w));
+  if (!trigger) return null;
+  const range = wordRange(trigger, original);
+  if (!range) return null;
+  let rest = original.slice(range[1]).trim();
+  if (/^that\s/i.test(rest)) rest = rest.slice(5).trim();
+  rest = trimTask(rest);
+  if (!rest) return null;
+  const eq = rest.indexOf("=");
+  if (eq > 0) {
+    const key = trimTask(rest.slice(0, eq));
+    const value = trimTask(rest.slice(eq + 1));
+    if (key && value && MEMORY_KEY_LIKE.test(key)) {
+      return { kind: "remember", key, value };
+    }
+  }
+  return { kind: "remember", key: noteKey(rest), value: rest };
+}
+
+/// "reveal Keno", "open Keno folder", "zeig Chase Ordner" — show the
+/// agent's workspace in the system file manager. The folder noun is the
+/// disambiguator that keeps "open Keno" a spawn; a bare "reveal" verb
+/// needs none because nothing else claims it. Trigger and folder checks
+/// read only the spec before a colon — "Keno: reveal the folder" stays a
+/// routed send — and the name resolves through `commandName`, so
+/// "reveal: Keno" works while "reveal Deploy: Skye" does not.
+function parseReveal(specWords: string[], words: string[], knownNames: string[]): DockIntent | null {
+  const explicit = specWords.includes("reveal");
+  if (!explicit && !specWords.some((w) => FOLDER_WORDS.has(w))) return null;
+  if (!specWords.some((w) => REVEAL_TRIGGERS.has(w))) return null;
+  const name = commandName(words, specWords, knownNames);
+  if (!name) return null;
+  return { kind: "reveal", name };
+}
+
+/// "edit src/main.ts", "editor notes.md" — open a workspace file in an
+/// editor card; a bare trigger opens an untitled one. Leading politeness
+/// and article noise ("edit a file", "editor please") strips off so it
+/// lands untitled — the remainder stays a literal path, extensionless
+/// names like "Makefile" included. The trigger must sit in the spec
+/// before the first colon — "open codex: edit foo.ts" hands the body to
+/// the spawned agent as its task instead of opening an editor.
+const EDITOR_LEADING_NOISE = new Set([
+  ...BARE_NAME_FILLERS,
+  "a", "an", "the", "ein", "eine", "einen", "einer", "einem", "eines",
+  "der", "die", "das", "dem", "den", "des",
+  "file", "datei", "card", "karte",
+  "new", "neue", "neuen", "neuer",
+]);
+function parseEditor(original: string, specWords: string[]): DockIntent | null {
+  const trigger = specWords.find((w) => EDITOR_TRIGGERS.has(w));
+  if (!trigger) return null;
+  const range = wordRange(trigger, original);
+  if (!range) return null;
+  let path = trimTask(original.slice(range[1]));
+  for (;;) {
+    const first = firstWordOf(path)?.toLowerCase();
+    if (!first || !EDITOR_LEADING_NOISE.has(first)) break;
+    const firstRange = wordRange(first, path);
+    if (!firstRange || firstRange[0] !== 0) break;
+    // A noise word only strips as a standalone token at the very start —
+    // followed by whitespace or ending the input. Inside a filename
+    // ("die-hard.md", "the.config") it is part of the path, not a stray
+    // article.
+    const separator = path[firstRange[1]];
+    if (separator !== undefined && !/\s/.test(separator)) break;
+    path = trimTask(path.slice(firstRange[1]));
+  }
+  path = path.replace(/^["']+|["']+$/g, "");
+  return { kind: "openEditor", path: path || null };
+}
+
+function parseOpen(words: string[], knownNames: string[], original: string): DockIntent | null {
+  // An explicit colon ends the card spec and starts the first task:
+  // "open codex: fix the tests" delegates in the same breath it spawns.
+  // Trigger, provider and name detection read only the spec side — a word
+  // that exists solely inside the task is the task, not the spec.
+  const colon = original.indexOf(":");
+  const specWords =
+    colon === -1 ? words : wordsOf(original.slice(0, colon).toLowerCase());
+
+  const machTrigger = specWords.some((w) => w === "mach" || w === "mache");
+  const hasOpenTrigger = specWords.some((w) => OPEN_TRIGGERS.has(w));
   if (!hasOpenTrigger && !machTrigger) return null;
 
   // Match provider ids/labels as whole words only, so an unrelated word
@@ -744,21 +962,21 @@ function parseOpen(words: string[], knownNames: string[]): DockIntent | null {
   // A bare "terminal" noun resolves to the plain shell — it must never
   // fall through to the nil → providers[0] (Codex) fallback.
   const realProviderId =
-    PROVIDERS.find((p) => words.includes(p.id) || words.includes(p.label.toLowerCase()))?.id ??
-    words.map((w) => PROVIDER_WORD_ALIASES[w]).find((id) => id !== undefined) ??
+    PROVIDERS.find((p) => specWords.includes(p.id) || specWords.includes(p.label.toLowerCase()))?.id ??
+    specWords.map((w) => PROVIDER_WORD_ALIASES[w]).find((id) => id !== undefined) ??
     null;
-  const terminalNoun = words.includes("terminal");
-  const providerId = realProviderId ?? (terminalNoun ? PLAIN_TERMINAL_ID : null);
+  const terminalNoun = specWords.includes("terminal");
+  let providerId = realProviderId ?? (terminalNoun ? PLAIN_TERMINAL_ID : null);
 
   let name: string | null = null;
   const nameKeys = ["namens", "named", "genannt", "called"];
-  const keyIndex = words.findIndex((w) => nameKeys.includes(w));
-  if (keyIndex !== -1 && keyIndex + 1 < words.length) {
-    name = capitalize(words[keyIndex + 1]);
+  const keyIndex = specWords.findIndex((w) => nameKeys.includes(w));
+  if (keyIndex !== -1 && keyIndex + 1 < specWords.length) {
+    name = capitalize(specWords[keyIndex + 1]);
   } else {
-    const asIndex = words.findIndex((w) => w === "als" || w === "as");
-    if (asIndex !== -1 && asIndex + 1 < words.length) {
-      name = capitalize(words[asIndex + 1]);
+    const asIndex = specWords.findIndex((w) => w === "als" || w === "as");
+    if (asIndex !== -1 && asIndex + 1 < specWords.length) {
+      name = capitalize(specWords[asIndex + 1]);
     }
   }
 
@@ -771,77 +989,139 @@ function parseOpen(words: string[], knownNames: string[]): DockIntent | null {
   if (machTrigger && !hasOpenTrigger) {
     const agentNouns = ["agent", "agenten", "agents"];
     const terminalLaunch =
-      terminalNoun && (words.includes("ein") || words.includes("neues") || words.includes("neuen") || words.includes("neuer"));
-    const providerWordIndex = words.findIndex((w) =>
+      terminalNoun && (specWords.includes("ein") || specWords.includes("neues") || specWords.includes("neuen") || specWords.includes("neuer"));
+    const providerWordIndex = specWords.findIndex((w) =>
       PROVIDERS.some((p) => p.id === w || p.label.toLowerCase() === w),
     );
     let providerIsTarget = false;
     if (realProviderId !== null && providerWordIndex !== -1) {
-      providerIsTarget = !words.slice(providerWordIndex + 1).some((w) => !STOP_WORDS.has(w));
+      providerIsTarget = !specWords.slice(providerWordIndex + 1).some((w) => !STOP_WORDS.has(w));
     }
     const allowed =
-      name !== null || words.some((w) => agentNouns.includes(w)) || terminalLaunch || providerIsTarget;
+      name !== null || specWords.some((w) => agentNouns.includes(w)) || terminalLaunch || providerIsTarget;
     if (!allowed) return null;
+  }
+
+  let task = colon === -1 ? null : cleanTask(original.slice(colon + 1)) || null;
+
+  // A lone spec-like body ("open: codex", "open: Skye") is the spec written
+  // with a stray colon, not a task — fold it back so the provider/name is
+  // not also shipped as the first task's text.
+  if (task !== null && providerId === null && name === null && !task.includes(" ")) {
+    const bodyWord = task.toLowerCase();
+    const foldedProvider =
+      PROVIDERS.find((p) => p.id === bodyWord || p.label.toLowerCase() === bodyWord)?.id ??
+      PROVIDER_WORD_ALIASES[bodyWord] ??
+      (TERMINAL_ALIASES.has(bodyWord) ? PLAIN_TERMINAL_ID : null);
+    if (foldedProvider !== null) {
+      providerId = foldedProvider;
+      task = null;
+    } else {
+      const openName = knownNames.find((known) => known.toLowerCase() === bodyWord);
+      if (openName) return { kind: "focus", name: openName };
+      const poolName = RECOGNIZED_NAME_POOL.find((pool) => pool.toLowerCase() === bodyWord);
+      if (poolName) {
+        name = poolName;
+        task = null;
+      }
+    }
   }
 
   // "Starte Chase" / "open Skye": an open trigger plus an agent name (no
   // provider, no explicit naming) addresses that agent — focus its card
-  // if it is open, otherwise open a card under that name.
+  // if it is open, otherwise open a card under that name. With a colon
+  // task the card is already open, so the task delegates to it like a
+  // send instead of being silently dropped.
   if (providerId === null && name === null) {
     const reserved = new Set([...OPEN_TRIGGERS, "mach", "mache"]);
-    for (const word of words) {
+    for (const word of specWords) {
       if (STOP_WORDS.has(word) || reserved.has(word)) continue;
       const openName = knownNames.find((known) => known.toLowerCase() === word);
-      if (openName) return { kind: "focus", name: openName };
+      if (openName) {
+        return task ? { kind: "send", name: openName, text: task } : { kind: "focus", name: openName };
+      }
       const poolName = RECOGNIZED_NAME_POOL.find((pool) => pool.toLowerCase() === word);
-      if (poolName) return { kind: "open", provider: null, name: poolName };
+      if (poolName) return { kind: "open", provider: null, name: poolName, task };
       break; // only the first content word counts
     }
   }
-  return { kind: "open", provider: providerId, name };
+  return { kind: "open", provider: providerId, name, task };
 }
 
-function parseClose(words: string[], knownNames: string[]): DockIntent | null {
-  if (!words.some((w) => CLOSE_TRIGGERS.has(w))) return null;
-  const name = findName(words, knownNames);
+function parseClose(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
+  // The trigger must sit in the spec before the first colon — "Keno: close
+  // the ticket" delegates the body as a task instead of closing Keno.
+  if (!specWords.some((w) => CLOSE_TRIGGERS.has(w))) return null;
+  const name = commandName(words, specWords, knownNames);
   if (!name) return null;
+  // A colon after the name is the task slot everywhere else in this
+  // grammar — "close Keno: fix it" delegates like a send instead of
+  // silently dropping the text (same rule `parseFocus` applies).
+  const lastNameWord = wordsOf(name.toLowerCase()).pop();
+  const nameEnd = lastNameWord ? wordRange(lastNameWord, original)?.[1] : undefined;
+  const colon = nameEnd === undefined ? -1 : original.indexOf(":", nameEnd);
+  const task = colon === -1 ? "" : cleanTask(original.slice(colon + 1));
+  if (task) return { kind: "send", name, text: task };
   return { kind: "close", name };
 }
 
-function parseShowAll(text: string, words: string[], knownNames: string[]): DockIntent | null {
+function parseShowAll(specText: string, specWords: string[], knownNames: string[]): DockIntent | null {
+  // Phrase and trigger checks read only the spec before a colon — "Keno:
+  // show all the failing tests" delegates the body as a task.
   const phrases = [
     "all agents", "which agents are open", "what agents are open", "what agents are running",
     "who is here", "who is open", "alle agenten", "wer läuft", "wer laeuft", "who is running",
     "show all", "zeig alle", "alle laufenden", "agents laufen", "agenten laufen",
     "which agents", "welche agents", "welche agenten", "wer ist da", "überblick",
   ];
-  if (phrases.some((phrase) => text.includes(phrase))) return { kind: "showAll" };
-  const hasShow = words.some((w) => ["zeig", "zeige", "show"].includes(w));
-  const hasAll = words.some((w) => ["alle", "all"].includes(w));
+  if (phrases.some((phrase) => specText.includes(phrase))) return { kind: "showAll" };
+  const hasShow = specWords.some((w) => ["zeig", "zeige", "show"].includes(w));
+  const hasAll = specWords.some((w) => ["alle", "all"].includes(w));
   // Only when no agent is addressed — otherwise "Zeig mir alle Fenster
   // von Chase" must stay a focus command.
-  if (hasShow && hasAll && findName(words, knownNames) === null) {
+  if (hasShow && hasAll && findName(specWords, knownNames) === null) {
     return { kind: "showAll" };
   }
   return null;
 }
 
-function parseArrange(words: string[]): DockIntent | null {
-  if (!words.some((w) => ARRANGE_TRIGGERS.has(w))) return null;
+function parseArrange(specWords: string[]): DockIntent | null {
+  // Spec-side trigger only — "Keno: arrange the fixtures" is a task.
+  if (!specWords.some((w) => ARRANGE_TRIGGERS.has(w))) return null;
   return { kind: "arrange" };
 }
 
-function parseFocus(words: string[], knownNames: string[]): DockIntent | null {
+function parseFocus(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
   if (!words.some((w) => FOCUS_TRIGGERS.has(w))) return null;
-  const name = findName(words, knownNames);
+  // The addressed agent sits in the spec — "Deploy: show Skye the logs"
+  // addresses Deploy, and when that name does not resolve the routed
+  // fallback reports it instead of silently focusing Skye and dropping
+  // the task. Only a spec of pure triggers and fillers leaves the name
+  // slot to the body: "focus: Keno".
+  const name = commandName(words, specWords, knownNames);
   if (!name) return null;
+  // A colon after the name is the task slot everywhere else in this
+  // grammar — "focus Keno: fix it" delegates like a send instead of
+  // silently dropping the text. The colon must follow the name's last
+  // word so "focus: keno" still just focuses.
+  const lastNameWord = wordsOf(name.toLowerCase()).pop();
+  const nameEnd = lastNameWord ? wordRange(lastNameWord, original)?.[1] : undefined;
+  const colon = nameEnd === undefined ? -1 : original.indexOf(":", nameEnd);
+  const task = colon === -1 ? "" : cleanTask(original.slice(colon + 1));
+  if (task) return { kind: "send", name, text: task };
   return { kind: "focus", name };
 }
 
 /// Least-specific rule, therefore last in the cascade: input that is
 /// nothing but an agent name (plus fillers like "bitte") focuses that
 /// agent. "Chase" → focus Chase; "Sky bitte" → focus Skye.
-function parseBareName(words: string[], knownNames: string[]): DockIntent | null {
+function parseBareName(words: string[], knownNames: string[], original: string): DockIntent | null {
+  // `X: body` addresses X with content — never a bare-name invocation,
+  // even when every body word is a command/stop word ("Keno: reveal the
+  // folder" is a routed send, not a focus). A trailing colon with an
+  // empty body still reads as the name alone.
+  const colon = original.indexOf(":");
+  if (colon !== -1 && original.slice(colon + 1).trim() !== "") return null;
   // A card whose name collides with a filler/stop word ("Status", "Hallo")
   // stays addressable: an exact open-name hit wins first. The joined check
   // also covers multi-word names like "Rocky Dean".
@@ -874,19 +1154,35 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   const words = wordsOf(text).map((w) => w.toLowerCase());
   if (words.length === 0) return null;
 
+  // A colon ends the command spec — everything after it is task content
+  // (the same boundary `parseOpen`, `parseFocus` and `isNegated` use), so
+  // a trigger word inside the body must not fire a command: "open codex:
+  // remember the tests" spawns codex, it does not write a memory note,
+  // and "Keno: close the ticket" delegates the text instead of closing
+  // Keno. EVERY parser reads its triggers from the spec side only; the
+  // routed `Name: body` fallback then sends the body as a task.
+  const colon = text.indexOf(":");
+  const specText = colon === -1 ? text : text.slice(0, colon);
+  const specWords = colon === -1 ? words : wordsOf(specText);
+
   const intent =
-    parseSendTask(original, words, knownNames) ??
-    ([...BROWSER_WORDS].some((w) => words.includes(w)) ? { kind: "openBrowser" } as DockIntent : null) ??
-    parseOpen(words, knownNames) ??
-    parseClose(words, knownNames) ??
-    parseShowAll(text, words, knownNames) ??
-    parseArrange(words) ??
-    parseFocus(words, knownNames) ??
-    parseBareName(words, knownNames);
+    parseSendTask(original, words, specWords, knownNames) ??
+    parseRemember(original, specWords) ??
+    parseProviderTask(original, knownNames) ??
+    (specWords.some((w) => BROWSER_WORDS.has(w)) ? { kind: "openBrowser" } as DockIntent : null) ??
+    parseReveal(specWords, words, knownNames) ??
+    parseEditor(original, specWords) ??
+    parseOpen(words, knownNames, original) ??
+    parseClose(words, specWords, knownNames, original) ??
+    parseShowAll(specText, specWords, knownNames) ??
+    parseArrange(specWords) ??
+    parseFocus(words, specWords, knownNames, original) ??
+    parseBareName(words, knownNames, original);
   if (!intent) return null;
   if (intent.kind === "cancelled") return intent;
   const negatable = intent.kind === "send" || intent.kind === "sendFocused"
-    || intent.kind === "focus" || intent.kind === "close" || intent.kind === "open";
+    || intent.kind === "focus" || intent.kind === "close" || intent.kind === "open"
+    || intent.kind === "reveal" || intent.kind === "openEditor" || intent.kind === "remember";
   if (negatable && isNegated(original)) return { kind: "cancelled" };
   return intent;
 }
