@@ -5,7 +5,8 @@
 //
 // Requirements: a built debug binary + `tauri-driver` on PATH (or
 // TAURI_DRIVER env) + the platform webdriver (webkit2gtk-driver on Linux,
-// safaridriver on macOS, msedgedriver on Windows).
+// msedgedriver on Windows). tauri-driver has no macOS support — WKWebView
+// exposes no WebDriver endpoint, so this smoke is Linux/Windows only.
 //
 //   PAINTADE_APP=/path/to/binary node e2e/smoke.mjs
 

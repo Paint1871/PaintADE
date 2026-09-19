@@ -24,8 +24,9 @@ pnpm --filter @paintade/desktop build          # frontend dist (embedded at buil
 cargo build -p paintade-desktop                # debug binary in target/debug/
 cargo install tauri-driver --locked            # once
 # Linux: apt install webkit2gtk-driver xvfb    → xvfb-run -a pnpm --filter @paintade/desktop e2e
-# macOS: sudo safaridriver --enable            → pnpm --filter @paintade/desktop e2e
 # Windows: msedgedriver on PATH                → pnpm --filter @paintade/desktop e2e
+# (no macOS — tauri-driver cannot drive WKWebView; SafariDriver only
+#  automates Safari itself, not embedded webviews)
 ```
 
 Override locations with `PAINTADE_APP=/path/to/binary` and
