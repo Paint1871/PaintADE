@@ -724,11 +724,21 @@ fn restore(
     recovery: &Path,
 ) -> bool {
     if let Some(data) = original_data {
-        let Some(mode) = original_mode else {
-            return false;
-        };
-        if !atomic_write_restricted(data, configuration) || !apply_mode(configuration, mode) {
-            return false;
+        // Windows has no mode to capture, so a missing one is only a failure
+        // where `file_mode` can report one.
+        match original_mode {
+            Some(mode) => {
+                if !atomic_write_restricted(data, configuration) || !apply_mode(configuration, mode)
+                {
+                    return false;
+                }
+            }
+            None if cfg!(unix) => return false,
+            None => {
+                if !atomic_write_restricted(data, configuration) {
+                    return false;
+                }
+            }
         }
         let _ = fs::remove_file(recovery);
         return true;
@@ -875,6 +885,12 @@ mod tests {
         let leaked = path.canonicalize().unwrap();
         std::mem::forget(directory);
         leaked
+    }
+
+    /// A quoted JSON string literal for a path — Windows separators would
+    /// otherwise read as escape sequences inside handwritten config fixtures.
+    fn json_path(path: &Path) -> String {
+        serde_json::to_string(&path.display().to_string()).expect("json path")
     }
 
     fn dead_liveness() -> FakeLiveness {
@@ -1025,8 +1041,8 @@ mod tests {
         fs::write(
             &config,
             format!(
-                r#"{{"mcpServers": {{"paintade": {{"command": "{}", "args": []}}}}}}"#,
-                helper.display()
+                r#"{{"mcpServers": {{"paintade": {{"command": {}, "args": []}}}}}}"#,
+                json_path(&helper)
             ),
         )
         .unwrap();
@@ -1036,8 +1052,8 @@ mod tests {
         fs::write(
             &config,
             format!(
-                r#"{{"mcp": {{"paintade": {{"command": ["{}"]}}}}}}"#,
-                helper.display()
+                r#"{{"mcp": {{"paintade": {{"command": [{}]}}}}}}"#,
+                json_path(&helper)
             ),
         )
         .unwrap();
@@ -1201,8 +1217,8 @@ mod tests {
         fs::create_dir(&agents).unwrap();
         let config = agents.join("mcp_config.json");
         let foreign = format!(
-            r#"{{"mcpServers": {{"paintade": {{"command": "{}"}}}}}}"#,
-            helper.display()
+            r#"{{"mcpServers": {{"paintade": {{"command": {}}}}}}}"#,
+            json_path(&helper)
         );
         fs::write(&config, &foreign).unwrap();
         let leases = WorkspaceLeases::default();
@@ -1217,8 +1233,8 @@ mod tests {
         fs::create_dir(&qwen_dir).unwrap();
         let settings = qwen_dir.join("settings.json");
         let user_config = format!(
-            r#"{{"mcpServers": {{"paintade": {{"command": "{}"}}, "mine": {{}}}}}}"#,
-            helper.display()
+            r#"{{"mcpServers": {{"paintade": {{"command": {}}}, "mine": {{}}}}}}"#,
+            json_path(&helper)
         );
         fs::write(&settings, &user_config).unwrap();
         let key = leases

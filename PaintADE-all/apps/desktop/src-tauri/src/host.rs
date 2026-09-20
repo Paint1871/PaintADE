@@ -6828,6 +6828,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A quoted JSON string literal for a path — Windows separators would
+    /// otherwise read as escape sequences inside handwritten config fixtures.
+    fn json_path(path: &Path) -> String {
+        serde_json::to_string(&path.display().to_string()).expect("json path")
+    }
+
     #[test]
     fn native_probe_requires_this_helper() {
         let dir = probe_temp_dir("native-config");
@@ -6871,8 +6877,8 @@ mod tests {
         fs::write(
             &lease,
             format!(
-                r#"{{"mcpServers": {{"paintade": {{"command": "{}"}}}}}}"#,
-                helper.display()
+                r#"{{"mcpServers": {{"paintade": {{"command": {}}}}}}}"#,
+                json_path(&helper)
             ),
         )
         .unwrap();
@@ -6891,8 +6897,8 @@ mod tests {
         fs::write(
             qwen_dir.join("settings.json"),
             format!(
-                r#"{{"mcpServers": {{"paintade": {{"command": "{}"}}}}}}"#,
-                helper.display()
+                r#"{{"mcpServers": {{"paintade": {{"command": {}}}}}}}"#,
+                json_path(&helper)
             ),
         )
         .unwrap();
@@ -6905,8 +6911,8 @@ mod tests {
         fs::write(
             workspace.join("opencode.jsonc"),
             format!(
-                "{{ // comment\n\"mcp\": {{\"paintade\": {{\"command\": [\"{}\"],}},}},}}",
-                helper.display()
+                "{{ // comment\n\"mcp\": {{\"paintade\": {{\"command\": [{}],}},}},}}",
+                json_path(&helper)
             ),
         )
         .unwrap();

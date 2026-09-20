@@ -126,12 +126,7 @@ jobs:
       - name: cargo test (shared crates)
         run: cargo test --workspace --exclude paintade-desktop
 
-      # The desktop lib test binary links the full Tauri/wry stack and cannot
-      # load on the GitHub Windows image (STATUS_ENTRYPOINT_NOT_FOUND before
-      # any test runs). Host tests still run on the macOS and Ubuntu legs;
-      # Windows keeps compile coverage via clippy plus all shared-crate tests.
       - name: cargo test (desktop host)
-        if: runner.os != 'Windows'
         run: cargo test -p paintade-desktop
 
       - name: pnpm install

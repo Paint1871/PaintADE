@@ -64,10 +64,10 @@ Windows machine:
 7. Drag a file from Explorer onto a card → the quoted path is typed, not
    executed.
 
-Known structural gap: the desktop host test binary does not load on the
-GitHub Windows image (`STATUS_ENTRYPOINT_NOT_FOUND`), so `cargo test -p
-paintade-desktop` runs on macOS/Ubuntu only. Windows coverage is compile +
-shared crates + the GSMTC script step.
+`cargo test -p paintade-desktop` runs on Windows too: `build.rs` embeds the
+Common-Controls v6 manifest through the linker so every binary of the package
+— test harnesses included — loads `comctl32` v6 (`rfd` imports
+`TaskDialogIndirect`, which v5 does not export).
 
 ## Known platform limits
 
