@@ -34,12 +34,21 @@ export type AcceleratorKeyEvent = Pick<
   "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"
 >;
 
+/// F-keys are the only keys safe to bind bare: every other unmodified key
+/// produces text or editing actions, so a global hotkey on e.g. `Enter`
+/// or `V` would swallow normal typing everywhere while the app runs.
+const SAFE_BARE_KEY = /^F([1-9]|1\d|2[0-4])$/;
+
 /// Build the global-shortcut accelerator string for a captured keydown.
-/// Returns null while only modifiers are held or the key has no token —
-/// the capture field keeps listening for the completing key.
+/// Returns null while only modifiers are held, the key has no token, or
+/// the press is a bare non-function key (Shift alone does not qualify —
+/// Shift+V still types a letter). The capture field keeps listening for
+/// a completing combo.
 export function acceleratorFromKeyEvent(event: AcceleratorKeyEvent): string | null {
   const key = ACCELERATOR_KEYS[event.code];
   if (!key) return null;
+  const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
+  if (!hasModifier && !SAFE_BARE_KEY.test(key)) return null;
   const mods: string[] = [];
   if (event.ctrlKey) mods.push("Control");
   if (event.metaKey) mods.push("CommandOrControl");

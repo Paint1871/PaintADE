@@ -50,7 +50,7 @@ impl PtyRegistry {
         let previous = self
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), Arc::new(session));
         // `close` tree-kills the previous session (~350ms) — outside the
         // registry lock so other sessions stay writable meanwhile. The
@@ -63,7 +63,7 @@ impl PtyRegistry {
 
     /// Record output and return its sequence number.
     pub(crate) fn record(scrollback: &ScrollbackMap, id: &str, bytes: &[u8]) -> u64 {
-        let mut map = scrollback.lock().unwrap();
+        let mut map = scrollback.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(id.to_string()).or_default();
         entry.next_seq += 1;
         entry.bytes.extend(bytes.iter().copied());
@@ -75,7 +75,7 @@ impl PtyRegistry {
 
     /// Current tail + sequence of the last emitted event.
     pub(crate) fn scrollback_snapshot(&self, id: &str) -> PtyScrollbackPayload {
-        let map = self.scrollback.lock().unwrap();
+        let map = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(id) {
             Some(entry) => PtyScrollbackPayload {
                 agent_id: id.to_string(),
@@ -96,7 +96,7 @@ impl PtyRegistry {
     fn session(&self, id: &str) -> Result<Arc<PtySession>, String> {
         self.sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
             .ok_or_else(|| paintade_pty::PtyError::SessionNotFound.to_string())
@@ -125,8 +125,15 @@ impl PtyRegistry {
     }
 
     pub(crate) fn close(&self, id: &str) {
-        let session = self.sessions.lock().unwrap().remove(id);
-        self.scrollback.lock().unwrap().remove(id);
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.scrollback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         if let Some(session) = session {
             session.close();
         }
@@ -137,7 +144,7 @@ impl PtyRegistry {
     pub(crate) fn activities(&self) -> Vec<(String, paintade_pty::AgentActivity)> {
         self.sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(id, session)| (id.clone(), session.activity()))
             .collect()
@@ -146,7 +153,8 @@ impl PtyRegistry {
 
 impl Drop for PtyRegistry {
     fn drop(&mut self) {
-        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        let sessions =
+            std::mem::take(&mut *self.sessions.lock().unwrap_or_else(|e| e.into_inner()));
         for session in sessions.into_values() {
             session.close();
         }
@@ -246,7 +254,11 @@ pub(crate) fn spawn_host_with_status(
     let id = request.agent_id.clone();
     // A respawned id replaces the old session; clear its tail up front so
     // early output of the new session is not wiped by `insert`.
-    registry.scrollback.lock().unwrap().remove(&id);
+    registry
+        .scrollback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
     match spawn(request) {
         Ok((session, rx)) => {
             let starting = StatusSnapshot::starting(id.clone());

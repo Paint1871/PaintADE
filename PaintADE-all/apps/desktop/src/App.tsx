@@ -16,7 +16,7 @@ import { EditorView } from "./EditorView";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -434,7 +434,19 @@ function App() {
       if (!/^TASK · (CREATED|DELIVERED|IN PROGRESS)/i.test(agent.task_status.trim())) return;
       notifiedWaiting.current.add(event.agent_id);
       attentionNotify(`${agent.name} is waiting for input`, "The agent is sitting at a prompt — it may be blocked on a decision.");
-    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    }).then((unlisten) => {
+      if (disposed) { unlisten(); return; }
+      unlisteners.push(unlisten);
+      // Events only fire on transitions — seed the map so a webview
+      // reload still badges an agent that has been waiting since before
+      // it. The seed runs only once the subscription is live: taken
+      // earlier, a transition emitted into the attach gap would leave a
+      // stale badge until the agent's next transition. Now `current`
+      // (event-fed) is always at least as fresh as `seed`.
+      void agentActivities()
+        .then((seed) => { if (!disposed) setAgentActivity((current) => ({ ...seed, ...current })); })
+        .catch(() => undefined);
+    });
     void listenConfirmation((question) => {
       setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS });
       attentionNotify("PaintADE needs a decision", question.text.length > 140 ? `${question.text.slice(0, 140)}…` : question.text);
@@ -543,9 +555,10 @@ function App() {
         activate(hit);
         focusTerminal(hit);
         const typed = payload.paths.map(shellQuote).join(" ") + " ";
-        void ptyWrite(hit, typed).catch(() => undefined);
         const name = snapshotRef.current.agents.find((agent) => agent.id === hit)?.name ?? "the agent";
-        setFeedback(`FILE  ·  path typed into ${name} — press Enter in the terminal to run.`);
+        void ptyWrite(hit, typed)
+          .then(() => setFeedback(`FILE  ·  path typed into ${name} — press Enter in the terminal to run.`))
+          .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
       } else if (payload.type === "leave") {
         setDropTarget(null);
       }

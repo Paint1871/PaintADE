@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AgentActivity,
   AgentActivityEvent,
   AgentCard,
   AgentStatusEvent,
@@ -230,6 +231,13 @@ export async function listenAgentActivity(
   handler: (event: AgentActivityEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<AgentActivityEvent>("agent://activity", (event) => handler(event.payload));
+}
+
+/// Seed for the per-agent activity map — `agent://activity` emits only on
+/// transitions, so a webview that (re)loaded while an agent was already
+/// waiting at a prompt would otherwise never show its badge.
+export async function agentActivities(): Promise<Record<string, AgentActivity>> {
+  return invoke<Record<string, AgentActivity>>("agent_activities");
 }
 
 export async function listenWorkspaceSnapshot(

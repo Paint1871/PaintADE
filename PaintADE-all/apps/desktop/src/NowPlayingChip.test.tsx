@@ -8,6 +8,7 @@ vi.mock("./pty", () => ({
   mediaNowPlaying: vi.fn(() => Promise.resolve(null)),
   listenNowPlaying: vi.fn(() => Promise.resolve(() => {})),
   mediaControl: vi.fn(() => Promise.resolve()),
+  mediaOpenPlayer: vi.fn(() => Promise.resolve()),
 }));
 
 import * as pty from "./pty";
@@ -26,6 +27,7 @@ const TRACK = {
 const mockedNowPlaying = vi.mocked(pty.mediaNowPlaying);
 const mockedControl = vi.mocked(pty.mediaControl);
 const mockedListen = vi.mocked(pty.listenNowPlaying);
+const mockedOpenPlayer = vi.mocked(pty.mediaOpenPlayer);
 
 const rect = { left: 0, top: 0, right: 100, bottom: 4, width: 100, height: 4, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
 
@@ -74,6 +76,21 @@ describe("NowPlayingChip", () => {
     fireEvent.error(img!);
     expect(document.querySelector("img")).toBeNull();
     expect(document.querySelector(".now-playing-bars")).not.toBeNull();
+  });
+
+  it("opens the player app from the artwork click", async () => {
+    render(<NowPlayingChip enabled />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Spotify" }));
+    expect(mockedOpenPlayer).toHaveBeenCalledWith("Spotify");
+  });
+
+  it("keeps the open-player affordance when no artwork exists", async () => {
+    mockedNowPlaying.mockResolvedValue({ ...TRACK, artwork_url: "" });
+    render(<NowPlayingChip enabled />);
+    await screen.findByText("Autechre — Bloc");
+    expect(document.querySelector("img")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open Spotify" }));
+    expect(mockedOpenPlayer).toHaveBeenCalledWith("Spotify");
   });
 
   it("toggles play/pause optimistically and calls the transport", async () => {

@@ -5570,6 +5570,17 @@ pub fn pty_write(
     host.inner.pty.write(&agent_id, data.as_bytes())
 }
 
+/// Current busy/waiting/idle per live session. `agent://activity` only
+/// emits on transitions, so a webview that (re)loaded after an agent went
+/// quiet at a prompt would never learn about it — the frontend seeds its
+/// badge map from this once on mount.
+#[tauri::command]
+pub fn agent_activities(
+    host: State<'_, DesktopHost>,
+) -> HashMap<String, paintade_pty::AgentActivity> {
+    host.inner.pty.activities().into_iter().collect()
+}
+
 #[tauri::command]
 pub fn pty_resize(
     host: State<'_, DesktopHost>,
@@ -6368,8 +6379,9 @@ fn probe_agenda_eventkit() -> Option<String> {
     Some(line.chars().take(80).collect())
 }
 
-/// `-n` drops bullets, `-nc` drops calendar names, `-ea` skips all-day
-/// entries, `-df ""`/`-tf "%H:%M"` keeps times bare.
+/// `-n` limits output to events from now on, `-nc` drops calendar names,
+/// `-ea` skips all-day entries, `-b ""` removes the bullet and
+/// `-df ""`/`-tf "%H:%M"` keeps times bare.
 #[cfg(target_os = "macos")]
 fn probe_agenda_icalbuddy() -> Option<String> {
     let output = probe_output_bounded(std::process::Command::new("icalBuddy").args([

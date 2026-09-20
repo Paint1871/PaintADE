@@ -11,21 +11,33 @@ const event = (code: string, mods: Partial<{ ctrlKey: boolean; metaKey: boolean;
 });
 
 describe("acceleratorFromKeyEvent", () => {
-  it("maps plain keys", () => {
+  it("binds function keys bare", () => {
     expect(acceleratorFromKeyEvent(event("F6"))).toBe("F6");
-    expect(acceleratorFromKeyEvent(event("KeyV"))).toBe("V");
-    expect(acceleratorFromKeyEvent(event("Digit3"))).toBe("3");
-    expect(acceleratorFromKeyEvent(event("Space"))).toBe("Space");
-    expect(acceleratorFromKeyEvent(event("ArrowUp"))).toBe("Up");
+    expect(acceleratorFromKeyEvent(event("F1"))).toBe("F1");
+    expect(acceleratorFromKeyEvent(event("F24"))).toBe("F24");
+    expect(acceleratorFromKeyEvent(event("F9", { shiftKey: true }))).toBe("Shift+F9");
   });
 
-  it("maps numpad keys to hotkey-parser tokens", () => {
-    expect(acceleratorFromKeyEvent(event("Numpad5"))).toBe("Numpad5");
-    expect(acceleratorFromKeyEvent(event("Numpad0"))).toBe("Numpad0");
-    expect(acceleratorFromKeyEvent(event("NumpadAdd"))).toBe("NumpadAdd");
-    expect(acceleratorFromKeyEvent(event("NumpadEnter"))).toBe("NumpadEnter");
-    expect(acceleratorFromKeyEvent(event("NumpadDivide"))).toBe("NumpadDivide");
-    expect(acceleratorFromKeyEvent(event("NumLock"))).toBe("NumLock");
+  it("keeps listening for bare non-function keys — a global hotkey must not eat typing", () => {
+    for (const code of ["KeyV", "Digit3", "Space", "Enter", "Tab", "Backspace", "Delete", "ArrowUp", "Home", "Numpad5", "NumpadEnter", "NumLock"]) {
+      expect(acceleratorFromKeyEvent(event(code))).toBeNull();
+    }
+    // Shift alone does not qualify — Shift+V still types a letter.
+    expect(acceleratorFromKeyEvent(event("KeyV", { shiftKey: true }))).toBeNull();
+    expect(acceleratorFromKeyEvent(event("Space", { shiftKey: true }))).toBeNull();
+  });
+
+  it("maps modified keys to hotkey-parser tokens", () => {
+    expect(acceleratorFromKeyEvent(event("KeyV", { ctrlKey: true }))).toBe("Control+V");
+    expect(acceleratorFromKeyEvent(event("Digit3", { altKey: true }))).toBe("Alt+3");
+    expect(acceleratorFromKeyEvent(event("Space", { metaKey: true }))).toBe("CommandOrControl+Space");
+    expect(acceleratorFromKeyEvent(event("ArrowUp", { ctrlKey: true }))).toBe("Control+Up");
+    expect(acceleratorFromKeyEvent(event("Numpad5", { ctrlKey: true }))).toBe("Control+Numpad5");
+    expect(acceleratorFromKeyEvent(event("Numpad0", { ctrlKey: true }))).toBe("Control+Numpad0");
+    expect(acceleratorFromKeyEvent(event("NumpadAdd", { ctrlKey: true }))).toBe("Control+NumpadAdd");
+    expect(acceleratorFromKeyEvent(event("NumpadEnter", { ctrlKey: true }))).toBe("Control+NumpadEnter");
+    expect(acceleratorFromKeyEvent(event("NumpadDivide", { ctrlKey: true }))).toBe("Control+NumpadDivide");
+    expect(acceleratorFromKeyEvent(event("NumLock", { ctrlKey: true }))).toBe("Control+NumLock");
   });
 
   it("prefixes modifiers in the parser's order", () => {

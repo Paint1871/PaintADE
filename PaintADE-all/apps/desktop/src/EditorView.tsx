@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { javascript } from "@codemirror/lang-javascript";
-import { Compartment, EditorState } from "@codemirror/state";
+import { EditorState } from "@codemirror/state";
 import { drawSelection, EditorView as CodeMirrorView, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view";
 import type { EditorCard, WorldFrame } from "@paintade/protocol";
 import { closeEditor, loadEditor, writeEditor } from "./pty";
@@ -40,11 +40,9 @@ type DragState = {
 export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, onFrameChange }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<CodeMirrorView | null>(null);
-  // Language lives in a compartment so a file switch can reconfigure
-  // highlighting without rebuilding the view (selection and undo survive).
-  const languageConf = useRef(new Compartment());
   const drag = useRef<DragState | null>(null);
   const discardTimer = useRef<number | null>(null);
+  const switchTimer = useRef<number | null>(null);
   const [dirty, setDirty] = useState(false);
   const [discardArmed, setDiscardArmed] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -53,41 +51,44 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
   const [switchArmed, setSwitchArmed] = useState(false);
   const frame = editor.frame;
 
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    const state = EditorState.create({
-      doc: editor.content,
+  // Shared by mount and file-switch: a switch replaces the whole state
+  // (fresh doc AND fresh undo history). Undo must never reach back across
+  // a file boundary — otherwise Cmd+Z + Save writes the old file's content
+  // into the new one.
+  const createEditorState = (doc: string, path: string) =>
+    EditorState.create({
+      doc,
       extensions: [
         lineNumbers(),
         highlightActiveLine(),
         drawSelection(),
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-        languageConf.current.of(codeLanguageFor(editor.path ?? "")),
+        codeLanguageFor(path),
         CodeMirrorView.updateListener.of((update) => {
           if (update.docChanged) setDirty(true);
         }),
       ],
     });
-    const view = new CodeMirrorView({ state, parent: host });
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const view = new CodeMirrorView({
+      state: createEditorState(editor.content, editor.path ?? ""),
+      parent: host,
+    });
     viewRef.current = view;
     return () => {
       view.destroy();
       viewRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor.id]);
-
-  // A file switch changes `editor.path` but not `editor.id` — reconfigure
-  // the language compartment so highlighting follows the new file.
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    view.dispatch({ effects: languageConf.current.reconfigure(codeLanguageFor(editor.path ?? "")) });
-  }, [editor.path]);
 
   useEffect(() => () => {
     if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);
+    if (switchTimer.current !== null) window.clearTimeout(switchTimer.current);
   }, []);
 
   const beginDrag = (event: PointerEvent<HTMLElement>, kind: DragState["kind"]) => {
@@ -136,23 +137,32 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
   };
 
+  const disarmSwitch = () => {
+    if (switchTimer.current !== null) {
+      window.clearTimeout(switchTimer.current);
+      switchTimer.current = null;
+    }
+    setSwitchArmed(false);
+  };
+
   // Retarget the card onto another workspace file. A dirty buffer needs a
   // second Enter — the unsaved content cannot be recovered once swapped.
   const submitPath = () => {
     const path = pathDraft.trim();
-    if (!path) { setPathEditing(false); return; }
+    if (!path) { setPathEditing(false); disarmSwitch(); return; }
     if (dirty && !switchArmed) {
       setSwitchArmed(true);
-      window.setTimeout(() => setSwitchArmed(false), DISCARD_ARM_MS);
+      if (switchTimer.current !== null) window.clearTimeout(switchTimer.current);
+      switchTimer.current = window.setTimeout(() => setSwitchArmed(false), DISCARD_ARM_MS);
       return;
     }
-    setSwitchArmed(false);
+    disarmSwitch();
     void loadEditor(editor.id, path)
       .then((card) => {
-        const view = viewRef.current;
-        if (view) {
-          view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: card.content } });
-        }
+        // setState, not a doc-swap transaction: the swap would be an
+        // undoable change, so the old file's undo history would bleed into
+        // the buffer now bound to the new path.
+        viewRef.current?.setState(createEditorState(card.content, card.path ?? ""));
         setDirty(false);
         setPathEditing(false);
         onFeedback(`Editor switched to ${card.path ?? card.title}.`);
@@ -202,9 +212,9 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
           onKeyDown={(event) => {
             event.stopPropagation();
             if (event.key === "Enter") submitPath();
-            else if (event.key === "Escape") { setPathEditing(false); setSwitchArmed(false); }
+            else if (event.key === "Escape") { setPathEditing(false); disarmSwitch(); }
           }}
-          onBlur={() => { setPathEditing(false); setSwitchArmed(false); }}
+          onBlur={() => { setPathEditing(false); disarmSwitch(); }}
           onPointerDown={(event) => event.stopPropagation()}
         />
       ) : (
@@ -216,7 +226,7 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
           onClick={(event) => {
             event.stopPropagation();
             setPathDraft(editor.path ?? "");
-            setSwitchArmed(false);
+            disarmSwitch();
             setPathEditing(true);
           }}
         >

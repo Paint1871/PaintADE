@@ -215,14 +215,16 @@ function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerato
     <button
       type="button"
       className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
-      aria-label={capturing ? "Press a key combination — Escape cancels" : `Push-to-talk key, currently ${value}. Activate to record a new one.`}
+      aria-label={capturing ? "Press a key combination — Escape cancels. Letters and editing keys need Ctrl, Alt or Command; bare F-keys work." : `Push-to-talk key, currently ${value}. Activate to record a new one.`}
       onClick={() => setCapturing(true)}
       onBlur={() => setCapturing(false)}
       onKeyDown={(event) => {
         if (!capturing) return;
         event.preventDefault();
         event.stopPropagation();
-        if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        // Escape always cancels — it has no accelerator token, so a
+        // modified Escape could never bind and would otherwise dead-end.
+        if (event.key === "Escape") {
           setCapturing(false);
           return;
         }
@@ -606,7 +608,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                         <Toggle on={config.voicePttEnabled} onChange={(value) => update("voicePttEnabled", value)} label="Push-to-talk" />
                       </Row>
                       {config.voicePttEnabled ? (
-                        <Row title="Talk key" desc="Click, then press the key or combo you want — e.g. F6 or Ctrl+Alt+V. Esc cancels; a taken key reports an error in the feedback strip.">
+                        <Row title="Talk key" desc="Click, then press the combo you want — e.g. Ctrl+Alt+V. Bare keys only bind F-keys (F6); letters and editing keys need a modifier so the global hotkey cannot swallow typing. Esc cancels; a taken key reports an error in the feedback strip.">
                           <ShortcutCapture
                             value={config.voicePttKey}
                             onPick={(accelerator) => { if (accelerator !== config.voicePttKey) update("voicePttKey", accelerator); }}

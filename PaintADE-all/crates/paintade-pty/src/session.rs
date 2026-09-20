@@ -222,7 +222,11 @@ impl PtySession {
             return Ok(ProgrammaticOutcome::Failed);
         }
         {
-            let queue = self.inner.pending_inputs.lock().unwrap();
+            let queue = self
+                .inner
+                .pending_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(id) = message_id {
                 if queue
                     .iter()
@@ -250,12 +254,23 @@ impl PtySession {
                 }
             }
             if queue.is_empty() {
-                if self.inner.input_permit.lock().unwrap().consume() {
+                if self
+                    .inner
+                    .input_permit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .consume()
+                {
                     drop(queue);
                     self.write_programmatic_bytes(data, message_id, on_flush)?;
                     return Ok(ProgrammaticOutcome::Written);
                 }
-                let activity = self.inner.recorder.lock().unwrap().activity();
+                let activity = self
+                    .inner
+                    .recorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .activity();
                 // `isReadyForInput` is sticky once the provider launch was
                 // observed; the live permit is only the strict fast path.
                 let launched = self.inner.ready.load(Ordering::SeqCst);
@@ -264,14 +279,23 @@ impl PtySession {
                         launched, launched, activity,
                     )
                 {
-                    let _ = self.inner.input_permit.lock().unwrap().consume();
+                    let _ = self
+                        .inner
+                        .input_permit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .consume();
                     drop(queue);
                     self.write_programmatic_bytes(data, message_id, on_flush)?;
                     return Ok(ProgrammaticOutcome::Written);
                 }
             }
         }
-        let mut queue = self.inner.pending_inputs.lock().unwrap();
+        let mut queue = self
+            .inner
+            .pending_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if queue.len() < MAXIMUM_PENDING_INPUTS {
             queue.push_back(PendingInput {
                 data: data.to_vec(),
@@ -326,7 +350,7 @@ impl PtySession {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
         #[cfg(any(unix, windows))]
         {
-            let guard = self.inner.master.lock().unwrap();
+            let guard = self.inner.master.lock().unwrap_or_else(|e| e.into_inner());
             let master = guard.as_ref().ok_or(PtyError::Closed)?;
             master
                 .resize(portable_pty::PtySize {
@@ -349,7 +373,11 @@ impl PtySession {
     }
 
     pub fn identity(&self) -> ProcessIdentity {
-        self.inner.identity.lock().unwrap().clone()
+        self.inner
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Busy/Waiting/Idle derived from recent output — the same signal the
@@ -359,7 +387,11 @@ impl PtySession {
         if self.inner.shutdown.load(Ordering::SeqCst) {
             return crate::readiness::AgentActivity::Idle;
         }
-        self.inner.recorder.lock().unwrap().activity()
+        self.inner
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activity()
     }
 }
 
@@ -380,13 +412,22 @@ impl Inner {
         // Bodies still queued at close never reached a prompt — fire each
         // receipt with `false` so the durable peer row gets its wake-failure
         // note instead of staying `queued` forever.
-        let drained: Vec<PendingInput> = self.pending_inputs.lock().unwrap().drain(..).collect();
+        let drained: Vec<PendingInput> = self
+            .pending_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
         for mut pending in drained {
             if let Some(on_flush) = pending.on_flush.take() {
                 on_flush(false);
             }
         }
-        let identity = self.identity.lock().unwrap().clone();
+        let identity = self
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if identity.start.is_some() {
             terminate_tree(identity.pid, identity.start.as_deref(), false);
         } else if is_direct_child(identity.pid) {
@@ -395,21 +436,21 @@ impl Inner {
         #[cfg(any(unix, windows))]
         {
             #[cfg(windows)]
-            let _ = self.job.lock().unwrap().take();
-            if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = child.kill();
             }
             // Dropping the sender ends the writer thread once its queue
             // drains; the dead child turns any in-flight blocking write into
             // an immediate EIO, so this never waits on the queue.
-            *self.write_tx.lock().unwrap() = None;
-            *self.writer.lock().unwrap() = None;
-            *self.master.lock().unwrap() = None;
+            *self.write_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.master.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         #[cfg(not(any(unix, windows)))]
         {
-            *self.write_tx.lock().unwrap() = None;
-            *self.writer.lock().unwrap() = None;
+            *self.write_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }
@@ -469,7 +510,11 @@ fn enqueue_write(inner: &Inner, job: WriteJob) -> Result<(), WriteJob> {
     if inner.shutdown.load(Ordering::SeqCst) {
         return Err(job);
     }
-    let sender = inner.write_tx.lock().unwrap().clone();
+    let sender = inner
+        .write_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let Some(sender) = sender else {
         return Err(job);
     };
@@ -486,7 +531,7 @@ fn direct_write(inner: &Inner, data: &[u8]) -> Result<(), PtyError> {
     if inner.shutdown.load(Ordering::SeqCst) {
         return Err(PtyError::Closed);
     }
-    let mut guard = inner.writer.lock().unwrap();
+    let mut guard = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
     let writer = guard.as_mut().ok_or(PtyError::Closed)?;
     writer.write_all(data).map_err(|_| PtyError::Closed)?;
     writer.flush().ok();
@@ -525,7 +570,11 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
                 }
                 // `promptEvidence.reset()` parity: the prompt that armed this
                 // write is consumed — a stale tail must not re-arm the permit.
-                inner.prompt_evidence.lock().unwrap().reset();
+                inner
+                    .prompt_evidence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reset();
                 if let Some(done) = done {
                     done(delivered);
                 }
@@ -541,22 +590,37 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
 #[cfg(any(unix, windows))]
 fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
     let mut pending = {
-        let mut queue = inner.pending_inputs.lock().unwrap();
+        let mut queue = inner
+            .pending_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match queue.pop_front() {
             Some(pending) => pending,
             None => return FlushOutcome::Empty,
         }
     };
     let launched = inner.ready.load(Ordering::SeqCst);
-    let may_write = inner.input_permit.lock().unwrap().consume()
+    let may_write = inner
+        .input_permit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .consume()
         || (pending.message_id.is_some()
             && crate::readiness::PeerWakeForcePolicy::should_force_wake(
                 launched,
                 launched,
-                inner.recorder.lock().unwrap().activity(),
+                inner
+                    .recorder
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .activity(),
             ));
     if !may_write {
-        inner.pending_inputs.lock().unwrap().push_front(pending);
+        inner
+            .pending_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_front(pending);
         return FlushOutcome::Denied;
     }
     let job = WriteJob::Programmatic {
@@ -574,7 +638,11 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
             pending.data = data;
             pending.message_id = message_id;
             pending.on_flush = done;
-            inner.pending_inputs.lock().unwrap().push_front(pending);
+            inner
+                .pending_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_front(pending);
             FlushOutcome::Denied
         }
         Err(WriteJob::Bytes(_)) => FlushOutcome::Denied,
@@ -585,7 +653,10 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
 /// not type a second line. Bounded — the oldest ids age out first.
 #[cfg(any(unix, windows))]
 fn record_delivered(inner: &Inner, message_id: &str) {
-    let mut delivered = inner.delivered_message_ids.lock().unwrap();
+    let mut delivered = inner
+        .delivered_message_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if delivered.iter().any(|id| id == message_id) {
         return;
     }
@@ -614,7 +685,10 @@ fn spawn_pending_janitor(inner: Arc<Inner>) {
                 let now = std::time::Instant::now();
                 let mut expired: Vec<PendingInput> = Vec::new();
                 {
-                    let mut queue = inner.pending_inputs.lock().unwrap();
+                    let mut queue = inner
+                        .pending_inputs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     let mut kept = VecDeque::with_capacity(queue.len());
                     while let Some(pending) = queue.pop_front() {
                         if now.duration_since(pending.enqueued_at) >= PENDING_INPUT_TIMEOUT {
@@ -642,8 +716,18 @@ fn spawn_pending_janitor(inner: Arc<Inner>) {
                         .unwrap()
                         .last_output_elapsed()
                         .is_some_and(|elapsed| elapsed >= PROMPT_SETTLE_DELAY);
-                    if settled && inner.prompt_evidence.lock().unwrap().has_prompt() {
-                        let _ = inner.input_permit.lock().unwrap().observe_prompt();
+                    if settled
+                        && inner
+                            .prompt_evidence
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .has_prompt()
+                    {
+                        let _ = inner
+                            .input_permit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe_prompt();
                         let _ = flush_next_pending(&inner);
                     }
                 }
@@ -1207,7 +1291,11 @@ fn read_loop(mut ctx: ReadArgs) {
             continue;
         }
         let text = String::from_utf8_lossy(&buf[..n]);
-        ctx.inner.recorder.lock().unwrap().append(&text);
+        ctx.inner
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(&text);
         // `observeProviderOutput` guards on `providerHasLaunched`: prompt
         // evidence from the pre-`exec` shell must not arm the input permit,
         // or a peer body would land in bare zsh instead of the provider TUI.
@@ -1216,9 +1304,17 @@ fn read_loop(mut ctx: ReadArgs) {
         // `promptQuietPeriod`. Fresh non-prompt output still invalidates a
         // live permit immediately.
         if ctx.inner.ready.load(Ordering::SeqCst) {
-            ctx.inner.prompt_evidence.lock().unwrap().feed(&text);
+            ctx.inner
+                .prompt_evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .feed(&text);
             if !has_interactive_prompt(&text) {
-                ctx.inner.input_permit.lock().unwrap().observe_output();
+                ctx.inner
+                    .input_permit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe_output();
             }
         }
         if let Some(command) = ctx.launch_command.as_deref() {
@@ -1236,7 +1332,11 @@ fn read_loop(mut ctx: ReadArgs) {
                 }
             }
         }
-        let event = ctx.readiness.lock().unwrap().received_output(&text);
+        let event = ctx
+            .readiness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .received_output(&text);
         match event {
             LaunchEvent::None => {}
             LaunchEvent::Ready => {
@@ -1245,7 +1345,12 @@ fn read_loop(mut ctx: ReadArgs) {
                     // permit and flush the queue before the Ready status is
                     // emitted so a delivery that follows the event observes
                     // the armed state — `case .ready` parity.
-                    let _ = ctx.inner.input_permit.lock().unwrap().observe_prompt();
+                    let _ = ctx
+                        .inner
+                        .input_permit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe_prompt();
                     let _ = flush_next_pending(&ctx.inner);
                     emit(
                         &ctx.tx,
@@ -1261,7 +1366,10 @@ fn read_loop(mut ctx: ReadArgs) {
                         let delay = ctx.exec_delay;
                         thread::spawn(move || {
                             thread::sleep(delay);
-                            readiness.lock().unwrap().provider_command_did_send();
+                            readiness
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .provider_command_did_send();
                             if inner.shutdown.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -1300,12 +1408,16 @@ fn read_loop(mut ctx: ReadArgs) {
 
 #[cfg(any(unix, windows))]
 fn wait_child(inner: &Inner) -> Option<i32> {
-    let mut child = inner.child.lock().unwrap().take()?;
+    let mut child = inner
+        .child
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
     let result = match child.wait() {
         Ok(status) => Some(exit_code_i32(status)),
         Err(_) => None,
     };
-    *inner.child.lock().unwrap() = Some(child);
+    *inner.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
     result
 }
 

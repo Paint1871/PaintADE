@@ -123,24 +123,24 @@ export function NowPlayingChip({ enabled }: { enabled: boolean }) {
   return (
     <div className="now-playing" role="group" aria-label={`Now playing on ${track.player}: ${text}`}>
       <div className="now-playing-main" title={`${track.player} · ${text}`}>
-        {artwork ? (
-          <button
-            type="button"
-            className="now-playing-art-btn"
-            title={`Open ${track.player}`}
-            aria-label={`Open ${track.player}`}
-            onClick={() => void mediaOpenPlayer(track.player).catch(() => undefined)}
-          >
+        <button
+          type="button"
+          className="now-playing-art-btn"
+          title={`Open ${track.player}`}
+          aria-label={`Open ${track.player}`}
+          onClick={() => void mediaOpenPlayer(track.player).catch(() => undefined)}
+        >
+          {artwork ? (
             <img
               className={`now-playing-art${track.playing ? "" : " is-paused"}`}
               src={artwork}
               alt=""
               onError={() => setBadArt(track.artwork_url)}
             />
-          </button>
-        ) : (
-          <span className={`now-playing-bars${track.playing ? "" : " is-paused"}`} aria-hidden="true"><i /><i /><i /></span>
-        )}
+          ) : (
+            <span className={`now-playing-bars${track.playing ? "" : " is-paused"}`} aria-hidden="true"><i /><i /><i /></span>
+          )}
+        </button>
         <span className="now-playing-text">{text}</span>
         <span className="now-playing-player">{track.player}</span>
       </div>
