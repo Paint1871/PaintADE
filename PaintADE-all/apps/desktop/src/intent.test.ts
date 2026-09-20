@@ -520,6 +520,15 @@ describe("parseDockIntent — worktree prefix", () => {
       .toEqual({ kind: "open", provider: "gemini", name: "Rumi", task: null, worktree: true });
   });
 
+  it("opens a bare provider word isolated — wt:codex, wt:shell", () => {
+    // The provider-shortcut fallback in the caller never sees the prefixed
+    // form, so the prefix block resolves it itself.
+    expect(parseDockIntent("wt: codex", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null, worktree: true });
+    expect(parseDockIntent("wt:shell", []))
+      .toEqual({ kind: "open", provider: "terminal", name: null, task: null, worktree: true });
+  });
+
   it("leaves non-open intents untouched so names like 'wt' stay addressable", () => {
     // The prefix only applies when the remainder parses as `open` —
     // otherwise the text falls through unchanged, so a card literally

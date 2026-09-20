@@ -39,4 +39,13 @@ describe("agentVisibleInProject (ProjectWindowScope parity)", () => {
     // A directory merely named .paintade is not a worktree.
     expect(agentVisibleInProject("/tmp/work/.paintade", "/tmp/work")).toBe(false);
   });
+
+  it("strips correctly under non-ASCII prefixes", () => {
+    // Unicode lowercasing can change string length ("İ".toLowerCase() is
+    // two code units) — a match index taken from a transformed copy would
+    // misalign the slice. The marker compare must not shift the boundary.
+    expect(
+      agentVisibleInProject("/Users/İnanç/repo/.paintade/worktrees/keno", "/Users/İnanç/repo"),
+    ).toBe(true);
+  });
 });

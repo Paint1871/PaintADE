@@ -18,7 +18,7 @@ export type {
 export { GlassCard } from "./GlassCard";
 export type { GlassCardProps } from "./GlassCard";
 
-export { WORKTREE_MARKER, scopeWorkspacePath, worktreeSlug } from "./worktree";
+export { scopeWorkspacePath, worktreeSlug } from "./worktree";
 
 export { CommandDock } from "./CommandDock";
 export type { CommandDockProps, VoiceDockState } from "./CommandDock";

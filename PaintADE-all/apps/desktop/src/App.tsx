@@ -741,7 +741,7 @@ function App() {
   // dangerous command can never auto-execute behind the confirmation gate.
   // Embedded newlines are flattened for the same reason — a pasted `\n`
   // would otherwise submit the line without the review beat.
-  const openTerminal = (task?: string, name?: string) => { void agentSpawn("terminal", name).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); if (task) void ptyWrite(agent.id, task.replace(/[\r\n]+/g, " ")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const openTerminal = (task?: string, name?: string, worktree?: boolean) => { void agentSpawn("terminal", name, undefined, worktree).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); if (task) void ptyWrite(agent.id, task.replace(/[\r\n]+/g, " ")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   const addProject = () => { const name = projectName.trim(); if (!name) return; void createProject(name).then((project) => { setProjectName(""); setNewProjectOpen(false); setFeedback(`Project ${project.name} created.`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   const openProjectFolder = () => {
     void openDialog({ directory: true, multiple: false, title: "Choose a project folder — new agents start there." })
@@ -967,7 +967,7 @@ function App() {
         }
         case "open": {
           const provider = intent.provider ?? DOCK_PROVIDERS[0].id;
-          if (provider === PLAIN_TERMINAL_ID) openTerminal(intent.task ?? undefined, intent.name ?? undefined);
+          if (provider === PLAIN_TERMINAL_ID) openTerminal(intent.task ?? undefined, intent.name ?? undefined, intent.worktree);
           else openProvider(provider, intent.name ?? undefined, intent.task ?? undefined, intent.worktree);
           // "requested" — a gated first task still waits on its
           // confirmation card instead of being delivered already.

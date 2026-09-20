@@ -50,11 +50,9 @@ pub use store::{
     unix_now, PeerCompleteOutcome, Project, SessionStore, StoredBrowser, StoredWindow,
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, LAYOUT_SAVE_DEBOUNCE_MS,
 };
-pub use worktree::{
-    detect as detect_git_context, prepare as prepare_worktree, prune as prune_worktrees,
-    scope_path as worktree_scope_path, slugify as worktree_slugify, GitContext, PruneReport,
-    BRANCH_PREFIX, EXCLUDE_LINE, WORKTREE_DIR, WORKTREE_MARKER,
-};
+// `detect`, `scope_path`, `slugify` and the convention constants stay
+// module-internal (`crate::worktree::…`) until a second consumer exists.
+pub use worktree::{prepare as prepare_worktree, prune as prune_worktrees, PruneReport};
 
 pub fn name() -> &'static str {
     env!("CARGO_PKG_NAME")

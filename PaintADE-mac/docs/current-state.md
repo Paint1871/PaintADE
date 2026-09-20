@@ -46,6 +46,22 @@ arrange/browser intents, fuzzy + Kölner-phonetic name matching, negation
 cancelling, then the `Name: body` form, a bare provider word, and finally the
 focused/sole agent as the typed fallback. Named sends that do not resolve
 fail with the open-agent list rather than typing into a random PTY.
+Worktree-Isolation ist überall opt-in (`wt:`/`worktree:`/`iso:` im Dock,
+`worktree`-Flag auf `agent_spawn`/`peer_spawn`/MCP): der Agent läuft in
+`<repo>/.paintade/worktrees/<callsign>` auf Branch `paintade/<callsign>`,
+ab dem HEAD des Quell-Workspace; Projektseiten-Sichtbarkeit strippt das
+verwaltete Segment vor dem Pfadvergleich. Der Lifecycle schließt über
+`wt: clean` bzw. die "Clean worktrees"-Suche: `worktree_prune` entfernt
+nur saubere Managed-Checkouts — offene Karten, dirty/locked Checkouts
+(`git worktree remove` verweigert selbst) und ungemergte Branches
+(`git branch -d`, nie `-D`) bleiben immer stehen. Eine 10-s-Host-Sweep
+pro Agent-Workspace füllt den `±files +a −d`-Diff-Chip im Kartenkopf
+(`agent://diff`, `agent_diffs`-Seed nach Reload). Die Attention-Inbox
+sammelt wartende Provider-Karten plus agent-seitige OSC-Notifications
+(`ESC ] 9` / `ESC ] 777`, vom Host direkt aus dem PTY-Stream geparst und
+sanitisiert) in einem Dock-Popover; Klick fokussiert die Karte. Windows
+und Linux laufen mit `decorations: false` + DOM-Titelleiste (Drag-Region,
+Min/Max/Close); macOS behält Overlay-Titelleiste und Traffic Lights.
 
 ## Produktmodell
 

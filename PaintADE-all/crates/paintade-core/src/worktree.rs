@@ -126,11 +126,21 @@ pub fn slugify(callsign: &str) -> String {
 /// `projectScope.ts` mirrors this exactly.
 pub fn scope_path(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
-    let unified: String = trimmed.replace('\\', "/").to_lowercase();
-    let Some(pos) = unified.rfind(WORKTREE_MARKER) else {
+    // Separator-unify only: `\`→`/` is 1:1 in bytes, so offsets into
+    // `unified` are valid slice boundaries in `trimmed`. Full Unicode
+    // lowercasing is NOT safe here — `İ`/`ẞ` change byte length and would
+    // misalign `pos`, panicking the slice on non-boundary offsets. The
+    // marker is pure ASCII, so a byte-window compare covers case.
+    let unified = trimmed.replace('\\', "/");
+    let marker = WORKTREE_MARKER.as_bytes();
+    let Some(pos) = unified
+        .as_bytes()
+        .windows(marker.len())
+        .rposition(|w| w.eq_ignore_ascii_case(marker))
+    else {
         return trimmed;
     };
-    let rest = &unified[pos + WORKTREE_MARKER.len()..];
+    let rest = &unified[pos + marker.len()..];
     if rest.is_empty() || rest.contains('/') {
         return trimmed;
     }
@@ -359,6 +369,13 @@ mod tests {
         );
         assert_eq!(scope_path("/repo/.paintade"), "/repo/.paintade");
         assert_eq!(scope_path("/repo"), "/repo");
+        // Non-ASCII prefixes must not shift the slice boundary — a naive
+        // `to_lowercase()` copy would misalign `pos` (İ folds to two
+        // codepoints) and panic on a non-char-boundary slice.
+        assert_eq!(
+            scope_path("/Users/İnanç/repo/.paintade/worktrees/keno"),
+            "/Users/İnanç/repo"
+        );
     }
 
     #[test]

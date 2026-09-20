@@ -1186,6 +1186,13 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     if (WORKTREE_CLEAN_COMMANDS.has(inner.toLowerCase())) {
       return { kind: "pruneWorktrees" };
     }
+    // A bare provider word after the prefix ("wt: codex", "wt: shell")
+    // opens that card isolated — the provider-shortcut fallback in the
+    // caller never sees the prefixed form, so resolve it here.
+    const shortcut = resolveProviderShortcut(inner);
+    if (shortcut) {
+      return { kind: "open", provider: shortcut, name: null, task: null, worktree: true };
+    }
     const intent = parseDockIntent(inner, knownNames);
     if (intent?.kind === "open") return { ...intent, worktree: true };
     // "wt: clean the worktrees" — the prune command surfaces through the
