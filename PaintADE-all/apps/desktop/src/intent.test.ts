@@ -510,6 +510,28 @@ describe("parseDockIntent — non-commands", () => {
   });
 });
 
+describe("parseDockIntent — worktree prefix", () => {
+  it("upgrades a provider:task command to a worktree spawn", () => {
+    expect(parseDockIntent("wt:codex: fix the tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "fix the tests", worktree: true });
+    expect(parseDockIntent("worktree: open claude", []))
+      .toEqual({ kind: "open", provider: "claude", name: null, task: null, worktree: true });
+    expect(parseDockIntent("iso:open gemini named Rumi", []))
+      .toEqual({ kind: "open", provider: "gemini", name: "Rumi", task: null, worktree: true });
+  });
+
+  it("leaves non-open intents untouched so names like 'wt' stay addressable", () => {
+    // The prefix only applies when the remainder parses as `open` —
+    // otherwise the text falls through unchanged, so a card literally
+    // named "wt" keeps its `Name: body` routing (null intent, handled by
+    // the typed fallback downstream).
+    expect(parseDockIntent("wt:check the logs", ["wt"])).toBeNull();
+    // Plain opens carry no worktree flag.
+    expect(parseDockIntent("codex: fix the tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "fix the tests" });
+  });
+});
+
 describe("resolveProviderShortcut", () => {
   it("opens a provider for a bare id or label", () => {
     expect(resolveProviderShortcut("codex")).toBe("codex");

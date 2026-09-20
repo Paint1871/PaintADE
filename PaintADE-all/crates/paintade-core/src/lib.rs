@@ -5,10 +5,12 @@ mod memory_index;
 mod naming;
 mod paths;
 mod peer;
+mod process;
 mod project;
 mod retention;
 mod safety;
 mod store;
+mod worktree;
 
 pub use error::{PeerError, PeerStoreOutcome, StoreError};
 pub use memory_index::{memory_search_matches, memory_search_tokens};
@@ -30,6 +32,7 @@ pub use peer::{
     MAX_MESSAGE_LENGTH, MAX_REPLY_TO_LENGTH, MEMORY_QUERY_LIMIT_MAX, MEMORY_QUERY_LIMIT_MIN,
     MEMORY_READ_DEFAULT_LIMIT, RESERVED_MEMORY_KEYS, SHARED_MEMORY_SCOPE_ID, WAKE_FAILURE_MESSAGE,
 };
+pub use process::bounded_command_output;
 pub use project::{
     adopt_project_folder, candidate_path, create_project_folder, normalized_folder_name,
     remove_newly_created_project_folder, ProjectPathError, MAX_CONFLICT_ATTEMPTS,
@@ -44,6 +47,11 @@ pub use safety::{
 pub use store::{
     unix_now, PeerCompleteOutcome, Project, SessionStore, StoredBrowser, StoredWindow,
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, LAYOUT_SAVE_DEBOUNCE_MS,
+};
+pub use worktree::{
+    detect as detect_git_context, prepare as prepare_worktree, scope_path as worktree_scope_path,
+    slugify as worktree_slugify, GitContext, BRANCH_PREFIX, EXCLUDE_LINE, WORKTREE_DIR,
+    WORKTREE_MARKER,
 };
 
 pub fn name() -> &'static str {

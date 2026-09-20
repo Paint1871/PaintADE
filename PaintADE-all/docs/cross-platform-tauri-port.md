@@ -437,6 +437,8 @@ Different numbers would be an open product question, not a silent change.
 - User-originated cards use the current project workspace.
 - Invented startup tasks are dropped (`shouldDropInventedStartupTask` matches wake text / “opening this card is not a task” / “paintade peer workspace”).
 
+**Git worktree isolation (opt-in):** a spawn flagged `worktree` runs the agent in its own checkout instead of the project root — `paintade-core::worktree::prepare` resolves the main repository (following linked worktrees via `git worktree list --porcelain` + `--git-common-dir`), creates `<main repo>/.paintade/worktrees/<callsign-slug>` on branch `paintade/<callsign-slug>` starting at the **source workspace's HEAD**, and adds `/.paintade/` to `.git/info/exclude`. All git calls are explicit argv vectors bounded at 15 s (no shell); the callsign slug is `[a-z0-9-]` so the path can never leave the managed directory. Occupied branch/dir slots take `-2`, `-3`, … suffixes; a stale slot is never clobbered. Non-repo workspaces, repos without commits, and any git failure fail the spawn closed with a readable error. Entry points: dock prefix `wt:`/`worktree:`/`iso:` (e.g. `wt:codex: fix the tests`), `agent_spawn` arg `worktree`, bridge `peer_spawn` arg `worktree:"true"`, CLI `paintade peer_spawn … --worktree`, MCP `paintade_spawn` arg `worktree:true`. The path convention is self-describing — `worktree::scope_path` (host `ProjectWindowScope`) and `scopeWorkspacePath` (webview `agentVisibleInProject`) strip `/.paintade/worktrees/<slug>` before the project compare, so a worktree card stays on its parent project page and shows a `wt <slug>` chrome chip. Cleanup is manual: `git worktree remove <path>` + `git branch -D paintade/<slug>`; cards closing does not delete checkouts.
+
 **Memory scopes:** `shared` | `thread` | `agent`. App enforces access; agents do not need a coordinator.
 
 ### 7. Bridge, CLI, MCP (`paintade-bridge`, `paintade-cli`, `paintade-mcp`)
@@ -706,7 +708,7 @@ sequenceDiagram
 
 **Auto-arrange** (`AutoArrangeMode`): `manual` (default), `newCards`, `automatic`. Agent and browser cards share slots. Explicit “Arrange windows now” always available.
 
-**Project pages** (`ProjectWindowScope`): switching project hides terminal cards whose workspace ≠ current project path; PTYs keep running. Cards with `workspace = NULL` belong only to the no-project page. Browser cards stay global research cards. User-created terminals join the current project; delegated spawns keep the source workspace.
+**Project pages** (`ProjectWindowScope`): switching project hides terminal cards whose workspace ≠ current project path; PTYs keep running. Cards with `workspace = NULL` belong only to the no-project page. Browser cards stay global research cards. User-created terminals join the current project; delegated spawns keep the source workspace. Managed git worktrees (`<repo>/.paintade/worktrees/<slug>`) compare against the repo root — a worktree card stays visible on its parent project page.
 
 **Focus rail:** temporary spotlight. Primary card large on the left (live xterm or browser). Others on the right as a scrollable name/status list **without** terminal snapshots. Browser rows beneath with a section separator. Click swaps the primary. `Esc` from search does **not** enter focus mode. Exit restores previous layout.
 

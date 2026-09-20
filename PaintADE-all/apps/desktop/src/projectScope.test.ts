@@ -19,4 +19,24 @@ describe("agentVisibleInProject (ProjectWindowScope parity)", () => {
     expect(agentVisibleInProject("/tmp/work/", "/tmp/work")).toBe(true);
     expect(agentVisibleInProject("/tmp/WORK", "/tmp/work")).toBe(true);
   });
+
+  it("keeps managed git worktrees on their parent project page", () => {
+    // `<repo>/.paintade/worktrees/<slug>` scopes to <repo> — same strip as
+    // `worktree::scope_path` in paintade-core.
+    expect(
+      agentVisibleInProject("/tmp/work/.paintade/worktrees/keno", "/tmp/work"),
+    ).toBe(true);
+    expect(
+      agentVisibleInProject("C:\\Repo\\.paintade\\worktrees\\keno", "c:/repo"),
+    ).toBe(true);
+    expect(
+      agentVisibleInProject("/tmp/work/.paintade/worktrees/keno", "/tmp/other"),
+    ).toBe(false);
+    // A nested path below the worktree root does not strip mid-path.
+    expect(
+      agentVisibleInProject("/tmp/work/.paintade/worktrees/keno/sub", "/tmp/work"),
+    ).toBe(false);
+    // A directory merely named .paintade is not a worktree.
+    expect(agentVisibleInProject("/tmp/work/.paintade", "/tmp/work")).toBe(false);
+  });
 });

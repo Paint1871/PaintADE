@@ -47,9 +47,13 @@ impl ProjectWindowScope {
     pub fn is_visible(workspace: Option<&str>, current: Option<&str>) -> bool {
         match current {
             None => true,
-            Some(current) => {
-                workspace.is_some_and(|workspace| normalize(workspace) == normalize(current))
-            }
+            Some(current) => workspace.is_some_and(|workspace| {
+                // A card spawned into a managed git worktree keeps its parent
+                // project page: strip the `/.paintade/worktrees/<slug>`
+                // suffix before comparing (projectScope.ts mirrors this).
+                normalize(crate::worktree::scope_path(workspace))
+                    == normalize(crate::worktree::scope_path(current))
+            }),
         }
     }
 }
@@ -248,6 +252,20 @@ mod tests {
             Some("/tmp/b")
         ));
         assert!(!ProjectWindowScope::is_visible(None, Some("/tmp/b")));
+    }
+    #[test]
+    fn project_scope_keeps_worktree_cards_on_parent_project() {
+        // A managed worktree under <repo>/.paintade/worktrees scopes to the
+        // repo root — the card stays visible on the parent project page.
+        assert!(ProjectWindowScope::is_visible(
+            Some("/tmp/a/.paintade/worktrees/keno"),
+            Some("/tmp/a")
+        ));
+        // …but never leaks onto a different project.
+        assert!(!ProjectWindowScope::is_visible(
+            Some("/tmp/a/.paintade/worktrees/keno"),
+            Some("/tmp/b")
+        ));
     }
     #[test]
     fn single_card_floors_at_min_window_size() {

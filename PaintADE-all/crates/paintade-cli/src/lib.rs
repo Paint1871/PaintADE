@@ -32,7 +32,7 @@ PaintADE control client
 
 Current peer collaboration (product path):
   paintade agents
-  paintade peer_spawn <provider> [name] [--task \"<first message>\"]
+  paintade peer_spawn <provider> [name] [--task \"<first message>\"] [--worktree]
   paintade peer_send <agent-id|name> \"<message>\" [--thread <id>] [--reply-to <id>]
   paintade peer_inbox [--limit <n>]
   paintade peer_get <message-id>
@@ -68,6 +68,8 @@ Flags:
   --scope-id <id>       Memory scope id
   --key <key>           Memory key
   --cancel              With assign: clear the Board assignment
+  --worktree            With peer_spawn: run the agent in an isolated git
+                        worktree on branch paintade/<callsign>
   --json                Print the complete response envelope
 
 The Claim, Heavy Run, and legacy Orchestrator commands are removed. Use
@@ -121,6 +123,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ParseError> {
     let mut preview_title = String::new();
     let mut task = String::new();
     let mut cancel = false;
+    let mut worktree = false;
     let mut thread = String::new();
     let mut reply_to = String::new();
     let mut limit = String::new();
@@ -139,6 +142,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ParseError> {
             }
             "--json" => json = true,
             "--cancel" => cancel = true,
+            "--worktree" => worktree = true,
             "--task" | "--path" | "--title" | "--thread" | "--reply-to" | "--limit" | "--scope"
             | "--scope-id" | "--key" => {
                 if i + 1 >= argv.len() {
@@ -194,6 +198,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ParseError> {
                     ("name", name),
                     ("task", nonempty(task)),
                     ("conversation_id", nonempty(thread)),
+                    ("worktree", worktree.then(|| "true".to_string())),
                 ]),
                 json,
             ))
@@ -819,6 +824,32 @@ mod tests {
             Ok(Parsed::Call(call)) => {
                 assert_eq!(call.command, "board");
                 assert!(call.json);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn peer_spawn_worktree_flag_reaches_args() {
+        match parse_args(&[
+            "peer_spawn".into(),
+            "codex".into(),
+            "Keno".into(),
+            "--task".into(),
+            "fix tests".into(),
+            "--worktree".into(),
+        ]) {
+            Ok(Parsed::Call(call)) => {
+                assert_eq!(call.command, "peer_spawn");
+                assert_eq!(call.args.get("provider"), Some(&"codex".to_string()));
+                assert_eq!(call.args.get("worktree"), Some(&"true".to_string()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Without the flag no worktree key reaches the bridge.
+        match parse_args(&["peer_spawn".into(), "codex".into()]) {
+            Ok(Parsed::Call(call)) => {
+                assert!(!call.args.contains_key("worktree"));
             }
             other => panic!("{other:?}"),
         }

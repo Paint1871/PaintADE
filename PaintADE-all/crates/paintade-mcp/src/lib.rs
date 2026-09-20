@@ -134,12 +134,13 @@ pub fn tools() -> Value {
         ),
         tool(
             "paintade_spawn",
-            "Spawn an equal peer when this user task needs another provider, parallel help, or the user asked for more agents. No lead role is assigned; you still own the user result. Give task only the part that peer should do. Omit task to open an idle card.",
+            "Spawn an equal peer when this user task needs another provider, parallel help, or the user asked for more agents. No lead role is assigned; you still own the user result. Give task only the part that peer should do. Omit task to open an idle card. Set worktree to run the peer in an isolated git worktree on branch paintade/<callsign>, branching off this workspace's HEAD.",
             json!({
                 "provider": {"type": "string", "enum": PEER_PROVIDERS},
                 "name": {"type": "string", "minLength": 1, "maxLength": 80},
                 "task": optional_text(12_000),
-                "conversation_id": {"type": "string", "minLength": 1, "maxLength": 160}
+                "conversation_id": {"type": "string", "minLength": 1, "maxLength": 160},
+                "worktree": {"type": "boolean"}
             }),
             json!(["provider"])
         ),
@@ -332,6 +333,9 @@ pub fn tool_to_cli(
             }
             if let Some(conversation_id) = conversation_id {
                 args.extend(["--thread".into(), conversation_id]);
+            }
+            if input.get("worktree").and_then(Value::as_bool) == Some(true) {
+                args.push("--worktree".into());
             }
             Ok(("peer_spawn".into(), args))
         }
@@ -915,5 +919,25 @@ mod tests {
     #[test]
     fn tool_list_matches_peer_contract() {
         assert!(run_selftest());
+    }
+
+    #[test]
+    fn spawn_worktree_flag_reaches_cli_argv() {
+        let mut input = Map::new();
+        input.insert("provider".into(), Value::String("codex".into()));
+        input.insert("worktree".into(), Value::Bool(true));
+        let (command, args) = tool_to_cli("paintade_spawn", &input).unwrap();
+        assert_eq!(command, "peer_spawn");
+        assert!(args.iter().any(|arg| arg == "--worktree"));
+        // Absent or false flags stay out of argv.
+        input.insert("worktree".into(), Value::Bool(false));
+        let (_, args) = tool_to_cli("paintade_spawn", &input).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--worktree"));
+        let (_, args) = tool_to_cli(
+            "paintade_spawn",
+            &Map::from_iter([("provider".to_string(), Value::String("codex".into()))]),
+        )
+        .unwrap();
+        assert!(!args.iter().any(|arg| arg == "--worktree"));
     }
 }

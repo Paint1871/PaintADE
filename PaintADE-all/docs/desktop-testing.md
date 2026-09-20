@@ -39,6 +39,28 @@ dismissed → `terminal` typed + Return → `.pa-card` appears with a live
 status line. It uses a plain shell card deliberately — no provider CLI has
 to exist on the machine.
 
+## Git worktree isolation (manual check)
+
+Worktree spawns are covered by `cargo test -p paintade-core worktree` (real
+git repos under `tempfile`) plus intent/scope unit tests. For an interactive
+pass on any platform:
+
+1. Select a project that is a git repo with at least one commit.
+2. Dock → `wt:codex: list the repo files` (or `worktree:`/`iso:`) → the card
+   spawns in `<repo>/.paintade/worktrees/<callsign>` on branch
+   `paintade/<callsign>`, the header shows a `wt <callsign>` chip, and the
+   card stays visible on the project page.
+3. `git -C <repo> worktree list` shows the checkout; `git status` in the
+   main checkout stays clean (`.git/info/exclude` covers `/.paintade/`).
+4. From inside that agent, `paintade_spawn` with `worktree: true` (MCP) or
+   `paintade peer_spawn codex --worktree` (CLI) creates a sibling worktree
+   branching off the *source* worktree's HEAD.
+5. A worktree spawn on the projectless page or a non-repo folder fails
+   with a readable "not a git repository"-style error — no card left.
+6. Closing a card keeps the checkout; remove manually via
+   `git worktree remove .paintade/worktrees/<slug>` and
+   `git branch -D paintade/<slug>`.
+
 ## Windows real-hardware runbook
 
 CI validates compilation, shared-crate behaviour and the GSMTC script on a

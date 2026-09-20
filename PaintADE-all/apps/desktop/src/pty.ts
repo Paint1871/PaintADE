@@ -31,8 +31,8 @@ export async function workspaceSnapshot(): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>("workspace_snapshot");
 }
 
-export async function agentSpawn(provider: string, name?: string, task?: string): Promise<AgentCard> {
-  return invoke<AgentCard>("agent_spawn", { args: { provider, name, task } });
+export async function agentSpawn(provider: string, name?: string, task?: string, worktree?: boolean): Promise<AgentCard> {
+  return invoke<AgentCard>("agent_spawn", { args: { provider, name, task, worktree: worktree === true } });
 }
 
 export async function agentClose(agentId: string): Promise<CommandResult> {

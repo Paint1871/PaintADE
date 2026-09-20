@@ -38,8 +38,9 @@ export type DockIntent =
   | { kind: "sendFocused"; text: string }
   /// `task` carries an optional first assignment ("codex: fix the tests",
   /// "open grok named Rex: review the diff") — the peer spawn contract
-  /// accepts it and safety-gates it like any user send.
-  | { kind: "open"; provider: string | null; name: string | null; task: string | null }
+  /// accepts it and safety-gates it like any user send. `worktree` runs
+  /// the agent in an isolated git worktree (`wt: codex: fix the tests`).
+  | { kind: "open"; provider: string | null; name: string | null; task: string | null; worktree?: boolean }
   | { kind: "openBrowser" }
   /// Reveal an agent's workspace folder in the system file manager.
   | { kind: "reveal"; name: string }
@@ -1146,10 +1147,22 @@ function parseBareName(words: string[], knownNames: string[], original: string):
 
 // MARK: - Entry point
 
+/// Worktree prefixes wrap any open command — "wt: codex: fix the tests"
+/// spawns the agent in an isolated git worktree on branch
+/// `paintade/<callsign>` instead of the project checkout.
+const WORKTREE_PREFIXES = ["wt:", "worktree:", "iso:"];
+
 /// Classify a dock command: an actionable intent or nothing. Named intents
 /// that carry a negation before the task content collapse to `cancelled`.
 export function parseDockIntent(rawText: string, knownNames: string[] = []): DockIntent | null {
   const original = rawText.trim();
+  // A worktree prefix upgrades the `open` it wraps; anything else parses
+  // as usual, so an agent literally named "wt" stays addressable.
+  const prefix = WORKTREE_PREFIXES.find((p) => original.toLowerCase().startsWith(p));
+  if (prefix) {
+    const intent = parseDockIntent(original.slice(prefix.length), knownNames);
+    if (intent?.kind === "open") return { ...intent, worktree: true };
+  }
   const text = original.toLowerCase();
   const words = wordsOf(text).map((w) => w.toLowerCase());
   if (words.length === 0) return null;

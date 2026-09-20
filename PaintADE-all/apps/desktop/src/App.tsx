@@ -721,7 +721,7 @@ function App() {
       notifiedFailures.current.delete(id);
     }
   };
-  const openProvider = (provider: string, name?: string, task?: string) => { void agentSpawn(provider, name, task).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const openProvider = (provider: string, name?: string, task?: string, worktree?: boolean) => { void agentSpawn(provider, name, task, worktree).then((agent) => { setActiveId(agent.id); setFeedback(`AGENT · STARTING  ·  ${agent.name}`); }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   // A plain terminal has no peer inbox — a "first task" is literal shell
   // input typed at the prompt (no ⏎): the user reviews and runs it, so a
   // dangerous command can never auto-execute behind the confirmation gate.
@@ -938,10 +938,10 @@ function App() {
         case "open": {
           const provider = intent.provider ?? DOCK_PROVIDERS[0].id;
           if (provider === PLAIN_TERMINAL_ID) openTerminal(intent.task ?? undefined, intent.name ?? undefined);
-          else openProvider(provider, intent.name ?? undefined, intent.task ?? undefined);
+          else openProvider(provider, intent.name ?? undefined, intent.task ?? undefined, intent.worktree);
           // "requested" — a gated first task still waits on its
           // confirmation card instead of being delivered already.
-          updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[provider] ?? "Terminal"}${intent.name ? ` as ${intent.name}` : ""}${intent.task ? (provider === PLAIN_TERMINAL_ID ? ` — typed “${intent.task}”` : ` — requested task “${intent.task}”`) : ""}`);
+          updateFeedback(entryId, "completed", `Opening ${PROVIDER_LABEL[provider] ?? "Terminal"}${intent.name ? ` as ${intent.name}` : ""}${intent.worktree ? " in a git worktree" : ""}${intent.task ? (provider === PLAIN_TERMINAL_ID ? ` — typed “${intent.task}”` : ` — requested task “${intent.task}”`) : ""}`);
           break;
         }
         case "reveal": {

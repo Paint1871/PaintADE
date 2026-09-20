@@ -1,5 +1,6 @@
 import { useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { MIN_CARD_SIZE, type Capability, type WorldFrame } from "./theme";
+import { worktreeSlug } from "./worktree";
 
 export type GlassCardProps = {
   id: string;
@@ -140,6 +141,9 @@ export function GlassCard({
   const [dragging, setDragging] = useState(false);
   const primary = primaryStatus(lifecycle, provider, capability, taskStatus, taskDetail);
   const detailText = primary.detail ?? taskDetail ?? detail;
+  // A managed git worktree shows its branch slug — the workspace path is
+  // self-describing (`<repo>/.paintade/worktrees/<slug>`).
+  const worktree = worktreeSlug(workspace);
   // Swift keeps risk/status detail off the chrome: the tooltip carries it.
   const tooltip = [
     permission.startsWith("yolo") ? permissionTooltip(permission) : undefined,
@@ -147,7 +151,7 @@ export function GlassCard({
     capabilityTooltip(provider, capability),
     workspace ? `Workspace: ${workspace}` : undefined,
   ].filter(Boolean).join("\n");
-  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}`;
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}`;
   const cardStyle = {
     left: frame.x,
     top: frame.y,
@@ -269,6 +273,12 @@ export function GlassCard({
           <span className={`pa-t-perm${permission.startsWith("yolo") ? " is-yolo" : ""}`}>{permission}</span>
           <i className="pa-t-sep" aria-hidden="true">·</i>
           <span className={`pa-t-status is-${statusTone(primary.line)}`}>{compactStatusTitle(primary.line)}</span>
+          {worktree ? (
+            <>
+              <i className="pa-t-sep" aria-hidden="true">·</i>
+              <span className="pa-t-worktree" title={`git worktree · branch paintade/${worktree}`}>wt {worktree}</span>
+            </>
+          ) : null}
           {activity === "waiting" ? (
             <>
               <i className="pa-t-sep" aria-hidden="true">·</i>

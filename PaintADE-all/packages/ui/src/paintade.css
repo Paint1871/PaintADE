@@ -191,6 +191,13 @@
   font-weight: 500;
   color: rgba(201, 163, 92, 0.8);
 }
+/* Git worktree indicator — teal whisper, distinct from the amber
+   attention signal: this is a permanent state, not an alert. */
+.pa-t-worktree {
+  font-size: 9px;
+  font-weight: 500;
+  color: rgba(111, 179, 199, 0.75);
+}
 
 .pa-card-close {
   display: grid;

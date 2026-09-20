@@ -220,6 +220,10 @@ pub struct SpawnArgs {
     pub name: Option<String>,
     #[serde(default)]
     pub task: Option<String>,
+    /// Launch the agent in an isolated git worktree on branch
+    /// `paintade/<callsign>` instead of the project workspace itself.
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -836,7 +840,16 @@ impl DesktopHost {
             }
             "new-terminal" => {
                 if host
-                    .spawn_card(app.clone(), "terminal".into(), None, None, None, None, None)
+                    .spawn_card(
+                        app.clone(),
+                        "terminal".into(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
                     .is_ok()
                 {
                     host.emit_snapshot(&app);
@@ -923,6 +936,7 @@ impl DesktopHost {
                     width: row.width,
                     height: row.height,
                 }),
+                false,
             );
         }
     }
@@ -1314,6 +1328,7 @@ impl DesktopHost {
         conversation_id: Option<String>,
         forced_id: Option<String>,
         forced_frame: Option<WorldFrame>,
+        worktree: bool,
     ) -> Result<AgentCard, String> {
         let outcome = self
             .spawn_card_with_context(
@@ -1325,6 +1340,7 @@ impl DesktopHost {
                 forced_id,
                 forced_frame,
                 None,
+                worktree,
                 0,
                 MessageOrigin::User,
             )
@@ -1365,6 +1381,7 @@ impl DesktopHost {
         forced_id: Option<String>,
         forced_frame: Option<WorldFrame>,
         workspace_override: Option<String>,
+        worktree: bool,
         depth: u32,
         origin: MessageOrigin,
     ) -> Result<SpawnOutcome, SpawnError> {
@@ -1420,6 +1437,42 @@ impl DesktopHost {
             }
         }
         let workspace = workspace_override.or_else(|| self.current_workspace());
+        let taken: Vec<String> = self
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|a| a.card.name.clone())
+            .collect();
+        // `uniqueName(base)` parity: a requested name still goes through the
+        // numbered-uniqueness fallback — duplicate display names would make
+        // name-based peer targeting (`resolve_target`) ambiguous.
+        let name = spawn_display_name(requested_name.as_deref(), &taken);
+        // Worktree isolation: the card runs in its own checkout on branch
+        // `paintade/<callsign>` under `<repo>/.paintade/worktrees/<callsign>`.
+        // This must happen after naming (the resolved name is the branch
+        // slug) and before the MCP lease (the lease writes its config into
+        // the worktree, not the main checkout).
+        let workspace = if worktree {
+            match workspace.as_deref() {
+                Some(path) => Some(
+                    paintade_core::prepare_worktree(Path::new(path), &name)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .map_err(|detail| {
+                            SpawnError::Launch(format!("Worktree setup failed: {detail}"))
+                        })?,
+                ),
+                None => {
+                    return Err(SpawnError::Launch(
+                        "Worktree spawns need a project workspace — the projectless page has no repository."
+                            .into(),
+                    ));
+                }
+            }
+        } else {
+            workspace
+        };
         // Session-local MCP wiring — `PaintADEMCPSession.command` parity.
         // Antigravity additionally discovers `.agents/mcp_config.json` in the
         // workspace; the lease must land before the capability probe can see
@@ -1446,18 +1499,6 @@ impl DesktopHost {
                     )
                 })
         });
-        let taken: Vec<String> = self
-            .inner
-            .agents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|a| a.card.name.clone())
-            .collect();
-        // `uniqueName(base)` parity: a requested name still goes through the
-        // numbered-uniqueness fallback — duplicate display names would make
-        // name-based peer targeting (`resolve_target`) ambiguous.
-        let name = spawn_display_name(requested_name.as_deref(), &taken);
         let id = forced_id.unwrap_or_else(|| Uuid::new_v4().to_string());
         let permission = self
             .inner
@@ -2101,6 +2142,7 @@ impl DesktopHost {
         Ok((source.card.workspace.clone(), depth))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_from_agent(
         &self,
         app: AppHandle,
@@ -2109,6 +2151,7 @@ impl DesktopHost {
         requested_name: Option<String>,
         task: Option<String>,
         conversation_id: Option<String>,
+        worktree: bool,
     ) -> Result<SpawnOutcome, SpawnError> {
         let (source_workspace, depth) = self.peer_spawn_slot(sender).map_err(SpawnError::Peer)?;
         let provider_id = provider.trim().to_ascii_lowercase();
@@ -2129,6 +2172,7 @@ impl DesktopHost {
             None,
             None,
             source_workspace,
+            worktree,
             depth,
             MessageOrigin::Agent {
                 id: sender.agent_id.clone(),
@@ -2999,6 +3043,7 @@ impl DesktopHost {
                 None,
                 None,
                 None,
+                false,
                 0,
                 MessageOrigin::User,
             )
@@ -4203,6 +4248,13 @@ impl DesktopHost {
                     conv_raw.as_deref(),
                     paintade_core::MAX_CONVERSATION_ID_LENGTH,
                 );
+                // `worktree` is an explicit opt-in flag ("true"/"1"); a
+                // delegated spawn keeps its source workspace unless the
+                // caller asks for isolation.
+                let worktree = request
+                    .args
+                    .get("worktree")
+                    .is_some_and(|value| matches!(value.trim(), "true" | "1"));
                 if (task_raw.is_some() && task.is_none())
                     || (name_raw.is_some() && name.is_none())
                     || (conv_raw.is_some() && conversation_id.is_none())
@@ -4232,6 +4284,7 @@ impl DesktopHost {
                         None,
                         None,
                         None,
+                        worktree,
                         0,
                         MessageOrigin::User,
                     ),
@@ -4242,6 +4295,7 @@ impl DesktopHost {
                         name,
                         task,
                         conversation_id,
+                        worktree,
                     ),
                     CallerAuthority::None => Err(SpawnError::Peer(PeerError::Unauthorized)),
                 };
@@ -5427,6 +5481,7 @@ pub async fn agent_spawn(
         None,
         None,
         None,
+        args.worktree,
     )?;
     if let Some(handle) = host
         .inner
@@ -6018,37 +6073,11 @@ const NOW_PLAYING_SEP: char = '\u{1e}';
 /// AppleEvent bootstrap) must not park a `spawn_blocking` thread forever —
 /// the caller polls on a ~9 s cadence, so stuck children would accumulate.
 /// The child is killed and reaped on timeout instead of being left to run.
+/// Implementation lives in `paintade-core` so git worktree plumbing shares
+/// the same bounded-runner (incl. `CREATE_NO_WINDOW` on Windows).
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn probe_output_bounded(command: &mut std::process::Command) -> Option<std::process::Output> {
-    use std::time::{Duration, Instant};
-    const TIMEOUT: Duration = Duration::from_secs(6);
-    #[cfg(target_os = "windows")]
-    {
-        // Without this every ~9 s poll flashes a console window that takes
-        // keyboard focus away from the app.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    paintade_core::bounded_command_output(command, std::time::Duration::from_secs(6))
 }
 
 /// Shared wire shape for both probes: `player ␞ status ␞ position ␞
