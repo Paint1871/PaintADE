@@ -5,12 +5,12 @@ mod pty_host;
 mod voice;
 
 use host::{
-    agenda_next, agent_activities, agent_close, agent_spawn, arrange_now, browser_layout_update,
-    browser_view_hide, browser_view_history, browser_view_navigate, browser_view_reload,
-    browser_view_sync, canvas_viewport, close_browser, config_get, config_set, confirm_answer,
-    confirm_no, confirm_yes, editor_close, editor_layout_update, editor_load, editor_open,
-    editor_write, exit_focus, focus_agent, focus_browser, layout_update, media_control,
-    media_now_playing, media_open_player, media_watch, memory_write, onboarding_set,
+    agenda_next, agent_activities, agent_close, agent_diffs, agent_spawn, arrange_now,
+    browser_layout_update, browser_view_hide, browser_view_history, browser_view_navigate,
+    browser_view_reload, browser_view_sync, canvas_viewport, close_browser, config_get, config_set,
+    confirm_answer, confirm_no, confirm_yes, editor_close, editor_layout_update, editor_load,
+    editor_open, editor_write, exit_focus, focus_agent, focus_browser, layout_update,
+    media_control, media_now_playing, media_open_player, media_watch, memory_write, onboarding_set,
     onboarding_state, peer_send_user, preview_open, project_create, project_forget, project_list,
     project_open, project_select, provider_probe, pty_platform, pty_resize, pty_scrollback,
     pty_write, reveal_workspace, voice_ptt_bind, voice_speak, voice_start, voice_status,
@@ -53,6 +53,7 @@ pub fn run() {
             agent_spawn,
             agent_close,
             agent_activities,
+            agent_diffs,
             workspace_snapshot,
             peer_send_user,
             memory_write,

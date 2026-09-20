@@ -198,6 +198,12 @@
   font-weight: 500;
   color: rgba(111, 179, 199, 0.75);
 }
+/* Per-card dirty state — muted green like the complete-status family. */
+.pa-t-diff {
+  font-size: 9px;
+  font-weight: 500;
+  color: rgba(121, 176, 140, 0.72);
+}
 
 .pa-card-close {
   display: grid;

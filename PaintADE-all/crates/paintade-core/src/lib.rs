@@ -1,5 +1,6 @@
 //! Shared PaintADE control plane: schema v12, peer, safety, and paths.
 
+mod diff;
 mod error;
 mod memory_index;
 mod naming;
@@ -12,6 +13,7 @@ mod safety;
 mod store;
 mod worktree;
 
+pub use diff::{diff_summary, DiffSummary};
 pub use error::{PeerError, PeerStoreOutcome, StoreError};
 pub use memory_index::{memory_search_matches, memory_search_tokens};
 pub use naming::{

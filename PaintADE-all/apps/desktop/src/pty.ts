@@ -3,6 +3,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentActivity,
   AgentActivityEvent,
+  AgentDiff,
+  AgentDiffEvent,
   AgentCard,
   AgentNotifyEvent,
   AgentStatusEvent,
@@ -248,6 +250,17 @@ export async function listenAgentNotify(
 /// waiting at a prompt would otherwise never show its badge.
 export async function agentActivities(): Promise<Record<string, AgentActivity>> {
   return invoke<Record<string, AgentActivity>>("agent_activities");
+}
+
+/// Per-card git dirty state — the host sweep emits `agent://diff` on
+/// change; the seed covers the reload gap like `agent_activities`.
+export async function listenAgentDiff(
+  handler: (event: AgentDiffEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AgentDiffEvent>("agent://diff", (event) => handler(event.payload));
+}
+export async function agentDiffs(): Promise<Record<string, AgentDiff>> {
+  return invoke<Record<string, AgentDiff>>("agent_diffs");
 }
 
 export async function listenWorkspaceSnapshot(

@@ -25,6 +25,9 @@ export type GlassCardProps = {
   // Resolved workspace dir — shown on the tooltip so the user can tell
   // where this agent actually works without opening the card.
   workspace?: string | null;
+  /// Host-swept git dirty state (`agent://diff`): changed paths incl.
+  /// untracked + line counts vs HEAD. Absent/zero renders no chip.
+  diff?: { files: number; added: number; removed: number } | null;
   children?: ReactNode;
   onActivate: (id: string) => void;
   onFrameChange: (id: string, frame: WorldFrame) => void;
@@ -132,6 +135,7 @@ export function GlassCard({
   activity,
   dropTarget = false,
   workspace,
+  diff = null,
   children,
   onActivate,
   onFrameChange,
@@ -151,7 +155,7 @@ export function GlassCard({
     capabilityTooltip(provider, capability),
     workspace ? `Workspace: ${workspace}` : undefined,
   ].filter(Boolean).join("\n");
-  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}`;
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}${diff && diff.files > 0 ? `, ${diff.files} files changed` : ""}`;
   const cardStyle = {
     left: frame.x,
     top: frame.y,
@@ -277,6 +281,18 @@ export function GlassCard({
             <>
               <i className="pa-t-sep" aria-hidden="true">·</i>
               <span className="pa-t-worktree" title={`git worktree · branch paintade/${worktree}`}>wt {worktree}</span>
+            </>
+          ) : null}
+          {diff && diff.files > 0 ? (
+            <>
+              <i className="pa-t-sep" aria-hidden="true">·</i>
+              <span
+                className="pa-t-diff"
+                title={`${diff.files} file${diff.files === 1 ? "" : "s"} changed · +${diff.added} −${diff.removed}`}
+              >
+                ±{diff.files}
+                {diff.added + diff.removed > 0 ? ` +${diff.added} −${diff.removed}` : ""}
+              </span>
             </>
           ) : null}
           {activity === "waiting" ? (

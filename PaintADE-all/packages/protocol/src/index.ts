@@ -47,6 +47,17 @@ export type AgentNotifyEvent = {
   body: string;
 };
 
+/// `agent://diff` — per-card git dirty state from the host sweep, emitted
+/// on change. `files` counts changed paths incl. untracked; `added`/
+/// `removed` are line counts vs HEAD (0 on unborn HEAD or non-repo
+/// workspaces, which never appear in the map).
+export type AgentDiff = {
+  files: number;
+  added: number;
+  removed: number;
+};
+export type AgentDiffEvent = AgentDiff & { agent_id: string };
+
 export type PtyDataEvent = {
   agent_id: string;
   data: string;

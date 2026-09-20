@@ -60,6 +60,9 @@ pass on any platform:
 6. Closing a card keeps the checkout; remove manually via
    `git worktree remove .paintade/worktrees/<slug>` and
    `git branch -D paintade/<slug>`.
+7. Change a file in any agent's workspace → the card header gains a
+   `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
+   `git checkout .` removes it on the next sweep.
 
 ## Windows real-hardware runbook
 

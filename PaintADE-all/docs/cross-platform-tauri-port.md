@@ -710,6 +710,8 @@ sequenceDiagram
 
 **Project pages** (`ProjectWindowScope`): switching project hides terminal cards whose workspace ≠ current project path; PTYs keep running. Cards with `workspace = NULL` belong only to the no-project page. Browser cards stay global research cards. User-created terminals join the current project; delegated spawns keep the source workspace. Managed git worktrees (`<repo>/.paintade/worktrees/<slug>`) compare against the repo root — a worktree card stays visible on its parent project page.
 
+**Per-card diff chip:** a 10 s host sweep runs bounded `git status --porcelain`/`diff --numstat HEAD` per agent workspace (provider-agnostic; workspaces outside a repo stay absent) and emits `agent://diff` on change only. `agent_diffs` re-seeds the map after a webview reload. The card header shows `±<files> +<added> −<removed>` — worktree-isolated agents read as their own isolated changesets.
+
 **Focus rail:** temporary spotlight. Primary card large on the left (live xterm or browser). Others on the right as a scrollable name/status list **without** terminal snapshots. Browser rows beneath with a section separator. Click swaps the primary. `Esc` from search does **not** enter focus mode. Exit restores previous layout.
 
 **Command dock** (bottom of the single window):

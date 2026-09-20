@@ -43,6 +43,7 @@ const EVENT_PREVIEW: &str = "preview://opened";
 const EVENT_PEER_MESSAGE: &str = "peer://message";
 const EVENT_MENU: &str = "menu://action";
 const EVENT_AGENT_ACTIVITY: &str = "agent://activity";
+const EVENT_AGENT_DIFF: &str = "agent://diff";
 const CONFIG_FILE: &str = "config.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,6 +109,17 @@ pub struct EditorCard {
 pub struct AgentActivityEvent {
     pub agent_id: String,
     pub activity: paintade_pty::AgentActivity,
+}
+
+/// `agent://diff` payload — per-card git dirty state, emitted on change.
+/// `files` includes untracked paths; `added`/`removed` are line counts vs
+/// HEAD (0 on unborn HEAD or non-repo workspaces, which stay absent from
+/// the sweep's map entirely).
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDiffEvent {
+    pub agent_id: String,
+    #[serde(flatten)]
+    pub diff: paintade_core::DiffSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +392,10 @@ struct HostInner {
     /// and a debounced save that read the map before a removal can never
     /// commit a stale card row after the removal write.
     layout_write: std::sync::Mutex<()>,
+    /// Latest per-card git dirty state, written by the diff sweep. Kept
+    /// host-side so `agent_diffs` can re-seed the webview after a reload —
+    /// `agent://diff` alone only covers transitions.
+    diffs: Mutex<HashMap<String, paintade_core::DiffSummary>>,
     /// Refcounted `.agents/mcp_config.json` leases held by live Gemini cards.
     mcp_leases: crate::mcp::WorkspaceLeases,
     /// Content-free durable audit trail (`AuditRecorder` ↔ `AuditLog.swift`).
@@ -460,6 +476,7 @@ impl DesktopHost {
             viewport: Mutex::new((1200.0, 760.0)),
             layout_revision: AtomicU64::new(0),
             layout_write: std::sync::Mutex::new(()),
+            diffs: Mutex::new(HashMap::new()),
             pending_browser_frames: Mutex::new(HashMap::new()),
             browser_views: Mutex::new(HashMap::new()),
             mcp_leases: crate::mcp::WorkspaceLeases::default(),
@@ -475,6 +492,7 @@ impl DesktopHost {
         self.install_menu(&app)?;
         self.start_bridge()?;
         self.start_activity_monitor(&app);
+        self.start_diff_monitor(&app);
         self.restore_windows();
         self.emit_snapshot(&app);
         Ok(())
@@ -515,6 +533,60 @@ impl DesktopHost {
                     }
                 }
                 last = current;
+            }
+        });
+    }
+
+    /// Periodic git-dirty sweep — `agent://diff` emits only on change so a
+    /// quiet repo costs nothing. Workspaces that are not inside a work
+    /// tree stay absent from the map entirely; a closed card or a
+    /// workspace leaving the repo emits one zeroed summary so the
+    /// frontend drops the chip. Each probe is individually bounded, so a
+    /// wedged filesystem can never stall the sweep for longer than one
+    /// card's timeout.
+    fn start_diff_monitor(&self, app: &AppHandle) {
+        let inner = Arc::clone(&self.inner);
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let workspaces: Vec<(String, String)> = inner
+                .agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(|(id, agent)| agent.card.workspace.clone().map(|ws| (id.clone(), ws)))
+                .collect();
+            let mut current: HashMap<String, paintade_core::DiffSummary> = HashMap::new();
+            for (id, workspace) in workspaces {
+                if let Some(diff) = paintade_core::diff_summary(Path::new(&workspace)) {
+                    current.insert(id, diff);
+                }
+            }
+            {
+                let mut diffs = inner.diffs.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, diff) in &current {
+                    if diffs.get(id) != Some(diff) {
+                        let _ = app.emit(
+                            EVENT_AGENT_DIFF,
+                            AgentDiffEvent {
+                                agent_id: id.clone(),
+                                diff: *diff,
+                            },
+                        );
+                    }
+                }
+                for id in diffs.keys() {
+                    if !current.contains_key(id) {
+                        let _ = app.emit(
+                            EVENT_AGENT_DIFF,
+                            AgentDiffEvent {
+                                agent_id: id.clone(),
+                                diff: paintade_core::DiffSummary::default(),
+                            },
+                        );
+                    }
+                }
+                *diffs = current;
             }
         });
     }
@@ -5640,6 +5712,18 @@ pub fn agent_activities(
     host: State<'_, DesktopHost>,
 ) -> HashMap<String, paintade_pty::AgentActivity> {
     host.inner.pty.activities().into_iter().collect()
+}
+
+/// Current per-card git dirty state — `agent://diff` only carries
+/// transitions, so the webview re-seeds from the sweep's map after a
+/// reload instead of waiting up to 10 s for the next change.
+#[tauri::command]
+pub fn agent_diffs(host: State<'_, DesktopHost>) -> HashMap<String, paintade_core::DiffSummary> {
+    host.inner
+        .diffs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[tauri::command]
