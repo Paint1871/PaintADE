@@ -6000,6 +6000,14 @@ const NOW_PLAYING_SEP: char = '\u{1e}';
 fn probe_output_bounded(command: &mut std::process::Command) -> Option<std::process::Output> {
     use std::time::{Duration, Instant};
     const TIMEOUT: Duration = Duration::from_secs(6);
+    #[cfg(target_os = "windows")]
+    {
+        // Without this every ~9 s poll flashes a console window that takes
+        // keyboard focus away from the app.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
