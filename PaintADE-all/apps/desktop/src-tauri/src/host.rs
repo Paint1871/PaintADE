@@ -680,7 +680,13 @@ impl DesktopHost {
         let view_menu = SubmenuBuilder::new(app, "View")
             .item(
                 &MenuItemBuilder::with_id("fullscreen", "Toggle Full Screen")
-                    .accelerator("Ctrl+Cmd+F")
+                    // ⌃⌘F is the macOS convention; `Cmd` would map to the
+                    // Win key elsewhere — F11 is the Windows/Linux one.
+                    .accelerator(if cfg!(target_os = "macos") {
+                        "Ctrl+Cmd+F"
+                    } else {
+                        "F11"
+                    })
                     .build(app)?,
             )
             .item(&item("command-search", "Command search (⌥Space)")?)
