@@ -13,6 +13,7 @@ import { BrowserCard } from "./BrowserCard";
 import { Onboarding } from "./Onboarding";
 import { Settings } from "./Settings";
 import { EditorView } from "./EditorView";
+import { TitleBar } from "./TitleBar";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
@@ -1237,6 +1238,7 @@ function App() {
     {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
     {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} onAgendaChange={setAgendaEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
+    <TitleBar />
   </div>;
 }
 

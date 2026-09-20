@@ -111,6 +111,16 @@ pub fn run() {
             app.manage(host.clone());
             host.initialize(app.handle().clone())
                 .map_err(Box::<dyn std::error::Error>::from)?;
+            if let Some(window) = app.get_webview_window("main") {
+                // macOS keeps native chrome (overlay titlebar + traffic
+                // lights). On Windows/Linux the title bar renders white
+                // and its menu row ignores dark mode, so those builds
+                // strip decorations and the DOM titlebar takes over —
+                // the canvas runs edge to edge.
+                #[cfg(not(target_os = "macos"))]
+                let _ = window.set_decorations(false);
+                let _ = window.show();
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

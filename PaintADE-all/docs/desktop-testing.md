@@ -63,6 +63,11 @@ Windows machine:
    unfocused window raises a notification.
 7. Drag a file from Explorer onto a card → the quoted path is typed, not
    executed.
+8. Window chrome: the white native title bar is gone — a 30px DOM titlebar
+   sits at the top. Drag it to move/un-snap the window, double-click toggles
+   maximize, –/▢/× minimize/maximize/close. Menu accelerators still fire
+   without a visible menu row: `Ctrl+T` spawns a terminal, `Ctrl+,` opens
+   Settings, `Ctrl+B` a research card.
 
 Known structural gap: the desktop host test binary does not load on the
 GitHub Windows image (`STATUS_ENTRYPOINT_NOT_FOUND`), so `cargo test -p

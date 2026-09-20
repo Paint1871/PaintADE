@@ -639,3 +639,63 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .focus-rail-list::-webkit-scrollbar-corner,
 .command-suggestions::-webkit-scrollbar-corner,
 .settings-activity-list::-webkit-scrollbar-corner { background: transparent; }
+
+/* Custom window chrome — rendered only when the host stripped native
+   decorations (Windows/Linux). The strip floats over the canvas like the
+   macOS traffic lights; the drag region is native-equivalent (drag moves
+   and un-snaps the window, double-click toggles maximize). */
+.titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 120;
+  height: 30px;
+  display: flex;
+  align-items: stretch;
+  background: linear-gradient(180deg, rgba(5, 10, 17, 0.55), rgba(5, 10, 17, 0.18));
+  font-family: var(--pa-mono);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.titlebar-drag {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0 12px;
+}
+.titlebar-title {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  color: rgba(214, 226, 236, 0.4);
+}
+.titlebar-controls {
+  display: flex;
+  flex: 0 0 auto;
+}
+.titlebar-btn {
+  width: 44px;
+  border: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: rgba(214, 226, 236, 0.6);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.titlebar-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(235, 242, 248, 0.95);
+}
+.titlebar-btn:focus-visible {
+  outline: 1px solid rgba(150, 200, 240, 0.6);
+  outline-offset: -1px;
+}
+.titlebar-close:hover {
+  background: rgba(196, 43, 28, 0.85);
+  color: #fff;
+}
