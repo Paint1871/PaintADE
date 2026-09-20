@@ -14,10 +14,12 @@ import { Onboarding } from "./Onboarding";
 import { Settings } from "./Settings";
 import { EditorView } from "./EditorView";
 import { TitleBar } from "./TitleBar";
+import { AttentionInbox } from "./AttentionInbox";
+import { pushAttention, type AttentionItem } from "./attention";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenAgentNotify, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -175,6 +177,7 @@ function ConfirmationCard({ text, ttl, onYes, onNo }: { text: string; ttl: numbe
 function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(EMPTY_SNAPSHOT);
   const [agentActivity, setAgentActivity] = useState<Record<string, AgentActivity>>({});
+  const [attention, setAttention] = useState<AttentionItem[]>([]);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [order, setOrder] = useState<string[]>([]);
@@ -448,6 +451,22 @@ function App() {
         .then((seed) => { if (!disposed) setAgentActivity((current) => ({ ...seed, ...current })); })
         .catch(() => undefined);
     });
+    // OSC-raised notifications — an agent that prints `ESC ] 9 ; msg` or
+    // `ESC ] 777 ; notify ; title ; body` lands in the inbox and (like the
+    // waiting badge) raises an OS notification only while unfocused.
+    void listenAgentNotify((event) => {
+      const agent = snapshotRef.current.agents.find((entry) => entry.id === event.agent_id);
+      const name = agent?.name ?? event.agent_id;
+      setAttention((current) => pushAttention(current, {
+        id: `${event.agent_id}:${Date.now()}`,
+        agentId: event.agent_id,
+        agentName: name,
+        title: event.title,
+        body: event.body,
+        time: Date.now(),
+      }));
+      attentionNotify(event.title || name, event.body || `${name} sent a notification`);
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     void listenConfirmation((question) => {
       setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS });
       attentionNotify("PaintADE needs a decision", question.text.length > 140 ? `${question.text.slice(0, 140)}…` : question.text);
@@ -1142,6 +1161,13 @@ function App() {
     ) : null}
     <NowPlayingChip enabled={nowPlayingEnabled} />
     <AgendaChip enabled={agendaEnabled} />
+    <AttentionInbox
+      waiting={visibleAgents.filter((agent) => agent.provider !== "terminal" && agentActivity[agent.id] === "waiting")}
+      items={attention}
+      onFocus={(id) => void focusAgent(id).catch(() => undefined)}
+      onDismiss={(id) => setAttention((current) => current.filter((item) => item.id !== id))}
+      onClear={() => setAttention([])}
+    />
     <div className="chrome" ref={chromeRef}>
       {feedbackVisible ? <FeedbackStrip entries={feedbackEntries} initiallyExpanded={import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).has("feedback")} /> : null}
       {searchOpen ? (

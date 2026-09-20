@@ -37,6 +37,16 @@ export type AgentActivityEvent = {
   activity: AgentActivity;
 };
 
+/// `agent://notify` — agent-raised notification from an `OSC 9`/`OSC 777`
+/// escape sequence in its own PTY output. `title` is empty for plain
+/// `OSC 9`; both fields are host-sanitized (control characters stripped,
+/// 200-char cap).
+export type AgentNotifyEvent = {
+  agent_id: string;
+  title: string;
+  body: string;
+};
+
 export type PtyDataEvent = {
   agent_id: string;
   data: string;

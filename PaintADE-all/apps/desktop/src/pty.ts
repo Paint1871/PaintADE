@@ -4,6 +4,7 @@ import type {
   AgentActivity,
   AgentActivityEvent,
   AgentCard,
+  AgentNotifyEvent,
   AgentStatusEvent,
   CommandResult,
   PtyDataEvent,
@@ -16,6 +17,7 @@ import type {
 export const PTY_DATA_EVENT = "pty://data";
 export const PTY_EXIT_EVENT = "pty://exit";
 export const AGENT_STATUS_EVENT = "agent://status";
+export const AGENT_NOTIFY_EVENT = "agent://notify";
 
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -231,6 +233,14 @@ export async function listenAgentActivity(
   handler: (event: AgentActivityEvent) => void,
 ): Promise<UnlistenFn> {
   return listen<AgentActivityEvent>("agent://activity", (event) => handler(event.payload));
+}
+
+/// Agent-raised notifications — an agent that prints `ESC ] 9 ; msg` or
+/// `ESC ] 777 ; notify ; title ; body` emits here, independent of provider.
+export async function listenAgentNotify(
+  handler: (event: AgentNotifyEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AgentNotifyEvent>(AGENT_NOTIFY_EVENT, (event) => handler(event.payload));
 }
 
 /// Seed for the per-agent activity map — `agent://activity` emits only on

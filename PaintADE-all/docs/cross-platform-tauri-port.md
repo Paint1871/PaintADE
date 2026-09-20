@@ -797,6 +797,7 @@ PR 3 implements codec, lock, identity, and **non-mutating** verbs only (`agents`
 | `pty://exit` | agent_id, exit code |
 | `agent://status` | AgentCardStatus projection |
 | `agent://activity` | agent_id, `busy`/`waiting`/`idle` — emitted by a 3s host sweep on transitions only; `waiting` means quiet output with a prompt-like last line. The `agent_activities` command returns the current map so a (re)loading webview seeds badges for already-waiting agents |
+| `agent://notify` | agent_id, title, body — agent-raised notification parsed from `OSC 9`/`OSC 777 notify` escapes in the PTY stream (`OscScanner` in `paintade-pty`, tapped in `forward_events` — the bytes still reach xterm). Fields are sanitized (control chars stripped, 200-char cap). Feeds the attention inbox; OS notification only while unfocused. `OSC 9;4` progress parses as `Progress` but is not surfaced yet |
 | `peer://message` | ids, names, status, optional truncated preview, `user_origin`, `terminal_transition` (only on the emit that first lands the row on a terminal state) |
 | `feedback://update` | CommandFeedbackEntry (session-only input text stays in UI state, not audit) |
 | `confirm://ask` | handle id, quoted **final** task text, target name, `ttl_secs` |

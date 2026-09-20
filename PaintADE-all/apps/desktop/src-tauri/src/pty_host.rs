@@ -7,8 +7,8 @@ use std::thread;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paintade_pty::{
-    spawn, unix_pty_supported, PtyEvent, PtySession, SpawnRequest, StatusSnapshot,
-    MAX_EVENT_PAYLOAD,
+    spawn, unix_pty_supported, OscEvent, OscScanner, PtyEvent, PtySession, SpawnRequest,
+    StatusSnapshot, MAX_EVENT_PAYLOAD,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter};
 pub const EVENT_PTY_DATA: &str = "pty://data";
 pub const EVENT_PTY_EXIT: &str = "pty://exit";
 pub const EVENT_AGENT_STATUS: &str = "agent://status";
+pub const EVENT_AGENT_NOTIFY: &str = "agent://notify";
 
 /// Bytes kept per agent so a freshly mounted terminal view can replay the
 /// session tail — the host owns the PTY, so the WebView never sees history.
@@ -187,6 +188,16 @@ pub struct PtyPlatform {
     pub os: &'static str,
 }
 
+/// `agent://notify` — an agent-raised notification from an `OSC 9`/`OSC
+/// 777` escape in its own output. Title is empty for plain `OSC 9`; the
+/// scanner already sanitized and capped both fields.
+#[derive(Debug, Serialize, Clone)]
+pub struct AgentNotifyPayload {
+    pub agent_id: String,
+    pub title: String,
+    pub body: String,
+}
+
 pub(crate) fn forward_events(
     app: AppHandle,
     agent_id: String,
@@ -198,6 +209,9 @@ pub(crate) fn forward_events(
     thread::Builder::new()
         .name(format!("paintade-pty-ui-{agent_id}"))
         .spawn(move || {
+            // Sequences may split across chunks — the scanner is stateful
+            // and lives for the session's lifetime.
+            let mut osc = OscScanner::new();
             while let Ok(event) = rx.recv() {
                 match event {
                     PtyEvent::Data(bytes) => {
@@ -212,6 +226,18 @@ pub(crate) fn forward_events(
                                 seq,
                             };
                             let _ = app.emit(EVENT_PTY_DATA, payload);
+                        }
+                        for event in osc.feed(&bytes) {
+                            if let OscEvent::Notify { title, body } = event {
+                                let _ = app.emit(
+                                    EVENT_AGENT_NOTIFY,
+                                    AgentNotifyPayload {
+                                        agent_id: agent_id.clone(),
+                                        title,
+                                        body,
+                                    },
+                                );
+                            }
                         }
                     }
                     PtyEvent::Status(status) => {
