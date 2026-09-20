@@ -57,9 +57,11 @@ pass on any platform:
    branching off the *source* worktree's HEAD.
 5. A worktree spawn on the projectless page or a non-repo folder fails
    with a readable "not a git repository"-style error — no card left.
-6. Closing a card keeps the checkout; remove manually via
-   `git worktree remove .paintade/worktrees/<slug>` and
-   `git branch -D paintade/<slug>`.
+6. Closing a card keeps the checkout. Dock → `wt: clean` (or "clean
+   worktrees" / the "Clean worktrees" command-search action) prunes stale
+   checkouts: clean ones disappear with their merged branches, while a
+   dirty checkout and the one a still-open card lives in stay untouched
+   and are listed as "kept" in the feedback line.
 7. Change a file in any agent's workspace → the card header gains a
    `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
    `git checkout .` removes it on the next sweep.

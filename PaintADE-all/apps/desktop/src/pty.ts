@@ -14,6 +14,7 @@ import type {
   PtyPlatform,
   PtyScrollbackResult,
   WorkspaceSnapshot,
+  WorktreePruneResult,
 } from "@paintade/protocol";
 
 export const PTY_DATA_EVENT = "pty://data";
@@ -261,6 +262,12 @@ export async function listenAgentDiff(
 }
 export async function agentDiffs(): Promise<Record<string, AgentDiff>> {
   return invoke<Record<string, AgentDiff>>("agent_diffs");
+}
+
+/// `wt: clean` — prunes clean managed worktrees of the active project;
+/// removed slugs plus kept ones (with the reason) come back for feedback.
+export async function worktreePrune(): Promise<WorktreePruneResult> {
+  return invoke<WorktreePruneResult>("worktree_prune");
 }
 
 export async function listenWorkspaceSnapshot(

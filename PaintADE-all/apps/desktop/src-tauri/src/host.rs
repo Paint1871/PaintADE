@@ -5726,6 +5726,26 @@ pub fn agent_diffs(host: State<'_, DesktopHost>) -> HashMap<String, paintade_cor
         .clone()
 }
 
+/// `wt: clean` / "clean worktrees" — removes managed checkouts that are
+/// clean and not hosting a live card. `git worktree remove` refuses dirty
+/// or locked checkouts on its own, so the command cannot destroy work;
+/// `git branch -d` likewise keeps unmerged agent branches.
+#[tauri::command]
+pub fn worktree_prune(host: State<'_, DesktopHost>) -> Result<paintade_core::PruneReport, String> {
+    let workspace = host.current_workspace().ok_or_else(|| {
+        "No project workspace is selected — the projectless page has no repository.".to_string()
+    })?;
+    let live: Vec<PathBuf> = host
+        .inner
+        .agents
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|agent| agent.card.workspace.clone().map(PathBuf::from))
+        .collect();
+    paintade_core::prune_worktrees(Path::new(&workspace), &live)
+}
+
 #[tauri::command]
 pub fn pty_resize(
     host: State<'_, DesktopHost>,

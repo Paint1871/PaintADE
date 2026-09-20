@@ -51,9 +51,9 @@ pub use store::{
     BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, LAYOUT_SAVE_DEBOUNCE_MS,
 };
 pub use worktree::{
-    detect as detect_git_context, prepare as prepare_worktree, scope_path as worktree_scope_path,
-    slugify as worktree_slugify, GitContext, BRANCH_PREFIX, EXCLUDE_LINE, WORKTREE_DIR,
-    WORKTREE_MARKER,
+    detect as detect_git_context, prepare as prepare_worktree, prune as prune_worktrees,
+    scope_path as worktree_scope_path, slugify as worktree_slugify, GitContext, PruneReport,
+    BRANCH_PREFIX, EXCLUDE_LINE, WORKTREE_DIR, WORKTREE_MARKER,
 };
 
 pub fn name() -> &'static str {

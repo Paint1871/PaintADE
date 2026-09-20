@@ -58,6 +58,13 @@ export type AgentDiff = {
 };
 export type AgentDiffEvent = AgentDiff & { agent_id: string };
 
+/// `worktree_prune` result — removed slugs plus kept ones with a
+/// one-word reason ("open card" | "dirty or locked" | "not managed").
+export type WorktreePruneResult = {
+  removed: string[];
+  kept: [string, string][];
+};
+
 export type PtyDataEvent = {
   agent_id: string;
   data: string;

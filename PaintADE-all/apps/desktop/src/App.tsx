@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
-import type { AgentActivity, AgentCard, AgentDiff, AgentStatusEvent, WorkspaceSnapshot } from "@paintade/protocol";
+import type { AgentActivity, AgentCard, AgentDiff, AgentStatusEvent, WorkspaceSnapshot, WorktreePruneResult } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
 import { AgendaChip } from "./AgendaChip";
@@ -19,7 +19,7 @@ import { pushAttention, type AttentionItem } from "./attention";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -860,6 +860,22 @@ function App() {
       ? `${name} is not open — no agents are running.`
       : `${name} is not open. Open agents: ${open.join(", ")}.`;
   };
+  /// `wt: clean` feedback — same wording from the dock command and the
+  /// command-search suggestion.
+  const worktreeCleanMessage = (report: WorktreePruneResult) => {
+    if (report.removed.length === 0 && report.kept.length === 0) {
+      return "No managed worktrees to clean.";
+    }
+    const removed = `Removed ${report.removed.length} worktree${report.removed.length === 1 ? "" : "s"}.`;
+    const kept = report.kept.length
+      ? ` Kept: ${report.kept.map(([slug, reason]) => `${slug} (${reason})`).join(", ")}.`
+      : "";
+    return removed + kept;
+  };
+  const runWorktreeClean = () =>
+    void worktreePrune()
+      .then((report) => setFeedback(worktreeCleanMessage(report)))
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   const deliverTask = (targetName: string, body: string, entryId: string) => {
     void sendPeer(targetName, body).then((result) => {
       if (result.confirmation) { updateFeedback(entryId, "confirmation", result.message, targetName, result.message_id ?? undefined); pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); }
@@ -1008,6 +1024,11 @@ function App() {
             .then(() => updateFeedback(entryId, "completed", "Windows arranged."))
             .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           break;
+        case "pruneWorktrees":
+          void worktreePrune()
+            .then((report) => updateFeedback(entryId, "completed", worktreeCleanMessage(report)))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
       }
       setSearchOpen(false);
       setCommand("");
@@ -1093,6 +1114,9 @@ function App() {
     items.push({ kind: "action", title: "New project…", subtitle: "Create a project folder", hint: "↵ open", run: () => setNewProjectOpen(true) });
     items.push({ kind: "action", title: "Open project…", subtitle: "Use an existing folder", hint: "↵ open", run: openProjectFolder });
     items.push({ kind: "action", title: "Arrange windows now", subtitle: "Auto-arrange all cards", hint: "↵ run", run: () => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); } });
+    if (snapshot.current_project) {
+      items.push({ kind: "action", title: "Clean worktrees", subtitle: "Remove stale agent checkouts (keeps dirty ones)", hint: "↵ run", run: runWorktreeClean });
+    }
     items.push({ kind: "action", title: "Settings", subtitle: "Security · Layout · Brightness", hint: "↵ open", run: () => setShowSettings(true) });
     items.push({ kind: "action", title: "Open onboarding again", subtitle: "Replay the first-run setup", hint: "↵ open", run: reopenOnboarding });
     if (focusedId) {

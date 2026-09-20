@@ -212,6 +212,101 @@ pub fn prepare(workspace: &Path, callsign: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Outcome of [`prune`]: which managed worktrees were removed and which
+/// were deliberately kept (with a one-word reason for the feedback line).
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct PruneReport {
+    /// Slugs whose checkout was removed. The `paintade/<slug>` branch is
+    /// deleted only via `git branch -d` — an unmerged tip (work the agent
+    /// committed but nobody merged) keeps its branch.
+    pub removed: Vec<String>,
+    /// `(slug, reason)` — "open card", "dirty or locked", "not managed".
+    pub kept: Vec<(String, String)>,
+}
+
+/// Removes managed worktrees under `<main repo>/.paintade/worktrees/` that
+/// are clean and not backing a live card. `git worktree remove` itself
+/// refuses dirty or locked checkouts, so the default path is fail-closed;
+/// stale admin metadata is pruned afterwards. `live` is the set of
+/// workspaces currently hosting cards — their checkouts are skipped even
+/// when clean.
+pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
+    let context = detect(workspace)?;
+    let worktrees_root = context
+        .main_root
+        .join(WORKTREE_DIR)
+        .canonicalize()
+        .unwrap_or_else(|_| context.main_root.join(WORKTREE_DIR));
+    let live: Vec<PathBuf> = live
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    let list = git_stdout(&context.main_root, &["worktree", "list", "--porcelain"])?;
+    // Porcelain blocks start with `worktree <path>`; a `branch` line follows
+    // unless the checkout is detached. A new block or EOF flushes the
+    // pending entry either way.
+    let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut current: Option<PathBuf> = None;
+    for line in list.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(prev) = current.take() {
+                entries.push((prev, None));
+            }
+            current = Some(PathBuf::from(path));
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            if let Some(path) = current.take() {
+                entries.push((path, Some(branch.to_string())));
+            }
+        }
+    }
+    if let Some(path) = current.take() {
+        entries.push((path, None));
+    }
+
+    let mut report = PruneReport::default();
+    for (path, branch) in entries {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if canonical.parent() != Some(worktrees_root.as_path()) {
+            continue; // not a managed checkout — never touch it
+        }
+        let slug = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if slug.is_empty() {
+            continue;
+        }
+        let managed_branch = branch
+            .as_deref()
+            .is_some_and(|b| b == format!("refs/heads/{BRANCH_PREFIX}{slug}"));
+        if !managed_branch {
+            report.kept.push((slug, "not managed".to_string()));
+            continue;
+        }
+        if live.contains(&canonical) {
+            report.kept.push((slug, "open card".to_string()));
+            continue;
+        }
+        let path_arg = canonical.to_string_lossy().to_string();
+        match git_stdout(&context.main_root, &["worktree", "remove", &path_arg]) {
+            Ok(_) => {
+                // Branch delete is advisory: `-d` refuses unmerged tips so
+                // committed-but-unmerged agent work is never destroyed.
+                let _ = git_stdout(
+                    &context.main_root,
+                    &["branch", "-d", &format!("{BRANCH_PREFIX}{slug}")],
+                );
+                report.removed.push(slug);
+            }
+            Err(_) => report.kept.push((slug, "dirty or locked".to_string())),
+        }
+    }
+    // Clear stale administrative entries (dirs deleted outside git).
+    let _ = git_stdout(&context.main_root, &["worktree", "prune"]);
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +429,79 @@ mod tests {
                 .unwrap()
                 .join(".paintade/worktrees/pico")
         );
+    }
+
+    #[test]
+    fn prune_removes_clean_keeps_dirty_and_live() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let clean = prepare(tmp.path(), "Keno").unwrap();
+        let dirty = prepare(tmp.path(), "Pico").unwrap();
+        std::fs::write(dirty.join("dirty.txt"), "x").unwrap();
+        let live = prepare(tmp.path(), "Rumi").unwrap();
+
+        let report = prune(tmp.path(), std::slice::from_ref(&live)).unwrap();
+        assert_eq!(report.removed, vec!["keno".to_string()]);
+        let kept: Vec<(&str, &str)> = report
+            .kept
+            .iter()
+            .map(|(s, r)| (s.as_str(), r.as_str()))
+            .collect();
+        assert!(kept.contains(&("pico", "dirty or locked")));
+        assert!(kept.contains(&("rumi", "open card")));
+        assert!(!clean.exists());
+        assert!(dirty.exists());
+        assert!(live.exists());
+        // The merged branch goes with the checkout; the dirty one's stays.
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/keno"
+            ]
+        )
+        .is_err());
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/pico"
+            ]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn prune_ignores_foreign_worktrees() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        // A worktree outside .paintade/worktrees — same branch prefix must
+        // not be enough to manage it.
+        let foreign = tmp.path().join("elsewhere");
+        assert!(Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                foreign.to_str().unwrap(),
+                "-b",
+                "paintade/foreign"
+            ])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        let report = prune(tmp.path(), &[]).unwrap();
+        assert!(report.removed.is_empty() && report.kept.is_empty());
+        assert!(foreign.exists());
+    }
+
+    #[test]
+    fn prune_rejects_non_repo() {
+        let tmp = TempDir::new().unwrap();
+        assert!(prune(tmp.path(), &[]).is_err());
     }
 }

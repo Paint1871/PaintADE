@@ -532,6 +532,34 @@ describe("parseDockIntent — worktree prefix", () => {
   });
 });
 
+describe("parseDockIntent — prune worktrees", () => {
+  it("parses the wt-prefix clean commands", () => {
+    expect(parseDockIntent("wt: clean", [])).toEqual({ kind: "pruneWorktrees" });
+    expect(parseDockIntent("worktree: prune", [])).toEqual({ kind: "pruneWorktrees" });
+    expect(parseDockIntent("iso:cleanup", [])).toEqual({ kind: "pruneWorktrees" });
+  });
+
+  it("parses natural cleanup commands", () => {
+    expect(parseDockIntent("clean worktrees", [])).toEqual({ kind: "pruneWorktrees" });
+    expect(parseDockIntent("prune stale worktrees", [])).toEqual({ kind: "pruneWorktrees" });
+    expect(parseDockIntent("räum die worktrees auf", [])).toEqual({ kind: "pruneWorktrees" });
+  });
+
+  it("does not fire on clean without a worktree noun or in a task body", () => {
+    // No worktree noun → stays plain text (typed fallback).
+    expect(parseDockIntent("clean the project", [])).toBeNull();
+    // Spec-side only — "Keno: clean the worktrees" keeps its `Name: body`
+    // routing (null intent, delegated by the typed fallback downstream).
+    expect(parseDockIntent("Keno: clean the worktrees", ["Keno"])).toBeNull();
+    // Long-form body inside the prefix still prunes.
+    expect(parseDockIntent("wt: clean the worktrees", [])).toEqual({ kind: "pruneWorktrees" });
+  });
+
+  it("respects negation", () => {
+    expect(parseDockIntent("don't clean the worktrees", [])).toEqual({ kind: "cancelled" });
+  });
+});
+
 describe("resolveProviderShortcut", () => {
   it("opens a provider for a bare id or label", () => {
     expect(resolveProviderShortcut("codex")).toBe("codex");

@@ -54,6 +54,10 @@ export type DockIntent =
   | { kind: "close"; name: string }
   | { kind: "showAll" }
   | { kind: "arrange" }
+  /// "clean worktrees" / "wt: clean" — prune stale managed checkouts.
+  /// The host-side prune is fail-closed (dirty checkouts, open cards and
+  /// unmerged branches are kept), so no confirmation slot is needed.
+  | { kind: "pruneWorktrees" }
   /// A negation before the task content cancels the command.
   | { kind: "cancelled" };
 
@@ -1092,6 +1096,20 @@ function parseArrange(specWords: string[]): DockIntent | null {
   return { kind: "arrange" };
 }
 
+/// "clean worktrees", "prune stale worktrees", "räum die worktrees auf" —
+/// lifecycle cleanup for managed checkouts. Needs a worktree noun so
+/// "clean the project" stays plain task text.
+const WORKTREE_NOUNS = new Set(["worktree", "worktrees", "wt"]);
+const WORKTREE_CLEAN_TRIGGERS = new Set([
+  "clean", "cleanup", "prune", "remove", "delete",
+  "aufräumen", "aufraeumen", "räum", "raeum", "lösche", "löschen", "loeschen", "entferne", "entfernen",
+]);
+function parseWorktreeClean(specWords: string[]): DockIntent | null {
+  if (!specWords.some((w) => WORKTREE_CLEAN_TRIGGERS.has(w))) return null;
+  if (!specWords.some((w) => WORKTREE_NOUNS.has(w))) return null;
+  return { kind: "pruneWorktrees" };
+}
+
 function parseFocus(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
   if (!words.some((w) => FOCUS_TRIGGERS.has(w))) return null;
   // The addressed agent sits in the spec — "Deploy: show Skye the logs"
@@ -1152,6 +1170,10 @@ function parseBareName(words: string[], knownNames: string[], original: string):
 /// `paintade/<callsign>` instead of the project checkout.
 const WORKTREE_PREFIXES = ["wt:", "worktree:", "iso:"];
 
+/// `wt: clean` — the prune verb inside a worktree prefix runs lifecycle
+/// cleanup instead of trying to spawn a card named "clean".
+const WORKTREE_CLEAN_COMMANDS = new Set(["clean", "prune", "cleanup", "clean up", "aufräumen", "aufraeumen"]);
+
 /// Classify a dock command: an actionable intent or nothing. Named intents
 /// that carry a negation before the task content collapse to `cancelled`.
 export function parseDockIntent(rawText: string, knownNames: string[] = []): DockIntent | null {
@@ -1160,8 +1182,15 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   // as usual, so an agent literally named "wt" stays addressable.
   const prefix = WORKTREE_PREFIXES.find((p) => original.toLowerCase().startsWith(p));
   if (prefix) {
-    const intent = parseDockIntent(original.slice(prefix.length), knownNames);
+    const inner = original.slice(prefix.length).trim();
+    if (WORKTREE_CLEAN_COMMANDS.has(inner.toLowerCase())) {
+      return { kind: "pruneWorktrees" };
+    }
+    const intent = parseDockIntent(inner, knownNames);
     if (intent?.kind === "open") return { ...intent, worktree: true };
+    // "wt: clean the worktrees" — the prune command surfaces through the
+    // prefix too, not just the bare "wt: clean" shorthand above.
+    if (intent?.kind === "pruneWorktrees") return intent;
   }
   const text = original.toLowerCase();
   const words = wordsOf(text).map((w) => w.toLowerCase());
@@ -1189,13 +1218,15 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     parseClose(words, specWords, knownNames, original) ??
     parseShowAll(specText, specWords, knownNames) ??
     parseArrange(specWords) ??
+    parseWorktreeClean(specWords) ??
     parseFocus(words, specWords, knownNames, original) ??
     parseBareName(words, knownNames, original);
   if (!intent) return null;
   if (intent.kind === "cancelled") return intent;
   const negatable = intent.kind === "send" || intent.kind === "sendFocused"
     || intent.kind === "focus" || intent.kind === "close" || intent.kind === "open"
-    || intent.kind === "reveal" || intent.kind === "openEditor" || intent.kind === "remember";
+    || intent.kind === "reveal" || intent.kind === "openEditor" || intent.kind === "remember"
+    || intent.kind === "pruneWorktrees";
   if (negatable && isNegated(original)) return { kind: "cancelled" };
   return intent;
 }
