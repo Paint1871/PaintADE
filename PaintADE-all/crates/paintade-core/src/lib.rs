@@ -52,7 +52,10 @@ pub use store::{
 };
 // `detect`, `scope_path`, `slugify` and the convention constants stay
 // module-internal (`crate::worktree::…`) until a second consumer exists.
-pub use worktree::{prepare as prepare_worktree, prune as prune_worktrees, PruneReport};
+pub use worktree::{
+    merge as merge_worktree, prepare as prepare_worktree, prune as prune_worktrees, MergeReport,
+    PruneReport,
+};
 
 pub fn name() -> &'static str {
     env!("CARGO_PKG_NAME")

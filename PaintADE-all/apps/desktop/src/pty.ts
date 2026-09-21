@@ -16,6 +16,7 @@ import type {
   PtyPlatform,
   PtyScrollbackResult,
   WorkspaceSnapshot,
+  WorktreeMergeResult,
   WorktreePruneResult,
 } from "@paintade/protocol";
 
@@ -270,6 +271,12 @@ export async function agentDiffs(): Promise<Record<string, AgentDiff>> {
 /// removed slugs plus kept ones (with the reason) come back for feedback.
 export async function worktreePrune(): Promise<WorktreePruneResult> {
   return invoke<WorktreePruneResult>("worktree_prune");
+}
+
+/// `wt: merge` — lands `paintade/<slug>` on the project checkout and
+/// cleans up what survives. Omitting `slug` merges the only candidate.
+export async function worktreeMerge(slug?: string): Promise<WorktreeMergeResult> {
+  return invoke<WorktreeMergeResult>("worktree_merge", { slug: slug ?? null });
 }
 
 /// `OSC 9;4` card progress — emitted on change; `agent_progress` seeds the

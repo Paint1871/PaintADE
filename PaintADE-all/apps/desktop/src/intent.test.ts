@@ -569,6 +569,31 @@ describe("parseDockIntent — prune worktrees", () => {
   });
 });
 
+describe("parseDockIntent — merge worktree", () => {
+  it("parses the wt-prefix merge commands", () => {
+    expect(parseDockIntent("wt: merge", [])).toEqual({ kind: "mergeWorktree", slug: null });
+    expect(parseDockIntent("wt: merge keno", [])).toEqual({ kind: "mergeWorktree", slug: "keno" });
+    expect(parseDockIntent("worktree: merge rocky dean", []))
+      .toEqual({ kind: "mergeWorktree", slug: "rocky dean" });
+    expect(parseDockIntent("iso: merge the worktree", [])).toEqual({ kind: "mergeWorktree", slug: null });
+  });
+
+  it("parses natural merge commands", () => {
+    expect(parseDockIntent("merge worktree", [])).toEqual({ kind: "mergeWorktree", slug: null });
+    expect(parseDockIntent("merge the worktree", [])).toEqual({ kind: "mergeWorktree", slug: null });
+    expect(parseDockIntent("merge worktree keno", [])).toEqual({ kind: "mergeWorktree", slug: "keno" });
+  });
+
+  it("does not fire without a worktree noun or in a task body", () => {
+    expect(parseDockIntent("merge the branches", [])).toBeNull();
+    expect(parseDockIntent("Keno: merge the worktree", ["Keno"])).toBeNull();
+  });
+
+  it("respects negation", () => {
+    expect(parseDockIntent("don't merge the worktree", [])).toEqual({ kind: "cancelled" });
+  });
+});
+
 describe("resolveProviderShortcut", () => {
   it("opens a provider for a bare id or label", () => {
     expect(resolveProviderShortcut("codex")).toBe("codex");

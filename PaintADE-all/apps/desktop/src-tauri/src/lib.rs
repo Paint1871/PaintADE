@@ -15,7 +15,7 @@ use host::{
     project_forget, project_list, project_open, project_select, provider_probe, pty_platform,
     pty_resize, pty_scrollback, pty_write, reveal_workspace, voice_ptt_bind, voice_speak,
     voice_start, voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot,
-    worktree_prune, DesktopHost,
+    worktree_merge, worktree_prune, DesktopHost,
 };
 use tauri::Manager;
 
@@ -57,6 +57,7 @@ pub fn run() {
             agent_diffs,
             agent_progress,
             worktree_prune,
+            worktree_merge,
             workspace_snapshot,
             peer_send_user,
             memory_write,

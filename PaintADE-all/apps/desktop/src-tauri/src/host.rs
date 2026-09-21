@@ -5755,6 +5755,29 @@ pub fn worktree_prune(host: State<'_, DesktopHost>) -> Result<paintade_core::Pru
     paintade_core::prune_worktrees(Path::new(&workspace), &live)
 }
 
+/// `wt: merge` / "merge worktree" — lands `paintade/<slug>` on the main
+/// checkout's current branch, then removes the checkout and branch when
+/// nothing keeps them. A conflict aborts the merge with the tree restored;
+/// a checkout hosting a live card is merged but kept.
+#[tauri::command]
+pub fn worktree_merge(
+    host: State<'_, DesktopHost>,
+    slug: Option<String>,
+) -> Result<paintade_core::MergeReport, String> {
+    let workspace = host.current_workspace().ok_or_else(|| {
+        "No project workspace is selected — the projectless page has no repository.".to_string()
+    })?;
+    let live: Vec<PathBuf> = host
+        .inner
+        .agents
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|agent| agent.card.workspace.clone().map(PathBuf::from))
+        .collect();
+    paintade_core::merge_worktree(Path::new(&workspace), slug.as_deref(), &live)
+}
+
 #[tauri::command]
 pub fn pty_resize(
     host: State<'_, DesktopHost>,

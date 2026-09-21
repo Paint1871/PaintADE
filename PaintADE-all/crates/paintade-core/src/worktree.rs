@@ -240,22 +240,11 @@ pub struct PruneReport {
 /// stale admin metadata is pruned afterwards. `live` is the set of
 /// workspaces currently hosting cards — their checkouts are skipped even
 /// when clean.
-pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
-    let context = detect(workspace)?;
-    let worktrees_root = context
-        .main_root
-        .join(WORKTREE_DIR)
-        .canonicalize()
-        .unwrap_or_else(|_| context.main_root.join(WORKTREE_DIR));
-    let live: Vec<PathBuf> = live
-        .iter()
-        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
-        .collect();
-
-    let list = git_stdout(&context.main_root, &["worktree", "list", "--porcelain"])?;
-    // Porcelain blocks start with `worktree <path>`; a `branch` line follows
-    // unless the checkout is detached. A new block or EOF flushes the
-    // pending entry either way.
+/// `git worktree list --porcelain` as `(path, branch)` pairs. Porcelain
+/// blocks start with `worktree <path>`; a `branch` line follows unless the
+/// checkout is detached. A new block or EOF flushes the pending entry
+/// either way.
+fn worktree_entries(list: &str) -> Vec<(PathBuf, Option<String>)> {
     let mut entries: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut current: Option<PathBuf> = None;
     for line in list.lines() {
@@ -273,9 +262,57 @@ pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> 
     if let Some(path) = current.take() {
         entries.push((path, None));
     }
+    entries
+}
 
+/// Canonical managed-worktrees root for a resolved context.
+fn managed_root(context: &GitContext) -> PathBuf {
+    context
+        .main_root
+        .join(WORKTREE_DIR)
+        .canonicalize()
+        .unwrap_or_else(|_| context.main_root.join(WORKTREE_DIR))
+}
+
+/// Slugs of managed checkouts: directly under `.paintade/worktrees/` AND
+/// checked out on the matching `paintade/<slug>` branch.
+fn managed_slugs(context: &GitContext) -> Result<Vec<String>, String> {
+    let worktrees_root = managed_root(context);
+    let list = git_stdout(&context.main_root, &["worktree", "list", "--porcelain"])?;
+    let mut slugs = Vec::new();
+    for (path, branch) in worktree_entries(&list) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if canonical.parent() != Some(worktrees_root.as_path()) {
+            continue;
+        }
+        let slug = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if slug.is_empty() {
+            continue;
+        }
+        let managed = branch
+            .as_deref()
+            .is_some_and(|b| b == format!("refs/heads/{BRANCH_PREFIX}{slug}"));
+        if managed {
+            slugs.push(slug);
+        }
+    }
+    Ok(slugs)
+}
+
+pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
+    let context = detect(workspace)?;
+    let worktrees_root = managed_root(&context);
+    let live: Vec<PathBuf> = live
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+
+    let list = git_stdout(&context.main_root, &["worktree", "list", "--porcelain"])?;
     let mut report = PruneReport::default();
-    for (path, branch) in entries {
+    for (path, branch) in worktree_entries(&list) {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
         if canonical.parent() != Some(worktrees_root.as_path()) {
             continue; // not a managed checkout — never touch it
@@ -315,6 +352,119 @@ pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> 
     // Clear stale administrative entries (dirs deleted outside git).
     let _ = git_stdout(&context.main_root, &["worktree", "prune"]);
     Ok(report)
+}
+
+/// Outcome of [`merge`]: how much landed on the main checkout and what
+/// cleanup survived afterwards.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MergeReport {
+    /// Worktree slug whose `paintade/<slug>` branch was merged.
+    pub slug: String,
+    /// Commits the branch carried ahead of the main checkout (0 = the
+    /// branch was already up to date).
+    pub commits_merged: u32,
+    /// Whether the managed checkout was removed. `false` when it backs a
+    /// live card ("open card") or git refused it ("dirty or locked").
+    pub worktree_removed: bool,
+    /// Whether the `paintade/<slug>` branch was deleted (`-d` only — a
+    /// branch still checked out somewhere stays).
+    pub branch_deleted: bool,
+    /// One-word reason something was kept, if anything was.
+    pub kept: Option<String>,
+}
+
+/// Merges `paintade/<slug>` into the main checkout's current branch — the
+/// "land it" step of the worktree lifecycle. `slug` may be omitted when
+/// exactly one managed worktree exists. Safety is git's own: a merge
+/// conflict or a dirty-checkout overlap aborts the merge and restores the
+/// pre-merge state, the worktree removal refuses dirty/locked checkouts,
+/// live card workspaces are never touched, and the branch is deleted via
+/// `-d` only.
+pub fn merge(
+    workspace: &Path,
+    slug: Option<&str>,
+    live: &[PathBuf],
+) -> Result<MergeReport, String> {
+    let context = detect(workspace)?;
+    let slug = match slug {
+        Some(raw) => {
+            let slug = slugify(raw);
+            if slug.is_empty() {
+                return Err(format!("{raw:?} produces no usable worktree name"));
+            }
+            slug
+        }
+        None => {
+            let candidates = managed_slugs(&context)?;
+            match candidates.len() {
+                0 => return Err("no managed worktrees to merge".to_string()),
+                1 => candidates.into_iter().next().unwrap_or_default(),
+                _ => {
+                    return Err(format!(
+                        "more than one worktree — name one: {}",
+                        candidates.join(", ")
+                    ))
+                }
+            }
+        }
+    };
+    let branch = format!("{BRANCH_PREFIX}{slug}");
+    git_stdout(
+        &context.main_root,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .map_err(|_| format!("no paintade branch named {branch}"))?;
+    let commits_merged = git_stdout(
+        &context.main_root,
+        &["rev-list", "--count", &format!("HEAD..{branch}")],
+    )
+    .ok()
+    .and_then(|s| s.parse::<u32>().ok())
+    .unwrap_or(0);
+
+    // `--no-edit`: no tty ever exists behind the dock. On any failure —
+    // conflict, dirty-overlap refusal — `--abort` restores the pre-merge
+    // tree so the checkout never sits in a half-merged state.
+    if let Err(err) = git_stdout(&context.main_root, &["merge", "--no-edit", &branch]) {
+        let _ = git_stdout(&context.main_root, &["merge", "--abort"]);
+        return Err(format!("merge failed, working tree restored: {err}"));
+    }
+
+    // The merge landed. Now clean up what it made redundant: remove the
+    // managed checkout unless it backs a live card or is dirty/locked,
+    // then drop the merged branch (`-d` also refuses while the branch is
+    // still checked out anywhere).
+    let live: Vec<PathBuf> = live
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let wt_path = managed_root(&context).join(&slug);
+    let canonical_wt = wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone());
+    let mut worktree_removed = false;
+    let mut kept: Option<String> = None;
+    if canonical_wt.is_dir() {
+        if live.contains(&canonical_wt) {
+            kept = Some("open card".to_string());
+        } else {
+            let path_arg = canonical_wt.to_string_lossy().to_string();
+            match git_stdout(&context.main_root, &["worktree", "remove", &path_arg]) {
+                Ok(_) => worktree_removed = true,
+                Err(_) => kept = Some("dirty or locked".to_string()),
+            }
+        }
+    }
+    let branch_deleted = git_stdout(&context.main_root, &["branch", "-d", &branch]).is_ok();
+    if !branch_deleted && kept.is_none() {
+        kept = Some("branch kept".to_string());
+    }
+    let _ = git_stdout(&context.main_root, &["worktree", "prune"]);
+    Ok(MergeReport {
+        slug,
+        commits_merged,
+        worktree_removed,
+        branch_deleted,
+        kept,
+    })
 }
 
 #[cfg(test)]
@@ -520,5 +670,123 @@ mod tests {
     fn prune_rejects_non_repo() {
         let tmp = TempDir::new().unwrap();
         assert!(prune(tmp.path(), &[]).is_err());
+    }
+
+    fn commit_file(dir: &Path, name: &str, content: &str) {
+        std::fs::write(dir.join(name), content).unwrap();
+        for args in [vec!["add", name], vec!["commit", "-qm", name]] {
+            assert!(Command::new("git")
+                .args(&args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
+
+    #[test]
+    fn merge_lands_commits_then_removes_checkout_and_branch() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let wt = prepare(tmp.path(), "Keno").unwrap();
+        commit_file(&wt, "agent.txt", "work");
+
+        let report = merge(tmp.path(), Some("keno"), &[]).unwrap();
+        assert_eq!(report.slug, "keno");
+        assert_eq!(report.commits_merged, 1);
+        assert!(report.worktree_removed && report.branch_deleted);
+        assert!(report.kept.is_none());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("agent.txt")).unwrap(),
+            "work"
+        );
+        assert!(!wt.exists());
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/keno"
+            ]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn merge_conflict_aborts_and_keeps_everything() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let wt = prepare(tmp.path(), "Keno").unwrap();
+        commit_file(&wt, "README.md", "agent version");
+        commit_file(tmp.path(), "README.md", "main version");
+
+        let err = merge(tmp.path(), Some("keno"), &[]).unwrap_err();
+        assert!(err.contains("merge failed"), "unexpected error: {err}");
+        // `--abort` restored the pre-merge tree — no conflict markers, no
+        // merge state, and the branch plus checkout survive untouched.
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+            "main version"
+        );
+        assert!(wt.exists());
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/keno"
+            ]
+        )
+        .is_ok());
+        let status = git_stdout(tmp.path(), &["status", "--porcelain"]).unwrap();
+        assert!(status.is_empty(), "left-over merge state: {status}");
+    }
+
+    #[test]
+    fn merge_keeps_live_card_worktree() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let wt = prepare(tmp.path(), "Keno").unwrap();
+        commit_file(&wt, "agent.txt", "work");
+
+        let report = merge(tmp.path(), Some("keno"), std::slice::from_ref(&wt)).unwrap();
+        assert_eq!(report.commits_merged, 1);
+        assert!(!report.worktree_removed);
+        assert!(!report.branch_deleted); // still checked out in the live card
+        assert_eq!(report.kept.as_deref(), Some("open card"));
+        assert!(wt.join("agent.txt").is_file());
+    }
+
+    #[test]
+    fn merge_without_slug_uses_the_single_candidate() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        prepare(tmp.path(), "Keno").unwrap();
+        let report = merge(tmp.path(), None, &[]).unwrap();
+        assert_eq!(report.slug, "keno");
+
+        prepare(tmp.path(), "Pico").unwrap();
+        prepare(tmp.path(), "Rumi").unwrap();
+        let err = merge(tmp.path(), None, &[]).unwrap_err();
+        assert!(
+            err.contains("pico") && err.contains("rumi"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn merge_rejects_unknown_and_dirty_input() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        assert!(merge(tmp.path(), None, &[]).is_err());
+        let err = merge(tmp.path(), Some("!!!"), &[]).unwrap_err();
+        assert!(err.contains("no usable"), "unexpected error: {err}");
+        let err = merge(tmp.path(), Some("nope"), &[]).unwrap_err();
+        assert!(
+            err.contains("no paintade branch"),
+            "unexpected error: {err}"
+        );
     }
 }

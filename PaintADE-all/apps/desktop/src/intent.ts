@@ -58,6 +58,10 @@ export type DockIntent =
   /// The host-side prune is fail-closed (dirty checkouts, open cards and
   /// unmerged branches are kept), so no confirmation slot is needed.
   | { kind: "pruneWorktrees" }
+  /// "merge worktree keno" / "wt: merge keno" — land `paintade/<slug>` on
+  /// the project checkout. `slug` null lets the host pick the only
+  /// candidate; a conflict aborts with the tree restored.
+  | { kind: "mergeWorktree"; slug: string | null }
   /// A negation before the task content cancels the command.
   | { kind: "cancelled" };
 
@@ -1110,6 +1114,21 @@ function parseWorktreeClean(specWords: string[]): DockIntent | null {
   return { kind: "pruneWorktrees" };
 }
 
+/// "merge worktree keno", "merge the worktree" — land a managed branch on
+/// the project checkout. The worktree noun is required for the same reason
+/// as clean's ("merge the branches" stays task text); a trailing word
+/// after the noun is the slug.
+function parseWorktreeMerge(specWords: string[]): DockIntent | null {
+  const mergeIndex = specWords.findIndex((w) => w === "merge" || w === "merged" || w === "mergen");
+  if (mergeIndex === -1) return null;
+  const nounIndex = specWords.findIndex((w, i) => i > mergeIndex && WORKTREE_NOUNS.has(w));
+  if (nounIndex === -1) return null;
+  // The tail is the slug — joined so multi-word callsigns survive
+  // ("merge worktree rocky dean" → slugify("rocky dean") → rocky-dean).
+  const tail = specWords.slice(nounIndex + 1).filter((w) => !STOP_WORDS.has(w));
+  return { kind: "mergeWorktree", slug: tail.length > 0 ? tail.join(" ") : null };
+}
+
 function parseFocus(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
   if (!words.some((w) => FOCUS_TRIGGERS.has(w))) return null;
   // The addressed agent sits in the spec — "Deploy: show Skye the logs"
@@ -1186,6 +1205,13 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     if (WORKTREE_CLEAN_COMMANDS.has(inner.toLowerCase())) {
       return { kind: "pruneWorktrees" };
     }
+    // `wt: merge` / `wt: merge keno` — the merge verb inside the prefix
+    // needs no worktree noun; the prefix already supplies the context.
+    const innerWords = wordsOf(inner.toLowerCase());
+    if (innerWords[0] === "merge") {
+      const rest = innerWords.slice(1).filter((w) => !STOP_WORDS.has(w) && !WORKTREE_NOUNS.has(w));
+      return { kind: "mergeWorktree", slug: rest.length > 0 ? rest.join(" ") : null };
+    }
     // A bare provider word after the prefix ("wt: codex", "wt: shell")
     // opens that card isolated — the provider-shortcut fallback in the
     // caller never sees the prefixed form, so resolve it here.
@@ -1226,6 +1252,7 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     parseShowAll(specText, specWords, knownNames) ??
     parseArrange(specWords) ??
     parseWorktreeClean(specWords) ??
+    parseWorktreeMerge(specWords) ??
     parseFocus(words, specWords, knownNames, original) ??
     parseBareName(words, knownNames, original);
   if (!intent) return null;
@@ -1233,7 +1260,7 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   const negatable = intent.kind === "send" || intent.kind === "sendFocused"
     || intent.kind === "focus" || intent.kind === "close" || intent.kind === "open"
     || intent.kind === "reveal" || intent.kind === "openEditor" || intent.kind === "remember"
-    || intent.kind === "pruneWorktrees";
+    || intent.kind === "pruneWorktrees" || intent.kind === "mergeWorktree";
   if (negatable && isNegated(original)) return { kind: "cancelled" };
   return intent;
 }

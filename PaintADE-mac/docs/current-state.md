@@ -54,7 +54,11 @@ verwaltete Segment vor dem Pfadvergleich. Der Lifecycle schließt über
 `wt: clean` bzw. die "Clean worktrees"-Suche: `worktree_prune` entfernt
 nur saubere Managed-Checkouts — offene Karten, dirty/locked Checkouts
 (`git worktree remove` verweigert selbst) und ungemergte Branches
-(`git branch -d`, nie `-D`) bleiben immer stehen. Eine 10-s-Host-Sweep
+(`git branch -d`, nie `-D`) bleiben immer stehen. `wt: merge` (bare oder
+mit Slug, auch "merge worktree <name>") landet `paintade/<slug>` per
+`git merge --no-edit` auf dem Haupt-Checkout; Konflikt → `merge --abort`
+mit restauriertem Tree, danach räumt derselbe Pfad Checkout und Branch ab
+(offene Karten bleiben als "open card" gemergt aber stehen). Eine 10-s-Host-Sweep
 pro Agent-Workspace füllt den `±files +a −d`-Diff-Chip im Kartenkopf
 (`agent://diff`, `agent_diffs`-Seed nach Reload). Die Attention-Inbox
 sammelt wartende Provider-Karten plus agent-seitige OSC-Notifications

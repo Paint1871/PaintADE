@@ -62,6 +62,11 @@ pass on any platform:
    checkouts: clean ones disappear with their merged branches, while a
    dirty checkout and the one a still-open card lives in stay untouched
    and are listed as "kept" in the feedback line.
+6b. Let an agent commit work in its worktree → dock `wt: merge <slug>`
+   lands it on the main checkout ("Merged N commits from <slug>.") and
+   removes the checkout + branch; running it while the card is open merges
+   but reports "kept: open card". A conflicting edit in the main checkout
+   aborts the merge and restores the tree — branch and worktree survive.
 7. Change a file in any agent's workspace → the card header gains a
    `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
    `git checkout .` removes it on the next sweep.

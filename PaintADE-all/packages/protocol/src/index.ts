@@ -65,6 +65,16 @@ export type WorktreePruneResult = {
   kept: [string, string][];
 };
 
+/// `worktree_merge` result — `kept` explains why the checkout/branch
+/// survived ("open card" | "dirty or locked" | "branch kept").
+export type WorktreeMergeResult = {
+  slug: string;
+  commits_merged: number;
+  worktree_removed: boolean;
+  branch_deleted: boolean;
+  kept: string | null;
+};
+
 /// `OSC 9;4;state;progress` (ConEmu/Windows Terminal) — parsed host-side
 /// from the PTY stream; the card chrome renders a bottom-edge strip.
 /// `state`: 0 hidden, 1 normal, 2 error, 3 indeterminate, 4 warning.
