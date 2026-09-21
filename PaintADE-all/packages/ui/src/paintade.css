@@ -216,6 +216,13 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+/* Session age — the quietest chip in the run (BitLife's "Age: N"
+   whispered): metadata, not status, so it never takes a tone color. */
+.pa-t-age {
+  font-size: 9px;
+  font-weight: 500;
+  color: rgba(138, 147, 163, 0.42);
+}
 
 .pa-card-close {
   display: grid;

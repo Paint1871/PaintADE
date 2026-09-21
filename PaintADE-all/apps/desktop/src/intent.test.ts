@@ -610,6 +610,28 @@ describe("parseDockIntent — broadcast / restart / rename / export", () => {
     expect(parseDockIntent("don't broadcast: rm -rf /", [])).toEqual({ kind: "cancelled" });
   });
 
+  it("lets a card literally named All keep its routed form", () => {
+    // `All: fix it` addresses the card (routed downstream), it must not
+    // fan out to every agent — a spec of exactly the name wins over the
+    // broadcast reading.
+    expect(parseDockIntent("All: fix it", ["All"])).toBeNull();
+    // A spec with content beyond the name is still a fanout.
+    expect(parseDockIntent("all agents: fix it", ["All"]))
+      .toEqual({ kind: "sendAll", text: "fix it" });
+    // And without such a card the broadcast is untouched.
+    expect(parseDockIntent("all: fix it", ["Keno"]))
+      .toEqual({ kind: "sendAll", text: "fix it" });
+  });
+
+  it("lets a multi-word broadcast-sounding name keep its routed form", () => {
+    // "all agents" reads as broadcast AND as the show-all phrase — for a
+    // card literally named "All Agents" the routed form still wins.
+    expect(parseDockIntent("all agents: fix it", ["All Agents"])).toBeNull();
+    // A lone "all" is not the full name — the fanout still applies.
+    expect(parseDockIntent("all: fix it", ["All Agents"]))
+      .toEqual({ kind: "sendAll", text: "fix it" });
+  });
+
   it("parses restart commands", () => {
     expect(parseDockIntent("restart keno", ["Keno"])).toEqual({ kind: "restart", name: "Keno" });
     expect(parseDockIntent("restart: keno", ["Keno"])).toEqual({ kind: "restart", name: "Keno" });
@@ -624,9 +646,57 @@ describe("parseDockIntent — broadcast / restart / rename / export", () => {
       .toEqual({ kind: "rename", name: "Keno", newName: "Foxtrot" });
     expect(parseDockIntent("nenne keno rocky dean", ["Keno"]))
       .toEqual({ kind: "rename", name: "Keno", newName: "Rocky dean" });
-    // "rename keno to" has no new name — it degrades to the bare-name
-    // focus fallback like every other incomplete trigger command.
-    expect(parseDockIntent("rename keno to", ["Keno"])).toEqual({ kind: "focus", name: "Keno" });
+    // Articles are not part of the new display name.
+    expect(parseDockIntent("rename keno to a fox", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Fox" });
+    expect(parseDockIntent("rename keno to an owl", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Owl" });
+    // Renaming to an open name stays a rename intent — the host answers
+    // with the duplicate-name error instead of a typed fallback.
+    expect(parseDockIntent("rename keno to rocky", ["Keno", "Rocky"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Rocky" });
+    // An unresolvable old name is kept too — the dispatcher reports the
+    // missing agent rather than typing the line into a terminal.
+    expect(parseDockIntent("rename typo to rocky", ["Keno", "Rocky"]))
+      .toEqual({ kind: "rename", name: "Typo", newName: "Rocky" });
+    // No new name at all: the dispatcher asks for it explicitly.
+    expect(parseDockIntent("rename keno to", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "" });
+  });
+
+  it("renames cards whose names collide with stop words", () => {
+    // "rename keno to all" produces a card named "All" — an exact
+    // open-name hit must win over the stop-word skip, or that card can
+    // never be renamed again (and the error would blame the new name).
+    expect(parseDockIntent("rename all to fox", ["All", "Keno"]))
+      .toEqual({ kind: "rename", name: "All", newName: "Fox" });
+    expect(parseDockIntent("rename the to fox", ["The", "Keno"]))
+      .toEqual({ kind: "rename", name: "The", newName: "Fox" });
+    expect(parseDockIntent("rename status to fox", ["Status", "Keno"]))
+      .toEqual({ kind: "rename", name: "Status", newName: "Fox" });
+    // A multi-word callsign whose head is a stop word is not split.
+    expect(parseDockIntent("rename in keno to fox", ["In Keno"]))
+      .toEqual({ kind: "rename", name: "In Keno", newName: "Fox" });
+    // Without such a card open the same words degrade as before — the
+    // first content word still becomes the name slot.
+    expect(parseDockIntent("rename all to fox", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Fox", newName: "" });
+    // Names that collide with EARLIER cascade triggers stay shadowed —
+    // "start" is an open trigger long before rename parses (pre-existing).
+    expect(parseDockIntent("rename start to fox", ["Start", "Keno"]))
+      .toEqual({ kind: "open", provider: null, name: null, task: null });
+  });
+
+  it("slices the new name after a repeated word in the old name", () => {
+    // A card literally named "Fox Fox": the name scan must bind the SECOND
+    // "fox" as the slice end — binding the first leaves "fox to ray"
+    // inside the new name.
+    expect(parseDockIntent("rename fox fox to ray", ["Fox Fox"]))
+      .toEqual({ kind: "rename", name: "Fox Fox", newName: "Ray" });
+    // The same twin earlier in the spec: a skipped filler word identical
+    // to the name's head must not shift the slice.
+    expect(parseDockIntent("rename in in keno to ray", ["In Keno"]))
+      .toEqual({ kind: "rename", name: "In Keno", newName: "Ray" });
   });
 
   it("parses export commands", () => {

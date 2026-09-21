@@ -286,9 +286,10 @@ export async function agentDiffText(agentId: string): Promise<string> {
 }
 
 /// "restart <name>" / context menu — respawns the card's provider in the
-/// same workspace + frame under the same agent id.
-export async function agentRestart(agentId: string): Promise<AgentCard> {
-  return invoke<AgentCard>("agent_restart", { agentId });
+/// same workspace + frame under the same agent id. Restart kills the live
+/// session, so it may answer with a confirmation question first.
+export async function agentRestart(agentId: string): Promise<CommandResult> {
+  return invoke<CommandResult>("agent_restart", { agentId });
 }
 
 /// `all: <body>` — fanout to every open provider card under one shared

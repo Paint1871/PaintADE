@@ -234,12 +234,6 @@ pub struct PruneReport {
     pub kept: Vec<(String, String)>,
 }
 
-/// Removes managed worktrees under `<main repo>/.paintade/worktrees/` that
-/// are clean and not backing a live card. `git worktree remove` itself
-/// refuses dirty or locked checkouts, so the default path is fail-closed;
-/// stale admin metadata is pruned afterwards. `live` is the set of
-/// workspaces currently hosting cards — their checkouts are skipped even
-/// when clean.
 /// `git worktree list --porcelain` as `(path, branch)` pairs. Porcelain
 /// blocks start with `worktree <path>`; a `branch` line follows unless the
 /// checkout is detached. A new block or EOF flushes the pending entry
@@ -302,6 +296,12 @@ fn managed_slugs(context: &GitContext) -> Result<Vec<String>, String> {
     Ok(slugs)
 }
 
+/// Removes managed worktrees under `<main repo>/.paintade/worktrees/` that
+/// are clean and not backing a live card. `git worktree remove` itself
+/// refuses dirty or locked checkouts, so the default path is fail-closed;
+/// stale admin metadata is pruned afterwards. `live` is the set of
+/// workspaces currently hosting cards — their checkouts are skipped even
+/// when clean.
 pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
     let context = detect(workspace)?;
     let worktrees_root = managed_root(&context);
@@ -373,6 +373,38 @@ pub struct MergeReport {
     pub kept: Option<String>,
 }
 
+/// True while the main checkout sits inside an unfinished sequencer
+/// operation — a merge (`MERGE_HEAD`), cherry-pick or revert
+/// (`CHERRY_PICK_HEAD`/`REVERT_HEAD`), a rebase or `git am` (the
+/// `rebase-merge`/`rebase-apply` state dirs) or an uncommitted
+/// `merge --squash` (`SQUASH_MSG`). `merge --abort`'s `reset --merge`
+/// would discard the staged resolution those states protect, so `merge`
+/// refuses while any is present. An unanswerable probe fails closed —
+/// refusing is always safe.
+fn sequencer_in_progress(main_root: &Path) -> bool {
+    for head in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if git(main_root, &["rev-parse", "--verify", "--quiet", head])
+            .map(|output| output.status.success())
+            .unwrap_or(true)
+        {
+            return true;
+        }
+    }
+    for state_path in ["rebase-merge", "rebase-apply", "SQUASH_MSG"] {
+        // `--git-path` resolves inside the worktree's own git dir, so the
+        // probe stays correct from a linked checkout too.
+        match git_stdout(main_root, &["rev-parse", "--git-path", state_path]) {
+            Ok(path) => {
+                if main_root.join(path).exists() {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// Merges `paintade/<slug>` into the main checkout's current branch — the
 /// "land it" step of the worktree lifecycle. `slug` may be omitted when
 /// exactly one managed worktree exists. Safety is git's own: a merge
@@ -422,9 +454,23 @@ pub fn merge(
     .and_then(|s| s.parse::<u32>().ok())
     .unwrap_or(0);
 
+    // A sequencer operation already in progress must never reach the
+    // `--abort` cleanup below: aborting would discard the user's own
+    // staged resolution. Refuse while merge/cherry-pick/revert/rebase
+    // state exists; an unanswerable probe fails closed.
+    if sequencer_in_progress(&context.main_root) {
+        return Err(
+            "a git operation is already in progress in the checkout — finish or abort it first"
+                .to_string(),
+        );
+    }
+
     // `--no-edit`: no tty ever exists behind the dock. On any failure —
     // conflict, dirty-overlap refusal — `--abort` restores the pre-merge
-    // tree so the checkout never sits in a half-merged state.
+    // tree so the checkout never sits in a half-merged state. This abort is
+    // only safe because the probe above guarantees the merge state, when
+    // present, belongs to THIS merge — and that no foreign staged work sits
+    // in the index for `reset --merge` to eat.
     if let Err(err) = git_stdout(&context.main_root, &["merge", "--no-edit", &branch]) {
         let _ = git_stdout(&context.main_root, &["merge", "--abort"]);
         return Err(format!("merge failed, working tree restored: {err}"));
@@ -742,6 +788,113 @@ mod tests {
         .is_ok());
         let status = git_stdout(tmp.path(), &["status", "--porcelain"]).unwrap();
         assert!(status.is_empty(), "left-over merge state: {status}");
+    }
+
+    #[test]
+    fn merge_refuses_while_a_merge_is_in_progress() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let wt = prepare(tmp.path(), "Keno").unwrap();
+        commit_file(&wt, "agent.txt", "work");
+        // The user's own in-progress merge: a conflicting `other` branch,
+        // conflicted `git merge`, then a staged resolution that must not
+        // be discarded by a failed `wt: merge`.
+        let main = git_stdout(tmp.path(), &["branch", "--show-current"]).unwrap();
+        assert!(Command::new("git")
+            .args(["checkout", "-qb", "other"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        commit_file(tmp.path(), "README.md", "other version");
+        assert!(Command::new("git")
+            .args(["checkout", "-q", &main])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        commit_file(tmp.path(), "README.md", "main version");
+        assert!(!Command::new("git")
+            .args(["merge", "--no-edit", "other"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(tmp.path().join("README.md"), "user resolution").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let err = merge(tmp.path(), Some("keno"), &[]).unwrap_err();
+        assert!(err.contains("in progress"), "unexpected error: {err}");
+        // Nothing was aborted: MERGE_HEAD and the staged resolution
+        // survive exactly as the user left them.
+        assert!(git_stdout(
+            tmp.path(),
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]
+        )
+        .is_ok());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+            "user resolution"
+        );
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn merge_refuses_while_a_cherry_pick_is_in_progress() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let wt = prepare(tmp.path(), "Keno").unwrap();
+        commit_file(&wt, "agent.txt", "work");
+        // The same hazard through a different state: a conflicting
+        // cherry-pick with a staged resolution must not be eaten by the
+        // merge's `--abort` cleanup either.
+        let main = git_stdout(tmp.path(), &["branch", "--show-current"]).unwrap();
+        assert!(Command::new("git")
+            .args(["checkout", "-qb", "side"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        commit_file(tmp.path(), "README.md", "side version");
+        let side_head = git_stdout(tmp.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert!(Command::new("git")
+            .args(["checkout", "-q", &main])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        commit_file(tmp.path(), "README.md", "main version");
+        assert!(!Command::new("git")
+            .args(["cherry-pick", side_head.as_str()])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(tmp.path().join("README.md"), "user resolution").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let err = merge(tmp.path(), Some("keno"), &[]).unwrap_err();
+        assert!(err.contains("in progress"), "unexpected error: {err}");
+        assert!(git_stdout(
+            tmp.path(),
+            &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"]
+        )
+        .is_ok());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("README.md")).unwrap(),
+            "user resolution"
+        );
+        assert!(wt.exists());
     }
 
     #[test]

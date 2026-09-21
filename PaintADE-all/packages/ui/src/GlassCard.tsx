@@ -30,13 +30,19 @@ export type GlassCardProps = {
   diff?: { files: number; added: number; removed: number } | null;
   /// `±` chip click — the app opens the card's real `git diff` text.
   onDiffClick?: (id: string) => void;
-  /// Right-click on the card chrome — the app renders the card menu at
-  /// these viewport coordinates (focus / reveal / export / restart / close).
+  /// Right-click on the card header — the app renders the card menu at
+  /// these viewport coordinates (focus / reveal / export / restart /
+  /// close). Deliberately header-only: a right-click inside the terminal
+  /// must keep its own meaning (copy/paste, TUI mouse reporting).
   onContextMenu?: (id: string, x: number, y: number) => void;
   /// `OSC 9;4` progress (`agent://progress`): state 1 normal, 2 error,
   /// 3 indeterminate, 4 warning; `progress` is 0-100 when determinate.
   /// `state 0` never reaches the card (the host hides + clears).
   progress?: { state: number; progress: number } | null;
+  /// Session age stamp (ms epoch) — the BitLife-style "Age: N" on the
+  /// character panel. Keyed to the stable agent id, so it survives a
+  /// restart: a restart is the same life continuing, not a new one.
+  openedAt?: number;
   children?: ReactNode;
   onActivate: (id: string) => void;
   onFrameChange: (id: string, frame: WorldFrame) => void;
@@ -110,6 +116,17 @@ function compactStatusTitle(line: string): string {
   return trimmed.toLowerCase();
 }
 
+/// Session age in the header's own compact units — "42s", "7m",
+/// "2h 15m". Same resolution ladder as the feedback strip's row ages.
+function cardAge(openedAt: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - openedAt) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const rest = minutes % 60;
+  return rest ? `${Math.floor(minutes / 60)}h ${rest}m` : `${Math.floor(minutes / 60)}h`;
+}
+
 /// AgentCardStatus.primary parity: a launch failure owns the line; an
 /// unavailable peer channel is `PEER CHANNEL · ERROR`, never folded into
 /// `AGENT · ERROR` — the provider itself still runs. An active peer task
@@ -148,6 +165,7 @@ export function GlassCard({
   onDiffClick,
   onContextMenu,
   progress = null,
+  openedAt,
   children,
   onActivate,
   onFrameChange,
@@ -160,12 +178,14 @@ export function GlassCard({
   // A managed git worktree shows its branch slug — the workspace path is
   // self-describing (`<repo>/.paintade/worktrees/<slug>`).
   const worktree = worktreeSlug(workspace);
+  const ageLabel = openedAt ? cardAge(openedAt, Date.now()) : null;
   // Swift keeps risk/status detail off the chrome: the tooltip carries it.
   const tooltip = [
     permission.startsWith("yolo") ? permissionTooltip(permission) : undefined,
     detailText ? `${primary.line} · ${detailText}` : primary.line,
     capabilityTooltip(provider, capability),
     workspace ? `Workspace: ${workspace}` : undefined,
+    ageLabel ? `Session age: ${ageLabel}` : undefined,
   ].filter(Boolean).join("\n");
   // `OSC 9;4` states → chrome tone: 1 normal, 2 error, 3 indeterminate,
   // 4 warning; anything unexpected degrades to a normal fill.
@@ -179,7 +199,7 @@ export function GlassCard({
       ? "progress running"
       : `progress ${Math.min(100, progress.progress)}%`
     : undefined;
-  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}${diff && diff.files > 0 ? `, ${diff.files} files changed` : ""}${progressLabel ? `, ${progressLabel}` : ""}`;
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}${diff && diff.files > 0 ? `, ${diff.files} files changed` : ""}${progressLabel ? `, ${progressLabel}` : ""}${ageLabel ? `, session age ${ageLabel}` : ""}`;
   const cardStyle = {
     left: frame.x,
     top: frame.y,
@@ -280,11 +300,15 @@ export function GlassCard({
       draggable={false}
       onPointerDown={() => onActivate(id)}
       onKeyDown={onKeyDown}
-      onContextMenu={onContextMenu ? (event) => { event.preventDefault(); onActivate(id); onContextMenu(id, event.clientX, event.clientY); } : undefined}
+      // Suppress-only: the header handler additionally opens the card menu;
+      // everywhere else on the card the webview default (Reload/Inspect on
+      // WebView2/WebKitGTK) must stay hidden.
+      onContextMenu={(event) => event.preventDefault()}
       style={cardStyle}
     >
       <header
         className="pa-card-header"
+        onContextMenu={onContextMenu ? (event) => { event.preventDefault(); onActivate(id); onContextMenu(id, event.clientX, event.clientY); } : undefined}
         onPointerDown={(event) => beginDrag(event, "move")}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
@@ -328,6 +352,12 @@ export function GlassCard({
             <>
               <i className="pa-t-sep" aria-hidden="true">·</i>
               <span className="pa-t-activity">waiting</span>
+            </>
+          ) : null}
+          {ageLabel ? (
+            <>
+              <i className="pa-t-sep" aria-hidden="true">·</i>
+              <span className="pa-t-age">{`age ${ageLabel}`}</span>
             </>
           ) : null}
         </span>

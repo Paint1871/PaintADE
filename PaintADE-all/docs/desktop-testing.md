@@ -67,6 +67,9 @@ pass on any platform:
    removes the checkout + branch; running it while the card is open merges
    but reports "kept: open card". A conflicting edit in the main checkout
    aborts the merge and restores the tree — branch and worktree survive.
+   With the user's own merge still in progress in the main checkout,
+   `wt: merge` refuses ("a merge is already in progress") and leaves
+   MERGE_HEAD plus any staged resolution untouched.
 7. Change a file in any agent's workspace → the card header gains a
    `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
    `git checkout .` removes it on the next sweep.
@@ -81,27 +84,34 @@ pass on any platform:
 
 ## Card actions, broadcast and zoom (manual check)
 
-1. Right-click a card → the menu offers Focus / Reveal workspace /
-   Export transcript… / Restart / Close (entries hide when they do not
-   apply: no workspace, plain shell). Esc, click or right-click outside
-   closes it.
+1. Right-click a card **header** → the menu offers Focus / Reveal
+   workspace / Export transcript… / Restart / Close (entries hide when
+   they do not apply: no workspace, plain shell). Esc, click or
+   right-click outside closes it. A right-click *inside* the terminal
+   keeps its own meaning (selection copy, TUI mouse reporting) and does
+   not open the card menu.
 2. **Restart**: kill a provider inside its card (or use the menu) → the
    `AGENT · ERROR` card respawns in place with the same name, workspace
    and frame. A worktree card keeps its worktree. Scrollback is new —
-   the old session text is gone.
+   the old session text is gone. Restart destroys the live session, so
+   under `dangerous`/`always` it arms the shared confirmation like a
+   close — No or the 20s timeout leaves the card untouched.
 3. **Rename**: dock → `rename Keno to Foxtrot` → the card header and
    peer addressing use the new name immediately; a duplicate name fails
-   with "already in use".
+   with "already in use". `rename Keno to a fox` drops the article, and
+   a typo'd old name fails the row instead of typing into a terminal.
 4. **Export**: dock → `export Keno` or the menu → save dialog → the file
    contains the terminal text with ANSI sequences stripped (readable
    UTF-8, no escape bytes).
 5. **Broadcast**: dock → `all: report your status` → every open provider
    card gets the task; a shell card does not. `all: rm -rf /` arms the
    shared confirmation once for the batch — No cancels all, a second
-   gated command meanwhile reports the slot as busy.
+   gated command meanwhile reports the slot as busy, and when the 20s
+   question times out every card returns to `TASK · IDLE`.
 6. **Zoom**: `⌘=`/`⌘+` grows the terminal font, `⌘−` shrinks, `⌘0`
-   resets to 12 — the terminal refits (cols/rows follow) and new cards
-   pick the current zoom up.
+   resets to 12 — works while a terminal holds focus too (the keys are
+   intercepted before the PTY sees them). The terminal refits
+   (cols/rows follow) and new cards pick the current zoom up.
 7. Dock → `wt:`-free negations still work: `don't broadcast: x` and
    `don't restart keno` cancel instead of acting.
 

@@ -58,7 +58,10 @@ nur saubere Managed-Checkouts — offene Karten, dirty/locked Checkouts
 mit Slug, auch "merge worktree <name>") landet `paintade/<slug>` per
 `git merge --no-edit` auf dem Haupt-Checkout; Konflikt → `merge --abort`
 mit restauriertem Tree, danach räumt derselbe Pfad Checkout und Branch ab
-(offene Karten bleiben als "open card" gemergt aber stehen). Eine 10-s-Host-Sweep
+(offene Karten bleiben als "open card" gemergt aber stehen). Ein schon
+laufender Git-Sequenzer im Haupt-Checkout (Merge, Cherry-Pick, Revert,
+Rebase, Squash) wird vorher erkannt und fail-closed abgelehnt, damit der
+Cleanup-Abort nie einen fremden Zustand verwirft. Eine 10-s-Host-Sweep
 pro Agent-Workspace füllt den `±files +a −d`-Diff-Chip im Kartenkopf
 (`agent://diff`, `agent_diffs`-Seed nach Reload). Die Attention-Inbox
 sammelt wartende Provider-Karten plus agent-seitige OSC-Notifications
@@ -68,18 +71,22 @@ sanitisiert) in einem Dock-Popover; Klick fokussiert die Karte. `OSC 9;4`
 Kartenunterkante (`agent://progress` + `agent_progress`-Seed; Zustände
 normal/error/indeterminate/warning, Exit und state 0 räumen auf). Klick
 auf den `±`-Chip öffnet den echten `git diff HEAD` (plus Untracked-Liste,
-256-KiB-Cap) als modales Sheet. Rechtsklick auf eine Karte öffnet ein
+256-KiB-Cap) als modales Sheet. Rechtsklick auf den Kartenkopf öffnet ein
 Kontextmenü (Focus / Reveal workspace / Export transcript… / Restart /
-Close — dieselben Helfer wie die Dock-Verben). `restart <name>` respawnt
+Close — dieselben Helfer wie die Dock-Verben; Rechtsklick im Terminal
+behält seine eigene Bedeutung). `restart <name>` respawnt
 Provider/Name/Workspace/Frame unter der stabilen Agent-ID (Ausweg aus der
-`AGENT · ERROR`-Sackgasse; Worktree-Karte behält ihr Checkout); `export
+`AGENT · ERROR`-Sackgasse; Worktree-Karte behält ihr Checkout) und ist
+wegen der Session-Zerstörung wie ein Close bestätigungsgatet; `export
 <name>` schreibt das ANSI-bereinigte Scrollback über den Save-Dialog in
 eine Datei; `rename <name> to <new>` ändert den Anzeigenamen (Layout
 persistiert zuerst, Bridge-Token bleibt gültig); `all: <body>` sendet
 eine User-Aufgabe an alle Provider-Karten unter einem einzigen armed
 Confirmation-Slot (Shell-Karten ausgenommen, Teilausfälle werden im
-Report benannt). `⌘=`/`⌘−`/`⌘0` zoomen die Terminal-Schrift live
-(8–24 px, session-only, Refit passt cols/rows an). Windows
+Report benannt, Timeout stellt jede Karte auf `TASK · IDLE` zurück).
+`⌘=`/`⌘−`/`⌘0` zoomen die Terminal-Schrift live (8–24 px, session-only,
+Refit passt cols/rows an) und greifen auch bei fokussiertem Terminal.
+Windows
 und Linux laufen mit `decorations: false` + DOM-Titelleiste (Drag-Region,
 Min/Max/Close); macOS behält Overlay-Titelleiste und Traffic Lights.
 
@@ -638,7 +645,11 @@ UI-Orientierung:
   `queued` → `delivered` → `working` → `completed` bzw. `failed`.
   Bestätigungsantworten (“Yes”/“No”) erzeugen keine zweite Zeile, sondern
   aktualisieren den ursprünglichen Befehl; ein Ablauf wird als `expired`, eine
-  Ablehnung als `cancelled` sichtbar. Grok-Realtime-Tools hängen sich an
+  Ablehnung als `cancelled` sichtbar. Jede Zeile trägt ein kleines
+  Kind-Glyph vor dem Zustandswort (`▸` routing/starting, `→` queued/
+  delivering/delivered, `…` working, `?` confirmation, `!` partial,
+  `✕` failed, `–` cancelled/expired, `·` info, `✓` Abschluss), damit der
+  Verlauf auch ohne Farbe scanbar bleibt. Grok-Realtime-Tools hängen sich an
   denselben Feedback-Kanal, einschließlich Peer-Zustellung und Bestätigungen.
   Ein Klick öffnet den kurzen Verlauf in einer zurückhaltenden Pixel-Glass-
   Fläche; Esc oder ein Klick daneben klappt ihn wieder zu. Der ganze
@@ -648,7 +659,10 @@ UI-Orientierung:
   weder in SessionStore noch im Audit-Log gespeichert.
 - Agentenkarten zeigen ihren aktuellen Agenten-, Auftrag- und Fehlerstatus in
   einem persistenten, einzeiligen Metadatenlauf im Kartenkopf; dieselben Werte
-  erscheinen in Übersicht, Fokus-Rail und Command-Suche.
+  erscheinen in Übersicht, Fokus-Rail und Command-Suche. Am Ende des Laufs
+  steht ein leiser `age …`-Stempel mit dem Sitzungsalter der stabilen
+  Agent-ID (`age 42s`/`age 7m`/`age 2h 15m`; ein Restart behält die ID und
+  damit das Alter, ein Projektwechsel setzt es nicht zurück).
 - The bottom command field is the canonical input for both typed commands and
   command search. The dock search button and `⌥Space` focus that same field;
   fuzzy suggestions grow upward from the dock, retain the current query, and

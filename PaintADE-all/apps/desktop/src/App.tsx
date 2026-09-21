@@ -5,8 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
-import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, WorkspaceSnapshot, WorktreeMergeResult, WorktreePruneResult } from "@paintade/protocol";
-import { XtermView, focusTerminal } from "./XtermView";
+import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, CommandResult, WorkspaceSnapshot, WorktreeMergeResult, WorktreePruneResult } from "@paintade/protocol";
+import { XtermView, focusTerminal, termZoomKey, type TermZoomAction } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
 import { AgendaChip } from "./AgendaChip";
 import { BrowserCard } from "./BrowserCard";
@@ -62,11 +62,11 @@ function StaticTerminal({ supported }: { supported: boolean }) {
   return <div className="dummy-tty" role="status"><span className="dummy-tty-prompt">{supported ? "connecting to host session…" : "PTY unavailable on this platform"}</span><span className="dummy-tty-caret" aria-hidden="true" /></div>;
 }
 
-const FEEDBACK_STATE_WORDS = new Set(["routing", "confirmation", "queued", "delivering", "delivered", "working", "complete", "completed", "closed", "done", "failed", "error", "cancelled", "expired", "starting"]);
+const FEEDBACK_STATE_WORDS = new Set(["routing", "confirmation", "queued", "delivering", "delivered", "working", "complete", "completed", "closed", "done", "failed", "error", "cancelled", "expired", "starting", "partial", "renamed", "restarted"]);
 
 function stateForStatus(status: string) {
   const key = status.toLowerCase();
-  if (key === "closed" || key === "complete" || key === "completed" || key === "done") return "completed";
+  if (key === "closed" || key === "complete" || key === "completed" || key === "done" || key === "renamed" || key === "restarted") return "completed";
   if (key === "starting") return "routing";
   if (key === "error") return "failed";
   return key;
@@ -689,6 +689,13 @@ function App() {
     lastCardsRef.current = next;
   }, [snapshot, order]);
 
+  /// One font-size state behind both zoom paths — the window handler below
+  /// (chrome focus) and XtermView's attachCustomKeyEventHandler (terminal
+  /// focus). Bounded to 8..24, reset 12.
+  const termZoom = (action: TermZoomAction) => {
+    setTermFontSize((size) => (action === "in" ? Math.min(24, size + 1) : action === "out" ? Math.max(8, size - 1) : 12));
+  };
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key === ",") {
@@ -698,22 +705,13 @@ function App() {
       }
       // Terminal zoom — the browser convention (⌘= is the unshifted +
       // key; ⌘− shrink; ⌘0 reset). A live xterm option, not a remount.
-      if ((event.metaKey || event.ctrlKey) && !event.altKey) {
-        if (event.key === "=" || event.key === "+") {
-          event.preventDefault();
-          setTermFontSize((size) => Math.min(24, size + 1));
-          return;
-        }
-        if (event.key === "-") {
-          event.preventDefault();
-          setTermFontSize((size) => Math.max(8, size - 1));
-          return;
-        }
-        if (event.key === "0") {
-          event.preventDefault();
-          setTermFontSize(12);
-          return;
-        }
+      // `termZoomKey` is shared with XtermView's keyboard interception
+      // so the same keys work while a terminal holds focus.
+      const zoomAction = termZoomKey(event);
+      if (zoomAction) {
+        event.preventDefault();
+        termZoom(zoomAction);
+        return;
       }
       if (event.altKey && event.code === "Space") {
         event.preventDefault();
@@ -827,16 +825,31 @@ function App() {
       .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   };
   const openEditorCard = () => { void openEditor({}).then(() => setFeedback("Editor card opened.")).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
-  const closeAgent = (id: string) => { void agentClose(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
-  const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  /// Shared CommandResult handling for the gated commands (close / restart
+  /// / broadcast): the answer lands on the caller's feedback row when an
+  /// entryId is passed, or on a fresh row for context-menu calls; an armed
+  /// confirmation surfaces the question card either way.
+  const applyResult = (result: CommandResult, entryId?: string): string => {
+    const id = entryId ?? setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`);
+    if (entryId) updateFeedback(entryId, result.confirmation ? "confirmation" : stateForStatus(result.status), result.message);
+    if (result.confirmation) {
+      pendingFeedbackId.current = id;
+      setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS });
+    }
+    return id;
+  };
+  const closeAgent = (id: string) => { void agentClose(id).then((result) => applyResult(result)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => applyResult(result)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   /// `restart <name>` / context menu — the error-card exit: same provider,
-  /// name, workspace and frame respawn under the stable agent id.
-  const restartAgent = (id: string) => { void agentRestart(id).then((agent) => setFeedback(`AGENT · STARTING  ·  ${agent.name}`)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  /// name, workspace and frame respawn under the stable agent id. Restart
+  /// kills the live session, so it is confirmation-gated like a close —
+  /// the result may be a question instead of the respawn.
+  const restartAgent = (id: string) => { void agentRestart(id).then((result) => applyResult(result)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   /// "export <name>" / context menu — the save dialog picks the path; the
   /// host writes the ANSI-stripped scrollback. Session text leaves the app
   /// only through this explicit user act.
   const exportCardTranscript = (agent: AgentCard) => {
-    const fileName = `${agent.name.toLocaleLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "agent"}-transcript.txt`;
+    const fileName = `${agent.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "agent"}-transcript.txt`;
     void saveDialog({ title: `Export ${agent.name} transcript`, defaultPath: fileName, filters: [{ name: "Text", extensions: ["txt"] }] })
       .then((path) => (typeof path === "string" ? exportTranscript(agent.id, path).then(() => path) : null))
       .then((path) => { if (path) setFeedback(`Transcript exported to ${path}.`); })
@@ -854,6 +867,30 @@ function App() {
   const focused = visibleAgents.find((agent) => agent.id === snapshot.focused_agent) ?? null;
   const focusedBrowserCard = snapshot.browsers.find((browser) => browser.id === snapshot.focused_browser) ?? null;
   const focusedId = focused?.id ?? focusedBrowserCard?.id ?? null;
+  // BitLife-style session age: stamp each stable agent id the first time
+  // it appears in the snapshot. Restart preserves the id, so the stamp —
+  // and the "age" it renders — survives the respawn: the same life
+  // continues rather than starting over. Stamps are never pruned: a
+  // project switch merely hides cards and must not rewind their age.
+  const [cardSeenAt, setCardSeenAt] = useState<Record<string, number>>({});
+  useEffect(() => {
+    setCardSeenAt((current) => {
+      const missing = snapshot.agents.filter((agent) => current[agent.id] === undefined);
+      if (missing.length === 0) return current;
+      const stamped = Date.now();
+      const next = { ...current };
+      for (const agent of missing) next[agent.id] = stamped;
+      return next;
+    });
+  }, [snapshot.agents]);
+  // Ages tick on their own slow clock — otherwise a quiet card would
+  // wear a stale "2m" forever between snapshots.
+  const [, setAgeTick] = useState(0);
+  useEffect(() => {
+    if (snapshot.agents.length === 0) return;
+    const timer = window.setInterval(() => setAgeTick((tick) => tick + 1), 15_000);
+    return () => window.clearInterval(timer);
+  }, [snapshot.agents.length]);
   // FocusLayout.metrics parity over the same canvas `arrange_canvas` uses:
   // 32px margins, an 88px dock inset, then a 22px inset and a 22px gap. The
   // rail rect comes from the same computation so both always align.
@@ -1119,9 +1156,19 @@ function App() {
         }
         case "close": {
           const { agent, browser, hidden } = resolveFocusTarget(intent.name);
-          if (agent) { closeAgent(agent.id); updateFeedback(entryId, "completed", `Close requested for ${agent.name}`); }
-          else if (browser) { closeBrowserCard(browser.id); updateFeedback(entryId, "completed", `Close requested for ${browser.title}`); }
-          else updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : `${intent.name} is not open.`);
+          // Routed through applyResult like restart: a gated close puts the
+          // question on this same row instead of a second feedback entry.
+          if (agent) {
+            void agentClose(agent.id)
+              .then((result) => applyResult(result, entryId))
+              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          } else if (browser) {
+            void closeBrowser(browser.id)
+              .then((result) => applyResult(result, entryId))
+              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          } else {
+            updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : `${intent.name} is not open.`);
+          }
           break;
         }
         case "showAll":
@@ -1144,21 +1191,16 @@ function App() {
             .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           break;
         case "sendAll":
-          void peerBroadcast(intent.text).then((result) => {
-            if (result.confirmation) {
-              updateFeedback(entryId, "confirmation", result.message);
-              pendingFeedbackId.current = entryId;
-              setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS });
-            } else {
-              updateFeedback(entryId, stateForStatus(result.status), result.message);
-            }
-          }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          void peerBroadcast(intent.text)
+            .then((result) => applyResult(result, entryId))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           break;
         case "restart": {
           const { agent, hidden } = resolveFocusTarget(intent.name);
           if (agent) {
-            restartAgent(agent.id);
-            updateFeedback(entryId, "completed", `Restart requested for ${agent.name}.`);
+            void agentRestart(agent.id)
+              .then((result) => applyResult(result, entryId))
+              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           } else {
             updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
           }
@@ -1167,9 +1209,13 @@ function App() {
         case "rename": {
           const { agent, hidden } = resolveFocusTarget(intent.name);
           if (agent) {
-            void agentRename(agent.id, intent.newName)
-              .then((result) => updateFeedback(entryId, stateForStatus(result.status), result.message))
-              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+            if (!intent.newName) {
+              updateFeedback(entryId, "failed", `Rename ${agent.name} to what? Try “rename ${agent.name} to foxtrot”.`);
+            } else {
+              void agentRename(agent.id, intent.newName)
+                .then((result) => updateFeedback(entryId, stateForStatus(result.status), result.message))
+                .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+            }
           } else {
             updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
           }
@@ -1329,7 +1375,7 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent} onDiffClick={() => openDiffView(agent)} onContextMenu={(_id, x, y) => setCardMenu({ x, y, agent })}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} fontSize={termFontSize} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} openedAt={cardSeenAt[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent} onDiffClick={() => openDiffView(agent)} onContextMenu={(_id, x, y) => setCardMenu({ x, y, agent })}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} fontSize={termFontSize} onZoomKey={termZoom} /> : <StaticTerminal supported={false} />}</GlassCard>)}
       {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
       {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (
@@ -1474,7 +1520,7 @@ function App() {
     </div> : null}
     {cardMenu ? <div className="pa-menu-backdrop" role="presentation" onMouseDown={() => setCardMenu(null)} onContextMenu={(event) => { event.preventDefault(); setCardMenu(null); }}>
       <div className="pa-card-menu" role="menu" aria-label={`${cardMenu.agent.name} actions`} style={{ left: Math.min(cardMenu.x, viewport.width - 180), top: Math.min(cardMenu.y, viewport.height - 190) }}>
-        <button type="button" role="menuitem" onClick={() => { setCardMenu(null); void focusAgent(cardMenu.agent.id); }}>Focus</button>
+        <button type="button" role="menuitem" onClick={() => { setCardMenu(null); void focusAgent(cardMenu.agent.id).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}>Focus</button>
         {cardMenu.agent.workspace ? <button type="button" role="menuitem" onClick={() => { setCardMenu(null); void revealWorkspace(cardMenu.agent.id).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}>Reveal workspace</button> : null}
         {cardMenu.agent.provider !== "terminal" ? <button type="button" role="menuitem" onClick={() => { setCardMenu(null); exportCardTranscript(cardMenu.agent); }}>Export transcript…</button> : null}
         <button type="button" role="menuitem" onClick={() => { setCardMenu(null); restartAgent(cardMenu.agent.id); }}>Restart</button>

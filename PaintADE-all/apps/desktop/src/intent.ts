@@ -464,6 +464,17 @@ function resolveMultiWordName(a: string, b: string, knownNames: string[]): strin
   return knownNames.find((name) => name.toLowerCase() === compound) ?? null;
 }
 
+/// The whole spec (before the colon) spells exactly one open card's
+/// name — word tokens joined, so multi-word callsigns like "All Agents"
+/// count too, which a single-token `findName` cannot see. Command
+/// readings that would shadow the routed `Name: body` form (the
+/// broadcast fanout, the show-all phrase) must yield to it.
+function specIsExactlyName(specWords: string[], knownNames: string[]): boolean {
+  if (specWords.length === 0) return false;
+  const spec = specWords.join(" ");
+  return knownNames.some((known) => known.toLowerCase() === spec);
+}
+
 /// Find the first word that names an agent. An exact hit on an open card
 /// name wins over everything (keeps custom names that collide with command
 /// words — "Status", "Start" — addressable); otherwise the first non-stop
@@ -1088,9 +1099,14 @@ function parseClose(words: string[], specWords: string[], knownNames: string[], 
   return { kind: "close", name };
 }
 
-function parseShowAll(specText: string, specWords: string[], knownNames: string[]): DockIntent | null {
+/// `hasColon` — the spec-equality carve-out protects the routed
+/// `Name: body` form only. Without a colon the bare "all agents"/"show
+/// all" roster command must keep working even while a card happens to
+/// carry the phrase as its name.
+function parseShowAll(specText: string, specWords: string[], knownNames: string[], hasColon: boolean): DockIntent | null {
   // Phrase and trigger checks read only the spec before a colon — "Keno:
   // show all the failing tests" delegates the body as a task.
+  if (hasColon && specIsExactlyName(specWords, knownNames)) return null;
   const phrases = [
     "all agents", "which agents are open", "what agents are open", "what agents are running",
     "who is here", "who is open", "alle agenten", "wer läuft", "wer laeuft", "who is running",
@@ -1157,14 +1173,62 @@ function parseRestart(words: string[], specWords: string[], knownNames: string[]
 /// a `to`/`zu`/`als` connector or directly trails the old one.
 const RENAME_TRIGGERS = new Set(["rename", "nenne", "nenn", "umbenenne", "umbenennen"]);
 const RENAME_CONNECTORS = new Set(["to", "zu", "als", "as", "in", "nach"]);
-const RENAME_ARTICLES = new Set(["the", "der", "die", "das", "den", "dem", "ein", "eine", "einen"]);
-function parseRename(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
-  if (!specWords.some((w) => RENAME_TRIGGERS.has(w))) return null;
-  const name = commandName(words, specWords, knownNames);
-  if (!name) return null;
-  const lastNameWord = wordsOf(name.toLowerCase()).pop();
-  const nameEnd = lastNameWord ? wordRange(lastNameWord, original)?.[1] : undefined;
-  if (nameEnd === undefined) return null;
+const RENAME_ARTICLES = new Set(["a", "an", "the", "der", "die", "das", "den", "dem", "ein", "eine", "einen"]);
+function parseRename(_words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
+  const triggerIndex = specWords.findIndex((w) => RENAME_TRIGGERS.has(w));
+  if (triggerIndex === -1) return null;
+  // The old name is positional — the first content word(s) after the
+  // trigger. `commandName` must not pick here: a NEW name that resolves
+  // would otherwise steal the slot — "rename typo to rocky" found Rocky
+  // open, left an empty new-name and dropped the whole input into the
+  // typed fallback instead of reporting the unresolved old name. A
+  // rename trigger therefore always yields a rename intent; the
+  // dispatcher surfaces the unresolved name or the empty new-name.
+  const lower = original.toLowerCase();
+  const triggerRange = wordRange(specWords[triggerIndex], lower);
+  const scanFrom = triggerRange?.[1] ?? 0;
+  // Every spec word's range, located in order — a repeated word must bind
+  // its own occurrence, not an earlier twin: for a card literally named
+  // "Fox Fox", "rename fox fox to ray" sliced the FIRST "fox" and kept
+  // the second inside the new name.
+  const ranges: Array<[number, number] | null> = [];
+  let cursor = scanFrom;
+  for (let i = triggerIndex + 1; i < specWords.length; i += 1) {
+    const range = wordRange(specWords[i], lower, cursor);
+    ranges.push(range);
+    if (range) cursor = range[1];
+  }
+  let name: string | null = null;
+  let nameEnd: number | undefined;
+  for (let i = triggerIndex + 1; i < specWords.length; i += 1) {
+    const word = specWords[i];
+    // Open-card names outrank the stop-word skip — `findName`'s exact-hit
+    // contract keeps command-word names ("Start", "All", "The")
+    // addressable, and rename itself can create them, so they must stay
+    // renameable. The multi-word check also runs first so a callsign like
+    // "In Keno" is not split at its stop-word head.
+    if (i + 1 < specWords.length) {
+      const multi = resolveMultiWordName(word, specWords[i + 1], knownNames);
+      if (multi) {
+        name = multi;
+        nameEnd = ranges[i - triggerIndex]?.[1];
+        break;
+      }
+    }
+    const exact = knownNames.find((known) => known.toLowerCase() === word);
+    if (exact) {
+      name = exact;
+      nameEnd = ranges[i - triggerIndex - 1]?.[1];
+      break;
+    }
+    if (STOP_WORDS.has(word) || RENAME_CONNECTORS.has(word)) continue;
+    // Resolved names win; an unresolved word still becomes the name so a
+    // typo'd call fails honestly instead of typing into a terminal.
+    name = resolveName(word, knownNames) ?? capitalize(word);
+    nameEnd = ranges[i - triggerIndex - 1]?.[1];
+    break;
+  }
+  if (!name || nameEnd === undefined) return null;
   let newName = trimTask(original.slice(nameEnd));
   // Strip a leading connector ("to foxtrot") then a leading article.
   for (const set of [RENAME_CONNECTORS, RENAME_ARTICLES]) {
@@ -1174,8 +1238,7 @@ function parseRename(words: string[], specWords: string[], knownNames: string[],
     if (!range || range[0] !== 0) break;
     newName = trimTask(newName.slice(range[1]));
   }
-  if (!newName) return null;
-  return { kind: "rename", name, newName: capitalize(newName) };
+  return { kind: "rename", name, newName: newName ? capitalize(newName) : "" };
 }
 
 /// "export keno", "export transcript keno" — write the card's scrollback.
@@ -1305,12 +1368,17 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   // `all:` / `broadcast:` / `all agents:` — a spec of only broadcast words
   // fans the body out to every provider card. Sits before the routed
   // `Name: body` fallback, which would otherwise strand "all" as a name.
+  // A card literally named like the spec — "All"/"Alle", even "All
+  // Agents" (reachable via rename) — keeps its routed `Name: body` form:
+  // a spec that is exactly the known name is addressed, not fanned out.
+  // Any extra word keeps the broadcast reading.
   if (colon !== -1 && specWords.length > 0) {
     const broadcast = specWords.some((w) => BROADCAST_WORDS.has(w));
     const onlyBroadcast = specWords.every(
       (w) => BROADCAST_WORDS.has(w) || STOP_WORDS.has(w) || BARE_NAME_FILLERS.has(w),
     );
-    if (broadcast && (onlyBroadcast || isNegated(original))) {
+    const specIsJustName = specIsExactlyName(specWords, knownNames);
+    if (broadcast && !specIsJustName && (onlyBroadcast || isNegated(original))) {
       const task = cleanTask(original.slice(colon + 1));
       // The early return bypasses the cascade's negated check, so it is
       // applied here — "don't broadcast: …" must still cancel.
@@ -1327,7 +1395,7 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     parseEditor(original, specWords) ??
     parseOpen(words, knownNames, original) ??
     parseClose(words, specWords, knownNames, original) ??
-    parseShowAll(specText, specWords, knownNames) ??
+    parseShowAll(specText, specWords, knownNames, colon !== -1) ??
     parseArrange(specWords) ??
     parseWorktreeClean(specWords) ??
     parseWorktreeMerge(specWords) ??

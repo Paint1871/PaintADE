@@ -20,6 +20,39 @@ function stateLabel(state: string) {
   return state.toLocaleUpperCase() || "READY";
 }
 
+/// BitLife's event log is the model: every line carries a small kind icon
+/// so the feed scans by shape, not only by color. Mono glyphs keep the
+/// terminal register — deliberately no emoji.
+function stateGlyph(state: string) {
+  switch (state) {
+    case "routing":
+    case "starting":
+      return "▸";
+    case "queued":
+    case "delivering":
+    case "delivered":
+      return "→";
+    case "working":
+      return "…";
+    case "confirmation":
+      return "?";
+    case "partial":
+      return "!";
+    case "failed":
+    case "error":
+      return "✕";
+    case "cancelled":
+    case "expired":
+      return "–";
+    case "info":
+    case "voice":
+    case "voice-you":
+      return "·";
+    default:
+      return "✓";
+  }
+}
+
 function stateTone(state: string) {
   switch (state) {
     case "routing":
@@ -28,6 +61,7 @@ function stateTone(state: string) {
     case "confirmation":
     case "cancelled":
     case "expired":
+    case "partial":
       return "var(--pa-accent-amber)";
     case "queued":
     case "delivered":
@@ -35,6 +69,7 @@ function stateTone(state: string) {
     case "working":
       return "var(--pa-accent-purple)";
     case "failed":
+    case "error":
       return "var(--pa-accent-red)";
     default:
       return "var(--pa-accent-mint)";
@@ -56,7 +91,7 @@ export function FeedbackStrip({ entries, initiallyExpanded = false }: FeedbackSt
   const wrapRef = useRef<HTMLDivElement>(null);
   const latest = entries[0];
   const summary = latest
-    ? `${stateLabel(latest.state)}  ·  ${latest.source}${latest.targetName ? ` → ${latest.targetName}` : ""}  ·  ${short(latest.detail, 58)}`
+    ? `${stateGlyph(latest.state)} ${stateLabel(latest.state)}  ·  ${latest.source}${latest.targetName ? ` → ${latest.targetName}` : ""}  ·  ${short(latest.detail, 58)}`
     : "COMMAND FEEDBACK  ·  ready";
   const tone = latest ? stateTone(latest.state) : undefined;
 
@@ -96,7 +131,7 @@ export function FeedbackStrip({ entries, initiallyExpanded = false }: FeedbackSt
             <div className="pa-feedback-row" key={entry.id}>
               <span className="pa-feedback-dot" style={{ background: stateTone(entry.state) }} />
               <span className="pa-feedback-row-text">
-                {`${stateLabel(entry.state).padEnd(14, " ")} ${entry.source.padEnd(12, " ")} ${short(entry.detail, 48)}${entry.targetName ? ` → ${entry.targetName}` : ""}`}
+                {`${stateGlyph(entry.state)} ${stateLabel(entry.state).padEnd(14, " ")} ${entry.source.padEnd(12, " ")} ${short(entry.detail, 48)}${entry.targetName ? ` → ${entry.targetName}` : ""}`}
               </span>
               <span className="pa-feedback-age">{age(entry.createdAt)}</span>
             </div>

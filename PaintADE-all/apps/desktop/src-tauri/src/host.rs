@@ -280,6 +280,18 @@ enum PendingAction {
     Broadcast {
         messages: Vec<PeerMessage>,
     },
+    /// `restart <name>` gated like a close — it kills the live session.
+    Restart {
+        agent_id: String,
+    },
+}
+
+/// The outcome of `restart_gate`: either a confirmation question was armed
+/// (the `CommandResult` already carries it), or the restart may proceed
+/// ungated with the resolved agent id.
+enum RestartGate {
+    Armed(CommandResult),
+    Proceed(String),
 }
 
 /// `AgentPeerSpawnOutcome` parity: the card launched, but the optional first
@@ -1189,12 +1201,24 @@ impl DesktopHost {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
             {
-                if let PendingAction::Send { message } = action {
-                    self.project_task_status(
-                        &message.target_agent_id,
-                        "TASK · IDLE",
-                        "No task assigned",
-                    );
+                match &action {
+                    PendingAction::Send { message } => {
+                        self.project_task_status(
+                            &message.target_agent_id,
+                            "TASK · IDLE",
+                            "No task assigned",
+                        );
+                    }
+                    PendingAction::Broadcast { messages } => {
+                        for message in messages {
+                            self.project_task_status(
+                                &message.target_agent_id,
+                                "TASK · IDLE",
+                                "No task assigned",
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(app) = self
                     .inner
@@ -2615,6 +2639,18 @@ impl DesktopHost {
                     confirmation: None,
                 })
             }
+            Some(PendingAction::Restart { agent_id }) => {
+                let app = self
+                    .inner
+                    .app
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        "The restart could not be completed — the app is not ready.".to_string()
+                    })?;
+                self.restart_agent_now(&app, &agent_id)
+            }
             None => Err("Confirmation is no longer pending.".into()),
         }
     }
@@ -2726,6 +2762,12 @@ impl DesktopHost {
     }
 
     fn close_agent_now(&self, id: &str) -> Result<(), String> {
+        self.close_agent_inner(id, true)
+    }
+
+    /// `announce` suppresses the "{name} closed" voice line on the restart
+    /// path — a respawn announces its own outcome, not a close.
+    fn close_agent_inner(&self, id: &str, announce: bool) -> Result<(), String> {
         // Persist-first (`rollbackSpawn` parity): the card leaves the live
         // map, the layout write without it lands, and only then is the
         // session torn down — a failed save restores the card so the caller
@@ -2784,7 +2826,9 @@ impl DesktopHost {
         {
             self.emit_snapshot(&app);
         }
-        self.voice_notify(format!("{closed_name} closed"));
+        if announce {
+            self.voice_notify(format!("{closed_name} closed"));
+        }
         Ok(())
     }
 
@@ -2793,34 +2837,142 @@ impl DesktopHost {
     /// frame, reusing its stable agent id. The card disappears and returns
     /// in place; the session itself is new — the scrollback is gone and
     /// no first task is re-sent (the original text is not retained).
-    pub fn restart_agent(&self, app: &AppHandle, id: &str) -> Result<AgentCard, String> {
+    /// Restart is close + respawn, so it is confirmation-gated exactly
+    /// like `close_agent` — an armed slot asks once, never per action.
+    pub fn restart_agent(&self, app: &AppHandle, id: &str) -> Result<CommandResult, String> {
+        match self.restart_gate(id)? {
+            RestartGate::Armed(result) => Ok(result),
+            RestartGate::Proceed(agent_id) => self.restart_agent_now(app, &agent_id),
+        }
+    }
+
+    /// The gating half of `restart_agent`, kept AppHandle-free so the
+    /// confirmation contract is unit-testable: resolves the target, arms
+    /// the shared slot under `dangerous`/`always` (or rejects while a
+    /// confirmation is pending) and otherwise clears the way for
+    /// `restart_agent_now`.
+    fn restart_gate(&self, id: &str) -> Result<RestartGate, String> {
+        self.expire_confirmation();
+        let card = self.resolve_target(id).map_err(peer_error_text)?;
+        let config = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if config.bypasses() || !matches!(config.confirm_mode.as_str(), "dangerous" | "always") {
+            return Ok(RestartGate::Proceed(card.id));
+        }
+        let mut slot = self
+            .inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.has_pending() {
+            return Err("Another safety confirmation is pending — nothing was restarted.".into());
+        }
+        let handle = slot
+            .arm(ConfirmationOwner::Bridge, paintade_core::unix_now(), None)
+            .ok_or_else(|| "The safety confirmation could not be requested.".to_string())?;
+        let handle_text = handle.id.to_string();
+        drop(slot);
+        let question = format!(
+            "This would restart the {} agent — its terminal session is replaced. Should I restart it?",
+            card.name
+        );
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((
+                handle_text.clone(),
+                PendingAction::Restart {
+                    agent_id: card.id.clone(),
+                },
+            ));
+        self.schedule_confirmation_expiry();
+        if let Some(app) = self
+            .inner
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = app.emit(
+                EVENT_CONFIRMATION,
+                ConfirmationQuestion {
+                    handle: handle_text.clone(),
+                    text: question.clone(),
+                    target: Some(card.name.clone()),
+                    ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
+                },
+            );
+        }
+        self.voice_notify(format!("{} needs your attention", card.name));
+        Ok(RestartGate::Armed(CommandResult {
+            status: "confirmation".into(),
+            message: question.clone(),
+            message_id: None,
+            confirmation: Some(ConfirmationQuestion {
+                handle: handle_text,
+                text: question,
+                target: Some(card.name),
+                ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
+            }),
+        }))
+    }
+
+    /// The ungated half of `restart_agent` — also the confirm-yes path
+    /// for an armed `PendingAction::Restart`.
+    fn restart_agent_now(&self, app: &AppHandle, id: &str) -> Result<CommandResult, String> {
         let card = self.resolve_target(id).map_err(peer_error_text)?;
         let provider = card.provider.clone();
         let name = card.name.clone();
         let workspace = card.workspace.clone();
         let frame = card.frame;
-        self.close_agent_now(id)?;
-        let outcome = self
-            .spawn_card_with_context(
-                app.clone(),
-                provider,
-                Some(name),
-                None,
-                None,
-                Some(id.to_string()),
-                Some(frame),
-                // The workspace is already the (possibly worktree) checkout
-                // — `worktree` must not re-prepare it into a second layer.
-                workspace,
-                false,
-                0,
-                MessageOrigin::User,
-            )
-            .map_err(|error| match error {
+        // A delegated agent keeps its spawn depth across the respawn —
+        // resetting it would let a deep chain regrow past the ceiling.
+        let depth = self
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&card.id)
+            .map(|agent| agent.depth)
+            .unwrap_or(0);
+        self.close_agent_inner(&card.id, false)?;
+        self.spawn_card_with_context(
+            app.clone(),
+            provider,
+            Some(name.clone()),
+            None,
+            None,
+            Some(card.id.clone()),
+            Some(frame),
+            // The workspace is already the (possibly worktree) checkout
+            // — `worktree` must not re-prepare it into a second layer.
+            workspace,
+            false,
+            depth,
+            MessageOrigin::User,
+        )
+        .map_err(|error| {
+            let detail = match error {
                 SpawnError::Peer(error) => peer_error_text(error),
                 SpawnError::Launch(detail) => detail,
-            })?;
-        Ok(outcome.card)
+            };
+            // The close already committed; surface the partial state honestly.
+            self.audit("agent.restart_failed", "user", &name, "error", &detail);
+            detail
+        })?;
+        self.audit("agent.restarted", "user", &name, "ok", "");
+        self.voice_notify(format!("{name} restarted"));
+        Ok(CommandResult {
+            status: "restarted".into(),
+            message: format!("{name} restarted — a new session is starting."),
+            message_id: None,
+            confirmation: None,
+        })
     }
 
     /// `all: <body>` — a user task fanned out to every open provider card.
@@ -2982,14 +3134,18 @@ impl DesktopHost {
                 paintade_core::MAX_AGENT_NAME_LENGTH
             ));
         }
+        // `resolve_target` accepts an id or a display name — the map ops
+        // below must key on the resolved id, not the caller's string.
+        let card = self.resolve_target(id).map_err(peer_error_text)?;
         let previous = {
             let mut agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
             if agents.values().any(|agent| {
-                agent.card.id != id && paintade_core::display_names_equal(&agent.card.name, name)
+                agent.card.id != card.id
+                    && paintade_core::display_names_equal(&agent.card.name, name)
             }) {
                 return Err(format!("{name} is already in use by another card."));
             }
-            let Some(agent) = agents.get_mut(id) else {
+            let Some(agent) = agents.get_mut(&card.id) else {
                 return Err("Agent is not open.".to_string());
             };
             let previous = agent.card.name.clone();
@@ -3004,7 +3160,7 @@ impl DesktopHost {
                 .agents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get_mut(id)
+                .get_mut(&card.id)
             {
                 agent.card.name = previous;
             }
@@ -3014,7 +3170,8 @@ impl DesktopHost {
             .bridge_registry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .rename(id, name);
+            .rename(&card.id, name);
+        self.audit("agent.renamed", "user", name, "ok", "");
         if let Some(app) = self
             .inner
             .app
@@ -6082,13 +6239,15 @@ pub fn agent_diff_text(host: State<'_, DesktopHost>, agent_id: String) -> Result
 }
 
 /// `restart <name>` / context menu — respawns the card's provider in the
-/// same workspace and frame, reusing the agent id. See `restart_agent`.
+/// same workspace and frame, reusing the agent id. Restart kills the live
+/// session, so it is confirmation-gated like a close — the result may be
+/// a question instead of the respawn. See `restart_agent`.
 #[tauri::command]
 pub async fn agent_restart(
     app: AppHandle,
     host: State<'_, DesktopHost>,
     agent_id: String,
-) -> Result<AgentCard, String> {
+) -> Result<CommandResult, String> {
     host.restart_agent(&app, &agent_id)
 }
 
@@ -8695,6 +8854,175 @@ mod tests {
                 Some("TASK · IDLE".to_string())
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Broadcast expiry regression: the armed fanout parks every target at
+    /// `TASK · CREATED` — when the slot's TTL fires (scheduled or lazy),
+    /// every card must return to `TASK · IDLE`, not stay stuck forever.
+    /// The explicit "no" path already did this; the timeout path did not.
+    #[test]
+    fn broadcast_expiry_restores_every_card() {
+        let dir = probe_temp_dir("broadcast-expiry");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        // A 50ms TTL stands in for the 20-second default — the expire call
+        // below then takes the real timeout path.
+        *host
+            .inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ConfirmationCoordinator::with_ttl(0.05);
+        host.inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .confirm_mode = "always".into();
+        {
+            let mut agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            agents.insert(
+                "agent-1".to_string(),
+                test_agent("agent-1", "Keno", "codex"),
+            );
+            agents.insert(
+                "agent-2".to_string(),
+                test_agent("agent-2", "Nemi", "claude"),
+            );
+        }
+        let gated = host.broadcast_user("status?").unwrap();
+        assert_eq!(gated.status, "confirmation");
+        for id in ["agent-1", "agent-2"] {
+            assert_eq!(
+                host.inner
+                    .agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map(|agent| agent.card.task_status.clone()),
+                Some("TASK · CREATED".to_string())
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        host.expire_confirmation();
+        for id in ["agent-1", "agent-2"] {
+            let agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            let card = &agents.get(id).expect("card still open").card;
+            assert_eq!(card.task_status, "TASK · IDLE");
+            assert_eq!(card.task_detail, "No task assigned");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `restart <name>` is close + respawn, so it arms the shared slot
+    /// exactly like `agent_close`: the pending action pins the stable
+    /// agent id, a second gated action bounces off the slot, and "no" or
+    /// TTL expiry leaves the card open and untouched.
+    #[test]
+    fn restart_gate_arms_and_cancel_or_expiry_leave_card() {
+        let dir = probe_temp_dir("restart-gate");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        host.inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .confirm_mode = "dangerous".into();
+        host.inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "agent-1".to_string(),
+                test_agent("agent-1", "Keno", "codex"),
+            );
+
+        // The display name resolves to the stable id in the pending slot.
+        let gated = match host.restart_gate("Keno").unwrap() {
+            RestartGate::Armed(result) => result,
+            RestartGate::Proceed(_) => panic!("restart must arm a confirmation"),
+        };
+        assert_eq!(gated.status, "confirmation");
+        match host
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, action)| action.clone())
+        {
+            Some(PendingAction::Restart { agent_id }) => assert_eq!(agent_id, "agent-1"),
+            other => panic!("expected PendingAction::Restart, got {other:?}"),
+        }
+        // One slot only — a close cannot arm while the restart waits.
+        assert!(host.close_agent("agent-1").is_err());
+        // "no" cancels — the card stays open, unchanged.
+        let handle = gated.confirmation.expect("a confirmation question").handle;
+        let cancelled = host.confirm(&handle, false).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(host
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("agent-1"));
+
+        // Expiry likewise: arm again, run out the TTL, the card survives.
+        *host
+            .inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = ConfirmationCoordinator::with_ttl(0.05);
+        match host.restart_gate("agent-1").unwrap() {
+            RestartGate::Armed(_) => {}
+            RestartGate::Proceed(_) => panic!("restart must arm a confirmation"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        host.expire_confirmation();
+        assert!(host
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key("agent-1"));
+        assert!(!host
+            .inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_pending());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Commands resolve a name OR an id (`resolve_target`), so the rename
+    /// must key the map on the resolved card id — renaming "Keno" while
+    /// the card lives under "agent-1" used to report "not open".
+    #[test]
+    fn rename_agent_resolves_display_name() {
+        let dir = probe_temp_dir("rename-by-name");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        host.inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "agent-1".to_string(),
+                test_agent("agent-1", "Keno", "codex"),
+            );
+        let result = host.rename_agent("Keno", "Foxtrot").unwrap();
+        assert_eq!(result.status, "renamed");
+        assert_eq!(
+            host.inner
+                .agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("agent-1")
+                .map(|agent| agent.card.name.clone()),
+            Some("Foxtrot".to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

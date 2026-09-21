@@ -7,6 +7,26 @@ import "@xterm/xterm/css/xterm.css";
 import type { AgentStatusEvent } from "@paintade/protocol";
 import { decodePtyData, listenAgentStatus, listenPtyData, openPreview, ptyResize, ptyScrollback, ptyWrite } from "./pty";
 
+const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform ?? "");
+
+/// Terminal zoom actions — the browser convention: ⌘= (the unshifted +
+/// key) or ⌘+ grow, ⌘− shrinks, ⌘0 resets. Shared by App's window key
+/// handler (chrome focus) and the xterm keyboard interception below
+/// (terminal focus — `.pty-view` stops propagation, so window never
+/// sees keys typed inside a terminal). The modifier follows the same
+/// platform split as ⌘F below: only ⌘ counts on macOS, so Ctrl+=/Ctrl+−/
+/// Ctrl+0 keep reaching the PTY there (readline undo & friends) instead
+/// of being eaten as zoom.
+export type TermZoomAction = "in" | "out" | "reset";
+
+export function termZoomKey(event: KeyboardEvent): TermZoomAction | null {
+  if ((IS_MAC ? !event.metaKey : !event.ctrlKey) || event.altKey) return null;
+  if (event.key === "=" || event.key === "+") return "in";
+  if (event.key === "-") return "out";
+  if (event.key === "0") return "reset";
+  return null;
+}
+
 type XtermViewProps = {
   agentId: string;
   onStatus: (status: AgentStatusEvent) => void;
@@ -16,6 +36,9 @@ type XtermViewProps = {
   /// ⌘+/⌘−/⌘0 zoom target — a live xterm option like screenReaderMode;
   /// changing it refits the terminal so cols/rows follow the new metrics.
   fontSize?: number;
+  /// Zoom keys intercepted while this terminal holds focus — same callback
+  /// the window handler uses, so both paths share the one font-size state.
+  onZoomKey?: (action: TermZoomAction) => void;
 };
 
 /// Live terminals by agent id so the shell can hand keyboard focus back to
@@ -25,8 +48,6 @@ const terminalRegistry = new Map<string, Terminal>();
 export function focusTerminal(agentId: string): void {
   terminalRegistry.get(agentId)?.focus();
 }
-
-const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform ?? "");
 
 /// Scrollback find decorations — dim glass for matches, accent cyan for the
 /// active hit, so results read inside the dark terminal instead of fighting it.
@@ -44,6 +65,7 @@ export function XtermView({
   onStatus,
   screenReader = false,
   fontSize = 12,
+  onZoomKey,
 }: XtermViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -54,6 +76,8 @@ export function XtermView({
   const [searchQuery, setSearchQuery] = useState("");
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
+  const onZoomKeyRef = useRef(onZoomKey);
+  onZoomKeyRef.current = onZoomKey;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -104,15 +128,23 @@ export function XtermView({
     // ⌘F (Ctrl+F off-Mac) opens the find bar while this card's terminal is
     // focused — the keystroke is eaten here so it never reaches the shell,
     // where Ctrl+F would otherwise just be readline's forward-char.
+    // ⌘=/⌘−/⌘0 zoom joins it: `.pty-view` stops keydown propagation, so a
+    // focused terminal swallows the keys before the window handler can see
+    // them. Intercepted keys return false — the PTY never receives them.
     term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
       if (
-        event.type === "keydown" &&
         event.key.toLowerCase() === "f" &&
         !event.altKey &&
         !event.shiftKey &&
         (IS_MAC ? event.metaKey : event.ctrlKey)
       ) {
         setSearchOpen(true);
+        return false;
+      }
+      const zoom = termZoomKey(event);
+      if (zoom) {
+        onZoomKeyRef.current?.(zoom);
         return false;
       }
       return true;
@@ -234,6 +266,11 @@ export function XtermView({
         ref={hostRef}
         className="pty-view"
         onKeyDown={(event) => event.stopPropagation()}
+        // The card menu lives on the header now, but the webview default
+        // (Reload/Inspect on WebView2/WebKitGTK) must not surface inside the
+        // terminal either — xterm still receives the event for its own
+        // meaning (selection, TUI mouse reporting).
+        onContextMenu={(event) => event.preventDefault()}
       />
       {searchOpen ? (
         <div className="pty-search" role="search" onKeyDown={(event) => event.stopPropagation()}>
