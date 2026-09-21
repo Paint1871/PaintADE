@@ -279,6 +279,35 @@ export async function worktreeMerge(slug?: string): Promise<WorktreeMergeResult>
   return invoke<WorktreeMergeResult>("worktree_merge", { slug: slug ?? null });
 }
 
+/// `±` chip click — the actual `git diff HEAD` text of the card's
+/// workspace ("" = clean). Errors when the workspace is not a repo.
+export async function agentDiffText(agentId: string): Promise<string> {
+  return invoke<string>("agent_diff_text", { agentId });
+}
+
+/// "restart <name>" / context menu — respawns the card's provider in the
+/// same workspace + frame under the same agent id.
+export async function agentRestart(agentId: string): Promise<AgentCard> {
+  return invoke<AgentCard>("agent_restart", { agentId });
+}
+
+/// `all: <body>` — fanout to every open provider card under one shared
+/// confirmation slot.
+export async function peerBroadcast(text: string): Promise<CommandResult> {
+  return invoke<CommandResult>("peer_broadcast", { text });
+}
+
+/// "rename <name> to <new>" — display-name change on a live card.
+export async function agentRename(agentId: string, name: string): Promise<CommandResult> {
+  return invoke<CommandResult>("agent_rename", { agentId, name });
+}
+
+/// "export <name>" / context menu — writes the ANSI-stripped scrollback
+/// to the path the user picked in the save dialog.
+export async function exportTranscript(agentId: string, path: string): Promise<void> {
+  return invoke<void>("export_transcript", { agentId, path });
+}
+
 /// `OSC 9;4` card progress — emitted on change; `agent_progress` seeds the
 /// last reported value after a webview reload (same pattern as diffs).
 export async function listenAgentProgress(

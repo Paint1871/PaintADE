@@ -70,11 +70,40 @@ pass on any platform:
 7. Change a file in any agent's workspace → the card header gains a
    `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
    `git checkout .` removes it on the next sweep.
+7b. Click the `±` chip → a modal sheet shows the real `git diff HEAD`
+   output plus the untracked-file list; a clean workspace reports
+   "No changes". Esc or clicking the backdrop closes it.
 8. `printf '\e]9;4;1;40\a'` in a card → a 3px progress strip appears at
    its bottom edge (~40%, accent). `printf '\e]9;4;3;0\a'` pulses
    indeterminate, `printf '\e]9;4;2;80\a'` renders red, and
    `printf '\e]9;4;0;0\a'` clears it. A webview reload keeps the last
    state (the `agent_progress` seed).
+
+## Card actions, broadcast and zoom (manual check)
+
+1. Right-click a card → the menu offers Focus / Reveal workspace /
+   Export transcript… / Restart / Close (entries hide when they do not
+   apply: no workspace, plain shell). Esc, click or right-click outside
+   closes it.
+2. **Restart**: kill a provider inside its card (or use the menu) → the
+   `AGENT · ERROR` card respawns in place with the same name, workspace
+   and frame. A worktree card keeps its worktree. Scrollback is new —
+   the old session text is gone.
+3. **Rename**: dock → `rename Keno to Foxtrot` → the card header and
+   peer addressing use the new name immediately; a duplicate name fails
+   with "already in use".
+4. **Export**: dock → `export Keno` or the menu → save dialog → the file
+   contains the terminal text with ANSI sequences stripped (readable
+   UTF-8, no escape bytes).
+5. **Broadcast**: dock → `all: report your status` → every open provider
+   card gets the task; a shell card does not. `all: rm -rf /` arms the
+   shared confirmation once for the batch — No cancels all, a second
+   gated command meanwhile reports the slot as busy.
+6. **Zoom**: `⌘=`/`⌘+` grows the terminal font, `⌘−` shrinks, `⌘0`
+   resets to 12 — the terminal refits (cols/rows follow) and new cards
+   pick the current zoom up.
+7. Dock → `wt:`-free negations still work: `don't broadcast: x` and
+   `don't restart keno` cancel instead of acting.
 
 ## Windows real-hardware runbook
 

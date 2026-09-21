@@ -66,7 +66,20 @@ sammelt wartende Provider-Karten plus agent-seitige OSC-Notifications
 sanitisiert) in einem Dock-Popover; Klick fokussiert die Karte. `OSC 9;4`
 (ConEmu/Windows-Terminal-Fortschritt) rendert eine 3-px-Leiste an der
 Kartenunterkante (`agent://progress` + `agent_progress`-Seed; Zustände
-normal/error/indeterminate/warning, Exit und state 0 räumen auf). Windows
+normal/error/indeterminate/warning, Exit und state 0 räumen auf). Klick
+auf den `±`-Chip öffnet den echten `git diff HEAD` (plus Untracked-Liste,
+256-KiB-Cap) als modales Sheet. Rechtsklick auf eine Karte öffnet ein
+Kontextmenü (Focus / Reveal workspace / Export transcript… / Restart /
+Close — dieselben Helfer wie die Dock-Verben). `restart <name>` respawnt
+Provider/Name/Workspace/Frame unter der stabilen Agent-ID (Ausweg aus der
+`AGENT · ERROR`-Sackgasse; Worktree-Karte behält ihr Checkout); `export
+<name>` schreibt das ANSI-bereinigte Scrollback über den Save-Dialog in
+eine Datei; `rename <name> to <new>` ändert den Anzeigenamen (Layout
+persistiert zuerst, Bridge-Token bleibt gültig); `all: <body>` sendet
+eine User-Aufgabe an alle Provider-Karten unter einem einzigen armed
+Confirmation-Slot (Shell-Karten ausgenommen, Teilausfälle werden im
+Report benannt). `⌘=`/`⌘−`/`⌘0` zoomen die Terminal-Schrift live
+(8–24 px, session-only, Refit passt cols/rows an). Windows
 und Linux laufen mit `decorations: false` + DOM-Titelleiste (Drag-Region,
 Min/Max/Close); macOS behält Overlay-Titelleiste und Traffic Lights.
 

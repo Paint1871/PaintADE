@@ -20,7 +20,7 @@ pub use env::{
     default_path, terminal_environment, TerminalEnvRequest, HOST_COMPOSED_KEYS, IDENTITY_KEYS,
 };
 pub use error::PtyError;
-pub use osc::{OscEvent, OscScanner};
+pub use osc::{strip_ansi, OscEvent, OscScanner};
 pub use process::{
     capture_start_time, descendant_pids, is_current, is_direct_child, parse_proc_stat,
     parse_process_identities, parse_ps_identity_line, start_time, terminate_tree, ProcessIdentity,

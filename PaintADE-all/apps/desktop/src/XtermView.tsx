@@ -13,6 +13,9 @@ type XtermViewProps = {
   /// xterm `screenReaderMode` — a live-region mirror so assistive tech can
   /// read terminal output. Toggled live via `term.options`.
   screenReader?: boolean;
+  /// ⌘+/⌘−/⌘0 zoom target — a live xterm option like screenReaderMode;
+  /// changing it refits the terminal so cols/rows follow the new metrics.
+  fontSize?: number;
 };
 
 /// Live terminals by agent id so the shell can hand keyboard focus back to
@@ -40,9 +43,11 @@ export function XtermView({
   agentId,
   onStatus,
   screenReader = false,
+  fontSize = 12,
 }: XtermViewProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -58,7 +63,7 @@ export function XtermView({
       convertEol: false,
       cursorBlink: true,
       fontFamily: "Menlo, SFMono-Regular, ui-monospace, monospace",
-      fontSize: 12,
+      fontSize,
       allowTransparency: true,
       theme: {
         background: "#00000000",
@@ -71,6 +76,7 @@ export function XtermView({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    fitRef.current = fit;
     const search = new SearchAddon();
     term.loadAddon(search);
     searchRef.current = search;
@@ -178,6 +184,7 @@ export function XtermView({
       if (terminalRegistry.get(agentId) === term) terminalRegistry.delete(agentId);
       term.dispose();
       termRef.current = null;
+      fitRef.current = null;
       searchRef.current = null;
     };
   }, [agentId]);
@@ -193,6 +200,19 @@ export function XtermView({
   useEffect(() => {
     if (termRef.current) termRef.current.options.screenReaderMode = screenReader;
   }, [screenReader]);
+
+  // ⌘+/⌘− zoom: fontSize is a live option too — after the change the
+  // terminal refits so the PTY's cols/rows track the new cell metrics.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || term.options.fontSize === fontSize) return;
+    term.options.fontSize = fontSize;
+    try {
+      fitRef.current?.fit();
+    } catch {
+      // Container may be hidden during a layout pass.
+    }
+  }, [fontSize]);
 
   const findNext = () => {
     if (searchQuery) searchRef.current?.findNext(searchQuery, { incremental: true, decorations: FIND_DECORATIONS });

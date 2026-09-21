@@ -144,6 +144,73 @@ fn sanitize(text: &str) -> String {
         .to_string()
 }
 
+#[derive(Debug, Default)]
+enum StripState {
+    #[default]
+    Ground,
+    /// Saw ESC — `[`/`]`/`P`/`X`/`^`/`_` open their sequence kinds,
+    /// intermediates lead to a one-byte final.
+    Esc,
+    /// Inside a CSI parameter/intermediate run until a 0x40–0x7e final.
+    Csi,
+    /// Inside a string sequence (OSC/DCS/SOS/PM/APC) until BEL or ST.
+    Str,
+    /// Saw ESC inside a string sequence — `\` ends it (ST).
+    StrEsc,
+    /// Inside an `ESC`-initiated intermediate run (charset `ESC ( B`,
+    /// keypad `ESC =`) until a 0x30–0x7e final.
+    EscInter,
+}
+
+/// Removes ANSI escape sequences from terminal output — the transcript
+/// export writes readable text, not raw PTY bytes. Covers CSI, OSC, DCS,
+/// SOS, PM and APC (both the `ESC`- and C1- introducer forms), simple ESC
+/// sequences, and drops C0 controls other than tab/CR/LF. Iterates chars,
+/// not bytes: multi-byte UTF-8 (box drawing, non-ASCII text) survives
+/// untouched while every ASCII introducer still matches.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut state = StripState::Ground;
+    for ch in input.chars() {
+        match state {
+            StripState::Ground => match ch {
+                '\u{1b}' => state = StripState::Esc,
+                '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => state = StripState::Str,
+                '\u{9b}' => state = StripState::Csi,
+                '\u{7}' | '\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {}
+                _ => out.push(ch),
+            },
+            StripState::Esc => match ch {
+                '[' => state = StripState::Csi,
+                ']' | 'P' | 'X' | '^' | '_' => state = StripState::Str,
+                '\u{20}'..='\u{2f}' => state = StripState::EscInter,
+                _ => state = StripState::Ground,
+            },
+            StripState::Csi => match ch {
+                '\u{1b}' => state = StripState::Esc,
+                '\u{40}'..='\u{7e}' => state = StripState::Ground,
+                _ => {}
+            },
+            StripState::Str => match ch {
+                '\u{7}' => state = StripState::Ground,
+                '\u{1b}' => state = StripState::StrEsc,
+                _ => {}
+            },
+            StripState::StrEsc => match ch {
+                '\\' => state = StripState::Ground,
+                '\u{1b}' => {}
+                _ => state = StripState::Str,
+            },
+            StripState::EscInter => match ch {
+                '\u{1b}' => state = StripState::Esc,
+                '\u{30}'..='\u{7e}' => state = StripState::Ground,
+                _ => {}
+            },
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +328,26 @@ mod tests {
                 title: String::new(),
                 body: "real".into()
             }]
+        );
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_simple_escapes() {
+        assert_eq!(
+            strip_ansi("plain \x1b[1;31mred\x1b[0m text\x1b]9;notify\x07 done"),
+            "plain red text done"
+        );
+        assert_eq!(
+            strip_ansi("\x1b(B\x1b=\x1b[2Kpartial \x1b]777;notify;a;b\x1b\\end"),
+            "partial end"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_keeps_utf8_and_whitespace() {
+        assert_eq!(
+            strip_ansi("┌── box ──┐\r\nümläut\ttab\x1b[31m\x07"),
+            "┌── box ──┐\r\nümläut\ttab"
         );
     }
 }

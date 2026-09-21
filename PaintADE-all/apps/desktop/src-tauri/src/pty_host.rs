@@ -152,6 +152,12 @@ impl PtyRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        // A closed card's last OSC 9;4 report must not seed a phantom
+        // strip on the next `agent_progress` snapshot.
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
         if let Some(session) = session {
             session.close();
         }

@@ -89,6 +89,17 @@ impl BridgeAgentRegistry {
         }
     }
 
+    /// Display-name change: the token stays valid — only the identity's
+    /// name (what peers resolve and cards display) is updated.
+    pub fn rename(&mut self, agent_id: &str, name: &str) {
+        let Some(hash) = self.hash_by_agent_id.get(agent_id) else {
+            return;
+        };
+        if let Some(identity) = self.identity_by_hash.get_mut(hash) {
+            identity.name = name.to_string();
+        }
+    }
+
     pub fn stored_values_exclude_raw_token(&self, token: &str) -> bool {
         let hash = sha256_hex(token);
         self.identity_by_hash.contains_key(&hash) && !self.identity_by_hash.contains_key(token)
@@ -199,5 +210,21 @@ mod tests {
             CallerAuthority::Agent(identity) => assert_eq!(identity.agent_id, "agent-1"),
             other => panic!("expected agent, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_keeps_the_token_and_swaps_the_name() {
+        let mut registry = BridgeAgentRegistry::new();
+        let token = registry.register("agent-1", "Keno", false);
+        registry.rename("agent-1", "Foxtrot");
+        match registry.resolve(&token) {
+            Some(identity) => {
+                assert_eq!(identity.agent_id, "agent-1");
+                assert_eq!(identity.name, "Foxtrot");
+            }
+            None => panic!("token must still resolve after a rename"),
+        }
+        // An unknown agent id is a no-op, not a panic.
+        registry.rename("agent-404", "Nobody");
     }
 }

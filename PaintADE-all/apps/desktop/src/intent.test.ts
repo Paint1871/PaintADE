@@ -594,6 +594,47 @@ describe("parseDockIntent — merge worktree", () => {
   });
 });
 
+describe("parseDockIntent — broadcast / restart / rename / export", () => {
+  it("parses the broadcast colon forms", () => {
+    expect(parseDockIntent("all: standup in 5 minutes", []))
+      .toEqual({ kind: "sendAll", text: "standup in 5 minutes" });
+    expect(parseDockIntent("broadcast: commit your work", []))
+      .toEqual({ kind: "sendAll", text: "commit your work" });
+    expect(parseDockIntent("all the agents: report status", []))
+      .toEqual({ kind: "sendAll", text: "report status" });
+    // A `Name:` route is unaffected — "Keno: all the things" is a task.
+    expect(parseDockIntent("Keno: all the things", ["Keno"])).toBeNull();
+  });
+
+  it("respects broadcast negation", () => {
+    expect(parseDockIntent("don't broadcast: rm -rf /", [])).toEqual({ kind: "cancelled" });
+  });
+
+  it("parses restart commands", () => {
+    expect(parseDockIntent("restart keno", ["Keno"])).toEqual({ kind: "restart", name: "Keno" });
+    expect(parseDockIntent("restart: keno", ["Keno"])).toEqual({ kind: "restart", name: "Keno" });
+    // No resolvable name → typed fallback (unchanged behaviour).
+    expect(parseDockIntent("restart nothing", [])).toBeNull();
+  });
+
+  it("parses rename commands", () => {
+    expect(parseDockIntent("rename keno to foxtrot", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Foxtrot" });
+    expect(parseDockIntent("rename keno foxtrot", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Foxtrot" });
+    expect(parseDockIntent("nenne keno rocky dean", ["Keno"]))
+      .toEqual({ kind: "rename", name: "Keno", newName: "Rocky dean" });
+    // "rename keno to" has no new name — it degrades to the bare-name
+    // focus fallback like every other incomplete trigger command.
+    expect(parseDockIntent("rename keno to", ["Keno"])).toEqual({ kind: "focus", name: "Keno" });
+  });
+
+  it("parses export commands", () => {
+    expect(parseDockIntent("export keno", ["Keno"])).toEqual({ kind: "export", name: "Keno" });
+    expect(parseDockIntent("export transcript keno", ["Keno"])).toEqual({ kind: "export", name: "Keno" });
+  });
+});
+
 describe("resolveProviderShortcut", () => {
   it("opens a provider for a bare id or label", () => {
     expect(resolveProviderShortcut("codex")).toBe("codex");

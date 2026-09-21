@@ -267,9 +267,19 @@ struct McpOutcome<'a> {
 
 #[derive(Debug, Clone)]
 enum PendingAction {
-    Send { message: Box<PeerMessage> },
-    Close { agent_id: String },
-    CloseBrowser { browser_id: String },
+    Send {
+        message: Box<PeerMessage>,
+    },
+    Close {
+        agent_id: String,
+    },
+    CloseBrowser {
+        browser_id: String,
+    },
+    /// One armed slot for an `all:` fanout — yes/no answers every card.
+    Broadcast {
+        messages: Vec<PeerMessage>,
+    },
 }
 
 /// `AgentPeerSpawnOutcome` parity: the card launched, but the optional first
@@ -2549,6 +2559,15 @@ impl DesktopHost {
                     "No task assigned",
                 );
             }
+            if let Some(PendingAction::Broadcast { messages }) = pending.as_ref() {
+                for message in messages {
+                    self.project_task_status(
+                        &message.target_agent_id,
+                        "TASK · IDLE",
+                        "No task assigned",
+                    );
+                }
+            }
             return Ok(CommandResult {
                 status: "cancelled".into(),
                 message: "Okay, I won't do that.".into(),
@@ -2575,6 +2594,19 @@ impl DesktopHost {
                     confirmation: None,
                 }
             }),
+            Some(PendingAction::Broadcast { messages }) => {
+                let (delivered, failed) = self.deliver_broadcast(messages);
+                Ok(CommandResult {
+                    status: if failed.is_empty() {
+                        "delivered".into()
+                    } else {
+                        "partial".into()
+                    },
+                    message: broadcast_report(delivered, &failed),
+                    message_id: None,
+                    confirmation: None,
+                })
+            }
             Some(PendingAction::CloseBrowser { browser_id }) => {
                 self.close_browser_now(&browser_id).map(|_| CommandResult {
                     status: "closed".into(),
@@ -2754,6 +2786,250 @@ impl DesktopHost {
         }
         self.voice_notify(format!("{closed_name} closed"));
         Ok(())
+    }
+
+    /// `restart <name>` / the card context menu — an `AGENT · ERROR` card
+    /// (or any card) respawns with the same provider, name, workspace and
+    /// frame, reusing its stable agent id. The card disappears and returns
+    /// in place; the session itself is new — the scrollback is gone and
+    /// no first task is re-sent (the original text is not retained).
+    pub fn restart_agent(&self, app: &AppHandle, id: &str) -> Result<AgentCard, String> {
+        let card = self.resolve_target(id).map_err(peer_error_text)?;
+        let provider = card.provider.clone();
+        let name = card.name.clone();
+        let workspace = card.workspace.clone();
+        let frame = card.frame;
+        self.close_agent_now(id)?;
+        let outcome = self
+            .spawn_card_with_context(
+                app.clone(),
+                provider,
+                Some(name),
+                None,
+                None,
+                Some(id.to_string()),
+                Some(frame),
+                // The workspace is already the (possibly worktree) checkout
+                // — `worktree` must not re-prepare it into a second layer.
+                workspace,
+                false,
+                0,
+                MessageOrigin::User,
+            )
+            .map_err(|error| match error {
+                SpawnError::Peer(error) => peer_error_text(error),
+                SpawnError::Launch(detail) => detail,
+            })?;
+        Ok(outcome.card)
+    }
+
+    /// `all: <body>` — a user task fanned out to every open provider card.
+    /// Plain terminals are skipped (a shell cannot act on a task). The
+    /// shared confirmation slot arms once for the whole fanout, never
+    /// once per agent.
+    pub fn broadcast_user(&self, text: &str) -> Result<CommandResult, PeerError> {
+        self.expire_confirmation();
+        let targets: Vec<AgentCard> = self
+            .inner
+            .agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|agent| agent.card.provider != "terminal")
+            .map(|agent| agent.card.clone())
+            .collect();
+        if targets.is_empty() {
+            return Err(PeerError::NotFound);
+        }
+        let origin = MessageOrigin::User;
+        let mut messages = Vec::with_capacity(targets.len());
+        for card in &targets {
+            messages.push(paintade_core::prepare_message(
+                MessageTarget {
+                    id: &card.id,
+                    name: &card.name,
+                    provider: &card.provider,
+                },
+                text,
+                None,
+                None,
+                &origin,
+            )?);
+        }
+        let config = self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if requires_confirmation_for_user_mutation(text, &config.confirm_mode, config.bypasses()) {
+            return self.arm_broadcast(messages, text);
+        }
+        let (delivered, failed) = self.deliver_broadcast(messages);
+        Ok(CommandResult {
+            status: if failed.is_empty() {
+                "delivered".into()
+            } else {
+                "partial".into()
+            },
+            message: broadcast_report(delivered, &failed),
+            message_id: None,
+            confirmation: None,
+        })
+    }
+
+    /// Delivers each message; per-card failures are collected, not fatal —
+    /// a broadcast must not abort halfway because one provider's terminal
+    /// rejected the write.
+    fn deliver_broadcast(&self, messages: Vec<PeerMessage>) -> (usize, Vec<String>) {
+        let mut delivered = 0usize;
+        let mut failed = Vec::new();
+        for message in messages {
+            let name = message.target_name.clone();
+            match self.deliver_message(message) {
+                Ok(_) => delivered += 1,
+                Err(_) => failed.push(name),
+            }
+        }
+        (delivered, failed)
+    }
+
+    /// `arm_send` parity for the fanout: one armed slot carries the whole
+    /// batch so a yes/no answers every card at once.
+    fn arm_broadcast(
+        &self,
+        messages: Vec<PeerMessage>,
+        text: &str,
+    ) -> Result<CommandResult, PeerError> {
+        let mut slot = self
+            .inner
+            .confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.has_pending() {
+            return Err(PeerError::Conflict(
+                "Another safety confirmation is pending — nothing was sent.".into(),
+            ));
+        }
+        let handle = slot
+            .arm(ConfirmationOwner::Bridge, paintade_core::unix_now(), None)
+            .ok_or(PeerError::Persistence)?;
+        let handle_text = handle.id.to_string();
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((
+                handle_text.clone(),
+                PendingAction::Broadcast {
+                    messages: messages.clone(),
+                },
+            ));
+        drop(slot);
+        self.schedule_confirmation_expiry();
+        for message in &messages {
+            self.project_task_status(
+                &message.target_agent_id,
+                "TASK · CREATED",
+                "Task is waiting for safety confirmation",
+            );
+        }
+        let question = format!(
+            "This would send «{}» to {} agents. Should I send it?",
+            text,
+            messages.len()
+        );
+        if let Some(app) = self
+            .inner
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            let _ = app.emit(
+                EVENT_CONFIRMATION,
+                ConfirmationQuestion {
+                    handle: handle_text.clone(),
+                    text: question.clone(),
+                    target: None,
+                    ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
+                },
+            );
+        }
+        self.voice_notify("Broadcast needs your attention".to_string());
+        Ok(CommandResult {
+            status: "confirmation".into(),
+            message: question.clone(),
+            message_id: None,
+            confirmation: Some(ConfirmationQuestion {
+                handle: handle_text,
+                text: question,
+                target: None,
+                ttl_secs: paintade_core::ConfirmationCoordinator::DEFAULT_TTL_SECS,
+            }),
+        })
+    }
+
+    /// `rename <name> to <new>` — display-name change on a live card.
+    /// Peer addressing resolves at send time, so the rename takes effect
+    /// immediately for user sends and agent inbox targeting alike; the
+    /// bridge identity keeps its token and only swaps the name.
+    pub fn rename_agent(&self, id: &str, name: &str) -> Result<CommandResult, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > paintade_core::MAX_AGENT_NAME_LENGTH {
+            return Err(format!(
+                "The name must be 1-{} characters.",
+                paintade_core::MAX_AGENT_NAME_LENGTH
+            ));
+        }
+        let previous = {
+            let mut agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            if agents.values().any(|agent| {
+                agent.card.id != id && paintade_core::display_names_equal(&agent.card.name, name)
+            }) {
+                return Err(format!("{name} is already in use by another card."));
+            }
+            let Some(agent) = agents.get_mut(id) else {
+                return Err("Agent is not open.".to_string());
+            };
+            let previous = agent.card.name.clone();
+            agent.card.name = name.to_string();
+            previous
+        };
+        if self.save_layout().is_err() {
+            // The persist-first rule applies to renames too: restore the
+            // in-memory name so map and store never diverge.
+            if let Some(agent) = self
+                .inner
+                .agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(id)
+            {
+                agent.card.name = previous;
+            }
+            return Err("The rename could not be saved safely.".to_string());
+        }
+        self.inner
+            .bridge_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rename(id, name);
+        if let Some(app) = self
+            .inner
+            .app
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            self.emit_snapshot(&app);
+        }
+        Ok(CommandResult {
+            status: "renamed".into(),
+            message: format!("Renamed to {name}."),
+            message_id: None,
+            confirmation: None,
+        })
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, String> {
@@ -5482,6 +5758,20 @@ fn windows_snapshot(agents: &HashMap<String, AgentRuntime>) -> Vec<StoredWindow>
         .collect()
 }
 
+/// `all:` fanout result line — counts plus the names that rejected the
+/// write, so a partial broadcast is honest instead of silently dropped.
+fn broadcast_report(delivered: usize, failed: &[String]) -> String {
+    let base = format!(
+        "Broadcast delivered to {delivered} agent{}.",
+        if delivered == 1 { "" } else { "s" }
+    );
+    if failed.is_empty() {
+        base
+    } else {
+        format!("{base} Failed: {}.", failed.join(", "))
+    }
+}
+
 fn peer_error_text(error: PeerError) -> String {
     match error {
         PeerError::Unauthorized => "Permission denied.".into(),
@@ -5776,6 +6066,72 @@ pub fn worktree_merge(
         .filter_map(|agent| agent.card.workspace.clone().map(PathBuf::from))
         .collect();
     paintade_core::merge_worktree(Path::new(&workspace), slug.as_deref(), &live)
+}
+
+/// `±` chip click — the actual `git diff HEAD` of the card's workspace
+/// (plus untracked paths the diff itself cannot show). Bounded probes;
+/// a workspace outside a repo reports as "no changes".
+#[tauri::command]
+pub fn agent_diff_text(host: State<'_, DesktopHost>, agent_id: String) -> Result<String, String> {
+    let card = host.resolve_target(&agent_id).map_err(peer_error_text)?;
+    let workspace = card
+        .workspace
+        .ok_or_else(|| "The card has no workspace to diff.".to_string())?;
+    paintade_core::diff_text(Path::new(&workspace))
+        .ok_or_else(|| "The workspace is not inside a git repository.".to_string())
+}
+
+/// `restart <name>` / context menu — respawns the card's provider in the
+/// same workspace and frame, reusing the agent id. See `restart_agent`.
+#[tauri::command]
+pub async fn agent_restart(
+    app: AppHandle,
+    host: State<'_, DesktopHost>,
+    agent_id: String,
+) -> Result<AgentCard, String> {
+    host.restart_agent(&app, &agent_id)
+}
+
+/// `all: <body>` — fans a user task out to every open provider card under
+/// one shared confirmation slot.
+#[tauri::command]
+pub async fn peer_broadcast(
+    host: State<'_, DesktopHost>,
+    text: String,
+) -> Result<CommandResult, String> {
+    host.broadcast_user(&text).map_err(peer_error_text)
+}
+
+/// `rename <name> to <new>` — display-name change; the bridge identity
+/// keeps its token, peer addressing picks the new name up at send time.
+#[tauri::command]
+pub fn agent_rename(
+    host: State<'_, DesktopHost>,
+    agent_id: String,
+    name: String,
+) -> Result<CommandResult, String> {
+    host.rename_agent(&agent_id, &name)
+}
+
+/// "export <name>" / context menu — writes the card's terminal scrollback
+/// (ANSI sequences stripped) to the path the user picked in the save
+/// dialog. Session data leaves the app only through this explicit act.
+#[tauri::command]
+pub fn export_transcript(
+    host: State<'_, DesktopHost>,
+    agent_id: String,
+    path: String,
+) -> Result<(), String> {
+    let card = host.resolve_target(&agent_id).map_err(peer_error_text)?;
+    let snapshot = host.inner.pty.scrollback_snapshot(&card.id);
+    // The wire payload is base64 — decode before stripping, or the file
+    // would literally contain the encoding.
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&snapshot.data)
+        .map_err(|_| "The transcript could not be decoded.".to_string())?;
+    let text = paintade_pty::strip_ansi(&String::from_utf8_lossy(&bytes));
+    std::fs::write(PathBuf::from(path.trim()), text)
+        .map_err(|_| "The transcript could not be written.".to_string())
 }
 
 #[tauri::command]
@@ -8192,6 +8548,153 @@ mod tests {
             1_706.0,
         ));
         assert!(conflict.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal live-map card for host tests — a real `AgentRuntime` with a
+    /// provider card, no PTY (deliveries to it simply fail, like a dead
+    /// provider would).
+    fn test_agent(id: &str, name: &str, provider: &str) -> AgentRuntime {
+        AgentRuntime {
+            card: AgentCard {
+                id: id.into(),
+                name: name.into(),
+                provider: provider.into(),
+                capability: "cli-fallback".into(),
+                permission: "normal".into(),
+                lifecycle: "AGENT · READY".into(),
+                detail: String::new(),
+                task_status: "TASK · IDLE".into(),
+                task_detail: String::new(),
+                workspace: None,
+                frame: WorldFrame::default(),
+            },
+            depth: 0,
+            mcp_lease: None,
+        }
+    }
+
+    /// `rename <name> to <new>` — the card, the persisted layout and the
+    /// bridge identity move together; a duplicate name is rejected before
+    /// anything changes.
+    #[test]
+    fn rename_agent_updates_card_registry_and_rejects_duplicates() {
+        let dir = probe_temp_dir("rename-agent");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        {
+            let mut agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            agents.insert(
+                "agent-1".to_string(),
+                test_agent("agent-1", "Keno", "codex"),
+            );
+            agents.insert(
+                "agent-2".to_string(),
+                test_agent("agent-2", "Nemi", "codex"),
+            );
+        }
+        let token = host
+            .inner
+            .bridge_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register("agent-1", "Keno", false);
+
+        let result = host.rename_agent("agent-1", "Foxtrot").unwrap();
+        assert_eq!(result.status, "renamed");
+        assert_eq!(
+            host.inner
+                .agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("agent-1")
+                .map(|agent| agent.card.name.clone()),
+            Some("Foxtrot".to_string())
+        );
+        // The bridge token survives the rename — the identity only swaps
+        // the display name peers resolve.
+        assert_eq!(
+            host.inner
+                .bridge_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolve(&token)
+                .map(|identity| identity.name),
+            Some("Foxtrot".to_string())
+        );
+        // Duplicate display names are rejected, and nothing moved.
+        assert!(host.rename_agent("agent-2", "Foxtrot").is_err());
+        assert!(host.rename_agent("agent-1", "").is_err());
+        assert!(host.rename_agent("agent-404", "Nobody").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `all:` with no provider cards is NotFound; with cards a safe text
+    /// fans out per-card (delivery fails without a PTY, like a dead
+    /// provider — the report stays honest) and a dangerous text arms one
+    /// shared confirmation slot for the whole batch.
+    #[test]
+    fn broadcast_targets_providers_and_arms_one_slot() {
+        let dir = probe_temp_dir("broadcast");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        assert!(host.broadcast_user("status?").is_err());
+        {
+            let mut agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            agents.insert(
+                "agent-1".to_string(),
+                test_agent("agent-1", "Keno", "codex"),
+            );
+            agents.insert(
+                "agent-2".to_string(),
+                test_agent("agent-2", "Nemi", "claude"),
+            );
+            // A plain shell card must never receive a task broadcast.
+            agents.insert(
+                "agent-3".to_string(),
+                test_agent("agent-3", "Shell", "terminal"),
+            );
+        }
+        // Safe text delivers immediately — without live PTYs every write
+        // fails, and the report says so instead of claiming success.
+        let result = host.broadcast_user("commit your work").unwrap();
+        assert_eq!(result.status, "partial");
+        assert!(result.message.contains("Keno"));
+        assert!(result.message.contains("Nemi"));
+        assert!(!result.message.contains("Shell"));
+        // Dangerous text arms the shared slot once for the whole fanout.
+        let gated = host.broadcast_user("rm -rf /").unwrap();
+        assert_eq!(gated.status, "confirmation");
+        let question = gated.confirmation.expect("a confirmation question");
+        for id in ["agent-1", "agent-2"] {
+            assert_eq!(
+                host.inner
+                    .agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map(|agent| agent.card.task_status.clone()),
+                Some("TASK · CREATED".to_string())
+            );
+        }
+        // A second gated action bounces off the armed slot.
+        assert!(host.broadcast_user("sudo halt").is_err());
+        // "no" cancels the batch and restores every card's task status.
+        let cancelled = host.confirm(&question.handle, false).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        for id in ["agent-1", "agent-2"] {
+            assert_eq!(
+                host.inner
+                    .agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map(|agent| agent.card.task_status.clone()),
+                Some("TASK · IDLE".to_string())
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

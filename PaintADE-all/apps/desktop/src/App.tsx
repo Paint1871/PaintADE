@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
@@ -19,7 +19,7 @@ import { pushAttention, type AttentionItem } from "./attention";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -210,6 +210,13 @@ function App() {
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceSpeaking, setVoiceSpeaking] = useState(false);
   const [voiceLabel, setVoiceLabel] = useState("Voice");
+  /// `±` chip click — the card's real `git diff` text in a modal sheet.
+  const [diffView, setDiffView] = useState<{ name: string; text: string } | null>(null);
+  /// Right-click card menu — actions reuse the same helpers the dock
+  /// commands call (focus / reveal / export / restart / close).
+  const [cardMenu, setCardMenu] = useState<{ x: number; y: number; agent: AgentCard } | null>(null);
+  /// ⌘+/⌘−/⌘0 terminal zoom — a live xterm option, session-only.
+  const [termFontSize, setTermFontSize] = useState(12);
   // Focus frames are laid out against the live viewport — tracking it in
   // state keeps the memo honest across window resizes.
   const [viewport, setViewport] = useState(() => ({
@@ -689,6 +696,25 @@ function App() {
         setShowSettings(true);
         return;
       }
+      // Terminal zoom — the browser convention (⌘= is the unshifted +
+      // key; ⌘− shrink; ⌘0 reset). A live xterm option, not a remount.
+      if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+        if (event.key === "=" || event.key === "+") {
+          event.preventDefault();
+          setTermFontSize((size) => Math.min(24, size + 1));
+          return;
+        }
+        if (event.key === "-") {
+          event.preventDefault();
+          setTermFontSize((size) => Math.max(8, size - 1));
+          return;
+        }
+        if (event.key === "0") {
+          event.preventDefault();
+          setTermFontSize(12);
+          return;
+        }
+      }
       if (event.altKey && event.code === "Space") {
         event.preventDefault();
         setSearchOpen(true);
@@ -722,6 +748,19 @@ function App() {
       window.removeEventListener("pointerdown", onPointerDown, true);
     };
   }, [searchOpen, activeId]);
+
+  // Esc closes the diff sheet and the card menu — same dismiss contract
+  // as the suggestion panel and the other modal surfaces.
+  useEffect(() => {
+    if (diffView === null && cardMenu === null) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setDiffView(null);
+      setCardMenu(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [diffView, cardMenu]);
 
   // Host health surfaces through the quiet feedback line, like the macOS
   // command bar — there is no persistent status chrome.
@@ -790,6 +829,25 @@ function App() {
   const openEditorCard = () => { void openEditor({}).then(() => setFeedback("Editor card opened.")).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
   const closeAgent = (id: string) => { void agentClose(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
   const closeBrowserCard = (id: string) => { void closeBrowser(id).then((result) => { const entryId = setFeedback(`${result.status.toUpperCase()}  ·  ${result.message}`); if (result.confirmation) { pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); } }).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  /// `restart <name>` / context menu — the error-card exit: same provider,
+  /// name, workspace and frame respawn under the stable agent id.
+  const restartAgent = (id: string) => { void agentRestart(id).then((agent) => setFeedback(`AGENT · STARTING  ·  ${agent.name}`)).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); };
+  /// "export <name>" / context menu — the save dialog picks the path; the
+  /// host writes the ANSI-stripped scrollback. Session text leaves the app
+  /// only through this explicit user act.
+  const exportCardTranscript = (agent: AgentCard) => {
+    const fileName = `${agent.name.toLocaleLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "agent"}-transcript.txt`;
+    void saveDialog({ title: `Export ${agent.name} transcript`, defaultPath: fileName, filters: [{ name: "Text", extensions: ["txt"] }] })
+      .then((path) => (typeof path === "string" ? exportTranscript(agent.id, path).then(() => path) : null))
+      .then((path) => { if (path) setFeedback(`Transcript exported to ${path}.`); })
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
+  /// `±` chip click — fetch the card's real `git diff HEAD` and show it.
+  const openDiffView = (agent: AgentCard) => {
+    void agentDiffText(agent.id)
+      .then((text) => setDiffView({ name: agent.name, text }))
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  };
   // ProjectWindowScope::is_visible parity: the default page shows every card;
   // a selected project page shows only cards whose workspace resolves to it.
   const visibleAgents = useMemo(() => snapshot.agents.filter((agent) => agentVisibleInProject(agent.workspace, snapshot.current_project_path)), [snapshot.agents, snapshot.current_project_path]);
@@ -848,7 +906,7 @@ function App() {
   // Native page views always paint above the DOM, so modal surfaces (the
   // confirmation card, project dialog, onboarding, settings) park every
   // research-card view while they are open.
-  const browserViewsSuppressed = showSettings || showOnboarding || newProjectOpen || confirmation !== null;
+  const browserViewsSuppressed = showSettings || showOnboarding || newProjectOpen || confirmation !== null || diffView !== null || cardMenu !== null;
   const openBrowserCard = () => { void openPreview({ url: "https://www.google.com" }).then((result) => setFeedback(`${result.kind.toUpperCase()}  ·  ${result.title}`)).catch((error: unknown) => setFeedback(`ERROR · ${String(error)}`)); };
   const reopenOnboarding = () => {
     void getConfig().then((config) => setOnboardingState({
@@ -1085,6 +1143,48 @@ function App() {
             .then((report) => updateFeedback(entryId, "completed", worktreeMergeMessage(report)))
             .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           break;
+        case "sendAll":
+          void peerBroadcast(intent.text).then((result) => {
+            if (result.confirmation) {
+              updateFeedback(entryId, "confirmation", result.message);
+              pendingFeedbackId.current = entryId;
+              setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS });
+            } else {
+              updateFeedback(entryId, stateForStatus(result.status), result.message);
+            }
+          }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
+        case "restart": {
+          const { agent, hidden } = resolveFocusTarget(intent.name);
+          if (agent) {
+            restartAgent(agent.id);
+            updateFeedback(entryId, "completed", `Restart requested for ${agent.name}.`);
+          } else {
+            updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
+          }
+          break;
+        }
+        case "rename": {
+          const { agent, hidden } = resolveFocusTarget(intent.name);
+          if (agent) {
+            void agentRename(agent.id, intent.newName)
+              .then((result) => updateFeedback(entryId, stateForStatus(result.status), result.message))
+              .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          } else {
+            updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
+          }
+          break;
+        }
+        case "export": {
+          const { agent, hidden } = resolveFocusTarget(intent.name);
+          if (agent) {
+            exportCardTranscript(agent);
+            updateFeedback(entryId, "completed", `Choose where to save ${agent.name}'s transcript.`);
+          } else {
+            updateFeedback(entryId, "failed", hidden ? `${hidden.name} is on another project page.` : missingAgentMessage(intent.name));
+          }
+          break;
+        }
       }
       setSearchOpen(false);
       setCommand("");
@@ -1229,7 +1329,7 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent} onDiffClick={() => openDiffView(agent)} onContextMenu={(_id, x, y) => setCardMenu({ x, y, agent })}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} fontSize={termFontSize} /> : <StaticTerminal supported={false} />}</GlassCard>)}
       {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
       {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (
@@ -1359,6 +1459,28 @@ function App() {
     {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
     {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} onAgendaChange={setAgendaEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
+    {diffView ? <div className="pa-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDiffView(null); }}>
+      <section className="pa-diff-sheet" role="dialog" aria-modal="true" aria-label={`Git diff for ${diffView.name}`}>
+        <header className="pa-diff-sheet-head">
+          <span className="pa-diff-sheet-title">{diffView.name} · git diff</span>
+          <button type="button" className="pa-diff-sheet-close" aria-label="Close diff" onClick={() => setDiffView(null)}>×</button>
+        </header>
+        {diffView.text ? (
+          <pre className="pa-diff-sheet-body">{diffView.text}</pre>
+        ) : (
+          <p className="pa-diff-sheet-empty">No changes — the workspace is clean.</p>
+        )}
+      </section>
+    </div> : null}
+    {cardMenu ? <div className="pa-menu-backdrop" role="presentation" onMouseDown={() => setCardMenu(null)} onContextMenu={(event) => { event.preventDefault(); setCardMenu(null); }}>
+      <div className="pa-card-menu" role="menu" aria-label={`${cardMenu.agent.name} actions`} style={{ left: Math.min(cardMenu.x, viewport.width - 180), top: Math.min(cardMenu.y, viewport.height - 190) }}>
+        <button type="button" role="menuitem" onClick={() => { setCardMenu(null); void focusAgent(cardMenu.agent.id); }}>Focus</button>
+        {cardMenu.agent.workspace ? <button type="button" role="menuitem" onClick={() => { setCardMenu(null); void revealWorkspace(cardMenu.agent.id).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }}>Reveal workspace</button> : null}
+        {cardMenu.agent.provider !== "terminal" ? <button type="button" role="menuitem" onClick={() => { setCardMenu(null); exportCardTranscript(cardMenu.agent); }}>Export transcript…</button> : null}
+        <button type="button" role="menuitem" onClick={() => { setCardMenu(null); restartAgent(cardMenu.agent.id); }}>Restart</button>
+        <button type="button" role="menuitem" className="is-danger" onClick={() => { setCardMenu(null); closeAgent(cardMenu.agent.id); }}>Close</button>
+      </div>
+    </div> : null}
     <TitleBar />
   </div>;
 }

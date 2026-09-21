@@ -28,6 +28,11 @@ export type GlassCardProps = {
   /// Host-swept git dirty state (`agent://diff`): changed paths incl.
   /// untracked + line counts vs HEAD. Absent/zero renders no chip.
   diff?: { files: number; added: number; removed: number } | null;
+  /// `±` chip click — the app opens the card's real `git diff` text.
+  onDiffClick?: (id: string) => void;
+  /// Right-click on the card chrome — the app renders the card menu at
+  /// these viewport coordinates (focus / reveal / export / restart / close).
+  onContextMenu?: (id: string, x: number, y: number) => void;
   /// `OSC 9;4` progress (`agent://progress`): state 1 normal, 2 error,
   /// 3 indeterminate, 4 warning; `progress` is 0-100 when determinate.
   /// `state 0` never reaches the card (the host hides + clears).
@@ -140,6 +145,8 @@ export function GlassCard({
   dropTarget = false,
   workspace,
   diff = null,
+  onDiffClick,
+  onContextMenu,
   progress = null,
   children,
   onActivate,
@@ -273,6 +280,7 @@ export function GlassCard({
       draggable={false}
       onPointerDown={() => onActivate(id)}
       onKeyDown={onKeyDown}
+      onContextMenu={onContextMenu ? (event) => { event.preventDefault(); onActivate(id); onContextMenu(id, event.clientX, event.clientY); } : undefined}
       style={cardStyle}
     >
       <header
@@ -303,13 +311,17 @@ export function GlassCard({
           {diff && diff.files > 0 ? (
             <>
               <i className="pa-t-sep" aria-hidden="true">·</i>
-              <span
+              <button
+                type="button"
                 className="pa-t-diff"
-                title={`${diff.files} file${diff.files === 1 ? "" : "s"} changed · +${diff.added} −${diff.removed}`}
+                title={`${diff.files} file${diff.files === 1 ? "" : "s"} changed · +${diff.added} −${diff.removed} — click to view the diff`}
+                aria-label={`Show git diff for ${name}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => { event.stopPropagation(); onDiffClick?.(id); }}
               >
                 ±{diff.files}
                 {diff.added + diff.removed > 0 ? ` +${diff.added} −${diff.removed}` : ""}
-              </span>
+              </button>
             </>
           ) : null}
           {activity === "waiting" ? (

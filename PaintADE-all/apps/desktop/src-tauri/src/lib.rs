@@ -5,17 +5,18 @@ mod pty_host;
 mod voice;
 
 use host::{
-    agenda_next, agent_activities, agent_close, agent_diffs, agent_progress, agent_spawn,
-    arrange_now, browser_layout_update, browser_view_hide, browser_view_history,
-    browser_view_navigate, browser_view_reload, browser_view_sync, canvas_viewport, close_browser,
-    config_get, config_set, confirm_answer, confirm_no, confirm_yes, editor_close,
-    editor_layout_update, editor_load, editor_open, editor_write, exit_focus, focus_agent,
-    focus_browser, layout_update, media_control, media_now_playing, media_open_player, media_watch,
-    memory_write, onboarding_set, onboarding_state, peer_send_user, preview_open, project_create,
-    project_forget, project_list, project_open, project_select, provider_probe, pty_platform,
-    pty_resize, pty_scrollback, pty_write, reveal_workspace, voice_ptt_bind, voice_speak,
-    voice_start, voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot,
-    worktree_merge, worktree_prune, DesktopHost,
+    agenda_next, agent_activities, agent_close, agent_diff_text, agent_diffs, agent_progress,
+    agent_rename, agent_restart, agent_spawn, arrange_now, browser_layout_update,
+    browser_view_hide, browser_view_history, browser_view_navigate, browser_view_reload,
+    browser_view_sync, canvas_viewport, close_browser, config_get, config_set, confirm_answer,
+    confirm_no, confirm_yes, editor_close, editor_layout_update, editor_load, editor_open,
+    editor_write, exit_focus, export_transcript, focus_agent, focus_browser, layout_update,
+    media_control, media_now_playing, media_open_player, media_watch, memory_write, onboarding_set,
+    onboarding_state, peer_broadcast, peer_send_user, preview_open, project_create, project_forget,
+    project_list, project_open, project_select, provider_probe, pty_platform, pty_resize,
+    pty_scrollback, pty_write, reveal_workspace, voice_ptt_bind, voice_speak, voice_start,
+    voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot, worktree_merge,
+    worktree_prune, DesktopHost,
 };
 use tauri::Manager;
 
@@ -58,6 +59,11 @@ pub fn run() {
             agent_progress,
             worktree_prune,
             worktree_merge,
+            agent_diff_text,
+            agent_restart,
+            peer_broadcast,
+            agent_rename,
+            export_transcript,
             workspace_snapshot,
             peer_send_user,
             memory_write,

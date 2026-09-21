@@ -198,11 +198,23 @@
   font-weight: 500;
   color: rgba(111, 179, 199, 0.75);
 }
-/* Per-card dirty state — muted green like the complete-status family. */
+/* Per-card dirty state — muted green like the complete-status family.
+   The chip is a button: clicking opens the card's real git diff. */
 .pa-t-diff {
+  padding: 0;
+  font: inherit;
   font-size: 9px;
   font-weight: 500;
   color: rgba(121, 176, 140, 0.72);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.pa-t-diff:hover,
+.pa-t-diff:focus-visible {
+  color: rgba(121, 176, 140, 1);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .pa-card-close {

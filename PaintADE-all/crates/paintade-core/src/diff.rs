@@ -34,6 +34,45 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Cap for [`diff_text`] — a huge diff is still one string across IPC, so
+/// the tail is truncated rather than streamed.
+const DIFF_TEXT_CAP: usize = 256 * 1024;
+
+/// The actual `git diff HEAD` text of `workspace` plus a list of untracked
+/// files (which `git diff` never covers) — what the `±` chip summarizes.
+/// `None` outside a work tree; `Some("")` means clean.
+pub fn diff_text(workspace: &Path) -> Option<String> {
+    if !workspace.is_dir() {
+        return None;
+    }
+    if git_stdout(workspace, &["rev-parse", "--is-inside-work-tree"])?.trim() != "true" {
+        return None;
+    }
+    let mut out = git_stdout(workspace, &["diff", "--no-color", "HEAD"]).unwrap_or_default();
+    if let Some(untracked) = git_stdout(workspace, &["ls-files", "--others", "--exclude-standard"])
+    {
+        for path in untracked.lines().filter(|line| !line.is_empty()) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("? ");
+            out.push_str(path);
+            out.push_str(" (untracked)\n");
+        }
+    }
+    if out.len() > DIFF_TEXT_CAP {
+        // `String::truncate` panics off a char boundary — a diff line can
+        // carry multi-byte UTF-8 exactly at the cap, so step back to one.
+        let mut end = DIFF_TEXT_CAP;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("\n… diff truncated\n");
+    }
+    Some(out)
+}
+
 /// Summarizes the dirty state of `workspace`, or `None` when it is not
 /// inside a git work tree (or git cannot answer). A clean repo returns
 /// `Some(Default)` — the caller distinguishes "clean" from "not a repo".
@@ -155,5 +194,25 @@ mod tests {
         let summary = diff_summary(tmp.path()).unwrap();
         assert_eq!(summary.files, 1);
         assert_eq!((summary.added, summary.removed), (0, 0));
+    }
+
+    #[test]
+    fn diff_text_lists_tracked_and_untracked_changes() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        std::fs::write(tmp.path().join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(tmp.path().join("new.txt"), "x\n").unwrap();
+        let text = diff_text(tmp.path()).unwrap();
+        assert!(text.contains("diff --git a/a.txt"));
+        assert!(text.contains("+three"));
+        assert!(text.contains("? new.txt (untracked)"));
+    }
+
+    #[test]
+    fn diff_text_is_none_outside_a_repo_and_empty_when_clean() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(diff_text(tmp.path()), None);
+        init_repo(tmp.path());
+        assert_eq!(diff_text(tmp.path()), Some(String::new()));
     }
 }

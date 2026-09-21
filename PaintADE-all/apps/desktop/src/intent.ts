@@ -62,6 +62,16 @@ export type DockIntent =
   /// the project checkout. `slug` null lets the host pick the only
   /// candidate; a conflict aborts with the tree restored.
   | { kind: "mergeWorktree"; slug: string | null }
+  /// `all: <body>` / `broadcast: <body>` — fan the same user task out to
+  /// every open provider card under one shared confirmation slot.
+  | { kind: "sendAll"; text: string }
+  /// "restart keno" — respawn the card's provider in the same workspace
+  /// (the error-card dead-end otherwise forces a manual respawn).
+  | { kind: "restart"; name: string }
+  /// "rename keno to foxtrot" — display-name change on a live card.
+  | { kind: "rename"; name: string; newName: string }
+  /// "export keno" — write the card's ANSI-stripped scrollback to a file.
+  | { kind: "export"; name: string }
   /// A negation before the task content cancels the command.
   | { kind: "cancelled" };
 
@@ -160,6 +170,10 @@ const STOP_WORDS = new Set([
   "ask", "tell", "send", "give", "have",
   // arrange
   "arrange", "arrangiere", "arrangieren", "anordnen", "ordne", "ordnen", "neuordnen", "tile", "kacheln",
+  // restart / rename / export
+  "restart", "neustart", "reboot",
+  "rename", "nenne", "nenn", "umbenenne", "umbenennen",
+  "export", "exportiere", "transcript", "transkript",
   // reveal / editor / remember
   "reveal", "folder", "ordner", "verzeichnis", "directory", "workspace", "arbeitsordner",
   "finder", "dateimanager", "files", "dateien",
@@ -1129,6 +1143,54 @@ function parseWorktreeMerge(specWords: string[]): DockIntent | null {
   return { kind: "mergeWorktree", slug: tail.length > 0 ? tail.join(" ") : null };
 }
 
+/// "restart keno", "restart: keno", "neustart keno" — respawn a card's
+/// provider; mostly the way out of an `AGENT · ERROR` dead end.
+const RESTART_TRIGGERS = new Set(["restart", "neustart", "reboot"]);
+function parseRestart(words: string[], specWords: string[], knownNames: string[]): DockIntent | null {
+  if (!specWords.some((w) => RESTART_TRIGGERS.has(w))) return null;
+  const name = commandName(words, specWords, knownNames);
+  if (!name) return null;
+  return { kind: "restart", name };
+}
+
+/// "rename keno to foxtrot", "nenne keno foxtrot" — the new name follows
+/// a `to`/`zu`/`als` connector or directly trails the old one.
+const RENAME_TRIGGERS = new Set(["rename", "nenne", "nenn", "umbenenne", "umbenennen"]);
+const RENAME_CONNECTORS = new Set(["to", "zu", "als", "as", "in", "nach"]);
+const RENAME_ARTICLES = new Set(["the", "der", "die", "das", "den", "dem", "ein", "eine", "einen"]);
+function parseRename(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
+  if (!specWords.some((w) => RENAME_TRIGGERS.has(w))) return null;
+  const name = commandName(words, specWords, knownNames);
+  if (!name) return null;
+  const lastNameWord = wordsOf(name.toLowerCase()).pop();
+  const nameEnd = lastNameWord ? wordRange(lastNameWord, original)?.[1] : undefined;
+  if (nameEnd === undefined) return null;
+  let newName = trimTask(original.slice(nameEnd));
+  // Strip a leading connector ("to foxtrot") then a leading article.
+  for (const set of [RENAME_CONNECTORS, RENAME_ARTICLES]) {
+    const first = firstWordOf(newName)?.toLowerCase();
+    if (!first || !set.has(first)) continue;
+    const range = wordRange(first, newName);
+    if (!range || range[0] !== 0) break;
+    newName = trimTask(newName.slice(range[1]));
+  }
+  if (!newName) return null;
+  return { kind: "rename", name, newName: capitalize(newName) };
+}
+
+/// "export keno", "export transcript keno" — write the card's scrollback.
+const EXPORT_TRIGGERS = new Set(["export", "exportiere", "transcript", "transkript"]);
+function parseExport(words: string[], specWords: string[], knownNames: string[]): DockIntent | null {
+  if (!specWords.some((w) => EXPORT_TRIGGERS.has(w))) return null;
+  const name = commandName(words, specWords, knownNames);
+  if (!name) return null;
+  return { kind: "export", name };
+}
+
+/// Spec words that mark a broadcast (`all:` fanout) — "the"/fillers may
+/// surround them ("all the agents: …").
+const BROADCAST_WORDS = new Set(["all", "alle", "everyone", "broadcast", "agents", "agenten"]);
+
 function parseFocus(words: string[], specWords: string[], knownNames: string[], original: string): DockIntent | null {
   if (!words.some((w) => FOCUS_TRIGGERS.has(w))) return null;
   // The addressed agent sits in the spec — "Deploy: show Skye the logs"
@@ -1240,6 +1302,22 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   const specText = colon === -1 ? text : text.slice(0, colon);
   const specWords = colon === -1 ? words : wordsOf(specText);
 
+  // `all:` / `broadcast:` / `all agents:` — a spec of only broadcast words
+  // fans the body out to every provider card. Sits before the routed
+  // `Name: body` fallback, which would otherwise strand "all" as a name.
+  if (colon !== -1 && specWords.length > 0) {
+    const broadcast = specWords.some((w) => BROADCAST_WORDS.has(w));
+    const onlyBroadcast = specWords.every(
+      (w) => BROADCAST_WORDS.has(w) || STOP_WORDS.has(w) || BARE_NAME_FILLERS.has(w),
+    );
+    if (broadcast && (onlyBroadcast || isNegated(original))) {
+      const task = cleanTask(original.slice(colon + 1));
+      // The early return bypasses the cascade's negated check, so it is
+      // applied here — "don't broadcast: …" must still cancel.
+      if (task) return isNegated(original) ? { kind: "cancelled" } : { kind: "sendAll", text: task };
+    }
+  }
+
   const intent =
     parseSendTask(original, words, specWords, knownNames) ??
     parseRemember(original, specWords) ??
@@ -1253,6 +1331,9 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     parseArrange(specWords) ??
     parseWorktreeClean(specWords) ??
     parseWorktreeMerge(specWords) ??
+    parseRestart(words, specWords, knownNames) ??
+    parseRename(words, specWords, knownNames, original) ??
+    parseExport(words, specWords, knownNames) ??
     parseFocus(words, specWords, knownNames, original) ??
     parseBareName(words, knownNames, original);
   if (!intent) return null;
@@ -1260,7 +1341,9 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
   const negatable = intent.kind === "send" || intent.kind === "sendFocused"
     || intent.kind === "focus" || intent.kind === "close" || intent.kind === "open"
     || intent.kind === "reveal" || intent.kind === "openEditor" || intent.kind === "remember"
-    || intent.kind === "pruneWorktrees" || intent.kind === "mergeWorktree";
+    || intent.kind === "pruneWorktrees" || intent.kind === "mergeWorktree"
+    || intent.kind === "sendAll" || intent.kind === "restart"
+    || intent.kind === "rename" || intent.kind === "export";
   if (negatable && isNegated(original)) return { kind: "cancelled" };
   return intent;
 }
