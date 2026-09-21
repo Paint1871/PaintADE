@@ -119,11 +119,11 @@ export function CommandDock({
         ) : null}
         <span className="pa-dock-divider" aria-hidden="true" />
         <div className="pa-dock-actions">
-          {voice?.enabled ? (
+          {voice ? (
             <button
               type="button"
-              className={`pa-dock-btn pa-dock-mic${voice.active ? " is-active" : ""}${voice.speaking ? " is-speaking" : ""}`}
-              aria-label={voice.active ? "Stop voice" : "Start voice"}
+              className={`pa-dock-btn pa-dock-mic${voice.enabled ? "" : " is-off"}${voice.active ? " is-active" : ""}${voice.speaking ? " is-speaking" : ""}`}
+              aria-label={voice.enabled ? (voice.active ? "Stop voice" : "Start voice") : "Enable voice"}
               aria-pressed={voice.active}
               title={voice.label}
               onClick={voice.onToggle}

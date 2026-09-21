@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
-import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, WorkspaceSnapshot, WorktreePruneResult } from "@paintade/protocol";
+import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, WorkspaceSnapshot, WorktreeMergeResult, WorktreePruneResult } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
 import { AgendaChip } from "./AgendaChip";
@@ -19,7 +19,7 @@ import { pushAttention, type AttentionItem } from "./attention";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreePrune, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -285,6 +285,24 @@ function App() {
     setVoiceLabel("Start voice");
   };
   const toggleVoice = () => {
+    if (!voiceEnabled) {
+      // The dock mic is the single opt-in surface: one click flips the
+      // persisted `voiceInterfaceEnabled` config and starts the session —
+      // no Settings detour. `config_set` replaces the whole document, so
+      // the current config is spread, not a partial patch.
+      setVoiceLabel("Enabling …");
+      void getConfig()
+        .then((config) => setConfig({ ...config, voiceInterfaceEnabled: true }))
+        .then(() => {
+          setVoiceEnabled(true);
+          startVoice();
+        })
+        .catch((error: unknown) => {
+          setVoiceLabel("Start voice");
+          pushFeedback("error", `Voice could not be enabled: ${String(error)}`, { source: "VOICE" });
+        });
+      return;
+    }
     if (voiceActive) stopVoice();
     else startVoice();
   };
@@ -293,7 +311,7 @@ function App() {
     enabled: voiceEnabled,
     active: voiceActive,
     speaking: voiceSpeaking,
-    label: voiceLabel,
+    label: voiceEnabled ? voiceLabel : "Enable voice",
     onToggle: toggleVoice,
   };
   // Menu accelerators fire outside the mount effect — route through a ref so
@@ -896,6 +914,19 @@ function App() {
     void worktreePrune()
       .then((report) => setFeedback(worktreeCleanMessage(report)))
       .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
+  /// `wt: merge` feedback — "Merged 3 commits from keno." plus whatever
+  /// survived ("kept: open card").
+  const worktreeMergeMessage = (report: WorktreeMergeResult) => {
+    const merged =
+      report.commits_merged === 0
+        ? `${report.slug} was already up to date.`
+        : `Merged ${report.commits_merged} commit${report.commits_merged === 1 ? "" : "s"} from ${report.slug}.`;
+    return report.kept ? `${merged} Kept: ${report.kept}.` : merged;
+  };
+  const runWorktreeMerge = () =>
+    void worktreeMerge()
+      .then((report) => setFeedback(worktreeMergeMessage(report)))
+      .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   const deliverTask = (targetName: string, body: string, entryId: string) => {
     void sendPeer(targetName, body).then((result) => {
       if (result.confirmation) { updateFeedback(entryId, "confirmation", result.message, targetName, result.message_id ?? undefined); pendingFeedbackId.current = entryId; setConfirmation({ handle: result.confirmation.handle, text: result.confirmation.text, ttl: result.confirmation.ttl_secs ?? CONFIRM_TTL_SECS }); }
@@ -1049,6 +1080,11 @@ function App() {
             .then((report) => updateFeedback(entryId, "completed", worktreeCleanMessage(report)))
             .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
           break;
+        case "mergeWorktree":
+          void worktreeMerge(intent.slug ?? undefined)
+            .then((report) => updateFeedback(entryId, "completed", worktreeMergeMessage(report)))
+            .catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
+          break;
       }
       setSearchOpen(false);
       setCommand("");
@@ -1136,6 +1172,7 @@ function App() {
     items.push({ kind: "action", title: "Arrange windows now", subtitle: "Auto-arrange all cards", hint: "↵ run", run: () => { void arrangeNow().then(() => setFeedback("Windows arranged.")).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); } });
     if (snapshot.current_project) {
       items.push({ kind: "action", title: "Clean worktrees", subtitle: "Remove stale agent checkouts (keeps dirty ones)", hint: "↵ run", run: runWorktreeClean });
+      items.push({ kind: "action", title: "Merge worktree", subtitle: "Land a paintade/<slug> branch on the checkout", hint: "↵ run", run: runWorktreeMerge });
     }
     items.push({ kind: "action", title: "Settings", subtitle: "Security · Layout · Brightness", hint: "↵ open", run: () => setShowSettings(true) });
     items.push({ kind: "action", title: "Open onboarding again", subtitle: "Replay the first-run setup", hint: "↵ open", run: reopenOnboarding });

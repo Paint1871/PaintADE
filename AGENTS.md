@@ -100,8 +100,12 @@ the Swift `sessions.db` from Tauri by default.
   Navigation und Session-IDs dürfen persistieren, Aufgaben- und Verlaufstext
   nicht.
 - Text-only ist eine echte Erststart-Betriebsart: Neue Installationen starten
-  ohne sichtbare Mikrofon-/Grok-Bedienelemente, Buddy und Sprachrückmeldungen;
+  ohne aktive Mikrofon-/Grok-Bedienelemente, Buddy und Sprachrückmeldungen;
   Control-Hold-to-Talk bleibt aus, bis Voice ausdrücklich eingeschaltet ist.
+  Der Dock zeigt dabei einen gedimmten Mic-Schalter als einzige sichtbare
+  Affordance — ein Klick darauf ist die ausdrückliche Aktivierung (persistiert
+  `voiceInterfaceEnabled` und startet die Realtime-Session); Settings → Voice
+  bleibt der gleichwertige Weg.
   Der Command-Dock bleibt vollständig typed nutzbar. Unter `Settings → Voice`
   werden Voice controls, Speech-to-Text-Pfad und TTS unabhängig voneinander
   aktiviert. Der STT-Pfad bietet `Auto`, `Grok STT` über die bestehende
