@@ -28,6 +28,10 @@ export type GlassCardProps = {
   /// Host-swept git dirty state (`agent://diff`): changed paths incl.
   /// untracked + line counts vs HEAD. Absent/zero renders no chip.
   diff?: { files: number; added: number; removed: number } | null;
+  /// `OSC 9;4` progress (`agent://progress`): state 1 normal, 2 error,
+  /// 3 indeterminate, 4 warning; `progress` is 0-100 when determinate.
+  /// `state 0` never reaches the card (the host hides + clears).
+  progress?: { state: number; progress: number } | null;
   children?: ReactNode;
   onActivate: (id: string) => void;
   onFrameChange: (id: string, frame: WorldFrame) => void;
@@ -136,6 +140,7 @@ export function GlassCard({
   dropTarget = false,
   workspace,
   diff = null,
+  progress = null,
   children,
   onActivate,
   onFrameChange,
@@ -155,7 +160,19 @@ export function GlassCard({
     capabilityTooltip(provider, capability),
     workspace ? `Workspace: ${workspace}` : undefined,
   ].filter(Boolean).join("\n");
-  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}${diff && diff.files > 0 ? `, ${diff.files} files changed` : ""}`;
+  // `OSC 9;4` states → chrome tone: 1 normal, 2 error, 3 indeterminate,
+  // 4 warning; anything unexpected degrades to a normal fill.
+  const progressTone =
+    progress && progress.state === 2 ? "error"
+    : progress && progress.state === 3 ? "indeterminate"
+    : progress && progress.state === 4 ? "warning"
+    : "normal";
+  const progressLabel = progress
+    ? progress.state === 3
+      ? "progress running"
+      : `progress ${Math.min(100, progress.progress)}%`
+    : undefined;
+  const label = `${name}, ${provider}, ${primary.line}${detailText ? `, ${detailText}` : ""}${activity === "waiting" ? ", waiting for input" : ""}${worktree ? `, git worktree ${worktree}` : ""}${diff && diff.files > 0 ? `, ${diff.files} files changed` : ""}${progressLabel ? `, ${progressLabel}` : ""}`;
   const cardStyle = {
     left: frame.x,
     top: frame.y,
@@ -327,6 +344,18 @@ export function GlassCard({
       </header>
       <div className="pa-card-rule" aria-hidden="true" />
       <div className="pa-card-body">{children}</div>
+      {progress ? (
+        <div
+          className={`pa-card-progress is-${progressTone}`}
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progress.state === 3 ? undefined : Math.min(100, progress.progress)}
+          aria-label={progressLabel}
+        >
+          <i style={progress.state === 3 ? undefined : { width: `${Math.min(100, Math.max(0, progress.progress))}%` }} />
+        </div>
+      ) : null}
       <button
         type="button"
         className="pa-card-resize"

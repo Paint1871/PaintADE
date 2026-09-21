@@ -65,6 +65,11 @@ pass on any platform:
 7. Change a file in any agent's workspace → the card header gains a
    `±<files> +<added> −<removed>` chip within ~10 s (the diff sweep);
    `git checkout .` removes it on the next sweep.
+8. `printf '\e]9;4;1;40\a'` in a card → a 3px progress strip appears at
+   its bottom edge (~40%, accent). `printf '\e]9;4;3;0\a'` pulses
+   indeterminate, `printf '\e]9;4;2;80\a'` renders red, and
+   `printf '\e]9;4;0;0\a'` clears it. A webview reload keeps the last
+   state (the `agent_progress` seed).
 
 ## Windows real-hardware runbook
 

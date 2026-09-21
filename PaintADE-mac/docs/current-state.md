@@ -59,7 +59,10 @@ pro Agent-Workspace füllt den `±files +a −d`-Diff-Chip im Kartenkopf
 (`agent://diff`, `agent_diffs`-Seed nach Reload). Die Attention-Inbox
 sammelt wartende Provider-Karten plus agent-seitige OSC-Notifications
 (`ESC ] 9` / `ESC ] 777`, vom Host direkt aus dem PTY-Stream geparst und
-sanitisiert) in einem Dock-Popover; Klick fokussiert die Karte. Windows
+sanitisiert) in einem Dock-Popover; Klick fokussiert die Karte. `OSC 9;4`
+(ConEmu/Windows-Terminal-Fortschritt) rendert eine 3-px-Leiste an der
+Kartenunterkante (`agent://progress` + `agent_progress`-Seed; Zustände
+normal/error/indeterminate/warning, Exit und state 0 räumen auf). Windows
 und Linux laufen mit `decorations: false` + DOM-Titelleiste (Drag-Region,
 Min/Max/Close); macOS behält Overlay-Titelleiste und Traffic Lights.
 

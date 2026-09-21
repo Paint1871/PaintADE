@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
 import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
-import type { AgentActivity, AgentCard, AgentDiff, AgentStatusEvent, WorkspaceSnapshot, WorktreePruneResult } from "@paintade/protocol";
+import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, WorkspaceSnapshot, WorktreePruneResult } from "@paintade/protocol";
 import { XtermView, focusTerminal } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
 import { AgendaChip } from "./AgendaChip";
@@ -19,7 +19,7 @@ import { pushAttention, type AttentionItem } from "./attention";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreePrune, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentDiffs, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -178,6 +178,7 @@ function App() {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>(EMPTY_SNAPSHOT);
   const [agentActivity, setAgentActivity] = useState<Record<string, AgentActivity>>({});
   const [agentDiff, setAgentDiff] = useState<Record<string, AgentDiff>>({});
+  const [cardProgress, setCardProgress] = useState<Record<string, AgentProgress>>({});
   const [attention, setAttention] = useState<AttentionItem[]>([]);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -479,6 +480,25 @@ function App() {
       unlisteners.push(unlisten);
       void agentDiffs()
         .then((seed) => { if (!disposed) setAgentDiff((current) => ({ ...seed, ...current })); })
+        .catch(() => undefined);
+    });
+    // `OSC 9;4` card progress — a `state 0` event clears the bar. Same
+    // listen-then-seed ordering as the diff map.
+    void listenAgentProgress((event) => {
+      const { agent_id, ...progress } = event;
+      setCardProgress((current) => {
+        if (progress.state === 0) {
+          const next = { ...current };
+          delete next[agent_id];
+          return next;
+        }
+        return { ...current, [agent_id]: progress };
+      });
+    }).then((unlisten) => {
+      if (disposed) { unlisten(); return; }
+      unlisteners.push(unlisten);
+      void agentProgress()
+        .then((seed) => { if (!disposed) setCardProgress((current) => ({ ...seed, ...current })); })
         .catch(() => undefined);
     });
     void listenConfirmation((question) => {
@@ -1172,7 +1192,7 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} /> : <StaticTerminal supported={false} />}</GlassCard>)}
       {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
       {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (

@@ -7,6 +7,8 @@ import type {
   AgentDiffEvent,
   AgentCard,
   AgentNotifyEvent,
+  AgentProgress,
+  AgentProgressEvent,
   AgentStatusEvent,
   CommandResult,
   PtyDataEvent,
@@ -268,6 +270,17 @@ export async function agentDiffs(): Promise<Record<string, AgentDiff>> {
 /// removed slugs plus kept ones (with the reason) come back for feedback.
 export async function worktreePrune(): Promise<WorktreePruneResult> {
   return invoke<WorktreePruneResult>("worktree_prune");
+}
+
+/// `OSC 9;4` card progress — emitted on change; `agent_progress` seeds the
+/// last reported value after a webview reload (same pattern as diffs).
+export async function listenAgentProgress(
+  handler: (event: AgentProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<AgentProgressEvent>("agent://progress", (event) => handler(event.payload));
+}
+export async function agentProgress(): Promise<Record<string, AgentProgress>> {
+  return invoke<Record<string, AgentProgress>>("agent_progress");
 }
 
 export async function listenWorkspaceSnapshot(

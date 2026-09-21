@@ -243,6 +243,40 @@
   background: rgba(9, 20, 29, 0.12);
 }
 
+/* `OSC 9;4` card progress — a 3px strip hugging the card's bottom edge,
+   the surface the ConEmu/WT protocol was designed for. Non-interactive:
+   the resize handle keeps its corner. */
+.pa-card-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+  height: 3px;
+  pointer-events: none;
+  overflow: hidden;
+}
+.pa-card-progress i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--pa-card-accent, rgba(140, 196, 230, 0.8));
+  transition: width 240ms ease;
+}
+.pa-card-progress.is-error i { background: rgba(214, 108, 108, 0.85); }
+.pa-card-progress.is-warning i { background: rgba(201, 163, 92, 0.85); }
+.pa-card-progress.is-indeterminate i {
+  width: 38%;
+  animation: pa-progress-slide 1.4s ease-in-out infinite alternate;
+}
+@keyframes pa-progress-slide {
+  from { transform: translateX(-15%); }
+  to { transform: translateX(280%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pa-card-progress.is-indeterminate i { animation: none; width: 100%; opacity: 0.4; }
+}
+
 .pa-card-resize {
   position: absolute;
   z-index: 4;

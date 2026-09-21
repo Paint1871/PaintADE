@@ -17,6 +17,9 @@ pub const EVENT_PTY_DATA: &str = "pty://data";
 pub const EVENT_PTY_EXIT: &str = "pty://exit";
 pub const EVENT_AGENT_STATUS: &str = "agent://status";
 pub const EVENT_AGENT_NOTIFY: &str = "agent://notify";
+/// `OSC 9;4` progress reports (ConEmu/Windows Terminal) — the card chrome
+/// shows a bottom-edge progress strip.
+pub const EVENT_AGENT_PROGRESS: &str = "agent://progress";
 
 /// Bytes kept per agent so a freshly mounted terminal view can replay the
 /// session tail — the host owns the PTY, so the WebView never sees history.
@@ -31,12 +34,16 @@ pub(crate) struct ScrollbackEntry {
 }
 
 type ScrollbackMap = Arc<Mutex<HashMap<String, ScrollbackEntry>>>;
+/// Last `OSC 9;4` progress per agent — kept for the `agent_progress`
+/// seed after a webview reload, cleared on hide/exit/respawn.
+type ProgressMap = Arc<Mutex<HashMap<String, AgentProgressPayload>>>;
 
 pub struct PtyRegistry {
     /// `Arc` lets lookups release the registry lock before touching the
     /// session — session I/O must never stall other sessions' commands.
     sessions: Mutex<HashMap<String, Arc<PtySession>>>,
     scrollback: ScrollbackMap,
+    progress: ProgressMap,
 }
 
 impl PtyRegistry {
@@ -44,7 +51,17 @@ impl PtyRegistry {
         Self {
             sessions: Mutex::new(HashMap::new()),
             scrollback: Arc::new(Mutex::new(HashMap::new())),
+            progress: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Snapshot of the last reported progress per agent — `agent://progress`
+    /// only carries updates, so the webview re-seeds from this after reload.
+    pub(crate) fn progress_snapshot(&self) -> HashMap<String, AgentProgressPayload> {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn insert(&self, id: String, session: PtySession) {
@@ -198,11 +215,21 @@ pub struct AgentNotifyPayload {
     pub body: String,
 }
 
+/// `OSC 9;4;state;progress` — ConEmu/Windows Terminal progress protocol.
+/// `state`: 0 hidden, 1 normal, 2 error, 3 indeterminate, 4 warning.
+#[derive(Clone, serde::Serialize)]
+pub struct AgentProgressPayload {
+    pub agent_id: String,
+    pub state: u8,
+    pub progress: u8,
+}
+
 pub(crate) fn forward_events(
     app: AppHandle,
     agent_id: String,
     rx: std::sync::mpsc::Receiver<PtyEvent>,
     scrollback: ScrollbackMap,
+    progress: ProgressMap,
     on_status: Option<Arc<dyn Fn(StatusSnapshot) + Send + Sync>>,
     on_exit: Option<Arc<dyn Fn(Option<i32>) + Send + Sync>>,
 ) {
@@ -228,15 +255,38 @@ pub(crate) fn forward_events(
                             let _ = app.emit(EVENT_PTY_DATA, payload);
                         }
                         for event in osc.feed(&bytes) {
-                            if let OscEvent::Notify { title, body } = event {
-                                let _ = app.emit(
-                                    EVENT_AGENT_NOTIFY,
-                                    AgentNotifyPayload {
+                            match event {
+                                OscEvent::Notify { title, body } => {
+                                    let _ = app.emit(
+                                        EVENT_AGENT_NOTIFY,
+                                        AgentNotifyPayload {
+                                            agent_id: agent_id.clone(),
+                                            title,
+                                            body,
+                                        },
+                                    );
+                                }
+                                OscEvent::Progress {
+                                    state,
+                                    progress: value,
+                                } => {
+                                    let payload = AgentProgressPayload {
                                         agent_id: agent_id.clone(),
-                                        title,
-                                        body,
-                                    },
-                                );
+                                        state,
+                                        progress: value,
+                                    };
+                                    let mut map =
+                                        progress.lock().unwrap_or_else(|e| e.into_inner());
+                                    // state 0 hides the bar; anything else
+                                    // becomes the new seed value.
+                                    if state == 0 {
+                                        map.remove(&agent_id);
+                                    } else {
+                                        map.insert(agent_id.clone(), payload.clone());
+                                    }
+                                    drop(map);
+                                    let _ = app.emit(EVENT_AGENT_PROGRESS, payload);
+                                }
                             }
                         }
                     }
@@ -247,6 +297,18 @@ pub(crate) fn forward_events(
                         let _ = app.emit(EVENT_AGENT_STATUS, status);
                     }
                     PtyEvent::Exit { code } => {
+                        progress
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&agent_id);
+                        let _ = app.emit(
+                            EVENT_AGENT_PROGRESS,
+                            AgentProgressPayload {
+                                agent_id: agent_id.clone(),
+                                state: 0,
+                                progress: 0,
+                            },
+                        );
                         if let Some(on_exit) = &on_exit {
                             on_exit(code);
                         }
@@ -279,9 +341,15 @@ pub(crate) fn spawn_host_with_status(
     }
     let id = request.agent_id.clone();
     // A respawned id replaces the old session; clear its tail up front so
-    // early output of the new session is not wiped by `insert`.
+    // early output of the new session is not wiped by `insert`. Its stale
+    // progress goes too — the new PTY has not reported any yet.
     registry
         .scrollback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    registry
+        .progress
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id);
@@ -293,6 +361,7 @@ pub(crate) fn spawn_host_with_status(
                 id.clone(),
                 rx,
                 registry.scrollback.clone(),
+                registry.progress.clone(),
                 Some(on_status),
                 Some(on_exit),
             );

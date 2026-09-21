@@ -65,6 +65,16 @@ export type WorktreePruneResult = {
   kept: [string, string][];
 };
 
+/// `OSC 9;4;state;progress` (ConEmu/Windows Terminal) — parsed host-side
+/// from the PTY stream; the card chrome renders a bottom-edge strip.
+/// `state`: 0 hidden, 1 normal, 2 error, 3 indeterminate, 4 warning.
+/// `progress` is 0-100 when determinate.
+export type AgentProgress = {
+  state: number;
+  progress: number;
+};
+export type AgentProgressEvent = AgentProgress & { agent_id: string };
+
 export type PtyDataEvent = {
   agent_id: string;
   data: string;

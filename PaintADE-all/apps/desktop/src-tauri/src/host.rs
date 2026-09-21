@@ -5726,6 +5726,15 @@ pub fn agent_diffs(host: State<'_, DesktopHost>) -> HashMap<String, paintade_cor
         .clone()
 }
 
+/// Last `OSC 9;4` progress per agent — `agent://progress` only carries
+/// updates, so the webview re-seeds from the registry's map after a reload.
+#[tauri::command]
+pub fn agent_progress(
+    host: State<'_, DesktopHost>,
+) -> HashMap<String, crate::pty_host::AgentProgressPayload> {
+    host.inner.pty.progress_snapshot()
+}
+
 /// `wt: clean` / "clean worktrees" — removes managed checkouts that are
 /// clean and not hosting a live card. `git worktree remove` refuses dirty
 /// or locked checkouts on its own, so the command cannot destroy work;
