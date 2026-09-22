@@ -407,6 +407,12 @@
 /* Project trigger + pop-up menus, mirroring the macOS command bar. */
 .pa-dock-anchor { position: relative; display: flex; align-items: center; }
 .pa-dock-project {
+  /* `.pa-dock-btn` is a centered grid for icon buttons; the project trigger
+     is a text+chevron row — label left, chevron pinned right
+     (ProjectTriggerView parity). */
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   width: auto;
   min-width: 84px;
   max-width: 130px;
@@ -417,6 +423,7 @@
 }
 .pa-dock-project:active { transform: scale(0.94); }
 .pa-dock-project-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
