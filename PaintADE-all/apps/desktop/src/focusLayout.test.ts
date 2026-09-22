@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { focusFrames, FOCUS_CANVAS_BOTTOM, FOCUS_CANVAS_MARGIN, FOCUS_GAP, FOCUS_INSET } from "./focusLayout";
+import type { AgentCard, StoredBrowser } from "@paintade/protocol";
+import { PROVIDER_ACCENT } from "@paintade/ui";
+import { focusFrames, railGroups, FOCUS_CANVAS_BOTTOM, FOCUS_CANVAS_MARGIN, FOCUS_GAP, FOCUS_INSET } from "./focusLayout";
 
 describe("focusFrames", () => {
   it("returns null for an empty canvas", () => {
@@ -50,5 +52,73 @@ describe("focusFrames", () => {
     const frames = focusFrames(1, 1440, 900)!;
     const bottom = frames.primary.y + frames.primary.height;
     expect(bottom).toBeLessThanOrEqual(900 - FOCUS_CANVAS_BOTTOM - FOCUS_INSET + 1);
+  });
+});
+
+const agent = (id: string, provider: string): AgentCard => ({
+  id,
+  name: id,
+  provider,
+  capability: "native-mcp",
+  permission: "normal",
+  lifecycle: "AGENT · READY",
+  detail: "",
+  task_status: "",
+  task_detail: "",
+  workspace: null,
+  frame: { x: 0, y: 0, width: 0, height: 0 },
+});
+
+const browser = (id: string): StoredBrowser => ({
+  id,
+  url: "https://example.com",
+  title: id,
+  source_name: null,
+  is_local_preview: false,
+  x: 0,
+  y: 0,
+  width: 0,
+  height: 0,
+  world_x: null,
+  world_y: null,
+  world_width: null,
+  world_height: null,
+});
+
+describe("railGroups", () => {
+  it("returns no groups for an empty workspace", () => {
+    expect(railGroups([], [])).toEqual([]);
+  });
+
+  it("groups terminals by provider, sorted alphabetically", () => {
+    const groups = railGroups(
+      [agent("k", "codex"), agent("r", "claude"), agent("f", "codex")],
+      [],
+    );
+    expect(groups.map((group) => group.key)).toEqual(["claude", "codex"]);
+    expect(groups[0].items.map((item) => item.card.id)).toEqual(["r"]);
+    expect(groups[1].items.map((item) => item.card.id)).toEqual(["k", "f"]);
+  });
+
+  it("keeps canvas order inside a provider group", () => {
+    const groups = railGroups(
+      [agent("z", "grok"), agent("a", "grok"), agent("m", "grok")],
+      [],
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].items.map((item) => item.card.id)).toEqual(["z", "a", "m"]);
+  });
+
+  it("collects browsers in a trailing research group", () => {
+    const groups = railGroups([agent("k", "codex")], [browser("b1"), browser("b2")]);
+    expect(groups.map((group) => group.key)).toEqual(["codex", "research"]);
+    expect(groups[1].label).toBe("Research");
+    expect(groups[1].items.every((item) => item.kind === "browser")).toBe(true);
+  });
+
+  it("falls back to the terminal accent for an unknown provider", () => {
+    const groups = railGroups([agent("k", "mystery")], []);
+    expect(groups[0].accent).toBe(PROVIDER_ACCENT.terminal);
+    expect(groups[0].label).toBe("mystery");
   });
 });

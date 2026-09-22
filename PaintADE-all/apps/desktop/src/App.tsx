@@ -16,12 +16,13 @@ import { EditorView } from "./EditorView";
 import { TitleBar } from "./TitleBar";
 import { AttentionInbox } from "./AttentionInbox";
 import { pushAttention, type AttentionItem } from "./attention";
+import { providerShowsActivity, showsWaiting } from "./activity";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
 import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
-import { focusFrames } from "./focusLayout";
+import { focusFrames, railGroups } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
 import { cardIds, mergeCardOrder } from "./cardOrder";
 import "./App.css";
@@ -461,7 +462,7 @@ function App() {
         return;
       }
       const agent = snapshotRef.current.agents.find((entry) => entry.id === event.agent_id);
-      if (!agent || agent.provider === "terminal" || notifiedWaiting.current.has(event.agent_id)) return;
+      if (!agent || !providerShowsActivity(agent.provider) || notifiedWaiting.current.has(event.agent_id)) return;
       if (!/^TASK · (CREATED|DELIVERED|IN PROGRESS)/i.test(agent.task_status.trim())) return;
       notifiedWaiting.current.add(event.agent_id);
       attentionNotify(`${agent.name} is waiting for input`, "The agent is sitting at a prompt — it may be blocked on a decision.");
@@ -1375,7 +1376,7 @@ function App() {
     <div className="workspace-scrim" aria-hidden="true" />
     <div className="workspace-grid" aria-hidden="true" />
     <div className={`world ${focusedId ? "is-focused" : ""}`}>
-      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={agent.provider === "terminal" ? undefined : agentActivity[agent.id]} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} openedAt={cardSeenAt[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent} onDiffClick={() => openDiffView(agent)} onContextMenu={(_id, x, y) => setCardMenu({ x, y, agent })}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} fontSize={termFontSize} onZoomKey={termZoom} /> : <StaticTerminal supported={false} />}</GlassCard>)}
+      {visibleAgents.filter((agent) => !focusedId || agent.id === focused?.id).map((agent: AgentCard) => <GlassCard key={agent.id} id={agent.id} name={agent.name} provider={agent.provider} capability={agent.capability as Capability} permission={agent.permission} lifecycle={agent.lifecycle} taskStatus={agent.task_status} taskDetail={agent.task_detail} accent={PROVIDER_ACCENT[agent.provider as keyof typeof PROVIDER_ACCENT] ?? PROVIDER_ACCENT.terminal} frame={focus ? focus.primary : agent.frame} zIndex={2 + Math.max(0, order.indexOf(agent.id))} active={agent.id === activeId} detail={agent.detail} activity={providerShowsActivity(agent.provider) ? agentActivity[agent.id] : undefined} dropTarget={dropTarget === agent.id} workspace={agent.workspace} diff={agentDiff[agent.id]} progress={cardProgress[agent.id]} openedAt={cardSeenAt[agent.id]} onActivate={activate} onFrameChange={updateFrame} onClose={closeAgent} onDiffClick={() => openDiffView(agent)} onContextMenu={(_id, x, y) => setCardMenu({ x, y, agent })}>{snapshot.pty_supported ? <XtermView agentId={agent.id} onStatus={(status) => applyStatus(agent.id, status)} screenReader={screenReaderEnabled} fontSize={termFontSize} onZoomKey={termZoom} /> : <StaticTerminal supported={false} />}</GlassCard>)}
       {focusedId ? null : snapshot.editors.map((editor) => <EditorView key={editor.id} editor={editor} zIndex={2 + Math.max(0, order.indexOf(editor.id))} onActivate={raiseCard} onClosed={() => setFeedback("Editor closed.")} onFeedback={setFeedback} onFrameChange={updateEditorFrame} />)}
       {snapshot.browsers.filter((browser) => !focusedId || browser.id === focusedBrowserCard?.id).map((browser) => <BrowserCard key={browser.id} browser={browser} zIndex={2 + Math.max(0, order.indexOf(browser.id))} interactive={!focusedId} focused={focusedBrowserCard?.id === browser.id} frame={focus && browser.id === focusedBrowserCard?.id ? focus.primary : undefined} suppressed={browserViewsSuppressed} onActivate={raiseCard} onFrameChange={updateBrowserFrame} onClose={closeBrowserCard} onOpen={(url) => { void openUrl(url); }} onNavigate={(id, url) => { void browserViewNavigate(id, url).catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`)); }} onHistory={(id, delta) => { void browserViewHistory(id, delta).catch(() => undefined); }} onReload={(id) => { void browserViewReload(id).catch(() => undefined); }} />)}
       {ghosts.map((ghost) => (
@@ -1386,8 +1387,25 @@ function App() {
       {focus?.rail ? <aside className="focus-rail" style={{ left: focus.rail.x, top: focus.rail.y, width: focus.rail.width, height: focus.rail.height }} aria-label="Focused workspace">
         <div className="focus-rail-heading"><span>FOCUS MODE</span><strong>{visibleAgents.length + snapshot.browsers.length} cards</strong></div>
         <div className="focus-rail-list">
-          {visibleAgents.filter((agent) => agent.id !== focused?.id).map((agent) => <button type="button" key={agent.id} data-agent-id={agent.id} className={dropTarget === agent.id ? "is-drop-target" : undefined} onClick={() => void focusAgent(agent.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[agent.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" />{agent.name}</span><small>{agent.lifecycle}<br />{agent.task_status}</small></button>)}
-          {snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id).map((browser) => <button type="button" key={browser.id} onClick={() => void focusBrowser(browser.id)}><span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT.terminal }} aria-hidden="true" />{browser.title}</span><small>Research card</small></button>)}
+          {railGroups(
+            visibleAgents.filter((agent) => agent.id !== focused?.id),
+            snapshot.browsers.filter((browser) => browser.id !== focusedBrowserCard?.id),
+          ).map((group) => (
+            <section className="focus-rail-group" key={group.key} aria-label={`${group.label} cards`}>
+              <div className="focus-rail-group-label"><i className="focus-rail-dot" style={{ background: group.accent }} aria-hidden="true" />{group.label}<span className="focus-rail-group-count">{group.items.length}</span></div>
+              {group.items.map((item) => item.kind === "agent" ? (
+                <button type="button" key={item.card.id} data-agent-id={item.card.id} className={dropTarget === item.card.id ? "is-drop-target" : undefined} onClick={() => void focusAgent(item.card.id)}>
+                  <span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT[item.card.provider] ?? PROVIDER_ACCENT.terminal }} aria-hidden="true" /><span className="focus-rail-label">{item.card.name}</span>{showsWaiting(item.card.provider, agentActivity[item.card.id]) ? <em className="focus-rail-waiting">waiting</em> : null}</span>
+                  <small>{item.card.lifecycle}<br />{item.card.task_status}</small>
+                </button>
+              ) : (
+                <button type="button" key={item.card.id} onClick={() => void focusBrowser(item.card.id)}>
+                  <span className="focus-rail-name"><i className="focus-rail-dot" style={{ background: PROVIDER_ACCENT.terminal }} aria-hidden="true" /><span className="focus-rail-label">{item.card.title}</span></span>
+                  <small>Research card</small>
+                </button>
+              ))}
+            </section>
+          ))}
         </div>
         <button type="button" className="focus-exit" onClick={() => void exitFocus()}>Show all cards <span aria-hidden="true">↗</span></button>
       </aside> : null}
@@ -1403,7 +1421,7 @@ function App() {
     <NowPlayingChip enabled={nowPlayingEnabled} />
     <AgendaChip enabled={agendaEnabled} />
     <AttentionInbox
-      waiting={visibleAgents.filter((agent) => agent.provider !== "terminal" && agentActivity[agent.id] === "waiting")}
+      waiting={visibleAgents.filter((agent) => showsWaiting(agent.provider, agentActivity[agent.id]))}
       items={attention}
       onFocus={(id) => void focusAgent(id).catch(() => undefined)}
       onDismiss={(id) => setAttention((current) => current.filter((item) => item.id !== id))}

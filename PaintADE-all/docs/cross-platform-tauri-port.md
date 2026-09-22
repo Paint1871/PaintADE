@@ -722,7 +722,7 @@ sequenceDiagram
 
 **Broadcast:** `all: <body>` (also `broadcast:`/`alle:`/`everyone:`/`all the agents:`) fans one user task out to every open provider card — plain shell terminals are skipped. A dangerous body arms the shared 20 s confirmation slot **once** for the whole fanout (`PendingAction::Broadcast`), never once per card; per-card delivery failures collect into an honest report instead of aborting halfway.
 
-**Focus rail:** temporary spotlight. Primary card large on the left (live xterm or browser). Others on the right as a scrollable name/status list **without** terminal snapshots. Browser rows beneath with a section separator. Click swaps the primary. `Esc` from search does **not** enter focus mode. Exit restores previous layout.
+**Focus rail:** temporary spotlight. Primary card large on the left (live xterm or browser). Others on the right as a scrollable name/status list **without** terminal snapshots, grouped by provider with a labelled section header per group (alphabetical, accent dot + count); research cards form a trailing `Research` group. A `waiting` tag marks provider cards silent at a prompt — the same projection as the card header and attention inbox, so plain shells never badge. Click swaps the primary. `Esc` from search does **not** enter focus mode. Exit restores previous layout.
 
 **Command dock** (bottom of the single window):
 

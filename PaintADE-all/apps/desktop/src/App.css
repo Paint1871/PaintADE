@@ -112,11 +112,21 @@ button { -webkit-tap-highlight-color: transparent; }
 .focus-rail-heading > span { color: #81c1ce; font-family: var(--pa-mono); font-size: 8px; letter-spacing: 0.16em; }
 .focus-rail-heading strong { color: rgba(210, 225, 233, 0.58); font-size: 9px; font-weight: 500; }
 .focus-rail-list { display: flex; flex: 1; flex-direction: column; gap: 6px; overflow: auto; }
+/* Provider sections inside the rail — a little more air between groups than
+   between the chips inside one group. */
+.focus-rail-group { display: flex; flex-direction: column; gap: 6px; }
+.focus-rail-group + .focus-rail-group { margin-top: 8px; }
+.focus-rail-group-label { display: flex; align-items: center; gap: 6px; padding: 0 2px 2px; color: #81c1ce; font-family: var(--pa-mono); font-size: 8px; letter-spacing: 0.16em; text-transform: uppercase; }
+.focus-rail-group-count { margin-left: auto; color: rgba(210, 225, 233, 0.58); letter-spacing: 0; }
+.focus-rail-waiting { flex: none; margin-left: auto; padding-left: 8px; color: #c9a35c; font-family: var(--pa-mono); font-size: 7px; font-style: normal; letter-spacing: 0.12em; text-transform: uppercase; }
 .focus-rail-list button { display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 10px; color: #e0ebf0; text-align: left; background: rgba(164, 209, 222, 0.055); border: 1px solid rgba(164, 209, 222, 0.1); border-radius: 10px; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; animation: pa-row-in 170ms ease-out backwards; }
 .focus-rail-list button:hover { background: rgba(111, 179, 199, 0.14); border-color: rgba(164, 209, 222, 0.23); }
 /* A dragged file hovering a rail entry — same affordance as the card ring. */
 .focus-rail-list button.is-drop-target { background: rgba(111, 179, 199, 0.2); border-color: rgba(164, 209, 222, 0.55); }
 .focus-rail-name { display: flex; align-items: center; gap: 6px; overflow: hidden; font-size: 10px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+/* The name is a real element so it can shrink and ellipsize next to the
+   waiting tag — a bare text node would clip without an ellipsis. */
+.focus-rail-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .focus-rail-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; }
 .focus-rail-list small { color: rgba(170, 194, 207, 0.57); font-family: var(--pa-mono); font-size: 8px; line-height: 1.5; }
 .focus-exit { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 10px 11px; color: #a7d7df; background: rgba(87, 170, 191, 0.1); border: 1px solid rgba(132, 203, 218, 0.19); border-radius: 10px; font-size: 10px; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
@@ -554,6 +564,11 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 @media (max-width: 640px) {
   .focus-rail { top: auto; right: 10px; bottom: 79px; left: 10px; width: auto; max-height: 160px; padding: 9px; border-radius: 12px; }
   .focus-rail-list { flex-direction: row; }
+  /* Groups stay columns while the rail itself scrolls horizontally. */
+  .focus-rail-group { flex: none; min-width: 150px; }
+  /* The vertical group gap becomes a horizontal one — `margin-top` would
+     stagger every group after the first inside the row. */
+  .focus-rail-group + .focus-rail-group { margin-top: 0; margin-left: 8px; }
   .focus-rail-list button { min-width: 150px; }
   .chrome { bottom: 7px; }
   .settings-backdrop, .onboarding-backdrop { padding: 10px; }

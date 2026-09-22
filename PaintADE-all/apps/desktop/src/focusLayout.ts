@@ -1,4 +1,5 @@
-import type { WorldFrame } from "@paintade/protocol";
+import type { AgentCard, StoredBrowser, WorldFrame } from "@paintade/protocol";
+import { PROVIDER_ACCENT } from "@paintade/ui";
 
 // WindowManager.focusCanvas parity — the same canvas the host
 // `arrange_canvas` lays out against: a 32px layout margin and an 88px bottom
@@ -73,4 +74,51 @@ export function focusFrames(
       height: usable.height,
     },
   };
+}
+
+export type RailItem =
+  | { kind: "agent"; card: AgentCard }
+  | { kind: "browser"; card: StoredBrowser };
+
+export type RailGroup = {
+  key: string;
+  label: string;
+  accent: string;
+  items: RailItem[];
+};
+
+/// Focus-rail categorization: terminal cards are grouped by provider so the
+/// rail answers "which CLIs are in this workspace" at a glance instead of
+/// showing an undifferentiated list. Provider groups sort alphabetically
+/// (keeping each card's canvas order inside its group); research cards form
+/// a single group that always trails the terminals.
+export function railGroups(
+  agents: readonly AgentCard[],
+  browsers: readonly StoredBrowser[],
+): RailGroup[] {
+  const byProvider = new Map<string, AgentCard[]>();
+  for (const agent of agents) {
+    const list = byProvider.get(agent.provider);
+    if (list) list.push(agent);
+    else byProvider.set(agent.provider, [agent]);
+  }
+  const groups: RailGroup[] = [...byProvider.keys()]
+    .sort((a, b) => a.localeCompare(b))
+    .map((provider) => ({
+      key: provider,
+      label: provider,
+      accent: PROVIDER_ACCENT[provider] ?? PROVIDER_ACCENT.terminal,
+      items: (byProvider.get(provider) ?? []).map(
+        (card): RailItem => ({ kind: "agent", card }),
+      ),
+    }));
+  if (browsers.length > 0) {
+    groups.push({
+      key: "research",
+      label: "Research",
+      accent: PROVIDER_ACCENT.terminal,
+      items: browsers.map((card): RailItem => ({ kind: "browser", card })),
+    });
+  }
+  return groups;
 }
