@@ -21,7 +21,6 @@ pub use naming::{
     allocate_callsign, display_names_equal, next_available, unique_display_name,
     GLOBAL_SPAWN_CEILING, MAX_AGENT_NAME_LENGTH, NAME_POOL, PEER_SPAWN_DEPTH_CEILING,
 };
-pub use phonetics::{cologne_code, fuzzy_match, fuzzy_match_unique, phonetics_resolve};
 pub use paths::{
     audit_log, backgrounds_dir, boards_dir, bridge_dir, config_path, image_artifacts_dir,
     is_valid_app_support_override, mcp_dir, resolved_root, sessions_db, HostOs, PathResolver,
@@ -36,6 +35,7 @@ pub use peer::{
     MAX_MESSAGE_LENGTH, MAX_REPLY_TO_LENGTH, MEMORY_QUERY_LIMIT_MAX, MEMORY_QUERY_LIMIT_MIN,
     MEMORY_READ_DEFAULT_LIMIT, RESERVED_MEMORY_KEYS, SHARED_MEMORY_SCOPE_ID, WAKE_FAILURE_MESSAGE,
 };
+pub use phonetics::{cologne_code, fuzzy_match, fuzzy_match_unique, phonetics_resolve};
 pub use process::bounded_command_output;
 pub use project::{
     adopt_project_folder, candidate_path, create_project_folder, normalized_folder_name,

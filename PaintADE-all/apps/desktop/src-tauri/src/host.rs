@@ -2220,7 +2220,8 @@ impl DesktopHost {
             .values()
             .map(|agent| agent.card.name.clone())
             .collect();
-        let resolved = paintade_core::fuzzy_match_unique(needle, &pool).ok_or(PeerError::NotFound)?;
+        let resolved =
+            paintade_core::fuzzy_match_unique(needle, &pool).ok_or(PeerError::NotFound)?;
         agents
             .values()
             .find(|agent| agent.card.name == resolved)

@@ -125,8 +125,15 @@ pub fn cologne_code(input: &str) -> String {
             'c' => {
                 let soft = matches!(
                     next,
-                    Some('a') | Some('h') | Some('k') | Some('l') | Some('o') | Some('q')
-                        | Some('r') | Some('u') | Some('x')
+                    Some('a')
+                        | Some('h')
+                        | Some('k')
+                        | Some('l')
+                        | Some('o')
+                        | Some('q')
+                        | Some('r')
+                        | Some('u')
+                        | Some('x')
                 );
                 if i == 0 {
                     if soft {
@@ -259,6 +266,9 @@ mod tests {
         assert_eq!(phonetics_resolve("keno2", &agents), None);
         // An unambiguous drift still resolves.
         let agents = pool(&["Keno", "Keno 2"]);
-        assert_eq!(fuzzy_match_unique("kenoo", &agents).as_deref(), Some("Keno"));
+        assert_eq!(
+            fuzzy_match_unique("kenoo", &agents).as_deref(),
+            Some("Keno")
+        );
     }
 }

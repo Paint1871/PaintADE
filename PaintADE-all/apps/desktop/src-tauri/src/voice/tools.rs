@@ -103,10 +103,25 @@ fn normalize_reference(value: &str) -> String {
 fn is_contextual_agent_reference(normalized: &str) -> bool {
     matches!(
         normalized,
-        "den" | "den agent" | "den agenten" | "den hier" | "den da"
-            | "diesen" | "diesen agent" | "diesen agenten" | "diesen hier" | "diesen da"
-            | "ihn" | "sie" | "die" | "agent" | "agenten"
-            | "the one" | "that one" | "this one" | "it"
+        "den"
+            | "den agent"
+            | "den agenten"
+            | "den hier"
+            | "den da"
+            | "diesen"
+            | "diesen agent"
+            | "diesen agenten"
+            | "diesen hier"
+            | "diesen da"
+            | "ihn"
+            | "sie"
+            | "die"
+            | "agent"
+            | "agenten"
+            | "the one"
+            | "that one"
+            | "this one"
+            | "it"
     )
 }
 
@@ -114,11 +129,26 @@ fn is_contextual_agent_reference(normalized: &str) -> bool {
 fn is_contextual_browser_reference(normalized: &str) -> bool {
     matches!(
         normalized,
-        "den" | "den browser" | "den browser hier" | "den browser da"
-            | "den browserkarte" | "den browserkarten" | "die browserkarte"
-            | "diesen browser" | "diesen browser hier" | "diesen browser da"
-            | "diese browserkarte" | "die karte" | "diese karte" | "browser"
-            | "browserkarte" | "browserkarten" | "the one" | "that one" | "this one" | "it"
+        "den"
+            | "den browser"
+            | "den browser hier"
+            | "den browser da"
+            | "den browserkarte"
+            | "den browserkarten"
+            | "die browserkarte"
+            | "diesen browser"
+            | "diesen browser hier"
+            | "diesen browser da"
+            | "diese browserkarte"
+            | "die karte"
+            | "diese karte"
+            | "browser"
+            | "browserkarte"
+            | "browserkarten"
+            | "the one"
+            | "that one"
+            | "this one"
+            | "it"
     )
 }
 
@@ -227,8 +257,7 @@ fn resolve_browser(
             {
                 return Ok(part.clone());
             }
-            let titles: Vec<String> =
-                snapshot.browsers.iter().map(|b| b.title.clone()).collect();
+            let titles: Vec<String> = snapshot.browsers.iter().map(|b| b.title.clone()).collect();
             if let Some(title) = paintade_core::fuzzy_match(&normalized, &titles) {
                 if let Some(card) = snapshot.browsers.iter().find(|b| b.title == title) {
                     return Ok(card.clone());
@@ -337,7 +366,9 @@ pub async fn handle_voice_tool(
             // Same contextual gate as the close/send paths — "focus it"
             // cannot drift-match a real callsign.
             if is_contextual_agent_reference(&normalize_reference(&name)) {
-                return error("That did not name an agent — say the callsign, e.g. \"focus Keno\".");
+                return error(
+                    "That did not name an agent — say the callsign, e.g. \"focus Keno\".",
+                );
             }
             // Resolve through the voice tier first — the response names the
             // real card, so a rescued "Kino" still reads back as Keno.
@@ -577,12 +608,18 @@ mod tests {
     fn contextual_references_gate_before_fuzzy() {
         // Pronouns must reach the focused/sole fallback, never a name match.
         for word in ["it", "ihn", "den agenten", "diesen da", "the one"] {
-            assert!(is_contextual_agent_reference(&normalize_reference(word)), "{word}");
+            assert!(
+                is_contextual_agent_reference(&normalize_reference(word)),
+                "{word}"
+            );
         }
         assert!(!is_contextual_agent_reference("keno"));
         assert!(!is_contextual_agent_reference("kino"));
         for word in ["den browser", "diese karte", "it", "browser"] {
-            assert!(is_contextual_browser_reference(&normalize_reference(word)), "{word}");
+            assert!(
+                is_contextual_browser_reference(&normalize_reference(word)),
+                "{word}"
+            );
         }
         assert!(!is_contextual_browser_reference("github"));
     }
