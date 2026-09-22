@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| **Status** | Implemented in working tree |
+| **Status** | Implemented — landed on `main`; kept as design record |
 | **Date** | 2026-09-16 |
 | **Author** | PaintADE engineering |
 | **Repo** | `/Users/lennox/Documents/PaintADE` |
@@ -14,12 +14,11 @@
 
 ## Overview
 
-The accepted Tauri port is not a greenfield product. Schema v12, the file-RPC bridge, SafetyGate, the 20-second confirmation slot, callsigns, the verbatim inbox wake string, and the peer status machine already exist in Rust. PRs 1–5 are **landed in the working tree** (uncommitted on `main`) and PRs 6–9c are now wired through the host and React surface. Windows ConPTY, the ACP v1 transport adapter, and session-only editor cards are included behind their flags.
+The accepted Tauri port is not a greenfield product. Schema v12, the file-RPC bridge, SafetyGate, the 20-second confirmation slot, callsigns, the verbatim inbox wake string, and the peer status machine already exist in Rust. PRs 1–5 are **landed on `main`** and PRs 6–9c are now wired through the host and React surface. Windows ConPTY, the ACP v1 transport adapter, and session-only editor cards are included behind their flags.
 
 This document specifies the remaining work so an engineer can implement it without guessing invoke names, confirmation ownership, PTY lifetime (attach vs teardown), spawn rollback, onboarding persistence, browser mediation, ACP `optionId` mapping, or CodeMirror session-only copy.
 
-The implementation pass completed the host/UI paths described here in the
-working tree. The detailed sections below remain the contract and test matrix;
+The implementation pass completed the host/UI paths described here on `main`. The detailed sections below remain the contract and test matrix;
 they are kept as a design record rather than a claim that every provider has
 been live-tested on every operating system.
 
@@ -51,7 +50,7 @@ Linux data dir is `$XDG_DATA_HOME/paintade-desktop` else `~/.local/share/paintad
 ### Pain the remaining PRs close
 
 The historical scaffold was a canvas with dummy cards and renderer-owned PTY
-spawns. That baseline has been replaced in the working tree: `DesktopHost`
+spawns. That baseline has been replaced on `main`: `DesktopHost`
 starts `SessionStore` and `BridgeServer`, mints agent tokens, owns stable card
 ids and `PeerMessage` rows, and exposes only attach/write/resize PTY commands.
 
@@ -999,7 +998,7 @@ UI: persistence failure visible once; provider exit stays on the card as `AGENT 
 ```
 
 **First usable slice = PRs 1–8 + 9b** (1–5 already landed). That slice is
-the shipping product on macOS/Linux/Windows. The working tree also includes
+the shipping product on macOS/Linux/Windows. `main` also includes
 the portable PTY/ConPTY path from PR 5b; live provider coverage on Windows
 still belongs in release validation.
 
@@ -1061,7 +1060,7 @@ Follow-ups (not this program): Voice RFC; native MCP lease writers; Board UI; sc
 
 ## PR Plan
 
-PRs 1–5 are **already landed (working tree)** and are not work to do:
+PRs 1–5 are **already landed on `main`** and are not work to do:
 
 - PR 1 — pnpm/turborepo/Cargo/Tauri scaffold
 - PR 2 — `paintade-core` schema v12, peer CAS, SafetyGate, paths, naming, projects, retention
