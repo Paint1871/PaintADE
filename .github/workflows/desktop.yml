@@ -14,31 +14,35 @@ on:
       - "PaintADE-all/apps/**"
       - "PaintADE-all/crates/**"
       - "PaintADE-all/packages/**"
+      - "PaintADE-all/docs/**"
       - "PaintADE-all/Cargo.toml"
       - "PaintADE-all/Cargo.lock"
       - "PaintADE-all/pnpm-workspace.yaml"
       - "PaintADE-all/package.json"
       - "PaintADE-all/turbo.json"
       - "PaintADE-all/pnpm-lock.yaml"
+      - "PaintADE-all/tsconfig*.json"
       - ".github/workflows/desktop.yml"
   pull_request:
     paths:
       - "PaintADE-all/apps/**"
       - "PaintADE-all/crates/**"
       - "PaintADE-all/packages/**"
+      - "PaintADE-all/docs/**"
       - "PaintADE-all/Cargo.toml"
       - "PaintADE-all/Cargo.lock"
       - "PaintADE-all/pnpm-workspace.yaml"
       - "PaintADE-all/package.json"
       - "PaintADE-all/turbo.json"
       - "PaintADE-all/pnpm-lock.yaml"
+      - "PaintADE-all/tsconfig*.json"
       - ".github/workflows/desktop.yml"
 
 # Desktop workspace gate for the Tauri port. macos.yml remains the Swift
 # merge gate; whether this job is required is a branch-protection decision.
 jobs:
   desktop:
-    name: fmt / clippy / pnpm (${{ matrix.os }})
+    name: fmt / clippy / cargo test / pnpm (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -137,6 +141,11 @@ jobs:
 
       - name: pnpm typecheck
         run: pnpm typecheck
+
+      # Vitest across the workspace — the intent parser, focus layout and
+      # card ordering suites only ran locally before this step existed.
+      - name: pnpm test
+        run: pnpm test
 
       - name: desktop frontend build
         run: pnpm --filter @paintade/desktop build
