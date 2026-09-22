@@ -433,10 +433,12 @@ function cologneCode(input: string): string {
   return code;
 }
 
-/// Tiered name resolution for trigger-bearing commands: exact match →
-/// Levenshtein → Kölner code, where the phonetic tier only fires if exactly
-/// one candidate shares the code.
-function phoneticsResolve(word: string, pool: string[]): string | null {
+/// Tiered name resolution: exact match → Levenshtein → Kölner code, where
+/// the phonetic tier only fires if exactly one candidate shares the code.
+/// The parser uses it for trigger-bearing commands; dispatch uses it to
+/// rescue a raw name the transcript passed through un-resolved ("Kino" for
+/// Keno).
+export function phoneticsResolve(word: string, pool: string[]): string | null {
   const w = word.toLowerCase();
   if (w.length < 2) return null;
   const exact = pool.find((name) => name.toLowerCase() === w);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseDockIntent, resolveProviderShortcut } from "./intent";
+import { parseDockIntent, phoneticsResolve, resolveProviderShortcut } from "./intent";
 
 // IntentParser.swift parity tests — the German cases are the phonetic/STT
 // shapes the parser was built for, the English ones are the typed surface.
@@ -500,6 +500,32 @@ describe("parseDockIntent — name resolution", () => {
 
   it("does not treat scaffolding as a recipient", () => {
     expect(parseDockIntent("gib aufgabe den text", [])).toBeNull();
+  });
+});
+
+describe("phoneticsResolve — dispatch-time rescue", () => {
+  it("rescues a Germanized callsign through the phonetic tier", () => {
+    // "Ski" is two edits from "Skye" — only the shared Kölner code rescues it.
+    expect(phoneticsResolve("SKI", ["Skye", "Keno"])).toBe("Skye");
+  });
+
+  it("rescues a one-letter STT drift through the distance tier", () => {
+    expect(phoneticsResolve("kino", ["Keno", "Tavi"])).toBe("Keno");
+  });
+
+  it("keeps exact and case-insensitive matches deterministic", () => {
+    expect(phoneticsResolve("keno", ["Keno", "Kino"])).toBe("Keno");
+    expect(phoneticsResolve("Kino", ["Keno", "Kino"])).toBe("Kino");
+  });
+
+  it("refuses to guess when the phonetic code is ambiguous", () => {
+    // Nemi and Nemo share a code — a phonetic-only hit resolves nothing.
+    expect(phoneticsResolve("nummy", ["Nemi", "Nemo"])).toBeNull();
+  });
+
+  it("rejects unrelated words and single characters", () => {
+    expect(phoneticsResolve("rockt", ["Keno", "Skye"])).toBeNull();
+    expect(phoneticsResolve("k", ["Keno"])).toBeNull();
   });
 });
 

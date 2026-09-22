@@ -78,35 +78,131 @@ fn command_result_value(result: crate::host::CommandResult) -> Value {
     Value::Object(object)
 }
 
-/// Contextual agent resolution (`GrokVoiceAgentTarget` parity): explicit
-/// name → `resolve_target`; omitted → focused card or the only open one.
+/// `GrokVoiceCloseTarget.normalized` parity — lowercase words, split on any
+/// non-alphanumeric run, rejoined with single spaces, so "Keno!" and
+/// "den  Agenten" compare equal to their clean forms.
+fn normalize_reference(value: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in value.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words.join(" ")
+}
+
+/// `GrokVoiceCloseTarget.contextualReferences` parity — pronouns/phrases
+/// that mean "the current one", never a fuzzy name candidate. The gate runs
+/// before edit distance and phonetics so "ihn" can never drift-match "Nemi".
+fn is_contextual_agent_reference(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "den" | "den agent" | "den agenten" | "den hier" | "den da"
+            | "diesen" | "diesen agent" | "diesen agenten" | "diesen hier" | "diesen da"
+            | "ihn" | "sie" | "die" | "agent" | "agenten"
+            | "the one" | "that one" | "this one" | "it"
+    )
+}
+
+/// `GrokVoiceBrowserCloseTarget.contextualReferences` parity.
+fn is_contextual_browser_reference(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "den" | "den browser" | "den browser hier" | "den browser da"
+            | "den browserkarte" | "den browserkarten" | "die browserkarte"
+            | "diesen browser" | "diesen browser hier" | "diesen browser da"
+            | "diese browserkarte" | "die karte" | "diese karte" | "browser"
+            | "browserkarte" | "browserkarten" | "the one" | "that one" | "this one" | "it"
+    )
+}
+
+/// Focused card first, then the only open one — the shared contextual
+/// fallback for `resolve_agent` (name omitted or a contextual phrase).
+fn focused_or_sole_agent(
+    snapshot: &crate::host::WorkspaceSnapshot,
+) -> Result<crate::host::AgentCard, Value> {
+    if let Some(focused) = &snapshot.focused_agent {
+        if let Some(card) = snapshot.agents.iter().find(|a| a.id == *focused) {
+            return Ok(card.clone());
+        }
+    }
+    if snapshot.agents.len() == 1 {
+        return Ok(snapshot.agents[0].clone());
+    }
+    Err(error(if snapshot.agents.is_empty() {
+        "No open PaintADE agent is available."
+    } else {
+        "Which agent did you mean? Several agents are open."
+    }))
+}
+
+/// `GrokVoiceCloseTarget.resolve` parity: an explicit name resolves exactly
+/// first (a card literally named "It" stays addressable), contextual
+/// phrases then fall back to the focused/sole agent without ever entering
+/// fuzzy or phonetic matching, and only real names go through the voice
+/// resolver (edit distance + unique Kölner code).
 fn resolve_agent(
     host: &DesktopHost,
     name: Option<String>,
 ) -> Result<crate::host::AgentCard, Value> {
+    let snapshot = host.snapshot();
     match name {
-        Some(name) => host
-            .voice_resolve_agent(&name)
-            .ok_or_else(|| error(format!("No open PaintADE agent named {name} was found."))),
-        None => {
-            let snapshot = host.snapshot();
-            if let Some(focused) = snapshot.focused_agent {
-                if let Some(card) = snapshot.agents.iter().find(|a| a.id == focused) {
-                    return Ok(card.clone());
-                }
+        Some(name) => {
+            let normalized = normalize_reference(&name);
+            if let Some(exact) = snapshot.agents.iter().find(|a| {
+                a.id == name || (!normalized.is_empty() && a.name.to_lowercase() == normalized)
+            }) {
+                return Ok(exact.clone());
             }
-            if snapshot.agents.len() == 1 {
-                return Ok(snapshot.agents[0].clone());
+            if normalized.is_empty() || is_contextual_agent_reference(&normalized) {
+                return focused_or_sole_agent(&snapshot);
             }
-            Err(error(if snapshot.agents.is_empty() {
-                "No open PaintADE agent is available."
-            } else {
-                "Which agent did you mean? Several agents are open."
-            }))
+            host.voice_resolve_agent(&normalized).ok_or_else(|| {
+                json!({
+                    "ok": false,
+                    "error": format!("No open PaintADE agent named {name} was found."),
+                    "availableAgents": snapshot.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    "focusedAgent": snapshot.focused_agent.as_ref().and_then(|id| {
+                        snapshot.agents.iter().find(|a| a.id == *id).map(|a| a.name.as_str())
+                    }),
+                })
+            })
         }
+        None => focused_or_sole_agent(&snapshot),
     }
 }
 
+/// Focused browser card first, then the only open one — the shared
+/// contextual fallback for `resolve_browser`.
+fn focused_or_sole_browser(
+    snapshot: &crate::host::WorkspaceSnapshot,
+) -> Result<paintade_core::StoredBrowser, Value> {
+    if let Some(focused) = &snapshot.focused_browser {
+        if let Some(card) = snapshot.browsers.iter().find(|b| b.id == *focused) {
+            return Ok(card.clone());
+        }
+    }
+    if snapshot.browsers.len() == 1 {
+        return Ok(snapshot.browsers[0].clone());
+    }
+    Err(error(if snapshot.browsers.is_empty() {
+        "No open browser card is available."
+    } else {
+        "Which browser card did you mean? Several are open."
+    }))
+}
+
+/// `GrokVoiceBrowserCloseTarget.resolve` parity: exact id or title first;
+/// contextual phrases ("den Browser", "it") skip matching entirely and land
+/// on the focused/sole card, so a pronoun can never substring-hit a real
+/// title ("it" ⊂ "GitHub"). Real references keep the port's substring tier,
+/// then Swift's title `fuzzyMatch` for STT drift ("gethub" → "GitHub").
 fn resolve_browser(
     host: &DesktopHost,
     reference: Option<String>,
@@ -114,33 +210,35 @@ fn resolve_browser(
     let snapshot = host.snapshot();
     match reference {
         Some(reference) => {
-            let lowered = reference.to_lowercase();
-            snapshot
+            let normalized = normalize_reference(&reference);
+            if let Some(exact) = snapshot.browsers.iter().find(|b| {
+                b.id.eq_ignore_ascii_case(&reference)
+                    || (!normalized.is_empty() && b.title.to_lowercase() == normalized)
+            }) {
+                return Ok(exact.clone());
+            }
+            if normalized.is_empty() || is_contextual_browser_reference(&normalized) {
+                return focused_or_sole_browser(&snapshot);
+            }
+            if let Some(part) = snapshot
                 .browsers
                 .iter()
-                .find(|b| {
-                    b.id == reference
-                        || b.title.to_lowercase() == lowered
-                        || b.title.to_lowercase().contains(&lowered)
-                })
-                .cloned()
-                .ok_or_else(|| error(format!("No open browser card named {reference} was found.")))
-        }
-        None => {
-            if let Some(focused) = snapshot.focused_browser {
-                if let Some(card) = snapshot.browsers.iter().find(|b| b.id == focused) {
+                .find(|b| b.title.to_lowercase().contains(&normalized))
+            {
+                return Ok(part.clone());
+            }
+            let titles: Vec<String> =
+                snapshot.browsers.iter().map(|b| b.title.clone()).collect();
+            if let Some(title) = paintade_core::fuzzy_match(&normalized, &titles) {
+                if let Some(card) = snapshot.browsers.iter().find(|b| b.title == title) {
                     return Ok(card.clone());
                 }
             }
-            if snapshot.browsers.len() == 1 {
-                return Ok(snapshot.browsers[0].clone());
-            }
-            Err(error(if snapshot.browsers.is_empty() {
-                "No open browser card is available."
-            } else {
-                "Which browser card did you mean? Several are open."
-            }))
+            Err(error(format!(
+                "No open browser card named {reference} was found."
+            )))
         }
+        None => focused_or_sole_browser(&snapshot),
     }
 }
 
@@ -208,8 +306,22 @@ pub async fn handle_voice_tool(
             if args.get("image_id").and_then(Value::as_str).is_some() {
                 return error("Image references are not supported in this build.");
             }
+            // A pronoun is never a name candidate — it must not fuzzy- or
+            // phonetic-match an agent ("it" shares a code with "Tavi").
+            if is_contextual_agent_reference(&normalize_reference(&to)) {
+                return error("That did not name an agent — say the callsign, e.g. \"to Keno\".");
+            }
+            // The voice tier rescues a Germanized callsign ("Kino" for Keno)
+            // before the peer send resolves the recipient by exact id/name.
+            let Some(card) = host.voice_resolve_agent(&to) else {
+                return json!({
+                    "ok": false,
+                    "error": format!("No open PaintADE agent named {to} was found."),
+                    "availableAgents": host.snapshot().agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                });
+            };
             match host.send_user(SendArgs {
-                target: to,
+                target: card.id,
                 text,
                 conversation_id: clean(args.get("conversation_id"), 160),
                 reply_to: clean(args.get("reply_to"), 160),
@@ -222,17 +334,28 @@ pub async fn handle_voice_tool(
             let Some(name) = clean(args.get("name"), 120) else {
                 return error("name is required.");
             };
-            match host.focus_agent(&name) {
-                Ok(()) => {
-                    let card = host.voice_resolve_agent(&name);
-                    json!({
+            // Same contextual gate as the close/send paths — "focus it"
+            // cannot drift-match a real callsign.
+            if is_contextual_agent_reference(&normalize_reference(&name)) {
+                return error("That did not name an agent — say the callsign, e.g. \"focus Keno\".");
+            }
+            // Resolve through the voice tier first — the response names the
+            // real card, so a rescued "Kino" still reads back as Keno.
+            match host.voice_resolve_agent(&name) {
+                Some(card) => match host.focus_agent(&card.id) {
+                    Ok(()) => json!({
                         "ok": true,
                         "mode": "focus",
-                        "agent": card.as_ref().map(|c| c.name.as_str()).unwrap_or(&name),
+                        "agent": card.name.as_str(),
                         "message": "Focus mode is active; other cards are rows on the right.",
-                    })
-                }
-                Err(_) => error(format!("No open PaintADE agent named {name} was found.")),
+                    }),
+                    Err(peer_error) => error(format!("{peer_error}")),
+                },
+                None => json!({
+                    "ok": false,
+                    "error": format!("No open PaintADE agent named {name} was found."),
+                    "availableAgents": host.snapshot().agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                }),
             }
         }
         "paintade_close_agent" => {
@@ -441,6 +564,27 @@ mod tests {
         assert_eq!(clean(Some(&json!("abcdef")), 3).as_deref(), Some("abc"));
         assert_eq!(clean(Some(&json!(42)), 80), None);
         assert_eq!(clean(None, 80), None);
+    }
+
+    #[test]
+    fn normalize_reference_collapses_punctuation_and_case() {
+        assert_eq!(normalize_reference("  Den  Agenten! "), "den agenten");
+        assert_eq!(normalize_reference("Keno."), "keno");
+        assert_eq!(normalize_reference(""), "");
+    }
+
+    #[test]
+    fn contextual_references_gate_before_fuzzy() {
+        // Pronouns must reach the focused/sole fallback, never a name match.
+        for word in ["it", "ihn", "den agenten", "diesen da", "the one"] {
+            assert!(is_contextual_agent_reference(&normalize_reference(word)), "{word}");
+        }
+        assert!(!is_contextual_agent_reference("keno"));
+        assert!(!is_contextual_agent_reference("kino"));
+        for word in ["den browser", "diese karte", "it", "browser"] {
+            assert!(is_contextual_browser_reference(&normalize_reference(word)), "{word}");
+        }
+        assert!(!is_contextual_browser_reference("github"));
     }
 
     #[test]

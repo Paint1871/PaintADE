@@ -2187,14 +2187,43 @@ impl DesktopHost {
         });
     }
 
+    /// `WindowManager.controller(named:)` parity — the shared target resolver
+    /// for peer sends, bridge/CLI commands and Tauri commands: exact stable
+    /// id first (peers address each other by id), then a UNIQUE id prefix of
+    /// ≥ 8 chars (prefix comfort, never a guessing back door — an ambiguous
+    /// prefix matches nothing), then the display name — exact, then an
+    /// edit-distance rescue that refuses ties instead of guessing.
     fn resolve_target(&self, target: &str) -> Result<AgentCard, PeerError> {
+        let needle = target.trim();
         let agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(agent) = agents.values().find(|agent| agent.card.id == needle) {
+            return Ok(agent.card.clone());
+        }
+        if needle.chars().count() >= 8 {
+            let lower = needle.to_lowercase();
+            let mut prefixes = agents
+                .values()
+                .filter(|agent| agent.card.id.to_lowercase().starts_with(&lower));
+            match (prefixes.next(), prefixes.next()) {
+                (Some(only), None) => return Ok(only.card.clone()),
+                (Some(_), Some(_)) => return Err(PeerError::NotFound),
+                _ => {}
+            }
+        }
+        if let Some(agent) = agents
+            .values()
+            .find(|agent| paintade_core::display_names_equal(&agent.card.name, needle))
+        {
+            return Ok(agent.card.clone());
+        }
+        let pool: Vec<String> = agents
+            .values()
+            .map(|agent| agent.card.name.clone())
+            .collect();
+        let resolved = paintade_core::fuzzy_match_unique(needle, &pool).ok_or(PeerError::NotFound)?;
         agents
             .values()
-            .find(|agent| {
-                agent.card.id == target
-                    || paintade_core::display_names_equal(&agent.card.name, target)
-            })
+            .find(|agent| agent.card.name == resolved)
             .map(|agent| agent.card.clone())
             .ok_or(PeerError::NotFound)
     }
@@ -3513,8 +3542,24 @@ impl DesktopHost {
     // Voice-surface helpers — the Realtime tool layer shares the same host
     // internals as typed commands and MCP so gates stay identical.
 
+    /// `Phonetics.resolve` parity for the voice surface: exact id/name first,
+    /// then Levenshtein, then a unique Kölner-code match — STT Germanizes the
+    /// English callsigns ("Kino" for Keno). The peer path stays exact; only
+    /// the user-facing resolver rescues misheard names.
     pub(crate) fn voice_resolve_agent(&self, target: &str) -> Option<AgentCard> {
-        self.resolve_target(target).ok()
+        if let Ok(card) = self.resolve_target(target) {
+            return Some(card);
+        }
+        let agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+        let pool: Vec<String> = agents
+            .values()
+            .map(|agent| agent.card.name.clone())
+            .collect();
+        let resolved = paintade_core::phonetics_resolve(target, &pool)?;
+        agents
+            .values()
+            .find(|agent| agent.card.name == resolved)
+            .map(|agent| agent.card.clone())
     }
 
     /// `GrokConfirmationGate` parity: completed user utterances may only
@@ -8731,6 +8776,86 @@ mod tests {
             depth: 0,
             mcp_lease: None,
         }
+    }
+
+    /// `controller(named:)`/`Phonetics.resolve` parity for the voice surface:
+    /// exact id/name wins, then a unique id prefix, then edit distance, then
+    /// a unique Kölner code — a Germanized STT spelling ("Kino" for Keno)
+    /// resolves to the real card, while an ambiguous or unrelated word
+    /// resolves nothing.
+    #[test]
+    fn voice_resolve_agent_rescues_stt_drift() {
+        let dir = probe_temp_dir("voice-resolve");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        {
+            let mut agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            agents.insert(
+                "agent-one-id".to_string(),
+                test_agent("agent-one-id", "Keno", "codex"),
+            );
+            agents.insert(
+                "agent-two-id".to_string(),
+                test_agent("agent-two-id", "Tavi", "codex"),
+            );
+        }
+
+        // Exact tiers stay deterministic: ids and case-insensitive names.
+        assert_eq!(
+            host.voice_resolve_agent("agent-two-id").map(|card| card.id),
+            Some("agent-two-id".to_string())
+        );
+        assert_eq!(
+            host.voice_resolve_agent("KENO").map(|card| card.name),
+            Some("Keno".to_string())
+        );
+
+        // A unique id prefix (≥ 8 chars) resolves like in Swift.
+        assert_eq!(
+            host.voice_resolve_agent("agent-two").map(|card| card.name),
+            Some("Tavi".to_string())
+        );
+
+        // The reported STT drift: one substitution lands in the distance tier.
+        assert_eq!(
+            host.voice_resolve_agent("Kino").map(|card| card.id),
+            Some("agent-one-id".to_string())
+        );
+
+        // Unrelated words and sub-2-char inputs resolve nothing.
+        assert!(host.voice_resolve_agent("rockt").is_none());
+        assert!(host.voice_resolve_agent("k").is_none());
+
+        // The shared resolver (peer sends, CLI, commands) carries the same
+        // id/prefix/name tiers — only the Kölner tier is voice-specific.
+        assert_eq!(
+            host.resolve_target("Kino").map(|card| card.id).ok(),
+            Some("agent-one-id".to_string())
+        );
+        assert!(host.resolve_target("agent-o").is_err()); // prefix too short
+    }
+
+    /// The distance rescue refuses ties: "keno2" is one edit from both
+    /// "Keno" and "Keno 2" — the resolver must not pick arbitrarily.
+    #[test]
+    fn resolve_target_refuses_ambiguous_fuzzy() {
+        let dir = probe_temp_dir("resolve-tie");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        {
+            let mut agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+            agents.insert("a-1".to_string(), test_agent("a-1", "Keno", "codex"));
+            agents.insert("a-2".to_string(), test_agent("a-2", "Keno 2", "codex"));
+        }
+        assert!(host.resolve_target("keno2").is_err());
+        assert!(host.voice_resolve_agent("keno2").is_none());
+        // …while the unambiguous drift still resolves.
+        assert_eq!(
+            host.resolve_target("kenoo").map(|card| card.id).ok(),
+            Some("a-1".to_string())
+        );
     }
 
     /// `rename <name> to <new>` — the card, the persisted layout and the

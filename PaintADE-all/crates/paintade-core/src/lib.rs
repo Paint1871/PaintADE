@@ -6,6 +6,7 @@ mod memory_index;
 mod naming;
 mod paths;
 mod peer;
+mod phonetics;
 mod process;
 mod project;
 mod retention;
@@ -20,6 +21,7 @@ pub use naming::{
     allocate_callsign, display_names_equal, next_available, unique_display_name,
     GLOBAL_SPAWN_CEILING, MAX_AGENT_NAME_LENGTH, NAME_POOL, PEER_SPAWN_DEPTH_CEILING,
 };
+pub use phonetics::{cologne_code, fuzzy_match, fuzzy_match_unique, phonetics_resolve};
 pub use paths::{
     audit_log, backgrounds_dir, boards_dir, bridge_dir, config_path, image_artifacts_dir,
     is_valid_app_support_override, mcp_dir, resolved_root, sessions_db, HostOs, PathResolver,

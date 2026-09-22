@@ -18,7 +18,7 @@ import { AttentionInbox } from "./AttentionInbox";
 import { pushAttention, type AttentionItem } from "./attention";
 import { providerShowsActivity, showsWaiting } from "./activity";
 import { fuzzyRank } from "./search";
-import { parseDockIntent, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
+import { parseDockIntent, phoneticsResolve, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
 import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
@@ -976,15 +976,46 @@ function App() {
       })
       .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   };
+  /// `WindowManager.controller(named:)` parity over all open agent cards
+  /// (the caller applies project visibility): exact id → a UNIQUE id prefix
+  /// of ≥ 8 chars → `Phonetics.resolve` on the names, which rescues a
+  /// dictated callsign STT Germanized ("Kino" for Keno).
+  const resolveAgentCard = (raw: string): AgentCard | undefined => {
+    const trimmed = raw.trim();
+    const needle = trimmed.toLocaleLowerCase();
+    const byId = snapshot.agents.find((agent) => agent.id === trimmed);
+    if (byId) return byId;
+    if (needle.length >= 8) {
+      const prefixed = snapshot.agents.filter((agent) => agent.id.toLocaleLowerCase().startsWith(needle));
+      // An ambiguous prefix deliberately matches nothing — never fall
+      // through to name matching with an almost-id.
+      if (prefixed.length > 1) return undefined;
+      if (prefixed.length === 1) return prefixed[0];
+    }
+    const name = phoneticsResolve(needle, snapshot.agents.map((agent) => agent.name));
+    return name ? snapshot.agents.find((agent) => agent.name === name) : undefined;
+  };
   /// VoiceCoordinator.resolve parity: an intent name resolves to a visible
-  /// agent card first, then a browser card; a match on a hidden project page
-  /// is reported separately so the failure stays honest.
+  /// agent card first, then a browser card; a rescued agent match on another
+  /// project page is reported separately so the failure stays honest, and
+  /// browser titles get the voice resolver's substring tier (≥ 3 chars so a
+  /// stray syllable cannot hijack a focus command).
   const resolveFocusTarget = (raw: string) => {
-    const needle = raw.trim().toLocaleLowerCase();
-    const agent = visibleAgents.find((agent) => agent.id === raw.trim() || agent.name.toLocaleLowerCase() === needle);
-    const browser = snapshot.browsers.find((card) => card.id === raw.trim() || card.title.toLocaleLowerCase() === needle);
-    const hidden = agent || browser ? undefined : snapshot.agents.find((agent) => agent.name.toLocaleLowerCase() === needle);
-    return { agent, browser, hidden };
+    const trimmed = raw.trim();
+    const needle = trimmed.toLocaleLowerCase();
+    const agent = visibleAgents.find((agent) => agent.id === trimmed || agent.name.toLocaleLowerCase() === needle);
+    const browser = snapshot.browsers.find((card) => card.id === trimmed || card.title.toLocaleLowerCase() === needle);
+    if (agent || browser) return { agent, browser, hidden: undefined };
+    const rescued = resolveAgentCard(raw);
+    if (rescued) {
+      return agentVisibleInProject(rescued.workspace, snapshot.current_project_path)
+        ? { agent: rescued, browser: undefined, hidden: undefined }
+        : { agent: undefined, browser: undefined, hidden: rescued };
+    }
+    const partial = needle.length >= 3
+      ? snapshot.browsers.find((card) => card.title.toLocaleLowerCase().includes(needle))
+      : undefined;
+    return { agent: undefined, browser: partial, hidden: undefined };
   };
   /// VoiceCoordinator.missingAgentMessage parity — name the open agents so
   /// the user can correct the command instead of guessing.
@@ -1100,7 +1131,10 @@ function App() {
           updateFeedback(entryId, "cancelled", "Okay, I won't do that.");
           break;
         case "send": {
-          const agent = snapshot.agents.find((a) => a.name.toLocaleLowerCase() === intent.name.toLocaleLowerCase());
+          // `controller(named:)` parity — id, unique prefix, then
+          // `Phonetics.resolve`; the raw transcript spelling ("Kino" for
+          // Keno) resolves before `send_user` re-checks the exact tier.
+          const agent = resolveAgentCard(intent.name);
           if (agent) deliverTask(agent.name, intent.text, entryId);
           else updateFeedback(entryId, "failed", missingAgentMessage(intent.name));
           break;
@@ -1244,7 +1278,9 @@ function App() {
     let body = text;
     if (routed) {
       const head = routed[2].trim();
-      const named = snapshot.agents.find((agent) => agent.name.toLocaleLowerCase() === head.toLocaleLowerCase());
+      // `controller(named:)` parity — the head names an agent, so a
+      // transcript spelling ("Kino: …") resolves to Keno instead of failing.
+      const named = resolveAgentCard(head);
       if (named) {
         target = named.name;
         body = routed[3].trim();
