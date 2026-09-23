@@ -28,12 +28,17 @@ fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<
         let mut chunk = [0u8; 8192];
         loop {
             match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     if buffer.len() < STREAM_CAP {
                         buffer.extend_from_slice(&chunk[..n.min(STREAM_CAP - buffer.len())]);
                     }
                 }
+                // A signal can interrupt a blocking read mid-drain —
+                // bailing here would stall the writer on a full pipe,
+                // which is the deadlock this thread exists to prevent.
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
         buffer
