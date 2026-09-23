@@ -151,7 +151,14 @@ fn ensure_excluded(common_dir: &Path) -> Result<(), String> {
     let info = common_dir.join("info");
     std::fs::create_dir_all(&info).map_err(|_| "cannot create .git/info".to_string())?;
     let exclude = info.join("exclude");
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    // Only a missing file means "no rules yet" — a real read error must not
+    // masquerade as an empty file or the append below would clobber every
+    // exclude rule the user already had.
+    let existing = match std::fs::read_to_string(&exclude) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("cannot read .git/info/exclude: {err}")),
+    };
     if existing.lines().any(|line| line.trim() == EXCLUDE_LINE) {
         return Ok(());
     }
@@ -214,11 +221,22 @@ pub fn prepare(workspace: &Path, callsign: &str) -> Result<PathBuf, String> {
     };
 
     let path_arg = path.to_string_lossy().to_string();
-    git_stdout(
+    let outcome = git_stdout(
         &context.main_root,
         &["worktree", "add", &path_arg, "-b", &branch, &base],
-    )?;
-    ensure_excluded(&context.common_dir)?;
+    )
+    .and_then(|_| ensure_excluded(&context.common_dir));
+    if let Err(err) = outcome {
+        // Either `worktree add` died halfway (it reads info/exclude itself
+        // and can leave the new branch behind) or the exclude update
+        // failed after the checkout materialized — a spawn error must not
+        // leak git state. `worktree remove` on a missing/partial checkout
+        // is a harmless no-op, and `branch -D` refuses if the ref is still
+        // checked out somewhere, so this ordering is fail-closed.
+        let _ = git_stdout(&context.main_root, &["worktree", "remove", &path_arg]);
+        let _ = git_stdout(&context.main_root, &["branch", "-D", &branch]);
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -941,5 +959,78 @@ mod tests {
             err.contains("no paintade branch"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn prepare_rolls_back_branch_when_add_fails_midway() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        // `.git/info/exclude` as a directory makes `git worktree add` itself
+        // die after it already created `paintade/keno` — prepare must not
+        // leave that branch behind.
+        let exclude = tmp.path().join(".git/info/exclude");
+        if exclude.is_file() {
+            std::fs::remove_file(&exclude).unwrap();
+        }
+        std::fs::create_dir(&exclude).unwrap();
+        let err = prepare(tmp.path(), "Keno").unwrap_err();
+        assert!(err.contains("git"), "unexpected error: {err}");
+        assert!(!tmp.path().join(".paintade/worktrees/keno").exists());
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/keno"
+            ]
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_rolls_back_checkout_when_exclude_update_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        // A read-only exclude lets `worktree add` (which only reads it)
+        // succeed but fails our append — prepare must remove the fresh
+        // checkout and branch instead of leaving them behind.
+        let exclude = tmp.path().join(".git/info/exclude");
+        std::fs::write(&exclude, "# user rules\n").unwrap();
+        std::fs::set_permissions(&exclude, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = prepare(tmp.path(), "Keno").unwrap_err();
+        std::fs::set_permissions(&exclude, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(err.contains("exclude"), "unexpected error: {err}");
+        assert!(!tmp.path().join(".paintade/worktrees/keno").exists());
+        assert!(git_stdout(
+            tmp.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/paintade/keno"
+            ]
+        )
+        .is_err());
+        // and the user's file content survived untouched
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), "# user rules\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_excluded_preserves_file_on_read_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let exclude = tmp.path().join(".git/info/exclude");
+        std::fs::write(&exclude, "*.secret\n").unwrap();
+        std::fs::set_permissions(&exclude, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = ensure_excluded(&tmp.path().join(".git")).unwrap_err();
+        std::fs::set_permissions(&exclude, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(err.contains("cannot read"), "unexpected error: {err}");
+        // A read failure must not rewrite the file as if it were empty.
+        assert_eq!(std::fs::read_to_string(&exclude).unwrap(), "*.secret\n");
     }
 }
