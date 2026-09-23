@@ -442,6 +442,20 @@ pub fn merge(
             if slug.is_empty() {
                 return Err(format!("{raw:?} produces no usable worktree name"));
             }
+            // An explicit name must still resolve to a managed checkout —
+            // otherwise any hand-made `paintade/<slug>` branch would enter
+            // the merge-and-cleanup pipeline without a worktree behind it.
+            let managed = managed_slugs(&context)?;
+            if !managed.iter().any(|candidate| candidate == &slug) {
+                return Err(format!(
+                    "no managed worktree named {slug}{}",
+                    if managed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — managed: {}", managed.join(", "))
+                    }
+                ));
+            }
             slug
         }
         None => {
@@ -956,7 +970,27 @@ mod tests {
         assert!(err.contains("no usable"), "unexpected error: {err}");
         let err = merge(tmp.path(), Some("nope"), &[]).unwrap_err();
         assert!(
-            err.contains("no paintade branch"),
+            err.contains("no managed worktree"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn merge_rejects_hand_made_paintade_branch() {
+        // A `paintade/<slug>` branch without a managed checkout must not
+        // enter the merge-and-cleanup pipeline — the branch prefix alone is
+        // not proof the worktree is ours.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        assert!(Command::new("git")
+            .args(["branch", "paintade/rogue"])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success());
+        let err = merge(tmp.path(), Some("rogue"), &[]).unwrap_err();
+        assert!(
+            err.contains("no managed worktree"),
             "unexpected error: {err}"
         );
     }
