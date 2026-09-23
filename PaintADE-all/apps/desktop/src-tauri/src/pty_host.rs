@@ -129,10 +129,11 @@ impl PtyRegistry {
         id: &str,
         data: &[u8],
         message_id: Option<&str>,
+        kind: paintade_pty::ProgrammaticInput,
         on_flush: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<paintade_pty::ProgrammaticOutcome, String> {
         self.session(id)?
-            .deliver_programmatic(data, message_id, on_flush)
+            .deliver_programmatic(data, message_id, kind, on_flush)
             .map_err(|err| err.to_string())
     }
 

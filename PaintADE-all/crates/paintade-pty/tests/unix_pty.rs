@@ -9,7 +9,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use paintade_pty::{
-    spawn, terminate_tree, FailureKind, LaunchState, PtyEvent, SpawnRequest, StatusSnapshot,
+    spawn, terminate_tree, FailureKind, LaunchState, ProgrammaticInput, PtyEvent, SpawnRequest,
+    StatusSnapshot,
 };
 use tempfile::TempDir;
 
@@ -359,6 +360,7 @@ exec sleep 30
         .deliver_programmatic(
             b"queued task body\r",
             Some("msg-queue-1"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = first_tx.send(delivered);
             })),
@@ -376,6 +378,7 @@ exec sleep 30
         .deliver_programmatic(
             b"second task body\r",
             Some("msg-queue-2"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = flush_tx.send(delivered);
             })),
@@ -418,6 +421,114 @@ exec sleep 30
 }
 
 #[test]
+fn user_task_never_takes_the_peer_force_window() {
+    // Contract: only the fixed inbox wake-up may force-send on the
+    // "provider looks idle" heuristic. A user task body carries a message
+    // id too — for dedupe and the receipt — but must queue behind a real
+    // prompt permit like before the gate existed.
+    let dir = TempDir::new().unwrap();
+    let shell = fake_shell(dir.path());
+    let provider = dir.path().join("quiet-provider");
+    write_exec(
+        &provider,
+        r#"#!/bin/sh
+printf 'Grok Build 1.0.0 [stable]\n'
+IFS= read -r line
+printf 'A:%s\n' "$line" >> "$PAINTADE_TEST_IN"
+printf 'processing\n'
+IFS= read -r line
+printf 'B:%s\n' "$line" >> "$PAINTADE_TEST_IN"
+exec sleep 30
+"#,
+    );
+    let captured = dir.path().join("delivered.bin");
+    let request = SpawnRequest {
+        agent_id: "agent-gate".into(),
+        command: Some(provider.display().to_string()),
+        provider_label: Some("Grok".into()),
+        workspace: Some(dir.path().to_path_buf()),
+        extra_env: vec![("PAINTADE_TEST_IN".into(), captured.display().to_string())],
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(5),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = spawn(request).unwrap();
+    recv_until(&rx, Duration::from_secs(4), |event| {
+        matches!(
+            event,
+            PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
+        )
+    });
+    // The launch-armed permit delivers the first user task immediately —
+    // the strict path is still preferred for both input kinds.
+    let first = session
+        .deliver_programmatic(
+            b"first\r",
+            Some("msg-gate-1"),
+            ProgrammaticInput::UserTask,
+            None,
+        )
+        .unwrap();
+    assert_eq!(first, paintade_pty::ProgrammaticOutcome::Written);
+    // "processing" is the provider's last output; once the busy window
+    // passes the session is quiet but no prompt ever re-arms the permit.
+    recv_until(
+        &rx,
+        Duration::from_secs(4),
+        |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
+    );
+    std::thread::sleep(Duration::from_secs(6));
+    // A peer wake on the empty queue takes the force window — the provider
+    // is launched and no longer busy.
+    let wake = session
+        .deliver_programmatic(
+            b"wake\r",
+            Some("msg-gate-2"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        wake,
+        paintade_pty::ProgrammaticOutcome::Written,
+        "the inbox wake-up may force-send to a launched, quiet provider"
+    );
+    // The same quiet provider must refuse a user task body — it queues and
+    // nothing reaches the PTY until a real prompt appears.
+    let (user_tx, user_rx) = std::sync::mpsc::channel();
+    let queued = session
+        .deliver_programmatic(
+            b"user body\r",
+            Some("msg-gate-3"),
+            ProgrammaticInput::UserTask,
+            Some(Box::new(move |delivered| {
+                let _ = user_tx.send(delivered);
+            })),
+        )
+        .unwrap();
+    assert_eq!(
+        queued,
+        paintade_pty::ProgrammaticOutcome::Queued,
+        "a user task must wait for a real prompt permit, not the force window"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    let bytes = fs::read(&captured).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("A:first"), "first body delivered: {text:?}");
+    assert!(text.contains("B:wake"), "peer wake force-sent: {text:?}");
+    assert!(
+        !text.contains("user body"),
+        "user task body must never be force-written: {text:?}"
+    );
+    assert!(
+        user_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the queued task's receipt must stay pending"
+    );
+    session.close();
+}
+
+#[test]
 fn bounded_queue_rejects_past_capacity_and_dedupes_message_ids() {
     // `maximumPendingInputs` = 32; a duplicate peer message id is a no-op,
     // and the 33rd distinct body fails the receipt with `false`.
@@ -455,6 +566,7 @@ exec sleep 30
         .deliver_programmatic(
             b"body 0\r",
             Some("msg-0"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = first_tx.send(delivered);
             })),
@@ -476,6 +588,7 @@ exec sleep 30
             .deliver_programmatic(
                 format!("body {index}\r").as_bytes(),
                 Some(&format!("msg-{index}")),
+                ProgrammaticInput::PeerWake,
                 None,
             )
             .unwrap();
@@ -487,7 +600,12 @@ exec sleep 30
     }
     // Same message id does not queue a second PTY line.
     let deduped = session
-        .deliver_programmatic(b"body again\r", Some("msg-1"), None)
+        .deliver_programmatic(
+            b"body again\r",
+            Some("msg-1"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
         .unwrap();
     assert_eq!(deduped, paintade_pty::ProgrammaticOutcome::Queued);
     // A redelivery of an already-written message reports the prior outcome
@@ -497,6 +615,7 @@ exec sleep 30
         .deliver_programmatic(
             b"body 0 again\r",
             Some("msg-0"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = delivered_tx.send(delivered);
             })),
@@ -516,6 +635,7 @@ exec sleep 30
         .deliver_programmatic(
             b"body 33\r",
             Some("msg-33"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = flush_tx.send(delivered);
             })),
@@ -576,7 +696,12 @@ exec sleep 60
     // A ready-but-deaf provider force-wakes on the queue: the delivery call
     // enqueues behind the stalled writes and still returns immediately.
     let started = Instant::now();
-    let _ = session.deliver_programmatic(b"task\r", Some("msg-deaf"), None);
+    let _ = session.deliver_programmatic(
+        b"task\r",
+        Some("msg-deaf"),
+        ProgrammaticInput::PeerWake,
+        None,
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "programmatic delivery must not block on a wedged child"
@@ -714,6 +839,7 @@ exec sleep 30
         .deliver_programmatic(
             b"echo should-not-run\r",
             Some("msg-plain"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = flush_tx.send(delivered);
             })),
@@ -766,7 +892,12 @@ exec sleep 30
     // through to the queue — post-launch non-prompt output invalidates a
     // live permit. Both are legal; only a rejection breaks the test's setup.
     let first = session
-        .deliver_programmatic(b"first\r", Some("msg-close-1"), None)
+        .deliver_programmatic(
+            b"first\r",
+            Some("msg-close-1"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
         .unwrap();
     assert_ne!(first, paintade_pty::ProgrammaticOutcome::Failed);
     if first == paintade_pty::ProgrammaticOutcome::Written {
@@ -786,6 +917,7 @@ exec sleep 30
         .deliver_programmatic(
             b"second\r",
             Some("msg-close-2"),
+            ProgrammaticInput::PeerWake,
             Some(Box::new(move |delivered| {
                 let _ = flush_tx.send(delivered);
             })),
@@ -833,11 +965,21 @@ exec sleep 30
     });
     let huge = "x".repeat(40_000) + "\r";
     let outcome = session
-        .deliver_programmatic(huge.as_bytes(), Some("msg-big"), None)
+        .deliver_programmatic(
+            huge.as_bytes(),
+            Some("msg-big"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
         .unwrap();
     assert_eq!(outcome, paintade_pty::ProgrammaticOutcome::Failed);
     let outcome = session
-        .deliver_programmatic(b"  \r", Some("msg-empty"), None)
+        .deliver_programmatic(
+            b"  \r",
+            Some("msg-empty"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
         .unwrap();
     assert_eq!(outcome, paintade_pty::ProgrammaticOutcome::Failed);
     session.close();

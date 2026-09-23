@@ -134,6 +134,7 @@ struct Inner {
 struct PendingInput {
     data: Vec<u8>,
     message_id: Option<String>,
+    kind: ProgrammaticInput,
     enqueued_at: std::time::Instant,
     on_flush: Option<Box<dyn FnOnce(bool) + Send>>,
 }
@@ -185,6 +186,18 @@ pub enum ProgrammaticOutcome {
     Failed,
 }
 
+/// What kind of body a programmatic delivery carries. Only `PeerWake` — the
+/// fixed inbox notice — may fall back to the force-send window when the
+/// provider merely *looks* idle; a `UserTask` is arbitrary text and must
+/// wait for a real prompt permit like keyboard input does. `message_id`
+/// cannot stand in for this distinction: user tasks carry one too, for
+/// dedupe and the delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgrammaticInput {
+    UserTask,
+    PeerWake,
+}
+
 impl PtySession {
     pub fn agent_id(&self) -> &str {
         &self.inner.agent_id
@@ -203,6 +216,7 @@ impl PtySession {
         &self,
         data: &[u8],
         message_id: Option<&str>,
+        kind: ProgrammaticInput,
         on_flush: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<ProgrammaticOutcome, PtyError> {
         if self.inner.shutdown.load(Ordering::SeqCst) {
@@ -274,7 +288,7 @@ impl PtySession {
                 // `isReadyForInput` is sticky once the provider launch was
                 // observed; the live permit is only the strict fast path.
                 let launched = self.inner.ready.load(Ordering::SeqCst);
-                if message_id.is_some()
+                if kind == ProgrammaticInput::PeerWake
                     && crate::readiness::PeerWakeForcePolicy::should_force_wake(
                         launched, launched, activity,
                     )
@@ -300,6 +314,7 @@ impl PtySession {
             queue.push_back(PendingInput {
                 data: data.to_vec(),
                 message_id: message_id.map(str::to_owned),
+                kind,
                 enqueued_at: std::time::Instant::now(),
                 on_flush,
             });
@@ -605,7 +620,7 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .consume()
-        || (pending.message_id.is_some()
+        || (pending.kind == ProgrammaticInput::PeerWake
             && crate::readiness::PeerWakeForcePolicy::should_force_wake(
                 launched,
                 launched,

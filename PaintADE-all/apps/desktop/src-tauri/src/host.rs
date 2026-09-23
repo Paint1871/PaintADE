@@ -2345,6 +2345,7 @@ impl DesktopHost {
                 &message.target_agent_id,
                 payload.as_bytes(),
                 Some(&message.id),
+                paintade_pty::ProgrammaticInput::UserTask,
                 Some(Box::new(move |delivered| {
                     let host = DesktopHost { inner };
                     // `handlePeerDeliveryReceipt` parity: `true` marks the
@@ -2422,6 +2423,7 @@ impl DesktopHost {
                 &message.target_agent_id,
                 payload.as_bytes(),
                 Some(&message.id),
+                paintade_pty::ProgrammaticInput::PeerWake,
                 Some(Box::new(move |delivered| {
                     let host = DesktopHost { inner };
                     if delivered {

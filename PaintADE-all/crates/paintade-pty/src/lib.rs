@@ -31,8 +31,8 @@ pub use readiness::{
     ProviderInputPermit, ProviderLaunchReadiness, ProviderPromptEvidence,
 };
 pub use session::{
-    bootstrap_shell, spawn, unix_pty_supported, ProgrammaticOutcome, PtyEvent, PtySession,
-    SpawnRequest, EXEC_HANDOFF_DELAY, MAX_EVENT_PAYLOAD, PROVIDER_LAUNCH_TIMEOUT,
+    bootstrap_shell, spawn, unix_pty_supported, ProgrammaticInput, ProgrammaticOutcome, PtyEvent,
+    PtySession, SpawnRequest, EXEC_HANDOFF_DELAY, MAX_EVENT_PAYLOAD, PROVIDER_LAUNCH_TIMEOUT,
 };
 pub use status::{FailureKind, LaunchState, StatusSnapshot};
 pub use workspace::{resolve_cwd, validate_workspace};
