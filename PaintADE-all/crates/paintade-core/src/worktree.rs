@@ -221,21 +221,33 @@ pub fn prepare(workspace: &Path, callsign: &str) -> Result<PathBuf, String> {
     };
 
     let path_arg = path.to_string_lossy().to_string();
-    let outcome = git_stdout(
+    match git_stdout(
         &context.main_root,
         &["worktree", "add", &path_arg, "-b", &branch, &base],
-    )
-    .and_then(|_| ensure_excluded(&context.common_dir));
-    if let Err(err) = outcome {
-        // Either `worktree add` died halfway (it reads info/exclude itself
-        // and can leave the new branch behind) or the exclude update
-        // failed after the checkout materialized — a spawn error must not
-        // leak git state. `worktree remove` on a missing/partial checkout
-        // is a harmless no-op, and `branch -D` refuses if the ref is still
-        // checked out somewhere, so this ordering is fail-closed.
-        let _ = git_stdout(&context.main_root, &["worktree", "remove", &path_arg]);
-        let _ = git_stdout(&context.main_root, &["branch", "-D", &branch]);
-        return Err(err);
+    ) {
+        Ok(_) => {
+            if let Err(err) = ensure_excluded(&context.common_dir) {
+                // `add` succeeded, so the checkout and branch are provably
+                // this call's own — a spawn error must not leak git state.
+                // `worktree remove` takes the clean checkout, `branch -D`
+                // the freed ref.
+                let _ = git_stdout(&context.main_root, &["worktree", "remove", &path_arg]);
+                let _ = git_stdout(&context.main_root, &["branch", "-D", &branch]);
+                return Err(err);
+            }
+        }
+        Err(err) => {
+            // `add` died halfway (it reads info/exclude itself and can
+            // leave `paintade/<slug>` behind). Git already reaps its own
+            // admin entry and checkout dir on this path — only the
+            // dangling ref is ours to delete. A worktree still registered
+            // at `path` may belong to a concurrent prepare that won this
+            // slot, so `worktree remove` must not run here; `branch -D`
+            // refuses while the ref is checked out anywhere, which keeps
+            // that winner's checkout safe.
+            let _ = git_stdout(&context.main_root, &["branch", "-D", &branch]);
+            return Err(err);
+        }
     }
     Ok(path)
 }
