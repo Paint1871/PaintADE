@@ -599,9 +599,9 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
 }
 
 /// Swift `flushNextPendingInputIfSafe`: only the queue head may write — the
-/// strict prompt permit first, then the peer force window for message-tagged
-/// entries. A denied head goes back and nothing behind it is tried; Swift
-/// never bursts queued bodies into a TUI that showed a single prompt.
+/// strict prompt permit first, then the peer force window for `PeerWake`
+/// entries only. A denied head goes back and nothing behind it is tried;
+/// Swift never bursts queued bodies into a TUI that showed a single prompt.
 #[cfg(any(unix, windows))]
 fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
     let mut pending = {
@@ -746,12 +746,17 @@ fn spawn_pending_janitor(inner: Arc<Inner>) {
                         let _ = flush_next_pending(&inner);
                     }
                 }
+                // The retry loop exists for a queued `PeerWake` head — only
+                // it may write without fresh prompt evidence via the force
+                // window. A `UserTask` head flushes on the prompt-driven
+                // path above, and anything behind a denied head cannot be
+                // reached, so only the front entry keeps the retry alive.
                 let has_peer = inner
                     .pending_inputs
                     .lock()
                     .unwrap()
-                    .iter()
-                    .any(|pending| pending.message_id.is_some());
+                    .front()
+                    .is_some_and(|pending| pending.kind == ProgrammaticInput::PeerWake);
                 if !has_peer {
                     next_retry = None;
                     retry_delay = PENDING_RETRY_MIN;
