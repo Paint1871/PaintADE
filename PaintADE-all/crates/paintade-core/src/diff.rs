@@ -215,4 +215,25 @@ mod tests {
         init_repo(tmp.path());
         assert_eq!(diff_text(tmp.path()), Some(String::new()));
     }
+
+    #[test]
+    fn large_diff_survives_a_full_pipe_buffer() {
+        // Regression: bounded_command_output once waited for the child to
+        // exit before reading its pipes — a diff past the ~64 KiB OS buffer
+        // blocked git mid-write, timed out, and reported an empty diff.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let mut big = String::new();
+        for index in 0..5000 {
+            big.push_str(&format!("line {index} with some extra content\n"));
+        }
+        std::fs::write(tmp.path().join("a.txt"), &big).unwrap();
+        let text = diff_text(tmp.path()).unwrap();
+        // ~150 KiB of diff — over the pipe buffer, under the 256 KiB cap.
+        assert!(
+            text.contains("+line 4999 with some extra content"),
+            "diff lost its tail: {} bytes",
+            text.len()
+        );
+    }
 }
