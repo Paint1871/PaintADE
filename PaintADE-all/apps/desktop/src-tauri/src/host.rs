@@ -252,10 +252,19 @@ pub struct SendArgs {
 struct AgentRuntime {
     card: AgentCard,
     depth: u32,
+    /// Identifies the spawn this row belongs to — a restart reuses the
+    /// card id, so late events from the replaced session are matched
+    /// against this counter and discarded instead of corrupting the new
+    /// spawn's card or revoking its freshly minted bridge token.
+    spawn_seq: u64,
     /// Key of the workspace MCP lease this card holds (Gemini `.agents` /
     /// Qwen `.qwen`). Released on provider exit and when the card closes.
     mcp_lease: Option<String>,
 }
+
+/// Per-process spawn counter — orders the live-map row against PTY
+/// callbacks still arriving from a session replaced under a reused id.
+static NEXT_SPAWN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// What the MCP wiring actually produced for one launch — lets capability
 /// reporting downgrade honestly when session args or a lease failed.
@@ -1611,6 +1620,7 @@ impl DesktopHost {
                 })
         });
         let id = forced_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let spawn_seq = NEXT_SPAWN_SEQ.fetch_add(1, Ordering::Relaxed);
         let permission = self
             .inner
             .config
@@ -1754,11 +1764,19 @@ impl DesktopHost {
         let status_inner = Arc::clone(&self.inner);
         let status_app = app.clone();
         let on_status = Arc::new(move |status: StatusSnapshot| {
-            if let Some(agent) = status_inner
+            let mut agents = status_inner
                 .agents
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|e| e.into_inner());
+            // A restart reuses the card id — a status still arriving from
+            // the replaced session belongs to the dead spawn and must not
+            // touch the new card's lifecycle or revoke its token.
+            let stale = agents
+                .get(&status.agent_id)
+                .is_some_and(|agent| agent.spawn_seq != spawn_seq);
+            if let Some(agent) = agents
                 .get_mut(&status.agent_id)
+                .filter(|agent| agent.spawn_seq == spawn_seq)
             {
                 agent.card.lifecycle = status.title.clone();
                 agent.card.detail = status.detail.clone();
@@ -1768,6 +1786,17 @@ impl DesktopHost {
                     agent.card.task_status = "TASK · ERROR".into();
                     agent.card.task_detail = status.detail.clone();
                 }
+            }
+            drop(agents);
+            // A failed launch leaves the card as an error tombstone while
+            // the surviving shell still holds the provider's env — its
+            // bridge token must die with the session, same as on exit.
+            if !stale && status.launch_state == paintade_pty::LaunchState::Failed {
+                status_inner
+                    .bridge_registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .revoke(&status.agent_id);
             }
             let _ = status_app.emit(
                 EVENT_SNAPSHOT,
@@ -1807,6 +1836,7 @@ impl DesktopHost {
                 AgentRuntime {
                     card: card.clone(),
                     depth,
+                    spawn_seq,
                     mcp_lease: mcp_lease.clone(),
                 },
             );
@@ -1820,6 +1850,12 @@ impl DesktopHost {
             let Some(agent) = agents.get_mut(&exit_id) else {
                 return;
             };
+            // A restart reuses the card id — an exit still arriving from
+            // the replaced session belongs to the dead spawn and must not
+            // mark the new card failed or revoke its token.
+            if agent.spawn_seq != spawn_seq {
+                return;
+            }
             // The provider is gone; its workspace lease must not outlive it
             // even though the error tombstone card stays visible.
             let lease = agent.mcp_lease.take();
@@ -7622,6 +7658,7 @@ mod tests {
                     frame: WorldFrame::default(),
                 },
                 depth: 0,
+                spawn_seq: 0,
                 mcp_lease: None,
             },
         );
@@ -7812,6 +7849,7 @@ mod tests {
                 frame: WorldFrame::default(),
             },
             depth: 0,
+            spawn_seq: 0,
             mcp_lease: None,
         };
         host.inner
@@ -8074,6 +8112,7 @@ mod tests {
                     frame: WorldFrame::default(),
                 },
                 depth: 0,
+                spawn_seq: 0,
                 mcp_lease: None,
             },
         );
@@ -8352,6 +8391,7 @@ mod tests {
                     frame: WorldFrame::default(),
                 },
                 depth: 0,
+                spawn_seq: 0,
                 mcp_lease: None,
             },
         );
@@ -8491,6 +8531,7 @@ mod tests {
                         frame: WorldFrame::default(),
                     },
                     depth: 0,
+                    spawn_seq: 0,
                     mcp_lease: None,
                 },
             );
@@ -8572,6 +8613,7 @@ mod tests {
                         frame: WorldFrame::default(),
                     },
                     depth: 0,
+                    spawn_seq: 0,
                     mcp_lease: None,
                 },
             );
@@ -8809,6 +8851,7 @@ mod tests {
                 frame: WorldFrame::default(),
             },
             depth: 0,
+            spawn_seq: 0,
             mcp_lease: None,
         }
     }
