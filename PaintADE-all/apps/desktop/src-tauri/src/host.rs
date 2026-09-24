@@ -6215,6 +6215,59 @@ pub fn voice_stop(app: AppHandle, host: State<'_, DesktopHost>) {
     host.inner.voice.stop_realtime(&app);
 }
 
+/// Dictation hold start — the mic records until `voice_dictate_stop`.
+/// Refuses while a Realtime session owns the microphone, same gate as
+/// `voice_start` so the two voice surfaces never run concurrently.
+#[tauri::command]
+pub fn voice_dictate_start(host: State<'_, DesktopHost>) -> Result<(), String> {
+    let config = host
+        .inner
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !config.voice_interface_enabled {
+        return Err("Voice is disabled — enable it in Settings → Voice.".into());
+    }
+    host.inner.voice.start_dictation()
+}
+
+/// Dictation hold release — stops the mic, uploads the clip to xAI STT and
+/// returns the transcript for the webview to run through the dock intent
+/// path. A release without a matching press is an empty string, not an
+/// error, so a stale `voice:dictate` event cannot fail loudly.
+#[tauri::command]
+pub async fn voice_dictate_stop(host: State<'_, DesktopHost>) -> Result<String, String> {
+    let Some(pcm) = host.inner.voice.take_dictation() else {
+        return Ok(String::new());
+    };
+    // Keyterm bias: the recognizer's weakest spot is exactly the vocabulary
+    // a dictate command needs — open agent names first, then the callsign
+    // pool and provider labels (SpeechVocabulary.grokSTTKeyTerms parity).
+    let mut terms: Vec<String> = {
+        let agents = host.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+        agents
+            .values()
+            .map(|agent| agent.card.name.clone())
+            .collect()
+    };
+    terms.extend(paintade_core::NAME_POOL.iter().map(|name| name.to_string()));
+    terms.extend(
+        [
+            "Codex", "Claude", "Gemini", "Grok", "Qwen", "OpenCode", "PaintADE",
+        ]
+        .iter()
+        .map(|label| label.to_string()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    terms.retain(|term| seen.insert(term.to_lowercase()));
+    host.inner
+        .voice
+        .transcribe_dictation(&pcm, &terms)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn voice_speak(
     app: AppHandle,
@@ -7292,21 +7345,27 @@ pub fn media_watch(app: AppHandle, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The currently registered global push-to-talk accelerator, so re-binding
+/// The currently registered global hold-key accelerators, so re-binding
 /// unregisters exactly what we own instead of touching other shortcuts.
+/// Each binding carries its own handler — the plugin invokes a registered
+/// shortcut's handler AND the builder-level global one, so a shared global
+/// handler cannot tell the two keys apart; per-shortcut handlers can.
 static PTT_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> =
     std::sync::Mutex::new(None);
+static DICTATE_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> =
+    std::sync::Mutex::new(None);
 
-/// (Re)bind the hold-to-talk global shortcut. The webview only supplies an
-/// accelerator string ("F6", "CommandOrControl+Alt+V") — parsing,
-/// registration and the press/release events stay host-side, and a held
-/// shortcut emits `voice:ptt` `true`/`false` for the webview to start and
-/// stop the Realtime session.
-#[tauri::command]
-pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
+fn bind_hold_key(
+    app: &AppHandle,
+    slot: &std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
+    enabled: bool,
+    shortcut: &str,
+    event: &'static str,
+) -> Result<(), String> {
+    use tauri::Emitter;
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
-    let mut current = PTT_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = current.take() {
         let _ = manager.unregister(existing);
     }
@@ -7318,10 +7377,33 @@ pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result
         .parse()
         .map_err(|_| "Shortcut is not a valid accelerator.".to_string())?;
     manager
-        .register(parsed)
+        .on_shortcut(parsed, move |app, _shortcut, press| {
+            let _ = app.emit(
+                event,
+                press.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed,
+            );
+        })
         .map_err(|_| "Shortcut is already taken by another app.".to_string())?;
     *current = Some(parsed);
     Ok(())
+}
+
+/// (Re)bind the hold-to-talk global shortcut. The webview only supplies an
+/// accelerator string ("F6", "CommandOrControl+Alt+V") — parsing,
+/// registration and the press/release events stay host-side, and a held
+/// shortcut emits `voice:ptt` `true`/`false` for the webview to start and
+/// stop the Realtime session.
+#[tauri::command]
+pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
+    bind_hold_key(&app, &PTT_SHORTCUT, enabled, &shortcut, "voice:ptt")
+}
+
+/// (Re)bind the dictate hold key — same mechanics as push-to-talk, but the
+/// press/release emits `voice:dictate` so the webview records a clip and
+/// transcribes it through xAI STT instead of opening a Realtime session.
+#[tauri::command]
+pub fn voice_dictate_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
+    bind_hold_key(&app, &DICTATE_SHORTCUT, enabled, &shortcut, "voice:dictate")
 }
 
 #[cfg(test)]

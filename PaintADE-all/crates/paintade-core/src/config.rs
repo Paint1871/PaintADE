@@ -27,6 +27,12 @@ pub struct AppConfig {
     /// global-shortcut plugin.
     pub voice_ptt_enabled: bool,
     pub voice_ptt_key: String,
+    /// Global dictate key: while held the host records the microphone, and on
+    /// release the clip is transcribed through the xAI STT endpoint and the
+    /// text runs through the same dock intent path as typed input — a second
+    /// key alongside push-to-talk, not a replacement for Realtime.
+    pub voice_dictate_enabled: bool,
+    pub voice_dictate_key: String,
     /// xterm `screenReaderMode` — exposes terminal content to assistive
     /// tech. Off by default since it adds a live-region mirror per card.
     pub screen_reader_enabled: bool,
@@ -64,6 +70,8 @@ impl Default for AppConfig {
             now_playing_enabled: true,
             voice_ptt_enabled: false,
             voice_ptt_key: "F6".into(),
+            voice_dictate_enabled: false,
+            voice_dictate_key: "F7".into(),
             screen_reader_enabled: false,
             completion_sound_enabled: true,
             agenda_enabled: false,
@@ -95,6 +103,17 @@ impl AppConfig {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ' '))
             && (!self.voice_ptt_enabled || !self.voice_ptt_key.trim().is_empty())
+            && self.voice_dictate_key.len() <= 64
+            && self
+                .voice_dictate_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ' '))
+            && (!self.voice_dictate_enabled || !self.voice_dictate_key.trim().is_empty())
+            // Two live holds on the same accelerator would fire both paths —
+            // the keys must differ while both are enabled.
+            && !(self.voice_ptt_enabled
+                && self.voice_dictate_enabled
+                && self.voice_ptt_key == self.voice_dictate_key)
             && GROK_REALTIME_VOICES.contains(&self.grok_realtime_voice.as_str())
             && !self.grok_realtime_model.trim().is_empty()
             && self.grok_realtime_model.len() <= 200

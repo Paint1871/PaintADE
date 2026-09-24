@@ -19,6 +19,8 @@ type Config = {
   nowPlayingEnabled: boolean;
   voicePttEnabled: boolean;
   voicePttKey: string;
+  voiceDictateEnabled: boolean;
+  voiceDictateKey: string;
   screenReaderEnabled: boolean;
   completionSoundEnabled: boolean;
   agendaEnabled: boolean;
@@ -42,6 +44,8 @@ const DEFAULT_CONFIG: Config = {
   nowPlayingEnabled: true,
   voicePttEnabled: false,
   voicePttKey: "F6",
+  voiceDictateEnabled: false,
+  voiceDictateKey: "F7",
   screenReaderEnabled: false,
   completionSoundEnabled: true,
   agendaEnabled: false,
@@ -77,6 +81,7 @@ type Props = {
   onNowPlayingChange: (value: boolean) => void;
   onVoiceEnabledChange: (value: boolean) => void;
   onPttChange: (enabled: boolean, key: string) => void;
+  onDictateChange: (enabled: boolean, key: string) => void;
   onScreenReaderChange: (value: boolean) => void;
   onCompletionSoundChange: (value: boolean) => void;
   onAgendaChange: (value: boolean) => void;
@@ -149,6 +154,7 @@ const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; t
       { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
       { key: "⌥⌘ V", title: "Toggle voice", detail: "Start or stop a Realtime session" },
       { key: "F6", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, configurable on the Voice page" },
+      { key: "F7", title: "Dictate", detail: "Hold to dictate a prompt, release to send it — transcribed, no spoken reply — configurable on the Voice page" },
       { key: "CTRL TAB", title: "Next card", detail: "Cycle agent, browser, and editor cards — works even while a terminal is focused; Shift reverses" },
       { key: "⌘ T", title: "New terminal", detail: "Open a plain shell card" },
       { key: "⌘ B", title: "New browser", detail: "Open a research card" },
@@ -215,7 +221,7 @@ function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerato
     <button
       type="button"
       className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
-      aria-label={capturing ? "Press a key combination — Escape cancels. Letters and editing keys need Ctrl, Alt or Command; bare F-keys work." : `Push-to-talk key, currently ${value}. Activate to record a new one.`}
+      aria-label={capturing ? "Press a key combination — Escape cancels. Letters and editing keys need Ctrl, Alt or Command; bare F-keys work." : `Shortcut key, currently ${value}. Activate to record a new one.`}
       onClick={() => setCapturing(true)}
       onBlur={() => setCapturing(false)}
       onKeyDown={(event) => {
@@ -260,7 +266,7 @@ function withCustom<V extends string | number>(options: SegOption<V>[], current:
   return rows;
 }
 
-export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange, onScreenReaderChange, onCompletionSoundChange, onAgendaChange, pendingUpdate, onUpdateInstalled }: Props) {
+export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange, onFeedbackStripChange, onNowPlayingChange, onVoiceEnabledChange, onPttChange, onDictateChange, onScreenReaderChange, onCompletionSoundChange, onAgendaChange, pendingUpdate, onUpdateInstalled }: Props) {
   const [page, setPage] = useState<Page>(() => {
     // Dev-only: `?settings=<page>` deep-links a page for visual preview.
     const requested = import.meta.env.DEV
@@ -324,6 +330,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         if (key === "nowPlayingEnabled" && typeof value === "boolean") onNowPlayingChange(value);
         if (key === "voiceInterfaceEnabled" && typeof value === "boolean") onVoiceEnabledChange(value);
         if (key === "voicePttEnabled" || key === "voicePttKey") onPttChange(next.voicePttEnabled, next.voicePttKey);
+        if (key === "voiceDictateEnabled" || key === "voiceDictateKey") onDictateChange(next.voiceDictateEnabled, next.voiceDictateKey);
         if (key === "screenReaderEnabled" && typeof value === "boolean") onScreenReaderChange(value);
         if (key === "completionSoundEnabled" && typeof value === "boolean") onCompletionSoundChange(value);
         if (key === "agendaEnabled" && typeof value === "boolean") onAgendaChange(value);
@@ -612,6 +619,17 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                           <ShortcutCapture
                             value={config.voicePttKey}
                             onPick={(accelerator) => { if (accelerator !== config.voicePttKey) update("voicePttKey", accelerator); }}
+                          />
+                        </Row>
+                      ) : null}
+                      <Row title="Dictate key" desc="Hold to dictate a prompt, release to run it — the transcript goes through the command dock like typed text ('Keno: check the build' sends to Keno). No Realtime session, no spoken reply. Needs voice controls on.">
+                        <Toggle on={config.voiceDictateEnabled} onChange={(value) => update("voiceDictateEnabled", value)} label="Dictate key" />
+                      </Row>
+                      {config.voiceDictateEnabled ? (
+                        <Row title="Dictation shortcut" desc="Same rules as the talk key — bare F-keys bind directly (F7), letters need a modifier. Cannot share the push-to-talk key.">
+                          <ShortcutCapture
+                            value={config.voiceDictateKey}
+                            onPick={(accelerator) => { if (accelerator !== config.voiceDictateKey) update("voiceDictateKey", accelerator); }}
                           />
                         </Row>
                       ) : null}

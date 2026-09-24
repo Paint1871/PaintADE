@@ -6,5 +6,6 @@ pub mod audio;
 pub mod manager;
 pub mod oauth;
 pub mod realtime;
+pub mod stt;
 pub mod tools;
 pub mod tts;

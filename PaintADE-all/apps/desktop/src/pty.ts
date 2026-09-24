@@ -482,3 +482,27 @@ export async function voicePttBind(enabled: boolean, shortcut: string): Promise<
 export async function listenVoicePtt(handler: (pressed: boolean) => void): Promise<UnlistenFn> {
   return listen<boolean>("voice:ptt", (event) => handler(event.payload));
 }
+
+/// (Re)bind the global dictate hold key — same mechanics as push-to-talk,
+/// but the clip is transcribed through xAI STT on release instead of opening
+/// a Realtime session.
+export async function voiceDictateBind(enabled: boolean, shortcut: string): Promise<void> {
+  return invoke("voice_dictate_bind", { enabled, shortcut });
+}
+
+/// Start a dictation hold — the host records the microphone until
+/// `voiceDictateStop`. Refuses while a Realtime session owns the mic.
+export async function voiceDictateStart(): Promise<void> {
+  return invoke("voice_dictate_start");
+}
+
+/// End the hold and return the transcript ("" when nothing was recording
+/// or the clip was empty).
+export async function voiceDictateStop(): Promise<string> {
+  return invoke("voice_dictate_stop");
+}
+
+/// `voice:dictate` — `true` while the global dictate key is held down.
+export async function listenVoiceDictate(handler: (pressed: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("voice:dictate", (event) => handler(event.payload));
+}

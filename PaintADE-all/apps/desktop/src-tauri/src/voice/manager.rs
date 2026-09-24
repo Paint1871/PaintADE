@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use tokio::runtime::Handle;
 
+use super::audio::MicCapture;
 use super::oauth::{ConnectionState, GrokOAuthStore};
 use super::realtime::{self, RealtimeSession};
+use super::stt::{GrokStt, MAX_DICTATION_SAMPLES};
 use super::tts::GrokTts;
 use crate::host::DesktopHost;
 
@@ -26,6 +28,13 @@ struct RealtimeSlot {
     session: RealtimeSession,
 }
 
+/// A live dictation hold: the capture stream plus the shared sample buffer
+/// it fills. Dropping the slot stops the microphone immediately.
+struct DictationSlot {
+    _capture: MicCapture,
+    pcm: Arc<Mutex<Vec<i16>>>,
+}
+
 pub struct VoiceManager {
     pub oauth: Arc<GrokOAuthStore>,
     /// Host runtime for voice tasks. Spawning here instead of through
@@ -36,15 +45,20 @@ pub struct VoiceManager {
     runtime: Handle,
     realtime: Mutex<Option<RealtimeSlot>>,
     tts: Mutex<Option<Arc<GrokTts>>>,
+    dictation: Mutex<Option<DictationSlot>>,
+    stt: GrokStt,
 }
 
 impl VoiceManager {
     pub fn new(runtime: Handle) -> Self {
+        let oauth = Arc::new(GrokOAuthStore::new());
         Self {
-            oauth: Arc::new(GrokOAuthStore::new()),
+            stt: GrokStt::new(Arc::clone(&oauth)),
+            oauth,
             runtime,
             realtime: Mutex::new(None),
             tts: Mutex::new(None),
+            dictation: Mutex::new(None),
         }
     }
 
@@ -145,6 +159,9 @@ impl VoiceManager {
         if let Some(stale) = slot.take() {
             stale.session.stop();
         }
+        // Realtime owns the microphone — a dictation hold in progress is
+        // cancelled outright, same gate as standalone TTS.
+        self.cancel_dictation();
         self.stop_speaking(&app);
         let active = Arc::new(AtomicBool::new(true));
         let session = realtime::start(
@@ -180,6 +197,63 @@ impl VoiceManager {
             realtime::emit_state(app, "Voice off");
         }
         self.stop_speaking(app);
+    }
+
+    /// Begin recording for the dictate path. Refuses while Realtime owns the
+    /// microphone — the two voice surfaces never share the input device.
+    pub fn start_dictation(&self) -> Result<(), String> {
+        if self.realtime_running() {
+            return Err("Realtime session is active — stop it before dictating.".into());
+        }
+        let mut slot = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Ok(());
+        }
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        let buffer = Arc::clone(&pcm);
+        let capture = MicCapture::start(move |chunk| {
+            if let Ok(mut pcm) = buffer.lock() {
+                let room = MAX_DICTATION_SAMPLES.saturating_sub(pcm.len());
+                pcm.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+        })
+        .map_err(|error| format!("Microphone unavailable: {error}"))?;
+        *slot = Some(DictationSlot {
+            _capture: capture,
+            pcm,
+        });
+        Ok(())
+    }
+
+    /// End a dictation hold and hand back the recorded samples. `None` means
+    /// nothing was recording — a release with no matching press is a no-op.
+    pub fn take_dictation(&self) -> Option<Vec<i16>> {
+        let slot = self
+            .dictation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        let pcm = slot.pcm.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(pcm)
+    }
+
+    /// Drop an in-progress dictation without transcribing — used when a
+    /// Realtime session takes over the microphone.
+    pub fn cancel_dictation(&self) {
+        let _ = self
+            .dictation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Transcribe a finished clip through xAI STT.
+    pub async fn transcribe_dictation(
+        &self,
+        pcm: &[i16],
+        key_terms: &[String],
+    ) -> Result<String, super::stt::SttError> {
+        self.stt.transcribe(pcm, key_terms).await
     }
 }
 

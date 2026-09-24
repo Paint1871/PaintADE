@@ -20,7 +20,7 @@ import { providerShowsActivity, showsWaiting } from "./activity";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, phoneticsResolve, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
+import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenVoiceDictate, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voiceDictateBind, voiceDictateStart, voiceDictateStop, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames, railGroups } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -337,6 +337,11 @@ function App() {
   /// True while a session was started by holding the PTT key — releasing the
   /// key must not kill a session the user opened through the dock.
   const pttOwnsRef = useRef(false);
+  /// Same ownership rule for the dictate hold: a release only transcribes a
+  /// recording this key actually started, and the mount-once listener reaches
+  /// the live submit closure through `submitRef`.
+  const dictateActiveRef = useRef(false);
+  const submitRef = useRef((raw: string, source?: string) => { void raw; void source; });
 
   const setFeedback = (text: string): string => {
     const parts = text.split("·").map((part) => part.trim()).filter(Boolean);
@@ -413,6 +418,8 @@ function App() {
       if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
       const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : "F6";
       void voicePttBind(config.voicePttEnabled === true, pttKey).catch(() => undefined);
+      const dictateKey = typeof config.voiceDictateKey === "string" && config.voiceDictateKey.trim() ? config.voiceDictateKey : "F7";
+      void voiceDictateBind(config.voiceDictateEnabled === true, dictateKey).catch(() => undefined);
     }).catch(() => undefined);
     void workspaceSnapshot().then((value) => {
       if (disposed) return;
@@ -605,6 +612,31 @@ function App() {
       } else if (!pressed && pttOwnsRef.current) {
         pttOwnsRef.current = false;
         voiceCtlRef.current.stop();
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    // Dictate hold: the key records a clip instead of opening a Realtime
+    // session, and the release transcript runs through the same dock intent
+    // path as typed text — a spoken "Keno: check the build" sends exactly
+    // like its typed form, with the heard line shown as a VOICE entry.
+    void listenVoiceDictate((pressed) => {
+      if (!voiceEnabledRef.current) return;
+      if (pressed) {
+        if (dictateActiveRef.current || voiceActiveRef.current) return;
+        dictateActiveRef.current = true;
+        void voiceDictateStart().catch((error: unknown) => {
+          dictateActiveRef.current = false;
+          pushFeedback("error", `Dictation: ${String(error)}`, { source: "VOICE" });
+        });
+      } else if (dictateActiveRef.current) {
+        dictateActiveRef.current = false;
+        void voiceDictateStop()
+          .then((transcript) => {
+            const text = transcript.trim();
+            if (!text) return;
+            pushFeedback("voice-you", text, { source: "VOICE" });
+            submitRef.current(text, "VOICE");
+          })
+          .catch((error: unknown) => pushFeedback("error", `Dictation: ${String(error)}`, { source: "VOICE" }));
       }
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
     // OS file drop onto a card — the path is typed into the terminal (no
@@ -1077,7 +1109,7 @@ function App() {
     if (lower === "exit focus") { void exitFocus(); setSearchOpen(false); setCommand(""); return; }
     submitCommand(value);
   };
-  const submitCommand = (raw: string) => {
+  const submitCommand = (raw: string, source = "TEXT") => {
     const text = raw.trim();
     if (!text) return;
     setLastCommand(text);
@@ -1097,7 +1129,7 @@ function App() {
       setCommand("");
       return;
     }
-    const entryId = pushFeedback("routing", "Processing", { input: text });
+    const entryId = pushFeedback("routing", "Processing", { input: text, source });
     if (/^preview\s+/i.test(text)) {
       const value = text.replace(/^preview\s+/i, "");
       void openPreview(value.startsWith("http://") || value.startsWith("https://") ? { url: value } : { path: value }).then((result) => updateFeedback(entryId, "completed", `${result.kind.toUpperCase()} PREVIEW  ·  ${result.title}`)).catch((error: unknown) => updateFeedback(entryId, "failed", String(error)));
@@ -1312,6 +1344,9 @@ function App() {
     if (!target) { updateFeedback(entryId, "failed", "Choose an agent before sending a command."); return; }
     deliverTask(target, body, entryId);
   };
+  // The mount-once dictate listener submits through this ref so it always
+  // reaches the current snapshot/intent closures, not the mount-time ones.
+  submitRef.current = submitCommand;
 
   const suggestions = useMemo<Suggestion[]>(() => {
     const items: Suggestion[] = [];
@@ -1558,7 +1593,7 @@ function App() {
     </div> : null}
     {confirmation ? <ConfirmationCard key={confirmation.handle} text={confirmation.text} ttl={confirmation.ttl} onYes={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmYes(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} onNo={() => { const entryId = pendingFeedbackId.current; pendingFeedbackId.current = null; void confirmNo(confirmation.handle).then((result) => { updateFeedback(entryId, stateForStatus(result.status), result.message); setConfirmation(null); }).catch((error: unknown) => updateFeedback(entryId, "failed", String(error))); }} /> : null}
     {showOnboarding ? <Onboarding snapshot={snapshot} onFinished={() => { setShowOnboarding(false); void getConfig().then((config) => { if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled); }).catch(() => undefined); }} onFeedback={setFeedback} onConfirm={(question) => setConfirmation({ handle: question.handle, text: question.text, ttl: question.ttl_secs ?? CONFIRM_TTL_SECS })} /> : null}
-    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} onAgendaChange={setAgendaEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
+    {showSettings ? <Settings onClose={() => setShowSettings(false)} onFeedback={setFeedback} onWallpaperChange={(value) => setWallpaperValue(value)} onScrimChange={(value) => setScrim(Math.min(0.38, Math.max(0.08, value)))} onFeedbackStripChange={setFeedbackVisible} onNowPlayingChange={setNowPlayingEnabled} onVoiceEnabledChange={setVoiceEnabled} onPttChange={(enabled, key) => { void voicePttBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Push-to-talk: ${String(error)}`, { source: "VOICE" })); }} onDictateChange={(enabled, key) => { void voiceDictateBind(enabled, key).catch((error: unknown) => pushFeedback("error", `Dictate key: ${String(error)}`, { source: "VOICE" })); }} onScreenReaderChange={setScreenReaderEnabled} onCompletionSoundChange={setCompletionSoundEnabled} onAgendaChange={setAgendaEnabled} pendingUpdate={pendingUpdate} onUpdateInstalled={() => setPendingUpdate(null)} /> : null}
     {diffView ? <div className="pa-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDiffView(null); }}>
       <section className="pa-diff-sheet" role="dialog" aria-modal="true" aria-label={`Git diff for ${diffView.name}`}>
         <header className="pa-diff-sheet-head">

@@ -14,9 +14,10 @@ use host::{
     media_control, media_now_playing, media_open_player, media_watch, memory_write, onboarding_set,
     onboarding_state, peer_broadcast, peer_send_user, preview_open, project_create, project_forget,
     project_list, project_open, project_select, provider_probe, pty_platform, pty_resize,
-    pty_scrollback, pty_write, reveal_workspace, voice_ptt_bind, voice_speak, voice_start,
-    voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot, worktree_merge,
-    worktree_prune, DesktopHost,
+    pty_scrollback, pty_write, reveal_workspace, voice_dictate_bind, voice_dictate_start,
+    voice_dictate_stop, voice_ptt_bind, voice_speak, voice_start, voice_status, voice_stop,
+    wallpaper_data, wallpaper_import, workspace_snapshot, worktree_merge, worktree_prune,
+    DesktopHost,
 };
 use tauri::Manager;
 
@@ -37,20 +38,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(
-            // Global hold-to-talk: press/release reach the webview as a
-            // `voice:ptt` bool — starting/stopping the Realtime session is
-            // the frontend's call so the same toggle path runs for both.
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
-                    use tauri::Emitter;
-                    let _ = app.emit(
-                        "voice:ptt",
-                        event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed,
-                    );
-                })
-                .build(),
-        )
+        // Hold keys are bound with per-shortcut handlers in
+        // `voice_ptt_bind`/`voice_dictate_bind` — the plugin invokes a
+        // registered shortcut's handler AND the builder-level global one,
+        // so a global handler here would double-emit `voice:ptt` and could
+        // not tell the two keys apart.
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             agent_spawn,
             agent_close,
@@ -112,6 +105,9 @@ pub fn run() {
             media_watch,
             agenda_next,
             voice_ptt_bind,
+            voice_dictate_bind,
+            voice_dictate_start,
+            voice_dictate_stop,
             voice_status,
             voice_start,
             voice_stop,
