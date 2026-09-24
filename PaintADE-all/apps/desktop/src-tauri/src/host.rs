@@ -446,15 +446,20 @@ impl DesktopHost {
             .map_err(|_| "PaintADE runtime could not start.".to_string())?;
         let store =
             Arc::new(runtime.block_on(SessionStore::open(paintade_core::sessions_db(&root))));
-        let _ = runtime.block_on(store.prune_expired_data(paintade_core::unix_now()));
+        if let Err(error) = runtime.block_on(store.prune_expired_data(paintade_core::unix_now())) {
+            eprintln!("[store] startup retention sweep failed: {error:?}");
+        }
         let retention_store = Arc::clone(&store);
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
             loop {
                 ticker.tick().await;
-                let _ = retention_store
+                if let Err(error) = retention_store
                     .prune_expired_data(paintade_core::unix_now())
-                    .await;
+                    .await
+                {
+                    eprintln!("[store] retention sweep failed: {error:?}");
+                }
             }
         });
         let config = load_config(&root);
@@ -1845,6 +1850,13 @@ impl DesktopHost {
             if let Some(lease) = lease {
                 exit_inner.mcp_leases.release(&lease);
             }
+            // The provider is gone — its bridge token must die with it, or a
+            // leftover token could keep dispatching as a dead agent.
+            exit_inner
+                .bridge_registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke(&exit_id);
             if let Some(app) = exit_inner
                 .app
                 .lock()
@@ -2570,7 +2582,9 @@ impl DesktopHost {
         let delivered = self.deliver_message(message.clone())?;
         Ok(CommandResult {
             status: delivered.status.as_str().into(),
-            message: "Peer message delivered.".into(),
+            // A queued body has not reached the terminal yet — the feedback
+            // line must not claim delivery it hasn't made.
+            message: delivery_result_text(&delivered.status).into(),
             message_id: Some(delivered.id),
             confirmation: None,
         })
@@ -2636,7 +2650,7 @@ impl DesktopHost {
                 .deliver_message(*message)
                 .map(|message| CommandResult {
                     status: message.status.as_str().into(),
-                    message: "Peer message delivered.".into(),
+                    message: delivery_result_text(&message.status).into(),
                     message_id: Some(message.id),
                     confirmation: None,
                 })
@@ -3671,6 +3685,9 @@ impl DesktopHost {
                         scope: Some(PeerMemoryScope::Shared),
                         query,
                         limit: Some(limit),
+                        // Reserved keys must not consume the limit before
+                        // the post-filter drops them.
+                        exclude_reserved: true,
                         ..paintade_core::PeerMemoryQuery::default()
                     })
                     .await
@@ -5530,6 +5547,10 @@ impl DesktopHost {
                 limit: Some(limit),
                 unread_only: true,
                 non_terminal_only: true,
+                // Agent pulls only consume peer rows — a queued user task
+                // belongs to the terminal-delivery path, and listing it here
+                // would let the pull mark it read before the body is written.
+                agent_origin_only: true,
                 ..PeerMessageQuery::default()
             })
             .await
@@ -5582,6 +5603,7 @@ impl DesktopHost {
                 limit: Some(1),
                 unread_only: true,
                 non_terminal_only: true,
+                agent_origin_only: true,
                 ..PeerMessageQuery::default()
             })
             .await
@@ -5974,6 +5996,16 @@ fn broadcast_report(delivered: usize, failed: &[String]) -> String {
         base
     } else {
         format!("{base} Failed: {}.", failed.join(", "))
+    }
+}
+
+/// Feedback text for a finished `deliver_message` — `Queued` means the body
+/// is still waiting for a provider prompt, not that it was written.
+fn delivery_result_text(status: &PeerMessageStatus) -> &'static str {
+    if *status == PeerMessageStatus::Queued {
+        "Peer message queued for the next provider prompt."
+    } else {
+        "Peer message delivered."
     }
 }
 
