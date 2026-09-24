@@ -380,9 +380,14 @@ fn managed_slugs(context: &GitContext) -> Result<Vec<String>, String> {
 /// ignored files. `git worktree remove` refuses tracked/untracked dirt on
 /// its own, but *ignored* files pass that check and are silently deleted —
 /// `.env` files and local credentials are exactly the data that must not
-/// disappear with a cleanup. An unanswerable probe fails closed.
+/// disappear with a cleanup. `-d` is deliberately absent: ignored
+/// *directories* (`node_modules/`, `target/`, build output) are
+/// regenerable, and counting them would pin nearly every used worktree —
+/// the residual hole is a directory whose entire content is ignored,
+/// which is accepted because real secrets overwhelmingly live as files in
+/// the tracked tree. An unanswerable probe fails closed.
 fn ignored_files_keep_reason(path: &Path) -> Option<&'static str> {
-    match git_stdout(path, &["clean", "-ndX"]) {
+    match git_stdout(path, &["clean", "-nX"]) {
         Ok(out) => (!out.trim().is_empty()).then_some("ignored files"),
         Err(_) => Some("state unknown"),
     }
@@ -871,13 +876,20 @@ mod tests {
     fn prune_and_merge_keep_worktrees_with_ignored_files() {
         let tmp = TempDir::new().unwrap();
         init_repo(tmp.path());
-        commit_file(tmp.path(), ".gitignore", "secret.env\n");
+        commit_file(tmp.path(), ".gitignore", "secret.env\nbuild-out/\n");
         let ignored = prepare(tmp.path(), "Keno").unwrap();
         std::fs::write(ignored.join("secret.env"), "TOKEN=1").unwrap();
         let clean = prepare(tmp.path(), "Pico").unwrap();
+        // An ignored *directory* of regenerable output is not a keep
+        // reason — counting it would pin every checkout that ran a build.
+        let artifacts = prepare(tmp.path(), "Rex").unwrap();
+        std::fs::create_dir_all(artifacts.join("build-out")).unwrap();
+        std::fs::write(artifacts.join("build-out/app.o"), "obj").unwrap();
 
         let report = prune(tmp.path(), &[]).unwrap();
-        assert_eq!(report.removed, vec!["pico".to_string()]);
+        let mut removed = report.removed.clone();
+        removed.sort();
+        assert_eq!(removed, vec!["pico".to_string(), "rex".to_string()]);
         let kept: Vec<(&str, &str)> = report
             .kept
             .iter()
@@ -886,6 +898,7 @@ mod tests {
         assert!(kept.contains(&("keno", "ignored files")), "kept={kept:?}");
         assert!(ignored.join("secret.env").is_file());
         assert!(!clean.exists());
+        assert!(!artifacts.exists());
 
         // `wt: merge` lands the branch but must not delete the checkout
         // holding the ignored file either.
