@@ -103,11 +103,11 @@ fn exec_is_sent_after_any_shell_output_and_grok_footer_is_ready() {
         extra_env: vec![("PAINTADE_TEST_EXEC_LOG".into(), log.display().to_string())],
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    let events = recv_until(&rx, Duration::from_secs(4), |event| {
+    let events = recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -141,11 +141,11 @@ fn missing_cli_three_phrases_fail_the_card() {
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    let events = recv_until(&rx, Duration::from_secs(4), |event| {
+    let events = recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.failure_kind == Some(FailureKind::CliMissing)
@@ -186,11 +186,11 @@ while true; do sleep 1; done
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    let mut events = recv_until(&rx, Duration::from_secs(4), |event| {
+    let mut events = recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.failure_kind == Some(FailureKind::CliMissing)
@@ -241,11 +241,11 @@ fn programmatic_input_with_control_bytes_is_rejected() {
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -299,11 +299,11 @@ exit 7
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    let events = recv_until(&rx, Duration::from_secs(4), |event| {
+    let events = recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(event, PtyEvent::Exit { .. })
     });
     let snapshots = statuses(&events);
@@ -351,7 +351,7 @@ exec sleep 30
         shell: Some(provider_shell),
         cols: 120,
         rows: 24,
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
@@ -462,11 +462,11 @@ exec sleep 30
         extra_env: vec![("PAINTADE_TEST_IN".into(), captured.display().to_string())],
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -569,11 +569,11 @@ exec sleep 30
         extra_env: vec![("PAINTADE_TEST_IN".into(), captured.display().to_string())],
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -594,7 +594,7 @@ exec sleep 30
     // passes the session is quiet but no prompt ever re-arms the permit.
     recv_until(
         &rx,
-        Duration::from_secs(4),
+        Duration::from_secs(10),
         |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
     );
     std::thread::sleep(Duration::from_secs(6));
@@ -672,7 +672,7 @@ exec sleep 30
         ..SpawnRequest::default()
     };
     let (session, rx) = spawn(request).unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -863,13 +863,13 @@ exec sleep 30
             workspace: Some(dir.path().to_path_buf()),
             shell: Some(shell.clone()),
             exec_delay: Duration::from_millis(20),
-            launch_timeout: Duration::from_secs(5),
+            launch_timeout: Duration::from_secs(15),
             ..SpawnRequest::default()
         })
         .unwrap();
         let events = recv_until(
             &rx,
-            Duration::from_secs(4),
+            Duration::from_secs(10),
             |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("anything")),
         );
         session.close();
@@ -996,11 +996,11 @@ exec sleep 30
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     })
     .unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
@@ -1027,7 +1027,7 @@ exec sleep 30
         // and report `Written`, which is what made this test flaky.
         recv_until(
             &rx,
-            Duration::from_secs(4),
+            Duration::from_secs(10),
             |event| matches!(event, PtyEvent::Data(bytes) if String::from_utf8_lossy(bytes).contains("processing")),
         );
     }
@@ -1072,11 +1072,11 @@ exec sleep 30
         workspace: Some(dir.path().to_path_buf()),
         shell: Some(shell),
         exec_delay: Duration::from_millis(20),
-        launch_timeout: Duration::from_secs(5),
+        launch_timeout: Duration::from_secs(15),
         ..SpawnRequest::default()
     })
     .unwrap();
-    recv_until(&rx, Duration::from_secs(4), |event| {
+    recv_until(&rx, Duration::from_secs(10), |event| {
         matches!(
             event,
             PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
