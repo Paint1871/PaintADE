@@ -226,9 +226,17 @@ impl PtySession {
         // bare prompt would run as a shell command. Empty and oversized
         // bodies are rejected the same way (`maximumInputCharacters` parity).
         let body_text = String::from_utf8_lossy(data);
+        // A programmatic body is one line of text — control characters are
+        // not typeable input: an embedded CR submits the composer mid-body,
+        // ESC interrupts it, and NUL/LF/TAB reach the provider as raw key
+        // semantics. The single trailing CR is the delivery's own submit
+        // terminator, added by the caller, so it is exempt.
+        let payload = body_text.strip_suffix('\r').unwrap_or(body_text.as_ref());
         let rejected = !self.inner.has_provider
+            || self.inner.failed.load(Ordering::SeqCst)
             || body_text.chars().take(MAX_PROGRAMMATIC_CHARS + 1).count() > MAX_PROGRAMMATIC_CHARS
-            || body_text.trim().is_empty();
+            || body_text.trim().is_empty()
+            || payload.chars().any(char::is_control);
         if rejected {
             if let Some(notify) = on_flush {
                 notify(false);
@@ -1352,11 +1360,18 @@ fn read_loop(mut ctx: ReadArgs) {
                 }
             }
         }
-        let event = ctx
-            .readiness
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .received_output(&text);
+        // A failed session is terminal — output that still arrives (the
+        // shell behind a dead provider paints a prompt) must not re-arm
+        // readiness, send the exec line, or flush queued task bodies into a
+        // card already reporting AGENT · ERROR.
+        let event = if ctx.inner.failed.load(Ordering::SeqCst) {
+            LaunchEvent::None
+        } else {
+            ctx.readiness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .received_output(&text)
+        };
         match event {
             LaunchEvent::None => {}
             LaunchEvent::Ready => {

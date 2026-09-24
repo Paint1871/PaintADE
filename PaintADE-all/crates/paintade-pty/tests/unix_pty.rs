@@ -9,8 +9,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use paintade_pty::{
-    spawn, terminate_tree, FailureKind, LaunchState, ProgrammaticInput, PtyEvent, SpawnRequest,
-    StatusSnapshot,
+    spawn, terminate_tree, FailureKind, LaunchState, ProgrammaticInput, ProgrammaticOutcome,
+    PtyEvent, SpawnRequest, StatusSnapshot,
 };
 use tempfile::TempDir;
 
@@ -158,6 +158,125 @@ fn missing_cli_three_phrases_fail_the_card() {
     });
     assert!(failed.is_some(), "expected CLI missing, events={events:?}");
     assert_eq!(failed.unwrap().title, "AGENT · ERROR");
+    session.close();
+}
+
+/// A failed session is terminal: provider output that arrives after the
+/// failure — the surviving shell reprinting its prompt — must not flip the
+/// card back to READY, and programmatic input must be refused outright
+/// instead of queueing a body for a dead provider.
+#[test]
+fn failed_session_cannot_re_ready_or_accept_input() {
+    let dir = TempDir::new().unwrap();
+    let shell = fake_shell(dir.path());
+    let provider = dir.path().join("missing-then-ready");
+    write_exec(
+        &provider,
+        r#"#!/bin/sh
+printf '%s: command not found\n' "$0"
+printf 'Grok Build 1.0.0 [stable]\n'
+trap 'exit 0' TERM
+while true; do sleep 1; done
+"#,
+    );
+    let request = SpawnRequest {
+        agent_id: "agent-dead".into(),
+        command: Some(provider.display().to_string()),
+        provider_label: Some("Grok".into()),
+        workspace: Some(dir.path().to_path_buf()),
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(5),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = spawn(request).unwrap();
+    let mut events = recv_until(&rx, Duration::from_secs(4), |event| {
+        matches!(
+            event,
+            PtyEvent::Status(status) if status.failure_kind == Some(FailureKind::CliMissing)
+        )
+    });
+    // Drain the post-failure window — the footer line above would emit
+    // READY here if the read loop still honoured it.
+    events.extend(recv_until(&rx, Duration::from_millis(800), |_| false));
+    let snapshots = statuses(&events);
+    assert!(
+        snapshots
+            .iter()
+            .any(|status| status.launch_state == LaunchState::Failed
+                && status.failure_kind == Some(FailureKind::CliMissing)),
+        "expected CLI missing, events={events:?}"
+    );
+    assert!(
+        !snapshots
+            .iter()
+            .any(|status| status.launch_state == LaunchState::Ready),
+        "post-failure output must not re-ready the session, events={events:?}"
+    );
+    let outcome = session.deliver_programmatic(
+        b"follow-up task\r",
+        Some("m-after-fail"),
+        ProgrammaticInput::UserTask,
+        None,
+    );
+    assert!(
+        matches!(outcome, Ok(ProgrammaticOutcome::Failed)),
+        "failed session must refuse programmatic input, outcome={outcome:?}"
+    );
+    session.close();
+}
+
+/// Programmatic bodies must be one line of text — an embedded CR submits
+/// the composer mid-body, ESC interrupts it, and NUL/LF/TAB arrive as raw
+/// key semantics. Only the caller's own terminating CR is allowed.
+#[test]
+fn programmatic_input_with_control_bytes_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let shell = fake_shell(dir.path());
+    let provider = fake_provider(dir.path());
+    let request = SpawnRequest {
+        agent_id: "agent-ctl".into(),
+        command: Some(provider.display().to_string()),
+        provider_label: Some("Grok".into()),
+        workspace: Some(dir.path().to_path_buf()),
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(5),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = spawn(request).unwrap();
+    recv_until(&rx, Duration::from_secs(4), |event| {
+        matches!(
+            event,
+            PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
+        )
+    });
+    for body in [
+        b"two\nlines\r".as_slice(),
+        b"tab\there\r".as_slice(),
+        b"esc\x1b[3~seq\r".as_slice(),
+        b"nul\0byte\r".as_slice(),
+        b"double\rsubmit\r".as_slice(),
+    ] {
+        let outcome = session.deliver_programmatic(body, None, ProgrammaticInput::UserTask, None);
+        assert!(
+            matches!(outcome, Ok(ProgrammaticOutcome::Failed)),
+            "control bytes must be refused: {body:?} -> {outcome:?}"
+        );
+    }
+    let ok = session.deliver_programmatic(
+        "plain task — ünïcode ✓\r".as_bytes(),
+        None,
+        ProgrammaticInput::UserTask,
+        None,
+    );
+    assert!(
+        matches!(
+            ok,
+            Ok(ProgrammaticOutcome::Written) | Ok(ProgrammaticOutcome::Queued)
+        ),
+        "a clean single-line body must still be accepted: {ok:?}"
+    );
     session.close();
 }
 

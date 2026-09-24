@@ -308,7 +308,7 @@ mod tests {
     fn unterminated_oversize_dropped() {
         let mut scanner = OscScanner::new();
         let mut payload = b"\x1b]9;".to_vec();
-        payload.extend(std::iter::repeat(b'x').take(MAX_SEQUENCE + 10));
+        payload.extend(std::iter::repeat_n(b'x', MAX_SEQUENCE + 10));
         assert!(scanner.feed(&payload).is_empty());
         // Recovery: a later well-formed sequence still parses.
         assert_eq!(
