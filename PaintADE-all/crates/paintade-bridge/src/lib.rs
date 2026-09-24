@@ -678,6 +678,147 @@ mod tests {
         );
     }
 
+    /// Agent reads are scoped and de-reserved inside the query — foreign
+    /// agent-scope rows must not crowd out visible rows past the fetch
+    /// LIMIT, and an exact key lookup must not reach reserved `paintade.*`
+    /// keys.
+    #[tokio::test]
+    async fn agent_memory_read_is_scoped_and_reserved_keys_are_hidden() {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(SessionStore::open(dir.path().join("sessions.db")).await);
+        let entry = |id: &str, scope: PeerMemoryScope, scope_id: &str, key: &str, updated: f64| {
+            PeerMemoryEntry {
+                id: id.into(),
+                scope,
+                scope_id: scope_id.into(),
+                key: key.into(),
+                value: "v".into(),
+                author_agent_id: None,
+                author_name: "user".into(),
+                created_at: updated,
+                updated_at: updated,
+            }
+        };
+        // 205 foreign private rows, all newer than anything the agent may
+        // see — enough to exhaust the fetch window if the scope filter ran
+        // after the LIMIT.
+        for index in 0..205 {
+            assert!(
+                store
+                    .save_peer_memory(&entry(
+                        &format!("foreign-{index:03}"),
+                        PeerMemoryScope::Agent,
+                        "other-agent",
+                        &format!("foreign-{index:03}"),
+                        1000.0 + f64::from(index),
+                    ))
+                    .await
+            );
+        }
+        for row in [
+            entry("own", PeerMemoryScope::Agent, "agent-1", "own-note", 5.0),
+            entry(
+                "shared",
+                PeerMemoryScope::Shared,
+                "workspace",
+                "deploy_plan",
+                4.0,
+            ),
+            entry(
+                "reserved",
+                PeerMemoryScope::Shared,
+                "workspace",
+                "paintade.sticky",
+                3.0,
+            ),
+        ] {
+            assert!(store.save_peer_memory(&row).await);
+        }
+        let ctx = DispatchContext::new(store.clone());
+        let agent = CallerAuthority::Agent(identity_named("agent-1", "Keno"));
+
+        let read = dispatch(
+            &Request {
+                id: "req-mem".into(),
+                token: token_a(),
+                agent_id: None,
+                cmd: "memory_read".into(),
+                args: BTreeMap::new(),
+                wants_json: true,
+            },
+            agent.clone(),
+            &ctx,
+        )
+        .await;
+        assert!(read.ok, "{read:?}");
+        let keys: Vec<String> = read
+            .data
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|o| o["key"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            keys.iter()
+                .filter(|key| key.starts_with("foreign-"))
+                .count(),
+            0,
+            "foreign private rows leaked: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "own-note") && keys.iter().any(|key| key == "deploy_plan"),
+            "visible rows must survive the foreign crowd-out: {keys:?}"
+        );
+        assert!(!keys.iter().any(|key| key == "paintade.sticky"));
+
+        // Even an exact-key fetch must not reach a reserved key.
+        let reserved = dispatch(
+            &Request {
+                id: "req-reserved".into(),
+                token: token_a(),
+                agent_id: None,
+                cmd: "memory_read".into(),
+                args: BTreeMap::from([("key".into(), "paintade.sticky".into())]),
+                wants_json: true,
+            },
+            agent,
+            &ctx,
+        )
+        .await;
+        assert!(reserved.ok);
+        assert_eq!(
+            reserved
+                .data
+                .as_ref()
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        // The user surface keeps reading its own machinery keys.
+        let user = dispatch(
+            &Request {
+                id: "req-user".into(),
+                token: token_a(),
+                agent_id: None,
+                cmd: "memory_read".into(),
+                args: BTreeMap::from([("key".into(), "paintade.sticky".into())]),
+                wants_json: true,
+            },
+            CallerAuthority::User,
+            &ctx,
+        )
+        .await;
+        assert!(user.ok);
+        assert_eq!(
+            user.data.as_ref().and_then(Value::as_array).map(Vec::len),
+            Some(1)
+        );
+    }
+
     fn identity_named(id: &str, name: &str) -> crate::identity::AgentIdentity {
         crate::identity::AgentIdentity {
             agent_id: id.into(),

@@ -219,7 +219,13 @@ fn unix_read_restricted(
 
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     unsafe {
-        let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW);
+        // O_NONBLOCK: without it a FIFO at `path` parks this open until a
+        // writer appears — the fstat below would never get the chance to
+        // reject it. On a regular file the flag is inert.
+        let fd = libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
         if fd < 0 {
             return None;
         }
@@ -261,7 +267,7 @@ fn unix_append_restricted(data: &[u8], path: &Path) -> bool {
     unsafe {
         let fd = libc::open(
             c_path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             FILE_MODE as libc::c_uint,
         );
         if fd < 0 {
@@ -295,9 +301,11 @@ fn unix_write_restricted(data: &[u8], path: &Path) -> bool {
         return false;
     };
     unsafe {
+        // O_NONBLOCK: a FIFO with no reader would park an O_WRONLY open
+        // until one appears — long enough to stall the request sweep.
         let fd = libc::open(
             c_path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             FILE_MODE as libc::c_uint,
         );
         if fd < 0 {
@@ -309,7 +317,10 @@ fn unix_write_restricted(data: &[u8], path: &Path) -> bool {
             return false;
         }
         let mut info = std::mem::zeroed::<libc::stat>();
-        if libc::fstat(fd, &mut info) != 0 || (info.st_mode & 0o7777) != FILE_MODE as libc::mode_t {
+        if libc::fstat(fd, &mut info) != 0
+            || (info.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || (info.st_mode & 0o7777) != FILE_MODE as libc::mode_t
+        {
             libc::close(fd);
             let _ = fs::remove_file(path);
             return false;

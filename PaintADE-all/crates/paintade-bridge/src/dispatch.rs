@@ -257,12 +257,22 @@ async fn memory_read(
         MEMORY_READ_DEFAULT_LIMIT,
         MEMORY_QUERY_LIMIT_MAX,
     );
+    // Agent reads are scoped and de-reserved in SQL: filtering in memory
+    // after the LIMIT lets foreign private rows consume the result slots
+    // (crowding out visible entries), and an exact `key=` fetch would
+    // otherwise bypass the reserved-key filter entirely.
+    let visible_to_agent = match &authority {
+        CallerAuthority::Agent(identity) => Some(identity.agent_id.clone()),
+        _ => None,
+    };
     let store_query = PeerMemoryQuery {
         scope,
         scope_id: scope_id.or(conversation_id),
         key: key.clone(),
         query: None,
         limit: Some(200),
+        visible_to_agent: visible_to_agent.clone(),
+        exclude_reserved: visible_to_agent.is_some(),
     };
     let entries = match ctx.store.query_peer_memory(&store_query).await {
         Ok(entries) => entries,
