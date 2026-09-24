@@ -221,7 +221,15 @@ impl PeerMessageStatusMachine {
     }
 
     pub fn after_inbox_pull(message: &PeerMessage, at: f64) -> Option<PeerMessage> {
-        if message.status.is_terminal() || message.inbox_read_at.is_some() {
+        // Only agent-originated rows may be consumed by an inbox pull — a
+        // user/voice task is delivered by typing its body into the PTY, and
+        // its flush callback owns the delivered transition. Letting a pull
+        // consume a still-queued user row would mark it read while the body
+        // is still waiting for a prompt.
+        if message.sender_agent_id.is_none()
+            || message.status.is_terminal()
+            || message.inbox_read_at.is_some()
+        {
             return None;
         }
         let mut updated = message.clone();
@@ -247,6 +255,9 @@ pub struct PeerMessageQuery {
     pub unread_only: bool,
     pub non_terminal_only: bool,
     pub newest_first: bool,
+    /// Agent pulls only ever see peer-originated rows — user/voice messages
+    /// are terminal-typed tasks, not inbox items.
+    pub agent_origin_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -256,6 +267,13 @@ pub struct PeerMemoryQuery {
     pub key: Option<String>,
     pub query: Option<String>,
     pub limit: Option<i32>,
+    /// When set, the query only returns rows an agent with this id may see:
+    /// shared and thread scope plus its own agent-scope rows. Applied in
+    /// SQL so foreign agent-scope rows cannot consume the `LIMIT` slots.
+    pub visible_to_agent: Option<String>,
+    /// Reserved `paintade.*` keys are host/UI machinery — agent surfaces
+    /// must not list, search, or fetch them even by exact key.
+    pub exclude_reserved: bool,
 }
 
 pub fn is_reserved_memory_key(key: &str) -> bool {

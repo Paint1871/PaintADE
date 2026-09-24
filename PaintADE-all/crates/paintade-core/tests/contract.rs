@@ -138,6 +138,34 @@ async fn future_schema_writes_zero_bytes() {
     assert_eq!(pragma_i32(&path, "PRAGMA user_version;").await, 13);
 }
 
+/// A file that already occupies the database path but is not a readable
+/// SQLite database — empty or garbage — is corruption, not a fresh start:
+/// the store fails closed and the file stays untouched instead of being
+/// silently re-initialized over lost state.
+#[tokio::test]
+async fn existing_non_sqlite_file_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    for (name, bytes) in [
+        (
+            "garbage.db",
+            b"this is not a sqlite database file".as_slice(),
+        ),
+        ("empty.db", b"".as_slice()),
+    ] {
+        let path = db_path(&dir, name);
+        fs::write(&path, bytes).unwrap();
+        let store = SessionStore::open(&path).await;
+        assert!(!store.is_operational().await, "{name} must not open");
+        assert_eq!(
+            store.initialization_error().await,
+            Some(StoreError::Unavailable),
+            "{name} must fail closed"
+        );
+        store.close().await;
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{name} must be untouched");
+    }
+}
+
 #[tokio::test]
 async fn v12_missing_column_is_untouched_and_fail_closed() {
     let dir = TempDir::new().unwrap();
@@ -562,6 +590,67 @@ async fn mark_peer_inbox_read_consumes_exactly_the_selected_rows() {
     store.close().await;
 }
 
+/// An agent inbox pull must never list or consume user-origin rows — a queued
+/// user task is typed into the terminal by the delivery path and its flush
+/// callback owns the delivered transition.
+#[tokio::test]
+async fn agent_inbox_pull_never_consumes_user_origin_rows() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(db_path(&dir, "agent-origin.db")).await;
+    // A user task still waiting for a prompt and a peer task in the same inbox.
+    assert!(
+        store
+            .save_peer_message(&message("user-task", PeerMessageStatus::Queued, None))
+            .await
+    );
+    assert!(
+        store
+            .save_peer_message(&message(
+                "peer-task",
+                PeerMessageStatus::Queued,
+                Some("sender")
+            ))
+            .await
+    );
+
+    // The pull query only surfaces agent-originated rows.
+    let visible = store
+        .load_peer_messages(&PeerMessageQuery {
+            target_agent_id: Some("target".into()),
+            unread_only: true,
+            non_terminal_only: true,
+            agent_origin_only: true,
+            ..PeerMessageQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        visible.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["peer-task"]
+    );
+
+    // Even an explicit id selection cannot consume the user row.
+    let pulled = store
+        .mark_peer_inbox_read(
+            "target",
+            &["user-task".to_string(), "peer-task".to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pulled.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["peer-task"]
+    );
+
+    let user_row = store.load_peer_message("user-task").await.unwrap().unwrap();
+    assert_eq!(user_row.status, PeerMessageStatus::Queued);
+    assert!(user_row.inbox_read_at.is_none());
+    let peer_row = store.load_peer_message("peer-task").await.unwrap().unwrap();
+    assert_eq!(peer_row.status, PeerMessageStatus::Delivered);
+    assert!(peer_row.inbox_read_at.is_some());
+    store.close().await;
+}
+
 #[tokio::test]
 async fn self_send_is_rejected_and_user_is_never_self_send() {
     assert!(is_self_send(Some("nemi-id"), "Nemi", "nemi-id", "Nemi"));
@@ -827,7 +916,7 @@ async fn retention_only_deletes_terminal_old_rows() {
             })
             .await
     );
-    let report = store.prune_expired_data(now).await;
+    let report = store.prune_expired_data(now).await.unwrap();
     assert_eq!(report.peer_messages_deleted, 1);
     assert_eq!(report.memory_entries_deleted, 1);
     assert!(store

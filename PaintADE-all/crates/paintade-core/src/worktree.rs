@@ -160,14 +160,44 @@ pub fn scope_path(path: &str) -> &str {
     &trimmed[..pos]
 }
 
+/// `OpenOptions` that refuse to traverse a final-component symlink
+/// (`O_NOFOLLOW` on unix; other platforms fall back to the
+/// `symlink_metadata` check the caller performs first).
+fn nofollow_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options
+}
+
 fn ensure_excluded(common_dir: &Path) -> Result<(), String> {
     let info = common_dir.join("info");
     std::fs::create_dir_all(&info).map_err(|_| "cannot create .git/info".to_string())?;
     let exclude = info.join("exclude");
+    // Only a regular file may be appended to — a symlinked `exclude` would
+    // turn the write below into a write through to an arbitrary target.
+    // `symlink_metadata` inspects the link itself, not its target.
+    match std::fs::symlink_metadata(&exclude) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(".git/info/exclude is not a regular file".to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("cannot stat .git/info/exclude: {err}")),
+    }
     // Only a missing file means "no rules yet" — a real read error must not
     // masquerade as an empty file or the append below would clobber every
     // exclude rule the user already had.
-    let existing = match std::fs::read_to_string(&exclude) {
+    let existing = match nofollow_options()
+        .read(true)
+        .open(&exclude)
+        .and_then(|mut file| {
+            let mut content = String::new();
+            std::io::Read::read_to_string(&mut file, &mut content).map(|_| content)
+        }) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("cannot read .git/info/exclude: {err}")),
@@ -181,7 +211,13 @@ fn ensure_excluded(common_dir: &Path) -> Result<(), String> {
     }
     content.push_str(EXCLUDE_LINE);
     content.push('\n');
-    std::fs::write(&exclude, content).map_err(|_| "cannot update .git/info/exclude".to_string())
+    nofollow_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&exclude)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
+        .map_err(|_| "cannot update .git/info/exclude".to_string())
 }
 
 /// Creates an isolated worktree for `callsign` and returns its path.
@@ -340,6 +376,18 @@ fn managed_slugs(context: &GitContext) -> Result<Vec<String>, String> {
     Ok(slugs)
 }
 
+/// `Some(reason)` when a managed checkout must be kept because it holds
+/// ignored files. `git worktree remove` refuses tracked/untracked dirt on
+/// its own, but *ignored* files pass that check and are silently deleted —
+/// `.env` files and local credentials are exactly the data that must not
+/// disappear with a cleanup. An unanswerable probe fails closed.
+fn ignored_files_keep_reason(path: &Path) -> Option<&'static str> {
+    match git_stdout(path, &["clean", "-ndX"]) {
+        Ok(out) => (!out.trim().is_empty()).then_some("ignored files"),
+        Err(_) => Some("state unknown"),
+    }
+}
+
 /// Removes managed worktrees under `<main repo>/.paintade/worktrees/` that
 /// are clean and not backing a live card. `git worktree remove` itself
 /// refuses dirty or locked checkouts, so the default path is fail-closed;
@@ -381,6 +429,12 @@ pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> 
             continue;
         }
         let path_arg = canonical.to_string_lossy().to_string();
+        if canonical.is_dir() {
+            if let Some(reason) = ignored_files_keep_reason(&canonical) {
+                report.kept.push((slug, reason.to_string()));
+                continue;
+            }
+        }
         match git_stdout(&context.main_root, &["worktree", "remove", &path_arg]) {
             Ok(_) => {
                 // Branch delete is advisory: `-d` refuses unmerged tips so
@@ -551,6 +605,8 @@ pub fn merge(
     if canonical_wt.is_dir() {
         if live.contains(&canonical_wt) {
             kept = Some("open card".to_string());
+        } else if let Some(reason) = ignored_files_keep_reason(&canonical_wt) {
+            kept = Some(reason.to_string());
         } else {
             let path_arg = canonical_wt.to_string_lossy().to_string();
             match git_stdout(&context.main_root, &["worktree", "remove", &path_arg]) {
@@ -806,6 +862,39 @@ mod tests {
     fn prune_rejects_non_repo() {
         let tmp = TempDir::new().unwrap();
         assert!(prune(tmp.path(), &[]).is_err());
+    }
+
+    /// `git worktree remove` only refuses tracked/untracked dirt — ignored
+    /// files (`.env`, local credentials) would be deleted without a word.
+    /// Prune must keep a checkout that still holds any.
+    #[test]
+    fn prune_and_merge_keep_worktrees_with_ignored_files() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        commit_file(tmp.path(), ".gitignore", "secret.env\n");
+        let ignored = prepare(tmp.path(), "Keno").unwrap();
+        std::fs::write(ignored.join("secret.env"), "TOKEN=1").unwrap();
+        let clean = prepare(tmp.path(), "Pico").unwrap();
+
+        let report = prune(tmp.path(), &[]).unwrap();
+        assert_eq!(report.removed, vec!["pico".to_string()]);
+        let kept: Vec<(&str, &str)> = report
+            .kept
+            .iter()
+            .map(|(s, r)| (s.as_str(), r.as_str()))
+            .collect();
+        assert!(kept.contains(&("keno", "ignored files")), "kept={kept:?}");
+        assert!(ignored.join("secret.env").is_file());
+        assert!(!clean.exists());
+
+        // `wt: merge` lands the branch but must not delete the checkout
+        // holding the ignored file either.
+        commit_file(&ignored, "agent.txt", "work");
+        let report = merge(tmp.path(), Some("keno"), &[]).unwrap();
+        assert_eq!(report.commits_merged, 1);
+        assert!(!report.worktree_removed);
+        assert_eq!(report.kept.as_deref(), Some("ignored files"));
+        assert!(ignored.join("secret.env").is_file());
     }
 
     fn commit_file(dir: &Path, name: &str, content: &str) {
@@ -1124,5 +1213,24 @@ mod tests {
         assert!(err.contains("cannot read"), "unexpected error: {err}");
         // A read failure must not rewrite the file as if it were empty.
         assert_eq!(std::fs::read_to_string(&exclude).unwrap(), "*.secret\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_excluded_refuses_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        // `git init` ships a default info/exclude — replace it with a link.
+        let exclude = tmp.path().join(".git/info/exclude");
+        std::fs::remove_file(&exclude).unwrap();
+        std::os::unix::fs::symlink(&victim, &exclude).unwrap();
+
+        let err = ensure_excluded(&tmp.path().join(".git")).unwrap_err();
+        assert!(err.contains("regular file"), "unexpected error: {err}");
+        // The append must never travel through the link to the target.
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert!(exclude.symlink_metadata().unwrap().file_type().is_symlink());
     }
 }

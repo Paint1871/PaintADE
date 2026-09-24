@@ -14,16 +14,25 @@ use std::time::{Duration, Instant};
 /// growing.
 const STREAM_CAP: usize = 8 * 1024 * 1024;
 
+/// How long the readers may keep draining after the child exits. A
+/// descendant that inherited a pipe end would otherwise park the join —
+/// the process is gone but its output pipe stays open — and the bounded
+/// contract would silently turn back into an unbounded wait.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Drains `stream` to EOF on its own thread, keeping the first
 /// [`STREAM_CAP`] bytes. Polling `try_wait` without reading the pipes is a
 /// deadlock once the child fills the ~64 KiB OS buffer: the writer blocks
 /// mid-write, never exits, and the timeout then kills a process that only
-/// looked wedged.
-fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+/// looked wedged. The buffer arrives through a channel so the caller can
+/// bound the post-exit wait — a bare `join` can never time out.
+fn drain(stream: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
         let Some(mut stream) = stream else {
-            return buffer;
+            let _ = tx.send(buffer);
+            return;
         };
         let mut chunk = [0u8; 8192];
         loop {
@@ -41,8 +50,9 @@ fn drain(stream: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<
                 Err(_) => break,
             }
         }
-        buffer
-    })
+        let _ = tx.send(buffer);
+    });
+    rx
 }
 
 /// Runs `command` to completion with both streams captured, or `None` when it
@@ -78,11 +88,21 @@ pub fn bounded_command_output(command: &mut Command, timeout: Duration) -> Optio
             }
         }
     };
-    // Reap the readers either way — after exit or kill+wait the pipes hit
-    // EOF and the threads hand back whatever they captured.
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    // Timeout or poll failure: the output is discarded anyway and the child
+    // was already killed and reaped, so the readers are simply left detached
+    // — collecting them here could outlast the very timeout that fired when
+    // a descendant still holds a pipe end.
     let status = status?;
+    // After a clean exit the pipes usually hit EOF immediately; the grace
+    // window bounds the wait for the pathological descendant-held-pipe case
+    // instead of blocking until it closes.
+    let grace = Instant::now() + DRAIN_GRACE;
+    let stdout = stdout
+        .recv_timeout(grace.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    let stderr = stderr
+        .recv_timeout(grace.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
     Some(Output {
         status,
         stdout,

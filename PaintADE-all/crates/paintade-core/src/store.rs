@@ -475,8 +475,11 @@ impl SessionStore {
         with_conn!(self, conn, { load_peer_memory_conn(conn, query).await })
     }
 
-    pub async fn prune_expired_data(&self, now: f64) -> RetentionReport {
-        with_conn!(self, conn, { prune_expired_data_conn(conn, now).await }).unwrap_or_default()
+    /// Expired rows sweep. Failures are surfaced — a retention sweep that
+    /// silently cannot run would let audit/peer data grow past its policy
+    /// without anyone noticing.
+    pub async fn prune_expired_data(&self, now: f64) -> Result<RetentionReport, StoreError> {
+        with_conn!(self, conn, { prune_expired_data_conn(conn, now).await })
     }
 
     pub async fn add_project(&self, project: &Project) -> bool {
@@ -553,8 +556,15 @@ async fn open_inner(path: &Path) -> Result<ReadyStore, StoreError> {
         Err(_) => return Err(StoreError::Unavailable),
     };
 
+    // A path that already exists must be a readable SQLite file — an empty
+    // or unrecognized file is corruption or a foreign file, and initializing
+    // it as a fresh database would silently mask lost state. Fail closed
+    // and leave the file untouched.
     let peeked = if exists {
-        peek_user_version(path)
+        match peek_user_version(path) {
+            Some(version) => Some(version),
+            None => return Err(StoreError::Unavailable),
+        }
     } else {
         None
     };
@@ -1344,6 +1354,9 @@ async fn load_peer_messages_conn(
     if query.non_terminal_only {
         filters.push("status NOT IN ('complete', 'failed')".to_string());
     }
+    if query.agent_origin_only {
+        filters.push("sender_agent_id IS NOT NULL".to_string());
+    }
     let mut sql = PEER_SELECT.to_string();
     if !filters.is_empty() {
         sql.push_str(" WHERE ");
@@ -1517,6 +1530,21 @@ async fn load_peer_memory_conn(
         let like = format!("%{needle}%");
         values.push(like.clone());
         values.push(like);
+    }
+    if let Some(agent_id) = &query.visible_to_agent {
+        // shared + thread are readable by every agent; agent scope only
+        // when the caller owns it.
+        filters.push("(scope != 'agent' OR scope_id = ?)".to_string());
+        values.push(agent_id.clone());
+    }
+    if query.exclude_reserved {
+        let placeholders = vec!["?"; crate::RESERVED_MEMORY_KEYS.len()].join(", ");
+        filters.push(format!("memory_key NOT IN ({placeholders})"));
+        values.extend(
+            crate::RESERVED_MEMORY_KEYS
+                .iter()
+                .map(|key| key.to_string()),
+        );
     }
     let mut sql = "SELECT id, scope, scope_id, memory_key, value, author_agent_id,
                     author_name, created_at, updated_at
