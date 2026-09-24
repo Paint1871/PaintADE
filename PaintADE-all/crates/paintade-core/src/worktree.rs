@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::process::bounded_command_output;
@@ -33,6 +34,18 @@ pub const EXCLUDE_LINE: &str = "/.paintade/";
 /// guards against wedged filesystems and credential-helper prompts.
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SLOTS: u32 = 64;
+
+/// Serializes the probe→pick→mutate sequences in [`prepare`], [`merge`]
+/// and [`prune`]. Slot choice and the managed check are snapshots of the
+/// `worktree list` at one instant — a second caller in this process could
+/// otherwise pick the same free slot or roll back a checkout the first
+/// caller just created. Git invocations from *other* processes still
+/// race; this only orders our own threads.
+static WORKTREE_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn worktree_op_guard() -> std::sync::MutexGuard<'static, ()> {
+    WORKTREE_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Resolved git context for a workspace that lives inside a work tree.
 pub struct GitContext {
@@ -177,6 +190,7 @@ fn ensure_excluded(common_dir: &Path) -> Result<(), String> {
 /// state. Occupied branch/dir slots get `-2`, `-3`, … suffixes; a stale
 /// slot never silently clobbers an existing checkout.
 pub fn prepare(workspace: &Path, callsign: &str) -> Result<PathBuf, String> {
+    let _guard = worktree_op_guard();
     let slug_base = slugify(callsign);
     if slug_base.is_empty() {
         return Err(format!("{callsign:?} produces no usable worktree name"));
@@ -333,6 +347,7 @@ fn managed_slugs(context: &GitContext) -> Result<Vec<String>, String> {
 /// workspaces currently hosting cards — their checkouts are skipped even
 /// when clean.
 pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
+    let _guard = worktree_op_guard();
     let context = detect(workspace)?;
     let worktrees_root = managed_root(&context);
     let live: Vec<PathBuf> = live
@@ -447,6 +462,7 @@ pub fn merge(
     slug: Option<&str>,
     live: &[PathBuf],
 ) -> Result<MergeReport, String> {
+    let _guard = worktree_op_guard();
     let context = detect(workspace)?;
     let slug = match slug {
         Some(raw) => {
@@ -650,6 +666,36 @@ mod tests {
         let second = prepare(tmp.path(), "Keno").unwrap();
         assert!(second.ends_with("keno-2"));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn concurrent_prepares_take_distinct_slots() {
+        // The pick→add sequence runs under a process-wide lock: racing
+        // prepares for the same callsign must serialize into suffixed
+        // slots instead of failing on "branch exists" — or worse,
+        // rolling back the winner's fresh checkout.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let repo = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || prepare(&repo, "Keno")));
+        }
+        let mut names: Vec<String> = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["keno", "keno-2", "keno-3", "keno-4"]);
     }
 
     #[test]
