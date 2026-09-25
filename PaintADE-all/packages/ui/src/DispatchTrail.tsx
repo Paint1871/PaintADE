@@ -56,38 +56,60 @@ function Trail({ spec, onDone }: { spec: DispatchTrailSpec; onDone: (id: number)
     return () => window.clearTimeout(timer);
   }, [spec.id, duration, reduceMotion, onDone]);
   const seconds = `${duration}s`;
+  // Comet look: the trail is a single icy-cyan gradient that fades from a
+  // white-hot head to a transparent tail — userSpaceOnUse anchors the fade
+  // to the flight direction. One gradient serves the soft glow stroke and
+  // the crisp core; their width/opacity differ, the hue stays monochrome.
+  const gradientId = `pa-trail-grad-${spec.id}`;
   if (reduceMotion) {
     return (
       <g aria-hidden="true">
-        <circle className="pa-trail-dot-glow pa-trail-flash" cx={spec.to.x} cy={spec.to.y} r={11} />
-        <circle className="pa-trail-dot pa-trail-flash" cx={spec.to.x} cy={spec.to.y} r={4.5} />
+        <circle className="pa-trail-dot-glow pa-trail-flash" cx={spec.to.x} cy={spec.to.y} r={9} />
+        <circle className="pa-trail-dot pa-trail-flash" cx={spec.to.x} cy={spec.to.y} r={3.5} />
       </g>
     );
   }
   return (
     <g aria-hidden="true">
+      <defs>
+        <linearGradient
+          id={gradientId}
+          gradientUnits="userSpaceOnUse"
+          x1={spec.from.x}
+          y1={spec.from.y}
+          x2={spec.to.x}
+          y2={spec.to.y}
+        >
+          <stop offset="0%" stopColor="#6fb3c7" stopOpacity={0} />
+          <stop offset="52%" stopColor="#6fb3c7" stopOpacity={0.3} />
+          <stop offset="84%" stopColor="#9adcf5" stopOpacity={0.9} />
+          <stop offset="100%" stopColor="#ffffff" stopOpacity={1} />
+        </linearGradient>
+      </defs>
       <path
         className="pa-trail-glow"
         d={d}
         pathLength={1}
+        stroke={`url(#${gradientId})`}
         style={{ animationDuration: seconds }}
       />
       <path
         className="pa-trail-core"
         d={d}
         pathLength={1}
+        stroke={`url(#${gradientId})`}
         style={{ animationDuration: seconds }}
       />
       <circle
         className="pa-trail-dot-glow"
-        r={11}
+        r={9}
         style={{ animationDuration: seconds }}
       >
         <animateMotion dur={seconds} fill="freeze" calcMode="paced" path={d} />
       </circle>
       <circle
         className="pa-trail-dot"
-        r={4.5}
+        r={3.5}
         style={{ animationDuration: seconds }}
       >
         <animateMotion dur={seconds} fill="freeze" calcMode="paced" path={d} />

@@ -656,16 +656,16 @@
   animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1);
   animation-fill-mode: forwards;
 }
+/* The stroke hue lives in the per-trail `userSpaceOnUse` gradient — these
+   classes only carry width, sheen and the glow. */
 .pa-trail-glow {
-  stroke: var(--pa-accent-cyan);
-  stroke-width: 9;
-  opacity: 0.34;
-  filter: drop-shadow(0 0 12px var(--pa-accent-cyan));
+  stroke-width: 5.5;
+  opacity: 0.5;
+  filter: drop-shadow(0 0 9px rgba(111, 179, 199, 0.9));
 }
 .pa-trail-core {
-  stroke: var(--pa-accent-purple);
-  stroke-width: 2.4;
-  opacity: 0.78;
+  stroke-width: 1.5;
+  opacity: 0.95;
 }
 .pa-trail-dot,
 .pa-trail-dot-glow {
@@ -674,21 +674,21 @@
   animation-fill-mode: forwards;
 }
 .pa-trail-dot-glow {
-  fill: color-mix(in srgb, var(--pa-accent-cyan) 42%, transparent);
-  filter: blur(5px) drop-shadow(0 0 14px var(--pa-accent-cyan));
+  fill: color-mix(in srgb, var(--pa-accent-cyan) 46%, transparent);
+  filter: blur(4px) drop-shadow(0 0 12px var(--pa-accent-cyan));
 }
 .pa-trail-dot {
   fill: rgba(255, 255, 255, 0.96);
-  filter: drop-shadow(0 0 7px var(--pa-accent-purple));
+  filter: drop-shadow(0 0 6px #9adcf5);
 }
 .pa-trail-ring {
   fill: none;
-  stroke: var(--pa-accent-purple);
-  stroke-width: 1.8;
+  stroke: #9adcf5;
+  stroke-width: 1.4;
   opacity: 0;
   transform-box: fill-box;
   transform-origin: center;
-  filter: drop-shadow(0 0 9px var(--pa-accent-cyan));
+  filter: drop-shadow(0 0 8px var(--pa-accent-cyan));
   animation: pa-trail-ring 0.32s ease-out forwards;
 }
 .pa-trail-flash {
