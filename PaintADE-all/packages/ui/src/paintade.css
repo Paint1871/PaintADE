@@ -632,3 +632,83 @@
 .pa-feedback-history::-webkit-scrollbar-corner,
 .pa-dock-menu::-webkit-scrollbar-track,
 .pa-dock-menu::-webkit-scrollbar-corner { background: transparent; }
+
+/* Dispatch shooting star — VoiceDispatchTrailView parity. The trail draws
+   itself along the same Bézier the dot flies (`pathLength={1}` normalizes
+   the dash; SMIL `animateMotion` carries the dot), and the arrival ring
+   blooms where the dot lands. The layer is click-through chrome. */
+.pa-dispatch-trails {
+  position: fixed;
+  inset: 0;
+  z-index: 58;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+.pa-trail-glow,
+.pa-trail-core {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation-name: pa-trail-draw;
+  animation-timing-function: cubic-bezier(0.42, 0, 0.58, 1);
+  animation-fill-mode: forwards;
+}
+.pa-trail-glow {
+  stroke: var(--pa-accent-cyan);
+  stroke-width: 9;
+  opacity: 0.34;
+  filter: drop-shadow(0 0 12px var(--pa-accent-cyan));
+}
+.pa-trail-core {
+  stroke: var(--pa-accent-purple);
+  stroke-width: 2.4;
+  opacity: 0.78;
+}
+.pa-trail-dot,
+.pa-trail-dot-glow {
+  animation-name: pa-trail-fade;
+  animation-timing-function: ease-out;
+  animation-fill-mode: forwards;
+}
+.pa-trail-dot-glow {
+  fill: color-mix(in srgb, var(--pa-accent-cyan) 42%, transparent);
+  filter: blur(5px) drop-shadow(0 0 14px var(--pa-accent-cyan));
+}
+.pa-trail-dot {
+  fill: rgba(255, 255, 255, 0.96);
+  filter: drop-shadow(0 0 7px var(--pa-accent-purple));
+}
+.pa-trail-ring {
+  fill: none;
+  stroke: var(--pa-accent-purple);
+  stroke-width: 1.8;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  filter: drop-shadow(0 0 9px var(--pa-accent-cyan));
+  animation: pa-trail-ring 0.32s ease-out forwards;
+}
+.pa-trail-flash {
+  animation: pa-trail-flash 0.18s ease-out forwards;
+}
+@keyframes pa-trail-draw {
+  0% { stroke-dashoffset: 1; }
+  82% { stroke-dashoffset: 0; }
+  90% { opacity: 1; }
+  100% { stroke-dashoffset: 0; opacity: 0; }
+}
+@keyframes pa-trail-fade {
+  0%, 88% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes pa-trail-ring {
+  from { transform: scale(0.2); opacity: 0.95; }
+  to { transform: scale(1.7); opacity: 0; }
+}
+@keyframes pa-trail-flash {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}

@@ -26,5 +26,8 @@ export type { CommandDockProps, VoiceDockState } from "./CommandDock";
 export { DockMenu } from "./DockMenu";
 export type { DockMenuEntry, DockMenuProps } from "./DockMenu";
 
+export { DispatchTrails, dispatchTrailPlan } from "./DispatchTrail";
+export type { DispatchTrailSpec } from "./DispatchTrail";
+
 export { FeedbackStrip } from "./FeedbackStrip";
 export type { FeedbackEntry, FeedbackStripProps } from "./FeedbackStrip";

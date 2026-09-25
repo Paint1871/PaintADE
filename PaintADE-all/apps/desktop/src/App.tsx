@@ -4,7 +4,7 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { CommandDock, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
+import { CommandDock, DispatchTrails, DockMenu, FeedbackStrip, GlassCard, PROVIDER_ACCENT, type Capability, type DispatchTrailSpec, type DockMenuEntry, type FeedbackEntry, type VoiceDockState, type WorldFrame } from "@paintade/ui";
 import type { AgentActivity, AgentCard, AgentDiff, AgentProgress, AgentStatusEvent, CommandResult, WorkspaceSnapshot, WorktreeMergeResult, WorktreePruneResult } from "@paintade/protocol";
 import { XtermView, focusTerminal, termZoomKey, type TermZoomAction } from "./XtermView";
 import { NowPlayingChip } from "./NowPlayingChip";
@@ -231,6 +231,12 @@ function App() {
   const lastCardsRef = useRef<Map<string, CardGhost>>(new Map());
   const feedbackSeq = useRef(0);
   const pendingFeedbackId = useRef<string | null>(null);
+  // Dispatch shooting stars: `trailedMessages` dedupes the repeated
+  // `peer://message` emits of one delivery so the star fires exactly once.
+  const [trails, setTrails] = useState<DispatchTrailSpec[]>([]);
+  const trailSeq = useRef(0);
+  const trailedMessages = useRef(new Set<string>());
+  const fireTrailRef = useRef((targetName: string) => { void targetName; });
   const commandHistory = useRef<string[]>([]);
   const historyIndex = useRef<number | null>(null);
   const historyDraft = useRef("");
@@ -556,6 +562,15 @@ function App() {
       setFeedbackEntries((current) => current.map((entry) => entry.peerMessageID === message.id
         ? { ...entry, state: peerStateFor(message.status), detail: peerDetailFor(message), targetName: message.target_name }
         : entry));
+      // The shooting star is the hand-off for every user/voice send —
+      // dispatched once per message id, on the first queued/delivered emit.
+      // Agent-internal peer chatter (`user_origin` false) never draws one.
+      if (message.user_origin && (message.status === "queued" || message.status === "delivered") && !trailedMessages.current.has(message.id)) {
+        trailedMessages.current.add(message.id);
+        if (trailedMessages.current.size > 64) trailedMessages.current = new Set([...trailedMessages.current].slice(-32));
+        fireTrailRef.current(message.target_name);
+      }
+      if (message.status === "complete" || message.status === "failed") trailedMessages.current.delete(message.id);
       // Terminal states on user/voice tasks are attention events — even for
       // messages this webview did not send (voice/bridge sends track no
       // peerMessageID here). The host marks exactly the emit that first
@@ -931,6 +946,23 @@ function App() {
     if (!focusedId) return null;
     return focusFrames(visibleAgents.length + snapshot.browsers.length, viewport.width, viewport.height);
   }, [focusedId, visibleAgents.length, snapshot.browsers.length, viewport]);
+  // VoiceDispatchTrailView parity — the shooting star marks the hand-off of
+  // a user/voice task, launched from the dock toward the card's on-screen
+  // center. A hidden (other-project) or unknown target simply skips it.
+  const fireTrail = (targetName: string) => {
+    const agent = snapshot.agents.find((candidate) => candidate.name.toLowerCase() === targetName.toLowerCase());
+    if (!agent) return;
+    const frame = agent.id === focusedId && focus ? focus.primary : agent.frame;
+    const dock = document.querySelector(".pa-dock")?.getBoundingClientRect();
+    const from = dock
+      ? { x: dock.left + dock.width / 2, y: dock.top }
+      : { x: window.innerWidth / 2, y: window.innerHeight - 24 };
+    const id = ++trailSeq.current;
+    setTrails((current) => [...current.slice(-7), { id, from, to: { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 } }]);
+  };
+  // The mount-once peer listener reaches the current frames/names through
+  // this ref — same staleness pattern as `submitRef` and `voiceCtlRef`.
+  fireTrailRef.current = fireTrail;
 
 
   // Ctrl+Tab cycles all cards — browser-tab muscle memory. Capture phase
@@ -1489,6 +1521,7 @@ function App() {
         <span className="empty-hint-line"><kbd>+</kbd> new card <i>·</i> <kbd>codex:</kbd> delegate a task</span>
       </div>
     ) : null}
+    <DispatchTrails trails={trails} onDone={(id) => setTrails((current) => current.filter((trail) => trail.id !== id))} />
     <NowPlayingChip enabled={nowPlayingEnabled} />
     <AgendaChip enabled={agendaEnabled} />
     <AttentionInbox
