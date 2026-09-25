@@ -61,6 +61,13 @@ pub fn default_path() -> String {
 /// smuggle authority into a card.
 pub const HOST_COMPOSED_KEYS: &[&str] = &["PAINTADE_BRIDGE_DIR", "PAINTADE_DESKTOP_PROTOCOL"];
 
+/// Runtime markers an external agent host sets for its children. A PaintADE
+/// card is never such a child — a leaked `ACP_BACKEND` makes `devin`'s
+/// internal `devin acp` agent believe a host will authenticate it, so it
+/// refuses the stored CLI credentials and the session fails with
+/// "ACP host has not authenticated". Scrub it like the identity keys.
+pub const AMBIENT_AGENT_KEYS: &[&str] = &["ACP_BACKEND"];
+
 /// Build the environment map for a PTY spawn.
 ///
 /// Provider cards (`agent_token` non-empty) receive PAINTADE_TOKEN /
@@ -115,14 +122,24 @@ fn build_environment(
             && !HOST_COMPOSED_KEYS
                 .iter()
                 .any(|composed| key.eq_ignore_ascii_case(composed))
+            && !AMBIENT_AGENT_KEYS
+                .iter()
+                .any(|ambient| key.eq_ignore_ascii_case(ambient))
     });
     // Scrub any inherited identity/host-composed keys first — a PaintADE
     // child relaunching the desktop must not leak stale agent identity into
-    // a new plain terminal. Then insert caller extras while rejecting the
-    // same reserved keys, so an `extra_env` entry can never overwrite PATH,
-    // the bridge directory or an identity variable. Both checks are
-    // case-insensitive on Windows where the env block folds casing.
-    for key in IDENTITY_KEYS.iter().chain(HOST_COMPOSED_KEYS.iter()) {
+    // a new plain terminal. Ambient markers from a foreign agent host (say
+    // an ACP session that launched `tauri dev`) leave for the same reason:
+    // the card is not that host's child. Then insert caller extras while
+    // rejecting the same reserved keys, so an `extra_env` entry can never
+    // overwrite PATH, the bridge directory or an identity variable. Both
+    // checks are case-insensitive on Windows where the env block folds
+    // casing.
+    for key in IDENTITY_KEYS
+        .iter()
+        .chain(HOST_COMPOSED_KEYS.iter())
+        .chain(AMBIENT_AGENT_KEYS.iter())
+    {
         values.remove(*key);
     }
     for (key, value) in &request.extra_env {
@@ -134,10 +151,14 @@ fn build_environment(
                 || HOST_COMPOSED_KEYS
                     .iter()
                     .any(|composed| key.eq_ignore_ascii_case(composed))
+                || AMBIENT_AGENT_KEYS
+                    .iter()
+                    .any(|ambient| key.eq_ignore_ascii_case(ambient))
         } else {
             key == "PATH"
                 || IDENTITY_KEYS.contains(&key.as_str())
                 || HOST_COMPOSED_KEYS.contains(&key.as_str())
+                || AMBIENT_AGENT_KEYS.contains(&key.as_str())
         };
         if !key.is_empty() && !value.is_empty() && !reserved {
             values.insert(key.clone(), value.clone());
@@ -353,5 +374,27 @@ mod tests {
             Some("kept"),
             "harmless extras still land"
         );
+    }
+
+    #[test]
+    fn ambient_agent_host_markers_never_reach_a_card() {
+        // A desktop started from inside a foreign agent session (e.g. `tauri
+        // dev` under a Windsurf/Devin ACP host) inherits ACP_BACKEND. A card
+        // is never that host's child — the marker would make `devin acp`
+        // refuse the user's stored credentials.
+        let env = build_environment(
+            [
+                ("PATH".to_string(), "/usr/bin".to_string()),
+                ("ACP_BACKEND".to_string(), "windsurf".to_string()),
+            ],
+            &TerminalEnvRequest::default(),
+        );
+        assert!(!env.contains_key("ACP_BACKEND"));
+
+        let env = terminal_environment(&TerminalEnvRequest {
+            extra_env: vec![("ACP_BACKEND".to_string(), "windsurf".to_string())],
+            ..TerminalEnvRequest::default()
+        });
+        assert!(!env.contains_key("ACP_BACKEND"));
     }
 }
