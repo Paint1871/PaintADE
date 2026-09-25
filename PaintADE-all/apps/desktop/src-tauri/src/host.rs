@@ -780,6 +780,20 @@ impl DesktopHost {
             .item(&PredefinedMenuItem::quit(app, Some("Quit PaintADE"))?)
             .build()?;
 
+        // A custom menu bar suppresses the system Edit menu on macOS —
+        // without these predefined items ⌘C/⌘V/⌘A never reach the webview
+        // (WKWebView implements the selectors itself; it just needs the
+        // key equivalent routed through a menu item).
+        let edit_menu = SubmenuBuilder::new(app, "Edit")
+            .item(&PredefinedMenuItem::undo(app, None)?)
+            .item(&PredefinedMenuItem::redo(app, None)?)
+            .separator()
+            .item(&PredefinedMenuItem::cut(app, None)?)
+            .item(&PredefinedMenuItem::copy(app, None)?)
+            .item(&PredefinedMenuItem::paste(app, None)?)
+            .item(&PredefinedMenuItem::select_all(app, None)?)
+            .build()?;
+
         let mut wallpaper_menu = SubmenuBuilder::new(app, "Pixel wallpaper");
         for (id, name) in [
             ("observatory", "Pixel Observatory"),
@@ -881,7 +895,13 @@ impl DesktopHost {
         }
 
         MenuBuilder::new(app)
-            .items(&[&app_menu, &view_menu, &window_menu, &project_menu.build()?])
+            .items(&[
+                &app_menu,
+                &edit_menu,
+                &view_menu,
+                &window_menu,
+                &project_menu.build()?,
+            ])
             .build()
     }
 
