@@ -172,6 +172,16 @@ pub struct CommandResult {
     pub confirmation: Option<ConfirmationQuestion>,
 }
 
+/// Where a spawned card binds on the project pages. `CurrentPage` reads the
+/// currently selected project (or the projectless default page) — only new
+/// user-facing spawns use it. `Exact` keeps the recorded scope verbatim so a
+/// restored card or a delegated spawn cannot silently re-bind to whichever
+/// page happens to be selected; `Exact(None)` is the default page.
+enum WorkspaceBinding {
+    CurrentPage,
+    Exact(Option<String>),
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewArgs {
     #[serde(default)]
@@ -1051,7 +1061,10 @@ impl DesktopHost {
             // Legacy/temporary plain terminals restore as live shells —
             // `spawn_card` passes `terminal` through without a provider argv.
             let id = row.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-            let _ = self.spawn_card(
+            // `WorkspaceBinding::Exact` keeps the stored page verbatim: a card
+            // saved on the projectless default page must not re-bind to the
+            // project that happens to be selected when the app relaunches.
+            let _ = self.spawn_card_with_context(
                 app.clone(),
                 row.provider_id,
                 Some(row.name),
@@ -1064,7 +1077,10 @@ impl DesktopHost {
                     width: row.width,
                     height: row.height,
                 }),
+                WorkspaceBinding::Exact(row.workspace),
                 false,
+                0,
+                MessageOrigin::User,
             );
         }
     }
@@ -1407,6 +1423,16 @@ impl DesktopHost {
             .map(|project| project.path)
     }
 
+    /// `WorkspaceBinding::Exact(None)` must stay `None` — falling through to
+    /// `current_workspace` is the bug that re-bound restored default-page
+    /// cards and delegated spawns to the selected project page.
+    fn bound_workspace(&self, binding: WorkspaceBinding) -> Option<String> {
+        match binding {
+            WorkspaceBinding::CurrentPage => self.current_workspace(),
+            WorkspaceBinding::Exact(workspace) => workspace,
+        }
+    }
+
     /// `prepareWorkspaceMCP` parity: `outcome` carries what the launch
     /// actually produced so a failed config write or refused lease downgrades
     /// the card honestly instead of claiming `native-mcp`.
@@ -1479,7 +1505,7 @@ impl DesktopHost {
                 conversation_id,
                 forced_id,
                 forced_frame,
-                None,
+                WorkspaceBinding::CurrentPage,
                 worktree,
                 0,
                 MessageOrigin::User,
@@ -1520,7 +1546,7 @@ impl DesktopHost {
         conversation_id: Option<String>,
         forced_id: Option<String>,
         forced_frame: Option<WorldFrame>,
-        workspace_override: Option<String>,
+        workspace_binding: WorkspaceBinding,
         worktree: bool,
         depth: u32,
         origin: MessageOrigin,
@@ -1576,7 +1602,7 @@ impl DesktopHost {
                 )));
             }
         }
-        let workspace = workspace_override.or_else(|| self.current_workspace());
+        let workspace = self.bound_workspace(workspace_binding);
         let taken: Vec<String> = self
             .inner
             .agents
@@ -2378,7 +2404,7 @@ impl DesktopHost {
             conversation_id,
             None,
             None,
-            source_workspace,
+            WorkspaceBinding::Exact(source_workspace),
             worktree,
             depth,
             MessageOrigin::Agent {
@@ -3056,7 +3082,7 @@ impl DesktopHost {
             Some(frame),
             // The workspace is already the (possibly worktree) checkout
             // — `worktree` must not re-prepare it into a second layer.
-            workspace,
+            WorkspaceBinding::Exact(workspace),
             false,
             depth,
             MessageOrigin::User,
@@ -3668,7 +3694,7 @@ impl DesktopHost {
                 conversation_id,
                 None,
                 None,
-                None,
+                WorkspaceBinding::CurrentPage,
                 false,
                 0,
                 MessageOrigin::User,
@@ -4912,7 +4938,7 @@ impl DesktopHost {
                         conversation_id,
                         None,
                         None,
-                        None,
+                        WorkspaceBinding::CurrentPage,
                         worktree,
                         0,
                         MessageOrigin::User,
@@ -9338,6 +9364,48 @@ mod tests {
                 .get("agent-1")
                 .map(|agent| agent.card.name.clone()),
             Some("Foxtrot".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stored `NULL` workspace is the projectless default page — restored
+    /// cards and delegated spawns must keep it verbatim. Falling through to
+    /// `current_workspace` re-bound default-page cards to whichever project
+    /// was selected on relaunch, so they "came along" to that page.
+    #[test]
+    fn workspace_binding_exact_none_stays_on_default_page() {
+        let dir = probe_temp_dir("workspace-binding");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        let project = Project {
+            id: "proj-2".into(),
+            name: "Second".into(),
+            path: "/tmp/paintade-second".into(),
+        };
+        assert!(host_block_on(
+            &host.inner.runtime,
+            host.inner.store.add_project(&project)
+        ));
+        *host
+            .inner
+            .current_project
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some("proj-2".into());
+        assert_eq!(
+            host.current_workspace().as_deref(),
+            Some("/tmp/paintade-second")
+        );
+        assert_eq!(
+            host.bound_workspace(WorkspaceBinding::CurrentPage)
+                .as_deref(),
+            Some("/tmp/paintade-second")
+        );
+        assert_eq!(host.bound_workspace(WorkspaceBinding::Exact(None)), None);
+        assert_eq!(
+            host.bound_workspace(WorkspaceBinding::Exact(Some("/tmp/other".into())))
+                .as_deref(),
+            Some("/tmp/other")
         );
         let _ = fs::remove_dir_all(&dir);
     }
