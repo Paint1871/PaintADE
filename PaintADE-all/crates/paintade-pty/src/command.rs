@@ -8,6 +8,7 @@ pub const PROVIDER_COMMANDS: &[(&str, &str)] = &[
     ("grok", "grok"),
     ("qwen", "qwen"),
     ("opencode", "opencode"),
+    ("devin", "devin"),
 ];
 
 /// Resolve the launch binary for a provider card. Plain terminals have none.
@@ -175,6 +176,7 @@ mod tests {
         assert_eq!(provider_command("terminal"), None);
         assert_eq!(provider_command(""), None);
         assert_eq!(provider_command("codex"), Some("codex"));
+        assert_eq!(provider_command("devin"), Some("devin"));
     }
 
     #[cfg(not(windows))]

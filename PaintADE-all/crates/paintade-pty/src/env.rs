@@ -29,7 +29,14 @@ pub struct TerminalEnvRequest {
 /// Fallback PATH when the host process has none.
 pub fn default_path() -> String {
     if cfg!(target_os = "macos") {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string()
+        let mut path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string();
+        if let Ok(home) = env::var("HOME") {
+            if !home.is_empty() {
+                // The Devin CLI installer and cargo/npm user installs live here.
+                path = format!("{home}/.local/bin:{path}");
+            }
+        }
+        path
     } else if cfg!(windows) {
         let mut path = String::from(r"C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem");
         if let Ok(home) = env::var("USERPROFILE") {

@@ -264,6 +264,25 @@ pub fn has_interactive_prompt(output: &str) -> bool {
         return true;
     }
 
+    // Devin CLI idle chrome: the persistent input placeholder plus the
+    // rotating hint lines the REPL draws beneath it. These phrasings are
+    // Devin-specific and only ever emitted by the authenticated REPL — the
+    // pre-login picker ("Log in with browser", a `❭` picker cursor) prints
+    // none of them, so a task typed there can never navigate the login menu
+    // instead of reaching an agent. Picker text still sitting in the
+    // evidence tail after a completed login does not veto readiness.
+    let devin_hint = compact.contains("type @ to mention files")
+        || compact.contains("see all keyboard shortcuts: /shortcuts")
+        || compact.contains("run in devin cloud: /cloud")
+        || compact.contains("alt+enter for multiline prompts")
+        || compact.contains("use shift+tab to cycle permission modes")
+        || compact.contains("type while the agent works to queue messages")
+        || compact.contains("looking for plan mode? /plan")
+        || compact.contains("looking for modes and permissions? /help");
+    if devin_hint {
+        return true;
+    }
+
     generic_prompt_re().is_match(&lower)
 }
 

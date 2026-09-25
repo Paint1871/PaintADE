@@ -103,6 +103,9 @@ fn transcript_alias(lower: &str) -> Option<&'static str> {
         ("groc", "Grok"),
         ("groke", "Grok"),
         ("opencode", "OpenCode"),
+        ("devin", "Devin"),
+        ("devon", "Devin"),
+        ("dewin", "Devin"),
         ("paintade", "PaintADE"),
         // Callsigns STT Germanizes beyond plain casing.
         ("marshal", "Marshall"),

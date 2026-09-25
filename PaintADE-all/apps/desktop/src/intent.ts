@@ -20,6 +20,7 @@ export const PROVIDERS: DockProvider[] = [
   { id: "grok", label: "Grok", command: "grok" },
   { id: "qwen", label: "Qwen", command: "qwen" },
   { id: "opencode", label: "OpenCode", command: "opencode" },
+  { id: "devin", label: "Devin", command: "devin" },
 ];
 
 export const PLAIN_TERMINAL_ID = "terminal";

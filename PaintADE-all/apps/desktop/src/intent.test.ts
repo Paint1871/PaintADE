@@ -109,6 +109,9 @@ describe("parseDockIntent — open / focus / close / layout", () => {
   it("opens a provider in German and English", () => {
     expect(parseDockIntent("öffne codex", [])).toEqual({ kind: "open", provider: "codex", name: null, task: null });
     expect(parseDockIntent("open claude", [])).toEqual({ kind: "open", provider: "claude", name: null, task: null });
+    expect(parseDockIntent("open devin", [])).toEqual({ kind: "open", provider: "devin", name: null, task: null });
+    expect(parseDockIntent("devin: check the build", []))
+      .toEqual({ kind: "open", provider: "devin", name: null, task: "check the build" });
   });
 
   it("opens a provider under an explicit name", () => {

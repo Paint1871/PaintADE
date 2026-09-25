@@ -36,6 +36,7 @@ export const ACCENT = {
   cyan: "#6fb3c7",
   purple: "#a882c7",
   slate: "#8a93a3",
+  teal: "#4fae96",
 } as const;
 
 export type AccentName = keyof typeof ACCENT;
@@ -47,6 +48,7 @@ export const PROVIDER_ACCENT: Record<string, string> = {
   grok: ACCENT.red,
   qwen: ACCENT.purple,
   opencode: ACCENT.cyan,
+  devin: ACCENT.teal,
   terminal: ACCENT.slate,
 };
 

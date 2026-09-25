@@ -76,6 +76,39 @@ fn test_antigravity_gemini_composer_chrome_unlocks_prompt() {
 }
 
 #[test]
+fn test_devin_idle_hint_chrome_unlocks_prompt() {
+    // The REPL's persistent input placeholder and the rotating hint lines
+    // below it are Devin-specific — any of them is enough on its own.
+    for output in [
+        "Devin CLI 3000.11.3\nType @ to mention files and add them as context\n",
+        "Devin CLI\nSee all keyboard shortcuts: /shortcuts\nAlt+Enter for multiline prompts\n",
+        "Use Shift+Tab to cycle permission modes, and /plan and /ask to switch profiles\n",
+        "Run in Devin Cloud: /cloud\n",
+        "Type while the agent works to queue messages; press Enter on an empty input to send them now\n",
+        "Looking for plan mode? /plan\n",
+    ] {
+        assert!(has_interactive_prompt(output), "{output:?}");
+    }
+}
+
+#[test]
+fn test_devin_login_picker_is_not_a_prompt() {
+    // Observed on an unauthenticated machine: `devin` opens a login picker.
+    // Delivering a task there would navigate the menu — never send text.
+    let picker = "Devin CLI 3000.11.3\nHow would you like to log in?\n\
+        ❭ 1 Log in with browser\n  2 Paste a token manually\n\
+        \x20 3 Log in with Windsurf for Enterprise\n\n\
+        ↑↓ select · ↵ confirm · esc cancel\n";
+    assert!(!has_interactive_prompt(picker));
+    // After an interactive login the picker text lingers in the evidence
+    // tail while the REPL already prints hints — readiness must still fire.
+    assert!(has_interactive_prompt(
+        "How would you like to log in?\n❭ 1 Log in with browser\n\
+         Devin CLI 3000.11.3\nSee all keyboard shortcuts: /shortcuts\n"
+    ));
+}
+
+#[test]
 fn test_prompt_evidence_combines_chunks_and_permit_is_consumable() {
     let mut evidence = ProviderPromptEvidence::default();
     assert!(!evidence.observe("ask anything..."));

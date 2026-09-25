@@ -1420,7 +1420,7 @@ impl DesktopHost {
         };
         let cli = executable("paintade");
         let native = match (&outcome, provider) {
-            (Some(outcome), "gemini" | "qwen") if outcome.lease_acquired => Some(true),
+            (Some(outcome), "gemini" | "qwen" | "devin") if outcome.lease_acquired => Some(true),
             _ => probe_native_config(provider, workspace, helper.as_deref()),
         };
         // For claude/codex "native" means the session args landed on the
@@ -1604,6 +1604,7 @@ impl DesktopHost {
         let lease_kind = match provider_id.as_str() {
             "gemini" => Some(crate::mcp::LeaseKind::Gemini),
             "qwen" => Some(crate::mcp::LeaseKind::Qwen),
+            "devin" => Some(crate::mcp::LeaseKind::Devin),
             _ => None,
         };
         let mcp_lease = lease_kind.and_then(|kind| {
@@ -1973,8 +1974,10 @@ impl DesktopHost {
         // `provider.mcp` fallback parity: a managed wiring path was expected
         // (session argv or workspace lease) but the card landed below
         // `native-mcp` — the audit line documents why the agent has no MCP.
-        if matches!(provider_id.as_str(), "claude" | "codex" | "gemini" | "qwen")
-            && card_capability != "native-mcp"
+        if matches!(
+            provider_id.as_str(),
+            "claude" | "codex" | "gemini" | "qwen" | "devin"
+        ) && card_capability != "native-mcp"
         {
             self.audit(
                 "provider.mcp",
@@ -5856,6 +5859,13 @@ fn probe_native_config(
             paintade_bridge::is_non_symlink_directory(&directory)
                 && crate::mcp::config_points_at_helper(&directory.join("settings.json"), helper)
         })),
+        // Devin CLI project scope — `.devin/mcp_config.json` next to the
+        // workspace root, same merge-and-restore semantics as the lease.
+        "devin" => Some(workspace.is_some_and(|workspace| {
+            let directory = Path::new(workspace).join(".devin");
+            paintade_bridge::is_non_symlink_directory(&directory)
+                && crate::mcp::config_points_at_helper(&directory.join("mcp_config.json"), helper)
+        })),
         // OpenCode has no session flag; the probe checks project files and
         // the user-level `$XDG_CONFIG_HOME/opencode` (or `~/.config`) files.
         "opencode" => {
@@ -6254,7 +6264,7 @@ pub async fn voice_dictate_stop(host: State<'_, DesktopHost>) -> Result<String, 
     terms.extend(paintade_core::NAME_POOL.iter().map(|name| name.to_string()));
     terms.extend(
         [
-            "Codex", "Claude", "Gemini", "Grok", "Qwen", "OpenCode", "PaintADE",
+            "Codex", "Claude", "Gemini", "Grok", "Qwen", "OpenCode", "Devin", "PaintADE",
         ]
         .iter()
         .map(|label| label.to_string()),
@@ -6578,7 +6588,7 @@ pub async fn onboarding_set(host: State<'_, DesktopHost>, state: Value) -> Resul
         .map(|provider| {
             matches!(
                 provider,
-                "codex" | "claude" | "gemini" | "grok" | "qwen" | "opencode"
+                "codex" | "claude" | "gemini" | "grok" | "qwen" | "opencode" | "devin"
             )
         })
         .unwrap_or(true);
@@ -6834,6 +6844,7 @@ pub async fn provider_probe(
                 "grok" => "Grok",
                 "qwen" => "Qwen",
                 "opencode" => "OpenCode",
+                "devin" => "Devin",
                 _ => id,
             };
             let path = provider_executable_path(command, &extra_dirs);

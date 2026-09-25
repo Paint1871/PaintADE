@@ -22,7 +22,9 @@ pub const EXIT_TIMEOUT: i32 = 124;
 
 pub const INITIALIZE_INSTRUCTIONS: &str = "PaintADE peer tools are available on demand. Opening this card is not a task. Stay idle until a user task appears in this terminal or a PaintADE inbox wake-up arrives. A user or Voice task in this terminal is already your responsibility: keep owning the result. Do the work yourself when you can. If the task needs other providers, parallel peers, or the user asked for more agents, call paintade_spawn and send those peers only their part. Do not dump the whole task and go idle, never send a message to yourself, and do not call paintade_inbox, memory, list_agents, spawn, send, or preview at startup or in a polling loop. When an inbox wake-up arrives from another agent, pull paintade_inbox once, do that work, then wait again. Use paintade_send only to a different open peer. For paintade_preview provide exactly one of url or a relative .html/.htm path.";
 
-const PEER_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "opencode", "qwen", "grok"];
+const PEER_PROVIDERS: &[&str] = &[
+    "claude", "codex", "devin", "gemini", "opencode", "qwen", "grok",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineResult {

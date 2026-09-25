@@ -156,7 +156,9 @@ pub fn capability(
     let configured = match provider {
         "claude" | "codex" => helper,
         "opencode" => helper && native == Some(true),
-        "gemini" | "qwen" => {
+        // Devin is workspace-lease-based like Gemini/Qwen: the managed
+        // `.devin/mcp_config.json` only counts when the probe verified it.
+        "gemini" | "qwen" | "devin" => {
             helper && workspace.is_some_and(|s| !s.is_empty()) && native == Some(true)
         }
         _ => false,
@@ -177,10 +179,16 @@ pub fn permission_flags(provider: &str, mode: &str) -> &'static [&'static str] {
     match (provider, mode) {
         ("claude" | "grok", "auto" | "automatic") => &["--permission-mode", "auto"],
         ("opencode", "auto" | "automatic" | "yolo") => &["--auto"],
+        // Devin's own `auto` is an alias for `normal` — it does not
+        // auto-approve anything. PaintADE's auto tier maps to `accept-edits`
+        // (edit/apply approvals skipped, everything else still prompts), the
+        // closest non-destructive equivalent.
+        ("devin", "auto" | "automatic") => &["--permission-mode", "accept-edits"],
         ("claude" | "gemini", "yolo") => &["--dangerously-skip-permissions"],
         ("grok", "yolo") => &["--always-approve"],
         ("codex", "yolo") => &["--dangerously-bypass-approvals-and-sandbox"],
         ("qwen", "yolo") => &["--approval-mode=yolo"],
+        ("devin", "yolo") => &["--permission-mode", "bypass"],
         _ => &[],
     }
 }
@@ -195,6 +203,24 @@ mod tests {
         assert!(!config.voice_interface_enabled);
         assert_eq!(config.tts_engine, "off");
         assert!(config.validate());
+    }
+    #[test]
+    fn devin_permission_modes_map_to_cli_modes() {
+        assert!(permission_flags("devin", "normal").is_empty());
+        // Devin's own `auto` alias means `normal` — PaintADE's auto tier is
+        // the closest auto-approving mode instead.
+        assert_eq!(
+            permission_flags("devin", "auto"),
+            &["--permission-mode", "accept-edits"]
+        );
+        assert_eq!(
+            permission_flags("devin", "automatic"),
+            &["--permission-mode", "accept-edits"]
+        );
+        assert_eq!(
+            permission_flags("devin", "yolo"),
+            &["--permission-mode", "bypass"]
+        );
     }
     #[test]
     fn voice_choices_are_validated() {
@@ -242,6 +268,18 @@ mod tests {
         assert_eq!(
             capability("gemini", Some("/tmp/p"), true, true, Some(true)),
             "native-mcp"
+        );
+        assert_eq!(
+            capability("devin", Some("/tmp/p"), true, true, Some(true)),
+            "native-mcp"
+        );
+        assert_eq!(
+            capability("devin", Some("/tmp/p"), true, true, None),
+            "cli-fallback"
+        );
+        assert_eq!(
+            capability("devin", None, true, true, Some(true)),
+            "cli-fallback"
         );
         assert_eq!(
             capability("grok", None, true, true, Some(true)),

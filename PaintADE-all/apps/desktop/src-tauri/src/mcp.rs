@@ -379,15 +379,17 @@ fn strip_trailing_commas(source: &str) -> String {
 
 /// Workspace-local MCP leases — `WorkspaceMCPConfiguration` (Gemini) and
 /// `QwenProjectMCPConfiguration` parity. Antigravity discovers
-/// `.agents/mcp_config.json`; Qwen Code loads `.qwen/settings.json`. Both
-/// install a minimal `paintade` entry only while a card is alive, never
-/// mutate user-level configuration, and restore the exact previous file
-/// after the last lease. A concurrent user edit wins. Crash leftovers are
-/// recovered through a pid-pinned record next to the configuration.
+/// `.agents/mcp_config.json`; Qwen Code loads `.qwen/settings.json`; the
+/// Devin CLI loads `.devin/mcp_config.json`. All install a minimal
+/// `paintade` entry only while a card is alive, never mutate user-level
+/// configuration, and restore the exact previous file after the last
+/// lease. A concurrent user edit wins. Crash leftovers are recovered
+/// through a pid-pinned record next to the configuration.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeaseKind {
     Gemini,
     Qwen,
+    Devin,
 }
 
 impl LeaseKind {
@@ -395,31 +397,35 @@ impl LeaseKind {
         match self {
             Self::Gemini => ".agents",
             Self::Qwen => ".qwen",
+            Self::Devin => ".devin",
         }
     }
 
     fn configuration_name(self) -> &'static str {
         match self {
-            Self::Gemini => "mcp_config.json",
+            Self::Gemini | Self::Devin => "mcp_config.json",
             Self::Qwen => "settings.json",
         }
     }
 
     /// Qwen only honors project scope when the workspace is a real
-    /// directory; Gemini may create `.agents` inside a fresh checkout.
+    /// directory; Gemini and Devin load the file wherever the CLI runs.
     fn requires_workspace_directory(self) -> bool {
         matches!(self, Self::Qwen)
     }
 
     /// Qwen adopts a user entry that already invokes this helper; Gemini
-    /// treats any existing `paintade` key as user-managed and refuses.
+    /// and Devin treat any existing `paintade` key as user-managed and
+    /// refuse.
     fn adopts_existing_entry(self) -> bool {
         matches!(self, Self::Qwen)
     }
 
     fn server_entry(self, helper: &Path) -> Value {
         match self {
-            Self::Gemini => json!({
+            // Devin's documented `mcp_config.json` schema is the same
+            // command/args/env shape Antigravity uses.
+            Self::Gemini | Self::Devin => json!({
                 "command": helper.display().to_string(),
                 "args": [],
                 "env": {
@@ -1262,6 +1268,47 @@ mod tests {
         assert!(leases
             .acquire(LeaseKind::Qwen, workspace.path(), &helper, &liveness)
             .is_none());
+    }
+
+    #[test]
+    fn devin_lease_installs_project_config_and_refuses_user_entry() {
+        let helper = helper();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let liveness = dead_liveness();
+        let leases = WorkspaceLeases::default();
+
+        // Fresh workspace: `.devin/mcp_config.json` appears with the
+        // managed `paintade` server and disappears on release.
+        let key = leases
+            .acquire(LeaseKind::Devin, workspace.path(), &helper, &liveness)
+            .expect("lease");
+        let config = workspace.path().join(".devin/mcp_config.json");
+        let document: Value =
+            serde_json::from_slice(&fs::read(&config).expect("config")).expect("json");
+        assert_eq!(
+            document["mcpServers"]["paintade"]["command"],
+            Value::String(helper.display().to_string())
+        );
+        assert_eq!(
+            document["mcpServers"]["paintade"]["env"]["PAINTADE_MCP_REQUIRE_AGENT_TOKEN"],
+            Value::String("1".into())
+        );
+        leases.release(&key);
+        assert!(!config.exists());
+        assert!(!workspace.path().join(".devin").exists());
+
+        // An existing user `paintade` entry is never adopted or overwritten.
+        let devin_dir = workspace.path().join(".devin");
+        fs::create_dir(&devin_dir).unwrap();
+        let foreign = format!(
+            r#"{{"mcpServers": {{"paintade": {{"command": {}}}}}}}"#,
+            json_path(&helper)
+        );
+        fs::write(&config, &foreign).unwrap();
+        assert!(leases
+            .acquire(LeaseKind::Devin, workspace.path(), &helper, &liveness)
+            .is_none());
+        assert_eq!(fs::read(&config).unwrap(), foreign.as_bytes());
     }
 
     #[test]
