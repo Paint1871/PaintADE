@@ -194,10 +194,40 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
         })
 }
 
+/// Provider startup/picker chrome that programmatic input must never touch.
+/// A task body typed at a menu is swallowed, and a stray Return activates
+/// whichever option is focused — observed live: a wake notice's CR confirmed
+/// Devin's "Yes, trust" picker on a fresh workspace (and "No, exit" would
+/// have ended the provider). Codex paints the same class of dialog with the
+/// REPL banner still above it, so this veto must run before the anchors.
+pub fn has_blocking_dialog(raw: &str) -> bool {
+    let lower = visible_text(raw).to_lowercase();
+    let recent = recent_lines(&lower);
+    // The veto only looks at the last two lines — picker footers live at the
+    // bottom of the screen, and menu text that scrolled up (a picker the user
+    // already answered while REPL chrome printed below) must not block
+    // readiness forever.
+    let Some(tail_end) = recent.len().checked_sub(2).map(|i| &recent[i..]) else {
+        return false;
+    };
+    tail_end.iter().any(|line| {
+        line.contains("(y/n")
+            || line.contains("y/n)")
+            || line.contains("↵ confirm")
+            || line.contains("↵ to choose")
+            || line.contains("enter continue")
+            || (line.contains("esc")
+                && (line.contains("quit") || line.contains("back") || line.contains("cancel")))
+    })
+}
+
 /// Deliberately conservative prompt detector shared by launch and later task
 /// delivery. A provider is allowed exactly one automatic input per observed
 /// prompt; arbitrary banner/prose output must never unlock it.
 pub fn has_interactive_prompt(output: &str) -> bool {
+    if has_blocking_dialog(output) {
+        return false;
+    }
     let lower = visible_text(output).to_lowercase();
     let compact = compact_visible_text(output);
     let recent = recent_lines(&lower);
@@ -278,12 +308,104 @@ pub fn has_interactive_prompt(output: &str) -> bool {
         || compact.contains("use shift+tab to cycle permission modes")
         || compact.contains("type while the agent works to queue messages")
         || compact.contains("looking for plan mode? /plan")
-        || compact.contains("looking for modes and permissions? /help");
+        || compact.contains("looking for modes and permissions? /help")
+        // The idle composer placeholder and the busy input line are drawn on
+        // every frame — the rotating hints alone leave readiness gaps while
+        // a non-anchored hint ("Press opt+m …") is on screen. Devin accepts
+        // composer input while working (its queue hint says so), so the busy
+        // footer is a legitimate input surface, not a busy veto.
+        || compact.contains("ask devin to build features")
+        || compact.contains("guide devin while it works");
     if devin_hint {
         return true;
     }
 
     generic_prompt_re().is_match(&lower)
+}
+
+/// Result of checking the output tail after a programmatic write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitProbe {
+    /// Provider busy chrome appeared, or the composer frame is simply gone —
+    /// the Return was consumed.
+    Submitted,
+    /// The interactive composer is still on screen without any working
+    /// indicator — the text was typed but the Return never landed.
+    ComposerVisible,
+    /// A trust/login/confirm dialog is up. Retrying Return there would
+    /// answer the menu instead of submitting the composer.
+    DialogBlocked,
+}
+
+/// Verify that a programmatic submit actually landed. Pure look at the
+/// bounded output tail: busy indicators and a vanished composer count as
+/// consumed; dialog chrome blocks the retry entirely. Used by the writer's
+/// verify-and-retry pass — a false `ComposerVisible` only costs one extra
+/// Return keypress on an already-idle input line.
+pub fn probe_submission(tail: &str) -> SubmitProbe {
+    if has_blocking_dialog(tail) {
+        return SubmitProbe::DialogBlocked;
+    }
+    if tail_shows_working(tail) {
+        return SubmitProbe::Submitted;
+    }
+    if has_interactive_prompt(tail) {
+        return SubmitProbe::ComposerVisible;
+    }
+    SubmitProbe::Submitted
+}
+
+/// Post-submit working indicators. Braille cells are the spinner frames both
+/// Codex and Devin animate with; the "to interrupt" phrasing is shared by
+/// Claude/Codex busy footers. Wordy markers stay narrow so task echo text
+/// like "check the working tree" cannot fake a submit.
+fn tail_shows_working(raw: &str) -> bool {
+    let lower = visible_text(raw).to_lowercase();
+    lower.contains("to interrupt")
+        || lower.contains("guide devin")
+        || lower.contains("thinking ·")
+        || lower.contains("thinking·")
+        || lower
+            .chars()
+            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+}
+
+/// Kitty keyboard protocol tracking from the provider's own output stream.
+/// `ESC [ > flags u` pushes enhancement flags, `ESC [ < n u` pops them; the
+/// last directive wins. While active, strict TUIs (observed: Devin's
+/// composer) only accept Enter as `CSI 13 u` — a bare CR is ignored.
+pub fn kitty_keyboard_update(active: bool, chunk: &[u8]) -> bool {
+    let mut active = active;
+    let mut i = 0;
+    while i + 3 <= chunk.len() {
+        if chunk[i] == 0x1b
+            && chunk[i + 1] == b'['
+            && i + 2 < chunk.len()
+            && (chunk[i + 2] == b'>' || chunk[i + 2] == b'<')
+        {
+            let push = chunk[i + 2] == b'>';
+            let mut j = i + 3;
+            let mut flags: u32 = 0;
+            let mut digits = false;
+            while j < chunk.len() && chunk[j].is_ascii_digit() {
+                flags = flags
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(chunk[j] - b'0'));
+                digits = true;
+                j += 1;
+            }
+            if j < chunk.len() && chunk[j] == b'u' {
+                // `>u` without flags pushes an empty entry — off either way.
+                active = push && digits && flags != 0;
+                i = j + 1;
+                continue;
+            }
+            i = j.max(i + 3);
+            continue;
+        }
+        i += 1;
+    }
+    active
 }
 
 /// Shells phrase a missing executable differently. Keep this detector narrow
@@ -390,6 +512,11 @@ pub enum AgentActivity {
 pub struct ActivityRecorder {
     tail: String,
     last_output_at: Option<std::time::Instant>,
+    /// Monotonic count of appended bytes that survive ANSI stripping — the
+    /// submit verifier's post-write evidence. Raw byte counts would work
+    /// too, but a spinner animating only the window title (Codex emits OSC
+    /// frames while idle) must not read as provider activity.
+    visible_bytes: u64,
 }
 
 impl ActivityRecorder {
@@ -399,12 +526,35 @@ impl ActivityRecorder {
         self.tail.push_str(raw);
         truncate_tail(&mut self.tail, 4096);
         self.last_output_at = Some(std::time::Instant::now());
+        self.visible_bytes = self
+            .visible_bytes
+            .saturating_add(visible_text(raw).trim().len() as u64);
+    }
+
+    /// Total ANSI-stripped bytes observed since session start — sample
+    /// before a programmatic write and again after the verify window.
+    pub fn visible_bytes(&self) -> u64 {
+        self.visible_bytes
     }
 
     /// Time since the most recent output chunk — the settle gate arms the
     /// input permit only once output has been quiet for `promptQuietPeriod`.
     pub fn last_output_elapsed(&self) -> Option<std::time::Duration> {
         self.last_output_at.map(|at| at.elapsed())
+    }
+
+    /// Snapshot of the raw output tail — the submit verifier inspects it for
+    /// composer-vs-busy-vs-dialog state after writing a task body.
+    pub fn tail_snapshot(&self) -> String {
+        self.tail.clone()
+    }
+
+    /// Whether the output tail currently shows a trust/login/confirm picker.
+    /// The peer force-wake path checks this separately from `activity()` —
+    /// a `(y/n)` confirm counts as Waiting but must never see a wake body:
+    /// its fixed text contains `y` and would answer the prompt.
+    pub fn has_blocking_dialog(&self) -> bool {
+        has_blocking_dialog(&self.tail)
     }
 
     /// The last non-empty output line, ANSI-stripped and clipped to ~12 words.
@@ -552,5 +702,80 @@ mod tests {
         let mut evidence = ProviderPromptEvidence::default();
         let chunk = "─".repeat(5000);
         assert!(!evidence.observe(&chunk));
+    }
+
+    // Real frames captured from live PTY probes (ANSI stripped here the same
+    // way `visible_text` would leave them).
+    const DEVIN_TRUST: &str = "✱ Do you trust the authors of this directory?\n   For security, devin should not be run in directories with untrusted content.\n /private/tmp/pa-devin-probe\n ❭ 1 Yes, trust\n   2 No, exit\n ↓↑ to select · ↵ to choose · esc to quit";
+    const DEVIN_LOGIN: &str = "How would you like to log in?\n❭ 1 Log in with browser\n    Recommended for most users\n  2 Paste a token manually\n    For SSH or remote sessions without browser access\n↑↓ select · ↵ confirm · esc cancel";
+    const CODEX_TRUST: &str = "│ >_ OpenAI Codex (v0.157.0)\nTrust this folder? Codex can read, edit,\nand run files here, subject to your permission\nsettings.\n› 1. Trust and continue\n  2. Back to Agent Command Center\nenter continue · esc back";
+    const DEVIN_IDLE: &str = "Devin CLI\n────────────────────────────────────\n❭ Ask Devin to build features, fix bugs, or work on your code\n────────────────────────────────────\nSWE-2 Max  Use Shift+Tab to cycle permission modes  Pro · 100% remaining";
+    const DEVIN_BUSY: &str = "❭ echo-probe-task-42\n⡆ Thinking · 0s (esc twice to interrupt)\n────────────────────────────────────\n❭ Guide Devin while it works";
+    const CODEX_IDLE: &str = "› Ask Codex to do anything\nTip: You can resume a previous conversation by running codex resume\nGPT-6-Sol medium · /private/tmp/x";
+    const CODEX_BUSY: &str =
+        "› probe-task-77\nAsk Codex to do anything\n• Working (0s • esc to interrupt)";
+
+    #[test]
+    fn blocking_dialog_catches_startup_pickers() {
+        for frame in [DEVIN_TRUST, DEVIN_LOGIN, CODEX_TRUST] {
+            assert!(has_blocking_dialog(frame), "{frame}");
+            // The picker also vetoes prompt detection even though banner
+            // chrome like "OpenAI Codex" is still on screen.
+            assert!(!has_interactive_prompt(frame), "{frame}");
+        }
+    }
+
+    #[test]
+    fn dialog_veto_fades_once_picker_scrolls_out_of_recent_lines() {
+        // After the user answers, the REPL repaints below the stale dialog —
+        // a full composer frame pushes the picker out of the recent window.
+        let repaint = (0..3).fold(String::new(), |acc, _| acc + "\n" + DEVIN_IDLE);
+        let tail = format!("{DEVIN_TRUST}{repaint}");
+        assert!(!has_blocking_dialog(&tail));
+        assert!(has_interactive_prompt(&tail));
+    }
+
+    #[test]
+    fn devin_idle_composer_and_busy_line_count_as_prompts() {
+        // The persistent placeholder and the busy input line are always on
+        // screen — rotating hints alone left readiness gaps.
+        assert!(has_interactive_prompt(DEVIN_IDLE));
+        assert!(has_interactive_prompt(DEVIN_BUSY));
+    }
+
+    #[test]
+    fn probe_submission_distinguishes_states() {
+        // Composer still up, no busy chrome → the Return never landed.
+        let unsubmitted = format!("{DEVIN_IDLE}\n❭ a wake notice sits here");
+        assert_eq!(probe_submission(&unsubmitted), SubmitProbe::ComposerVisible);
+        // Busy chrome after the write → consumed.
+        assert_eq!(probe_submission(DEVIN_BUSY), SubmitProbe::Submitted);
+        assert_eq!(probe_submission(CODEX_BUSY), SubmitProbe::Submitted);
+        // A picker vetoes the retry instead of eating a stray Return.
+        assert_eq!(probe_submission(DEVIN_TRUST), SubmitProbe::DialogBlocked);
+        assert_eq!(probe_submission(CODEX_TRUST), SubmitProbe::DialogBlocked);
+        // Unrecognised post-submit screen counts as consumed — poking an
+        // unknown frame with another Return is the riskier option.
+        assert_eq!(probe_submission("some opaque text"), SubmitProbe::Submitted);
+        assert_eq!(probe_submission(CODEX_IDLE), SubmitProbe::ComposerVisible);
+    }
+
+    #[test]
+    fn kitty_keyboard_tracking_follows_push_and_pop() {
+        // Devin pushes `>1u`, Codex `>7u` — either activates CSI-u keys.
+        assert!(kitty_keyboard_update(false, b"\x1b[>1u"));
+        assert!(kitty_keyboard_update(false, b"\x1b[>7u"));
+        // Pop disables again; the last directive in a chunk wins.
+        assert!(!kitty_keyboard_update(true, b"\x1b[<1u"));
+        assert!(!kitty_keyboard_update(false, b"\x1b[>1u...\x1b[<1u"));
+        assert!(kitty_keyboard_update(false, b"\x1b[<1u...\x1b[>1u"));
+        // Pushing zero flags disables too; unrelated output keeps state.
+        assert!(!kitty_keyboard_update(true, b"\x1b[>0u"));
+        assert!(kitty_keyboard_update(true, b"plain redraw text"));
+        assert!(!kitty_keyboard_update(false, b"plain redraw text"));
+        // `>4;0m` is modifyOtherKeys (`m` final), not kitty — ignored.
+        assert!(!kitty_keyboard_update(false, b"\x1b[>4;0m"));
+        // A chunk cut mid-sequence simply doesn't match.
+        assert!(!kitty_keyboard_update(false, b"\x1b[>"));
     }
 }

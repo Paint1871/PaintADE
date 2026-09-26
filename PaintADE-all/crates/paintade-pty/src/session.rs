@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -122,6 +122,18 @@ struct Inner {
     /// Message ids whose bodies reached the PTY — a redelivery of an already
     /// written message must not add a second terminal line.
     delivered_message_ids: Mutex<VecDeque<String>>,
+    /// Message ids whose submit was verified by post-write output evidence.
+    /// A redelivery of a typed-but-unverified message resends only the
+    /// Return keypress, not the body a second time.
+    verified_message_ids: Mutex<VecDeque<String>>,
+    /// Provider pushed kitty keyboard enhancement flags (`ESC [ > n u`) —
+    /// strict TUIs then expect Enter as `CSI 13 u` and ignore a bare CR.
+    /// xterm.js only ever emits CR for Return, so writes translate while on.
+    kitty_keyboard: AtomicBool,
+    /// Keyboard writes since spawn — a pending submit retry is skipped when
+    /// the user typed in the meantime, so a stray Return cannot submit a
+    /// half-written line of theirs.
+    user_writes: AtomicU64,
     recorder: Mutex<crate::readiness::ActivityRecorder>,
 }
 
@@ -148,6 +160,9 @@ enum WriteJob {
     Programmatic {
         data: Vec<u8>,
         message_id: Option<String>,
+        /// 0 = first write of this body; 1+ = a submit-only retry where the
+        /// body was already typed and only the Return is re-sent.
+        attempt: u8,
         done: Option<Box<dyn FnOnce(bool) + Send>>,
     },
 }
@@ -175,6 +190,26 @@ const PROMPT_SETTLE_DELAY: Duration = Duration::from_millis(750);
 const MAX_PROGRAMMATIC_CHARS: usize = 32_000;
 /// Upper bound on the post-write message-id dedupe set.
 const DELIVERED_MESSAGE_ID_LIMIT: usize = 256;
+/// Delay between the task body and the Return keypress — Codex's TUI treats
+/// a text+CR burst as pasted composer text instead of a submit.
+const SUBMIT_SPLIT_DELAY: Duration = Duration::from_millis(80);
+/// After a programmatic Return, this long of output silence (no busy chrome,
+/// composer still on screen) means the keypress never landed — retry once.
+const SUBMIT_VERIFY_DELAY: Duration = Duration::from_millis(1200);
+
+/// The keypress a provider accepts as Submit depends on its keyboard mode:
+/// kitty-flagged TUIs (Devin's composer) only honour `CSI 13 u`; everyone
+/// else takes the carriage return. The retry uses the opposite encoding so
+/// a missed kitty detection still reaches the TUI.
+fn submit_sequence(kitty: bool, attempt: u8) -> &'static [u8] {
+    match (kitty, attempt) {
+        (true, 0) => b"\x1b[13u",
+        // Devin also accepts CRLF as Enter — the retry path for kitty TUIs.
+        (true, _) => b"\r\n",
+        (false, 0) => b"\r",
+        (false, _) => b"\x1b[13u",
+    }
+}
 
 /// Result of a programmatic delivery attempt — `written` consumed a permit
 /// or force window, `queued` waits for the next observed prompt, `failed`
@@ -204,7 +239,17 @@ impl PtySession {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), PtyError> {
-        enqueue_write(&self.inner, WriteJob::Bytes(data.to_vec())).map_err(|_| PtyError::Closed)
+        // A lone CR is the Return keypress itself. Once a provider pushed
+        // kitty keyboard flags its composer ignores CR and expects
+        // `CSI 13 u` — translate so keyboard input keeps submitting there.
+        // Pasted text arrives as a larger blob and keeps its bytes.
+        let bytes: &[u8] = if data == b"\r" && self.inner.kitty_keyboard.load(Ordering::SeqCst) {
+            b"\x1b[13u"
+        } else {
+            data
+        };
+        self.inner.user_writes.fetch_add(1, Ordering::SeqCst);
+        enqueue_write(&self.inner, WriteJob::Bytes(bytes.to_vec())).map_err(|_| PtyError::Closed)
     }
 
     /// Programmatic task delivery — `AgentWindowController.deliver` parity.
@@ -266,9 +311,22 @@ impl PtySession {
                     .iter()
                     .any(|delivered| delivered == id)
                 {
-                    // The body already reached the PTY — report the true
-                    // prior outcome instead of typing a second line.
                     drop(queue);
+                    // The body already reached the PTY — report the true
+                    // prior outcome instead of typing a second line. When
+                    // the earlier submit was never verified, a submit-only
+                    // job resends just the Return in the background; its own
+                    // verifier records the id if it lands.
+                    let verified = self
+                        .inner
+                        .verified_message_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .any(|delivered| delivered == id);
+                    if !verified {
+                        let _ = self.write_programmatic_bytes(b"\r", message_id, 0, None);
+                    }
                     if let Some(notify) = on_flush {
                         notify(true);
                     }
@@ -284,19 +342,25 @@ impl PtySession {
                     .consume()
                 {
                     drop(queue);
-                    self.write_programmatic_bytes(data, message_id, on_flush)?;
+                    self.write_programmatic_bytes(data, message_id, 0, on_flush)?;
                     return Ok(ProgrammaticOutcome::Written);
                 }
-                let activity = self
-                    .inner
-                    .recorder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .activity();
                 // `isReadyForInput` is sticky once the provider launch was
-                // observed; the live permit is only the strict fast path.
+                // observed; the live permit is only the strict fast path. A
+                // trust/login/confirm dialog on screen vetoes the force
+                // window — the fixed wake body contains `y`/`n` and would
+                // answer a `(Y/n)` prompt instead of reaching the composer.
+                let (activity, dialog) = {
+                    let recorder = self
+                        .inner
+                        .recorder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (recorder.activity(), recorder.has_blocking_dialog())
+                };
                 let launched = self.inner.ready.load(Ordering::SeqCst);
                 if kind == ProgrammaticInput::PeerWake
+                    && !dialog
                     && crate::readiness::PeerWakeForcePolicy::should_force_wake(
                         launched, launched, activity,
                     )
@@ -308,7 +372,7 @@ impl PtySession {
                         .unwrap_or_else(|e| e.into_inner())
                         .consume();
                     drop(queue);
-                    self.write_programmatic_bytes(data, message_id, on_flush)?;
+                    self.write_programmatic_bytes(data, message_id, 0, on_flush)?;
                     return Ok(ProgrammaticOutcome::Written);
                 }
             }
@@ -347,6 +411,7 @@ impl PtySession {
         &self,
         data: &[u8],
         message_id: Option<&str>,
+        attempt: u8,
         done: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<(), PtyError> {
         match enqueue_write(
@@ -354,6 +419,7 @@ impl PtySession {
             WriteJob::Programmatic {
                 data: data.to_vec(),
                 message_id: message_id.map(str::to_owned),
+                attempt,
                 done,
             },
         ) {
@@ -561,9 +627,12 @@ fn direct_write(inner: &Inner, data: &[u8]) -> Result<(), PtyError> {
     Ok(())
 }
 
-/// `writeProgrammaticInput` on the writer thread: payload first, `\r` ~80ms
-/// later as a separate PTY event. `done` reports `true` only when the split
-/// write fully reached the PTY.
+/// `writeProgrammaticInput` on the writer thread: payload first, then the
+/// Return keypress as a separate PTY event ~80ms later. The keypress encoding
+/// follows the provider's kitty-keyboard state (a bare CR is ignored by
+/// kitty-strict composers like Devin's). `done` no longer fires at write
+/// time — it rides a verify pass that watches the output tail and retries
+/// the Return once when the composer is still on screen.
 #[cfg(any(unix, windows))]
 fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
     while let Ok(job) = rx.recv() {
@@ -574,36 +643,128 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
             WriteJob::Programmatic {
                 data,
                 message_id,
+                attempt,
                 done,
             } => {
-                let delivered = if data.len() > 1 && data.ends_with(b"\r") {
-                    if direct_write(&inner, &data[..data.len() - 1]).is_err() {
-                        false
-                    } else {
-                        thread::sleep(Duration::from_millis(80));
-                        direct_write(&inner, b"\r").is_ok()
+                let body: &[u8] = data.strip_suffix(b"\r").map_or(&data, |b| b);
+                let mut delivered = true;
+                if !body.is_empty() {
+                    delivered = direct_write(&inner, body).is_ok();
+                    if delivered {
+                        thread::sleep(SUBMIT_SPLIT_DELAY);
                     }
-                } else {
-                    direct_write(&inner, &data).is_ok()
-                };
+                }
+                if delivered {
+                    let kitty = inner.kitty_keyboard.load(Ordering::SeqCst);
+                    delivered = direct_write(&inner, submit_sequence(kitty, attempt)).is_ok();
+                }
                 if delivered {
                     if let Some(id) = message_id.as_deref() {
                         record_delivered(&inner, id);
                     }
-                }
-                // `promptEvidence.reset()` parity: the prompt that armed this
-                // write is consumed — a stale tail must not re-arm the permit.
-                inner
-                    .prompt_evidence
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .reset();
-                if let Some(done) = done {
-                    done(delivered);
+                    // `promptEvidence.reset()` parity: the prompt that armed
+                    // this write is consumed — a stale tail must not re-arm
+                    // the permit.
+                    inner
+                        .prompt_evidence
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reset();
+                    let baseline = {
+                        let recorder = inner.recorder.lock().unwrap_or_else(|e| e.into_inner());
+                        recorder.visible_bytes()
+                    };
+                    let user_writes = inner.user_writes.load(Ordering::SeqCst);
+                    spawn_submit_verifier(
+                        Arc::clone(&inner),
+                        baseline,
+                        user_writes,
+                        message_id,
+                        attempt,
+                        done,
+                    );
+                } else if let Some(done) = done {
+                    done(false);
                 }
             }
         }
     }
+}
+
+/// Post-write submit check. After `SUBMIT_VERIFY_DELAY` the recorder is
+/// probed: new visible output since the write proves the provider consumed
+/// the keypress (busy chrome, redraws, confirmations all repaint). A totally
+/// silent tail still showing the composer means the Return never landed —
+/// one submit-only retry goes through the writer with the alternate key
+/// encoding, then verification ends. A picker/trust/confirm dialog vetoes
+/// the retry: a stray Return would answer the menu, and the receipt reports
+/// `false` because the body was swallowed, not delivered.
+///
+/// The receipt keeps its "bytes reached the PTY" contract for everything
+/// else — the durable row marks delivered at write time — while the
+/// `verified` id set records which submits provably landed, so a redelivery
+/// of an unverified id resends just the Return instead of a second body.
+#[cfg(any(unix, windows))]
+fn spawn_submit_verifier(
+    inner: Arc<Inner>,
+    baseline_output: u64,
+    baseline_user_writes: u64,
+    message_id: Option<String>,
+    attempt: u8,
+    done: Option<Box<dyn FnOnce(bool) + Send>>,
+) {
+    let mut done = done;
+    let _ = thread::Builder::new()
+        .name("paintade-pty-verify".into())
+        .spawn(move || {
+            thread::sleep(SUBMIT_VERIFY_DELAY);
+            if inner.shutdown.load(Ordering::SeqCst) {
+                if let Some(notify) = done.take() {
+                    notify(true);
+                }
+                return;
+            }
+            let (tail, delta) = {
+                let recorder = inner.recorder.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    recorder.tail_snapshot(),
+                    recorder.visible_bytes().saturating_sub(baseline_output),
+                )
+            };
+            match crate::readiness::probe_submission(&tail) {
+                crate::readiness::SubmitProbe::DialogBlocked => {
+                    if let Some(notify) = done.take() {
+                        notify(false);
+                    }
+                }
+                crate::readiness::SubmitProbe::Submitted => {
+                    if let Some(id) = message_id.as_deref() {
+                        record_verified(&inner, id);
+                    }
+                    if let Some(notify) = done.take() {
+                        notify(true);
+                    }
+                }
+                crate::readiness::SubmitProbe::ComposerVisible => {
+                    // Silent since the write and the user did not type in
+                    // between — the Return never landed; send it once more.
+                    let untouched = delta == 0
+                        && inner.user_writes.load(Ordering::SeqCst) == baseline_user_writes;
+                    if attempt == 0 && untouched {
+                        let job = WriteJob::Programmatic {
+                            data: b"\r".to_vec(),
+                            message_id: message_id.clone(),
+                            attempt: attempt + 1,
+                            done: None,
+                        };
+                        let _ = enqueue_write(&inner, job);
+                    }
+                    if let Some(notify) = done.take() {
+                        notify(true);
+                    }
+                }
+            }
+        });
 }
 
 /// Swift `flushNextPendingInputIfSafe`: only the queue head may write — the
@@ -623,20 +784,19 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
         }
     };
     let launched = inner.ready.load(Ordering::SeqCst);
+    let (activity, dialog) = {
+        let recorder = inner.recorder.lock().unwrap_or_else(|e| e.into_inner());
+        (recorder.activity(), recorder.has_blocking_dialog())
+    };
     let may_write = inner
         .input_permit
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .consume()
         || (pending.kind == ProgrammaticInput::PeerWake
+            && !dialog
             && crate::readiness::PeerWakeForcePolicy::should_force_wake(
-                launched,
-                launched,
-                inner
-                    .recorder
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .activity(),
+                launched, launched, activity,
             ));
     if !may_write {
         inner
@@ -649,6 +809,7 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
     let job = WriteJob::Programmatic {
         data: std::mem::take(&mut pending.data),
         message_id: pending.message_id.take(),
+        attempt: 0,
         done: pending.on_flush.take(),
     };
     match enqueue_write(inner, job) {
@@ -657,6 +818,7 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
             data,
             message_id,
             done,
+            ..
         }) => {
             pending.data = data;
             pending.message_id = message_id;
@@ -670,6 +832,23 @@ fn flush_next_pending(inner: &Arc<Inner>) -> FlushOutcome {
         }
         Err(WriteJob::Bytes(_)) => FlushOutcome::Denied,
     }
+}
+
+/// Remember that `message_id`'s Return was confirmed by post-write output —
+/// a later redelivery of an unverified id resends only the keypress.
+#[cfg(any(unix, windows))]
+fn record_verified(inner: &Inner, message_id: &str) {
+    let mut verified = inner
+        .verified_message_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if verified.iter().any(|id| id == message_id) {
+        return;
+    }
+    while verified.len() >= DELIVERED_MESSAGE_ID_LIMIT {
+        verified.pop_front();
+    }
+    verified.push_back(message_id.to_string());
 }
 
 /// Remember that `message_id`'s body reached the PTY so a redelivery does
@@ -960,6 +1139,9 @@ fn spawn_portable(mut request: SpawnRequest) -> Result<(PtySession, Receiver<Pty
         input_permit: Mutex::new(ProviderInputPermit::default()),
         pending_inputs: Mutex::new(VecDeque::new()),
         prompt_evidence: Mutex::new(ProviderPromptEvidence::default()),
+        verified_message_ids: Mutex::new(VecDeque::new()),
+        kitty_keyboard: AtomicBool::new(false),
+        user_writes: AtomicU64::new(0),
         delivered_message_ids: Mutex::new(VecDeque::new()),
         recorder: Mutex::new(crate::readiness::ActivityRecorder::default()),
     });
@@ -1319,6 +1501,14 @@ fn read_loop(mut ctx: ReadArgs) {
             continue;
         }
         let text = String::from_utf8_lossy(&buf[..n]);
+        // Kitty keyboard mode comes from the provider's own output: a TUI
+        // that pushes enhancement flags expects `CSI 13 u` for Enter and
+        // ignores a bare CR in its composer.
+        let kitty = crate::readiness::kitty_keyboard_update(
+            ctx.inner.kitty_keyboard.load(Ordering::SeqCst),
+            &buf[..n],
+        );
+        ctx.inner.kitty_keyboard.store(kitty, Ordering::SeqCst);
         ctx.inner
             .recorder
             .lock()
@@ -1510,6 +1700,19 @@ mod tests {
             "bootstrap shell must not pass -l: {}",
             selected.display()
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn submit_sequence_follows_keyboard_mode_and_alternates_on_retry() {
+        // Kitty-strict composers (Devin) ignore a bare CR; plain TUIs need
+        // CR. The retry deliberately uses the other encoding so a detection
+        // miss still lands the Return.
+        assert_eq!(submit_sequence(false, 0), b"\r");
+        assert_eq!(submit_sequence(false, 1), b"\x1b[13u");
+        assert_eq!(submit_sequence(true, 0), b"\x1b[13u");
+        assert_eq!(submit_sequence(true, 1), b"\r\n");
+        assert_eq!(submit_sequence(true, 9), b"\r\n");
     }
 
     #[cfg(not(any(unix, windows)))]

@@ -540,6 +540,135 @@ exec sleep 30
 }
 
 #[test]
+fn kitty_flagged_provider_gets_csi_u_submit() {
+    // Devin's composer pushes kitty keyboard flags (`ESC[>1u`) and then
+    // ignores a bare CR — the observed "task text visible, never submitted"
+    // failure. Once the push is seen, the programmatic Return must arrive
+    // as `CSI 13 u` instead.
+    let dir = TempDir::new().unwrap();
+    let shell = fake_shell(dir.path());
+    let provider = dir.path().join("kitty-provider");
+    write_exec(
+        &provider,
+        r#"#!/bin/sh
+printf 'Grok Build 1.0.0 [stable]\n'
+printf '\033[>1u'
+stty -icanon -echo -icrnl min 1 time 0
+sleep 1
+printf '> '
+dd bs=1 count=14 of="$PAINTADE_TEST_IN" 2>/dev/null
+exec sleep 30
+"#,
+    );
+    let captured = dir.path().join("delivered.bin");
+    let request = SpawnRequest {
+        agent_id: "agent-kitty".into(),
+        command: Some(provider.display().to_string()),
+        provider_label: Some("Grok".into()),
+        workspace: Some(dir.path().to_path_buf()),
+        extra_env: vec![("PAINTADE_TEST_IN".into(), captured.display().to_string())],
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(15),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = spawn(request).unwrap();
+    recv_until(&rx, Duration::from_secs(10), |event| {
+        matches!(
+            event,
+            PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
+        )
+    });
+    let outcome = session
+        .deliver_programmatic(
+            b"wake body\r",
+            Some("msg-kitty-1"),
+            ProgrammaticInput::PeerWake,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, paintade_pty::ProgrammaticOutcome::Written);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut bytes = Vec::new();
+    while Instant::now() < deadline {
+        bytes = fs::read(&captured).unwrap_or_default();
+        if bytes.len() >= 14 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        bytes, b"wake body\x1b[13u",
+        "kitty-flagged composer must receive CSI-u Enter, not CR"
+    );
+    session.close();
+}
+
+/// Live smoke test against a real `devin` install — needs the binary on
+/// PATH, valid credentials and a *trusted* working directory (otherwise the
+/// trust picker correctly blocks readiness forever). Point
+/// `PAINTADE_LIVE_DIR` at a directory devin already trusts; runs only on
+/// demand: `PAINTADE_LIVE_DIR=… cargo test -p paintade-pty devin_real -- --ignored`.
+#[test]
+#[ignore]
+fn devin_real_wake_submits_through_kitty_enter() {
+    let dir = TempDir::new().unwrap();
+    let workspace = std::env::var("PAINTADE_LIVE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dir.path().to_path_buf());
+    let shell = fake_shell(dir.path());
+    let request = SpawnRequest {
+        agent_id: "agent-devin-live".into(),
+        command: Some("devin".into()),
+        provider_label: Some("Devin".into()),
+        workspace: Some(workspace.clone()),
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(60),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = match spawn(request) {
+        Ok(pair) => pair,
+        Err(_) => return,
+    };
+    let ready = recv_until(&rx, Duration::from_secs(45), |event| {
+        matches!(
+            event,
+            PtyEvent::Status(status) if status.launch_state == LaunchState::Ready
+        )
+    });
+    if statuses(&ready).is_empty() {
+        session.close();
+        panic!(
+            "devin never reached Ready — check login/trust for {}",
+            workspace.display()
+        );
+    }
+    let outcome = session
+        .deliver_programmatic(
+            b"reply with exactly the word pong\r",
+            Some("msg-devin-live"),
+            ProgrammaticInput::UserTask,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, paintade_pty::ProgrammaticOutcome::Written);
+    // Submission shows Devin's busy chrome — the kata the original bug
+    // could not reach.
+    let events = recv_until(&rx, Duration::from_secs(20), |event| {
+        matches!(event, PtyEvent::Data(bytes) if {
+            let text = String::from_utf8_lossy(bytes);
+            text.contains("Thinking") || text.contains("esc twice") || text.contains("Guide Devin")
+        })
+    });
+    session.close();
+    assert!(
+        !events.is_empty(),
+        "devin must show working chrome after the programmatic submit"
+    );
+}
+
+#[test]
 fn user_task_never_takes_the_peer_force_window() {
     // Contract: only the fixed inbox wake-up may force-send on the
     // "provider looks idle" heuristic. A user task body carries a message
