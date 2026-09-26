@@ -20,7 +20,7 @@ pub const MAXIMUM_CHILD_OUTPUT_BYTES: usize = 512 * 1024;
 pub const EXIT_AGENT_ONLY: i32 = 77;
 pub const EXIT_TIMEOUT: i32 = 124;
 
-pub const INITIALIZE_INSTRUCTIONS: &str = "PaintADE peer tools are available on demand. Opening this card is not a task. Stay idle until a user task appears in this terminal or a PaintADE inbox wake-up arrives. A user or Voice task in this terminal is already your responsibility: keep owning the result. Do the work yourself when you can. If the task needs other providers, parallel peers, or the user asked for more agents, call paintade_spawn and send those peers only their part. Do not dump the whole task and go idle, never send a message to yourself, and do not call paintade_inbox, memory, list_agents, spawn, send, or preview at startup or in a polling loop. When an inbox wake-up arrives from another agent, pull paintade_inbox once, do that work, then wait again. Use paintade_send only to a different open peer. For paintade_preview provide exactly one of url or a relative .html/.htm path.";
+pub const INITIALIZE_INSTRUCTIONS: &str = "PaintADE peer tools are available on demand. Opening this card is not a task. Stay idle until a user task appears in this terminal or a PaintADE inbox wake-up arrives. A user or Voice task in this terminal is already your responsibility: keep owning the result. Do the work yourself when you can. If the task needs other providers, parallel peers, or the user asked for more agents, call paintade_spawn and send those peers only their part. Do not dump the whole task and go idle, never send a message to yourself, and do not call paintade_inbox, memory, list_agents, spawn, send, preview, or browser at startup or in a polling loop. When an inbox wake-up arrives from another agent, pull paintade_inbox once, do that work, then wait again. Use paintade_send only to a different open peer. For paintade_preview provide exactly one of url or a relative .html/.htm path.";
 
 const PEER_PROVIDERS: &[&str] = &[
     "claude", "codex", "devin", "gemini", "opencode", "qwen", "grok",
@@ -133,6 +133,15 @@ pub fn tools() -> Value {
                 "title": {"type": "string", "maxLength": 160}
             }),
             json!([])
+        ),
+        tool(
+            "paintade_browser",
+            "Open an in-app PaintADE browser card on an http/https page — including a local dev server — so the workspace can view it. It is a viewing surface, not a remote-controlled browser.",
+            json!({
+                "url": {"type": "string", "minLength": 1, "maxLength": 12_000},
+                "title": {"type": "string", "maxLength": 160}
+            }),
+            json!(["url"])
         ),
         tool(
             "paintade_spawn",
@@ -315,6 +324,15 @@ pub fn tool_to_cli(
                 }
                 _ => Err("Exactly one of url or path is required".into()),
             }
+        }
+        "paintade_browser" => {
+            let url = optional_string(input, "url", 12_000)?
+                .ok_or_else(|| "url is required".to_string())?;
+            let mut args = vec![url];
+            if let Some(title) = optional_string(input, "title", 160)? {
+                args.extend(["--title".into(), title]);
+            }
+            Ok(("browser".into(), args))
         }
         "paintade_spawn" => {
             let provider = optional_string(input, "provider", 40)?.ok_or_else(|| {
@@ -841,6 +859,7 @@ pub fn run_selftest() -> bool {
     for required in [
         "paintade_list_agents",
         "paintade_preview",
+        "paintade_browser",
         "paintade_spawn",
         "paintade_send",
         "paintade_inbox",

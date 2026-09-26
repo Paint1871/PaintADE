@@ -751,7 +751,7 @@ fn stdio_mcp_full_peer_lifecycle() {
         .unwrap_or("")
         .contains("Stay idle"));
 
-    // tools/list — the ten peer tools, no role-bound board verbs.
+    // tools/list — the eleven peer tools, no role-bound board verbs.
     let list = mcp.rpc(&rig.server, "tools/list", json!({}));
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -759,9 +759,10 @@ fn stdio_mcp_full_peer_lifecycle() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 10, "tool list: {names:?}");
+    assert_eq!(names.len(), 11, "tool list: {names:?}");
     for expected in [
         "paintade_list_agents",
+        "paintade_browser",
         "paintade_spawn",
         "paintade_send",
         "paintade_inbox",
