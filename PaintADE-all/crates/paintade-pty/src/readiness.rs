@@ -355,6 +355,40 @@ pub fn probe_submission(tail: &str) -> SubmitProbe {
     SubmitProbe::Submitted
 }
 
+/// Bottom slice of a frame where the interactive composer echoes its
+/// contents — roughly three terminal rows. Scrollback keeps submitted text
+/// higher up, so a body match inside this window means the composer still
+/// holds it while the same match outside it proves nothing.
+const COMPOSER_ECHO_WINDOW: usize = 240;
+
+/// Build the echo marker for a delivered body: the first 24
+/// whitespace-normalized characters. Terminal composers hard-wrap input,
+/// so whitespace must be collapsed on both sides before matching. Bodies
+/// shorter than 8 normalized chars are too ambiguous to probe for.
+pub fn echo_probe(body: &str) -> Option<String> {
+    let squashed: String = body.split_whitespace().collect();
+    let probe: String = squashed.chars().take(24).collect();
+    (probe.chars().count() >= 8).then_some(probe)
+}
+
+/// True when the delivered body still echoes inside the composer region at
+/// the bottom of the tail — the submit key never landed even though the
+/// provider may also be drawing busy chrome (busy + still-visible input is
+/// exactly the queued-but-unsubmitted state).
+pub fn body_still_in_composer(tail: &str, probe: &str) -> bool {
+    let visible = visible_text(tail);
+    let squashed: String = visible.split_whitespace().collect();
+    let region: String = squashed
+        .chars()
+        .rev()
+        .take(COMPOSER_ECHO_WINDOW)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    region.contains(probe)
+}
+
 /// Post-submit working indicators. Braille cells are the spinner frames both
 /// Codex and Devin animate with; the "to interrupt" phrasing is shared by
 /// Claude/Codex busy footers. Wordy markers stay narrow so task echo text
@@ -513,9 +547,11 @@ pub struct ActivityRecorder {
     tail: String,
     last_output_at: Option<std::time::Instant>,
     /// Monotonic count of appended bytes that survive ANSI stripping — the
-    /// submit verifier's post-write evidence. Raw byte counts would work
-    /// too, but a spinner animating only the window title (Codex emits OSC
-    /// frames while idle) must not read as provider activity.
+    /// submit verifier samples it to tell "the provider reacted to the
+    /// write" (echo, response, repaint) apart from a tail that went quiet.
+    /// Raw byte counts would work too, but a spinner animating only the
+    /// window title (Codex emits OSC frames while idle) must not read as
+    /// provider activity.
     visible_bytes: u64,
 }
 
@@ -733,6 +769,44 @@ mod tests {
         let tail = format!("{DEVIN_TRUST}{repaint}");
         assert!(!has_blocking_dialog(&tail));
         assert!(has_interactive_prompt(&tail));
+    }
+
+    #[test]
+    fn echo_probe_normalizes_whitespace_and_rejects_tiny_bodies() {
+        assert_eq!(
+            echo_probe("PaintADE: New peer message in the inbox."),
+            Some("PaintADE:Newpeermessagei".to_string())
+        );
+        // Hard-wrapped echo still matches: whitespace is collapsed on both
+        // sides before comparison.
+        assert_eq!(
+            echo_probe("a  b\tc\nd e f g h"),
+            Some("abcdefgh".to_string())
+        );
+        assert_eq!(echo_probe("short"), None);
+        assert_eq!(echo_probe(""), None);
+    }
+
+    #[test]
+    fn body_still_in_composer_scopes_to_the_bottom_region() {
+        let probe = echo_probe("PaintADE: New peer message in the inbox.").unwrap();
+        // Unsubmitted: body sits in the composer at the bottom of the frame.
+        let unsubmitted =
+            "Devin CLI\n❭ PaintADE: New peer message\n  in the inbox.\nGuide Devin while it works";
+        assert!(body_still_in_composer(unsubmitted, &probe));
+        // Submitted: the same text scrolls up while working chrome and a
+        // fresh composer push it out of the bottom window.
+        let submitted = format!(
+            "❭ PaintADE: New peer message in the inbox.\n{}\n{}",
+            "  agent output line\n".repeat(20),
+            DEVIN_BUSY.lines().skip(1).collect::<Vec<_>>().join("\n")
+        );
+        assert!(!body_still_in_composer(&submitted, &probe));
+        // Busy chrome does not rescue a miss: text queued while the
+        // provider works still echoes in the bottom composer.
+        let queued_while_busy =
+            "⡆ Thinking · 40s\n❭ PaintADE: New peer\n  message in the inbox.\nGuide Devin while it works";
+        assert!(body_still_in_composer(queued_while_busy, &probe));
     }
 
     #[test]

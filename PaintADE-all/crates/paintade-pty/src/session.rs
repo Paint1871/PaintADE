@@ -670,15 +670,19 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .reset();
-                    let baseline = {
+                    let user_writes = inner.user_writes.load(Ordering::SeqCst);
+                    let echo_probe = std::str::from_utf8(body)
+                        .ok()
+                        .and_then(crate::readiness::echo_probe);
+                    let baseline_output = {
                         let recorder = inner.recorder.lock().unwrap_or_else(|e| e.into_inner());
                         recorder.visible_bytes()
                     };
-                    let user_writes = inner.user_writes.load(Ordering::SeqCst);
                     spawn_submit_verifier(
                         Arc::clone(&inner),
-                        baseline,
                         user_writes,
+                        baseline_output,
+                        echo_probe,
                         message_id,
                         attempt,
                         done,
@@ -692,13 +696,14 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
 }
 
 /// Post-write submit check. After `SUBMIT_VERIFY_DELAY` the recorder is
-/// probed: new visible output since the write proves the provider consumed
-/// the keypress (busy chrome, redraws, confirmations all repaint). A totally
-/// silent tail still showing the composer means the Return never landed —
-/// one submit-only retry goes through the writer with the alternate key
-/// encoding, then verification ends. A picker/trust/confirm dialog vetoes
-/// the retry: a stray Return would answer the menu, and the receipt reports
-/// `false` because the body was swallowed, not delivered.
+/// probed: busy chrome or a vanished composer prove the provider consumed
+/// the keypress. A tail still showing the interactive composer means the
+/// Return never landed — one submit-only retry goes through the writer with
+/// the alternate key encoding, then verification ends. Live TUIs repaint
+/// constantly (spinner frames), so output volume is not consumption
+/// evidence and must not gate the retry. A picker/trust/confirm dialog
+/// vetoes the retry: a stray Return would answer the menu, and the receipt
+/// reports `false` because the body was swallowed, not delivered.
 ///
 /// The receipt keeps its "bytes reached the PTY" contract for everything
 /// else — the durable row marks delivered at write time — while the
@@ -707,8 +712,9 @@ fn writer_loop(inner: Arc<Inner>, rx: Receiver<WriteJob>) {
 #[cfg(any(unix, windows))]
 fn spawn_submit_verifier(
     inner: Arc<Inner>,
-    baseline_output: u64,
     baseline_user_writes: u64,
+    baseline_output: u64,
+    echo_probe: Option<String>,
     message_id: Option<String>,
     attempt: u8,
     done: Option<Box<dyn FnOnce(bool) + Send>>,
@@ -724,33 +730,37 @@ fn spawn_submit_verifier(
                 }
                 return;
             }
-            let (tail, delta) = {
+            let (tail, provider_reacted) = {
                 let recorder = inner.recorder.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     recorder.tail_snapshot(),
-                    recorder.visible_bytes().saturating_sub(baseline_output),
+                    recorder.visible_bytes().saturating_sub(baseline_output) > 0,
                 )
             };
+            use crate::readiness::SubmitProbe;
             match crate::readiness::probe_submission(&tail) {
-                crate::readiness::SubmitProbe::DialogBlocked => {
+                SubmitProbe::DialogBlocked => {
                     if let Some(notify) = done.take() {
                         notify(false);
                     }
                 }
-                crate::readiness::SubmitProbe::Submitted => {
-                    if let Some(id) = message_id.as_deref() {
-                        record_verified(&inner, id);
-                    }
-                    if let Some(notify) = done.take() {
-                        notify(true);
-                    }
-                }
-                crate::readiness::SubmitProbe::ComposerVisible => {
-                    // Silent since the write and the user did not type in
-                    // between — the Return never landed; send it once more.
-                    let untouched = delta == 0
+                probe => {
+                    // The submit key did not land when the body still echoes
+                    // inside the composer region — the strongest signal, also
+                    // true beneath busy chrome (a write queued while the
+                    // provider was working). An idle composer with zero new
+                    // visible output since the write is the second signal:
+                    // nothing consumed the keypress. Prompt anchors alone are
+                    // not enough — a provider that consumed the body and
+                    // printed a response keeps its banner in the tail — and a
+                    // retry there injects a stray line as the next input.
+                    let echoed = echo_probe
+                        .as_deref()
+                        .is_some_and(|p| crate::readiness::body_still_in_composer(&tail, p));
+                    let retry = attempt == 0
+                        && (echoed || (probe == SubmitProbe::ComposerVisible && !provider_reacted))
                         && inner.user_writes.load(Ordering::SeqCst) == baseline_user_writes;
-                    if attempt == 0 && untouched {
+                    if retry {
                         let job = WriteJob::Programmatic {
                             data: b"\r".to_vec(),
                             message_id: message_id.clone(),
@@ -758,6 +768,11 @@ fn spawn_submit_verifier(
                             done: None,
                         };
                         let _ = enqueue_write(&inner, job);
+                    }
+                    if probe == SubmitProbe::Submitted && !echoed {
+                        if let Some(id) = message_id.as_deref() {
+                            record_verified(&inner, id);
+                        }
                     }
                     if let Some(notify) = done.take() {
                         notify(true);
