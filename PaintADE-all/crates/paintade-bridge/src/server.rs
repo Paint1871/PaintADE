@@ -24,8 +24,16 @@ use crate::process::{ProcessIdentity, ProcessLiveness, SystemLiveness};
 
 pub const ARTIFACT_RETENTION: Duration = Duration::from_secs(120);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+/// A serialized handler that runs past this stalls every queued request
+/// behind it — clients time out at 30s while the sweep is stuck.
+pub const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_secs(5);
 
 pub type Handler = Arc<dyn Fn(Request, CallerAuthority) -> Response + Send + Sync>;
+/// Fires when a request's total time (file age at pickup + handler
+/// duration) crosses `SLOW_REQUEST_THRESHOLD` — args are the command verb,
+/// handler elapsed time, and how long the request file waited in the
+/// inbox. Content-free: the host audits it as `bridge.slow`.
+pub type SlowHook = Arc<dyn Fn(&str, Duration, Duration) + Send + Sync>;
 /// Security-relevant rejections (unauthenticated token, unknown command)
 /// never reach the handler — the app shell audits them through this hook.
 pub type RejectedHook = Arc<dyn Fn(&Request, ErrorCode) + Send + Sync>;
@@ -73,6 +81,7 @@ pub struct BridgeServer {
     permissions_ok: bool,
     on_rejected: Option<RejectedHook>,
     on_permissions_failure: Option<PermissionsFailureHook>,
+    on_slow: Option<SlowHook>,
 }
 
 impl BridgeServer {
@@ -113,6 +122,7 @@ impl BridgeServer {
             permissions_ok: false,
             on_rejected: None,
             on_permissions_failure: None,
+            on_slow: None,
         }
     }
 
@@ -125,6 +135,12 @@ impl BridgeServer {
     /// `start()` itself and for failed restricted writes on the sweep thread.
     pub fn set_on_permissions_failure(&mut self, hook: PermissionsFailureHook) {
         self.on_permissions_failure = Some(hook);
+    }
+
+    /// Set before `start()` — fires once per request whose combined queue
+    /// wait and handler time crossed `SLOW_REQUEST_THRESHOLD`.
+    pub fn set_on_slow(&mut self, hook: SlowHook) {
+        self.on_slow = Some(hook);
     }
 
     pub fn permissions_ok(&self) -> bool {
@@ -203,6 +219,7 @@ impl BridgeServer {
             handler: Arc::clone(&self.handler),
             on_rejected: self.on_rejected.clone(),
             on_permissions_failure: self.on_permissions_failure.clone(),
+            on_slow: self.on_slow.clone(),
         };
         let stop = Arc::clone(&self.stop);
         let sweep_guard = Arc::clone(&self.sweep_guard);
@@ -244,6 +261,7 @@ impl BridgeServer {
             handler: Arc::clone(&self.handler),
             on_rejected: self.on_rejected.clone(),
             on_permissions_failure: self.on_permissions_failure.clone(),
+            on_slow: self.on_slow.clone(),
         });
     }
 }
@@ -263,6 +281,7 @@ struct SweepContext {
     handler: Handler,
     on_rejected: Option<RejectedHook>,
     on_permissions_failure: Option<PermissionsFailureHook>,
+    on_slow: Option<SlowHook>,
 }
 
 fn sweep_loop(
@@ -311,6 +330,15 @@ fn sweep_inbox(context: &SweepContext) {
 }
 
 fn handle_request_file(context: &SweepContext, path: &Path) {
+    // How long the request file already waited before this sweep picked it
+    // up — a large age means the previous handler stalled the serial sweep.
+    let queued_age = path
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .unwrap_or_default();
+    let started = std::time::Instant::now();
     let stem = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -322,6 +350,7 @@ fn handle_request_file(context: &SweepContext, path: &Path) {
         return;
     }
     let data = read_restricted(path, MAXIMUM_REQUEST_BYTES, true);
+    let mut command = String::new();
     let response = match data {
         None => {
             let _ = fs::remove_file(path);
@@ -337,6 +366,7 @@ fn handle_request_file(context: &SweepContext, path: &Path) {
                 if request.id != stem {
                     Response::malformed(stem)
                 } else {
+                    command = request.cmd.clone();
                     execute_validated(request, context)
                 }
             }
@@ -348,6 +378,13 @@ fn handle_request_file(context: &SweepContext, path: &Path) {
         &response,
         context.on_permissions_failure.as_ref(),
     );
+    let elapsed = started.elapsed();
+    if elapsed + queued_age > SLOW_REQUEST_THRESHOLD {
+        if let Some(hook) = &context.on_slow {
+            hook(&command, elapsed, queued_age);
+        }
+        eprintln!("[bridge] slow request {command:?}: handler={elapsed:?} queued={queued_age:?}");
+    }
 }
 
 fn execute_validated(request: Request, context: &SweepContext) -> Response {

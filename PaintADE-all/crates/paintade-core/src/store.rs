@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::sqlite::{
@@ -20,7 +21,10 @@ use crate::peer::{
 use crate::retention::{RetentionReport, StorageRetention};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 12;
-pub const BUSY_TIMEOUT_MS: u64 = 2_000;
+/// Foreign writers (Time Machine, AV scans, CLI probes) can hold the
+/// rollback-journal lock for seconds at a time; a write blocked past this
+/// window is treated as a real failure instead of riding out the stall.
+pub const BUSY_TIMEOUT_MS: u64 = 10_000;
 pub const LAYOUT_SAVE_DEBOUNCE_MS: u64 = 400;
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
@@ -86,11 +90,29 @@ struct ReadyStore {
     pool: SqlitePool,
     operational: bool,
     initialization_error: Option<StoreError>,
+    /// Fires exactly once when a runtime error kills the store — the host
+    /// wires this to the audit log so a dead session names its failure
+    /// instead of only surfacing "unavailable" responses.
+    on_fatal: Option<Arc<dyn Fn(StoreError) + Send + Sync>>,
 }
 
 enum StoreInner {
     Failed(StoreError),
     Ready(ReadyStore),
+}
+
+impl ReadyStore {
+    /// Marks the store dead and reports the killing error once — later
+    /// failures on the already-dead store stay quiet.
+    fn kill(&mut self, error: StoreError) {
+        if self.operational && self.initialization_error.is_none() {
+            self.initialization_error = Some(error);
+            if let Some(hook) = &self.on_fatal {
+                hook(error);
+            }
+        }
+        self.operational = false;
+    }
 }
 
 /// Serialized SQLite store. `max_connections = 1` plus a mutex.
@@ -134,10 +156,7 @@ macro_rules! with_conn {
                             // The single serialized connection could not be
                             // handed out — the pool is closed or broken, so
                             // every later call would fail the same way.
-                            ready.operational = false;
-                            if ready.initialization_error.is_none() {
-                                ready.initialization_error = Some(StoreError::Unavailable);
-                            }
+                            ready.kill(StoreError::Unavailable);
                             Err(StoreError::Unavailable)
                         }
                         Ok(mut pool_conn) => {
@@ -158,10 +177,7 @@ macro_rules! with_conn {
                             // transient: a failed BEGIN/COMMIT whose rollback
                             // succeeded left the connection clean.
                             if let Err(error @ (StoreError::Query | StoreError::Wedged)) = result {
-                                ready.operational = false;
-                                if ready.initialization_error.is_none() {
-                                    ready.initialization_error = Some(error);
-                                }
+                                ready.kill(error);
                             }
                             result
                         }
@@ -188,6 +204,14 @@ impl SessionStore {
         let inner = self.inner.into_inner();
         if let StoreInner::Ready(ready) = inner {
             ready.pool.close().await;
+        }
+    }
+
+    /// Called once when a runtime failure kills the store — the host routes
+    /// this to the audit log so the dead session records its actual error.
+    pub async fn set_on_fatal(&self, hook: Arc<dyn Fn(StoreError) + Send + Sync>) {
+        if let StoreInner::Ready(ready) = &mut *self.inner.lock().await {
+            ready.on_fatal = Some(hook);
         }
     }
 
@@ -600,6 +624,7 @@ async fn open_inner(path: &Path) -> Result<ReadyStore, StoreError> {
                 pool,
                 operational: true,
                 initialization_error: None,
+                on_fatal: None,
             })
         }
         Err(error) => {

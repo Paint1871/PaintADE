@@ -496,6 +496,25 @@ impl DesktopHost {
             let _ = runtime.block_on(store.delete_meta("current_project"));
         }
         let audit = Arc::new(AuditRecorder::new(paintade_core::audit_log(&root)));
+        {
+            // The store dying mid-session must name its error — the audit
+            // line is the only durable place the fatal kind is recorded.
+            let audit = Arc::clone(&audit);
+            runtime.block_on(store.set_on_fatal(Arc::new(move |error| {
+                audit.record(AuditEvent::new(
+                    "persistence.store_dead",
+                    "app",
+                    "store",
+                    "error",
+                    match error {
+                        StoreError::Query => "query",
+                        StoreError::Transaction => "transaction",
+                        StoreError::Wedged => "wedged",
+                        _ => "store",
+                    },
+                ));
+            })));
+        }
         // Voice tasks spawn on the host runtime explicitly — bridge dispatch
         // runs on a separate current-thread runtime where an ambient
         // `tokio::spawn` would freeze as soon as the dispatch `block_on`
@@ -728,6 +747,23 @@ impl DesktopHost {
                 "",
                 "error:chmod",
                 reason,
+            ));
+        }));
+        let audit = Arc::clone(&self.inner.audit);
+        // Serialized sweep: one stuck handler delays every queued request —
+        // surface the verb + timings so a client-side "Bridge busy" timeout
+        // has a matching server-side record.
+        server.set_on_slow(Arc::new(move |command, elapsed, queued| {
+            audit.record(AuditEvent::new(
+                "bridge.slow",
+                "extern",
+                "",
+                "slow",
+                format!(
+                    "cmd={command} handler={}ms queued={}ms",
+                    elapsed.as_millis(),
+                    queued.as_millis()
+                ),
             ));
         }));
         if let Err(error) = server.start() {
