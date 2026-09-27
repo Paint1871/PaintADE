@@ -85,3 +85,67 @@ export function captureKeyVerdict(event: AcceleratorKeyEvent): CaptureVerdict {
   if (ACCELERATOR_KEYS[event.code]) return { kind: "needs-modifier" };
   return { kind: "unmappable" };
 }
+
+export type Platform = "mac" | "windows" | "linux";
+
+export const PLATFORM: Platform = typeof navigator === "undefined"
+  ? "linux"
+  : /mac/i.test(navigator.platform ?? "") ? "mac" : /win/i.test(navigator.platform ?? "") ? "windows" : "linux";
+
+/// Lone right-hand modifiers the host can watch as hold keys (host token
+/// ← DOM `code`). The left-hand keys stay free for everyday shortcuts, and
+/// Right ⌘ only exists on macOS — the Windows key opens Start on release.
+const HOLD_KEY_CODES: Record<string, string> = {
+  MetaRight: "RightCommand",
+  OSRight: "RightCommand",
+  AltRight: "RightOption",
+  ControlRight: "RightControl",
+  ShiftRight: "RightShift",
+};
+
+export type HoldKeyVerdict =
+  | { kind: "bind"; token: string }
+  | { kind: "left-hand" }
+  | { kind: "unsupported" };
+
+/// A modifier released with no partner key: bind its right-hand hold token,
+/// or say why it cannot be one.
+export function holdKeyVerdict(code: string, platform: Platform = PLATFORM): HoldKeyVerdict {
+  const token = HOLD_KEY_CODES[code];
+  if (!token) return { kind: "left-hand" };
+  if (platform === "linux" || (token === "RightCommand" && platform !== "mac")) return { kind: "unsupported" };
+  return { kind: "bind", token };
+}
+
+export function isHoldKeyToken(value: string): boolean {
+  return Object.values(HOLD_KEY_CODES).includes(value);
+}
+
+/// Human label for a stored shortcut — `RightCommand` → `Right ⌘`,
+/// `CommandOrControl+Alt+V` → `⌘⌥V` on Mac, `Ctrl+Alt+V` elsewhere.
+export function formatShortcut(value: string, platform: Platform = PLATFORM): string {
+  const mac = platform === "mac";
+  const hold: Record<string, string> = {
+    RightCommand: "Right ⌘",
+    RightOption: mac ? "Right ⌥" : "Right Alt",
+    RightControl: mac ? "Right ⌃" : "Right Ctrl",
+    RightShift: mac ? "Right ⇧" : "Right Shift",
+  };
+  if (hold[value]) return hold[value];
+  const parts: Record<string, string> = mac
+    ? { Control: "⌃", CommandOrControl: "⌘", Alt: "⌥", Shift: "⇧" }
+    : { Control: "Ctrl", CommandOrControl: "Ctrl", Alt: "Alt", Shift: "Shift" };
+  const tokens = value.split("+").map((token) => parts[token] ?? token);
+  return mac ? tokens.join("") : tokens.join("+");
+}
+
+/// Bare F-keys on a Mac keyboard are media keys unless fn is held (or the
+/// "Use F1, F2… as standard function keys" setting is on).
+export function isBareFunctionKey(value: string): boolean {
+  return SAFE_BARE_KEY.test(value);
+}
+
+/// Fresh-install hold keys. Mac laptops send media actions for bare F-keys,
+/// so the Mac dictate default is a lone right ⌘ instead of F7.
+export const DEFAULT_PTT_KEY = "F6";
+export const DEFAULT_DICTATE_KEY = PLATFORM === "mac" ? "RightCommand" : "F7";

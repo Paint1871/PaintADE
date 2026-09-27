@@ -7509,26 +7509,45 @@ pub fn media_watch(app: AppHandle, enabled: bool) -> Result<(), String> {
 /// Each binding carries its own handler — the plugin invokes a registered
 /// shortcut's handler AND the builder-level global one, so a shared global
 /// handler cannot tell the two keys apart; per-shortcut handlers can.
-static PTT_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> =
-    std::sync::Mutex::new(None);
-static DICTATE_SHORTCUT: std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>> =
-    std::sync::Mutex::new(None);
+#[derive(Default)]
+struct HoldSlot {
+    /// The user's enabled binding — kept while suspended so resume restores it.
+    desired: Option<String>,
+    registered: Option<tauri_plugin_global_shortcut::Shortcut>,
+}
 
-fn bind_hold_key(
-    app: &AppHandle,
-    slot: &std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>,
-    enabled: bool,
-    shortcut: &str,
-    event: &'static str,
-) -> Result<(), String> {
+#[derive(Default)]
+struct HoldKeys {
+    slots: [HoldSlot; 2],
+    /// A Settings capture field is recording: every hold key is released so
+    /// the pressed combo reaches the webview instead of firing the OS
+    /// hotkey (pressing the current F7 used to start dictation instead).
+    suspended: bool,
+}
+
+static HOLD_KEYS: std::sync::Mutex<Option<HoldKeys>> = std::sync::Mutex::new(None);
+const HOLD_EVENTS: [&str; 2] = ["voice:ptt", "voice:dictate"];
+
+/// Make `slot`'s live registration match its desired binding. Accelerators
+/// go through the global-shortcut plugin; lone right-hand modifiers go
+/// through the polling detector, which the plugin cannot express.
+fn apply_hold_slot(app: &AppHandle, keys: &mut HoldKeys, slot: usize) -> Result<(), String> {
     use tauri::Emitter;
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
-    let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = current.take() {
+    let event = HOLD_EVENTS[slot];
+    if let Some(existing) = keys.slots[slot].registered.take() {
         let _ = manager.unregister(existing);
     }
-    if !enabled {
+    crate::holdkey::set_binding(app, slot, None);
+    let Some(shortcut) = keys.slots[slot].desired.clone().filter(|_| !keys.suspended) else {
+        return Ok(());
+    };
+    if let Some(key) = crate::holdkey::ModifierKey::parse(&shortcut) {
+        if !key.supported() {
+            return Err("That hold key is not available on this platform.".into());
+        }
+        crate::holdkey::set_binding(app, slot, Some((key, event)));
         return Ok(());
     }
     let parsed: tauri_plugin_global_shortcut::Shortcut = shortcut
@@ -7543,18 +7562,38 @@ fn bind_hold_key(
             );
         })
         .map_err(|_| "Shortcut is already taken by another app.".to_string())?;
-    *current = Some(parsed);
+    keys.slots[slot].registered = Some(parsed);
     Ok(())
 }
 
-/// (Re)bind the hold-to-talk global shortcut. The webview only supplies an
-/// accelerator string ("F6", "CommandOrControl+Alt+V") — parsing,
-/// registration and the press/release events stay host-side, and a held
-/// shortcut emits `voice:ptt` `true`/`false` for the webview to start and
-/// stop the Realtime session.
+fn bind_hold_key(
+    app: &AppHandle,
+    slot: usize,
+    enabled: bool,
+    shortcut: &str,
+) -> Result<(), String> {
+    let mut guard = HOLD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = guard.get_or_insert_with(HoldKeys::default);
+    let shortcut = shortcut.trim();
+    if enabled && keys.slots[1 - slot].desired.as_deref() == Some(shortcut) {
+        return Err("Push-to-talk and dictation cannot share a key.".into());
+    }
+    keys.slots[slot].desired = enabled.then(|| shortcut.to_string());
+    let result = apply_hold_slot(app, keys, slot);
+    if result.is_err() {
+        keys.slots[slot].desired = None;
+    }
+    result
+}
+
+/// (Re)bind the hold-to-talk key. The webview only supplies a string — an
+/// accelerator ("F6", "CommandOrControl+Alt+V") or a lone modifier token
+/// ("RightCommand") — parsing, registration and the press/release events
+/// stay host-side, and a held key emits `voice:ptt` `true`/`false` for the
+/// webview to start and stop the Realtime session.
 #[tauri::command]
 pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
-    bind_hold_key(&app, &PTT_SHORTCUT, enabled, &shortcut, "voice:ptt")
+    bind_hold_key(&app, crate::holdkey::SLOT_PTT, enabled, &shortcut)
 }
 
 /// (Re)bind the dictate hold key — same mechanics as push-to-talk, but the
@@ -7562,7 +7601,22 @@ pub fn voice_ptt_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result
 /// transcribes it through xAI STT instead of opening a Realtime session.
 #[tauri::command]
 pub fn voice_dictate_bind(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
-    bind_hold_key(&app, &DICTATE_SHORTCUT, enabled, &shortcut, "voice:dictate")
+    bind_hold_key(&app, crate::holdkey::SLOT_DICTATE, enabled, &shortcut)
+}
+
+/// Release (or restore) every hold key while a Settings capture field
+/// records, so the combo being recorded is not swallowed by its own hotkey.
+#[tauri::command]
+pub fn voice_hotkeys_suspend(app: AppHandle, suspended: bool) {
+    let mut guard = HOLD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = guard.get_or_insert_with(HoldKeys::default);
+    if keys.suspended == suspended {
+        return;
+    }
+    keys.suspended = suspended;
+    for slot in 0..keys.slots.len() {
+        let _ = apply_hold_slot(&app, keys, slot);
+    }
 }
 
 #[cfg(test)]

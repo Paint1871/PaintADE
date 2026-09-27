@@ -490,6 +490,13 @@ export async function voiceDictateBind(enabled: boolean, shortcut: string): Prom
   return invoke("voice_dictate_bind", { enabled, shortcut });
 }
 
+/// Release every hold key while a Settings capture field records, so the
+/// combo being recorded is not swallowed by its own global hotkey.
+export async function voiceHotkeysSuspend(suspended: boolean): Promise<void> {
+  if (!isTauri()) return;
+  return invoke("voice_hotkeys_suspend", { suspended });
+}
+
 /// Start a dictation hold — the host records the microphone until
 /// `voiceDictateStop`. Refuses while a Realtime session owns the mic.
 export async function voiceDictateStart(): Promise<void> {

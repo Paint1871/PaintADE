@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { getConfig, isTauri, providerProbe, setConfig, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
+import { getConfig, isTauri, providerProbe, setConfig, voiceHotkeysSuspend, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
 import type { ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
-import { captureKeyVerdict, MODIFIER_CODES } from "./accelerator";
+import { captureKeyVerdict, DEFAULT_DICTATE_KEY, DEFAULT_PTT_KEY, formatShortcut, holdKeyVerdict, isBareFunctionKey, MODIFIER_CODES, PLATFORM } from "./accelerator";
 
 type Config = {
   confirmMode: string;
@@ -43,9 +43,9 @@ const DEFAULT_CONFIG: Config = {
   feedbackStripEnabled: true,
   nowPlayingEnabled: true,
   voicePttEnabled: false,
-  voicePttKey: "F6",
+  voicePttKey: DEFAULT_PTT_KEY,
   voiceDictateEnabled: false,
-  voiceDictateKey: "F7",
+  voiceDictateKey: DEFAULT_DICTATE_KEY,
   screenReaderEnabled: false,
   completionSoundEnabled: true,
   agendaEnabled: false,
@@ -145,7 +145,7 @@ const IDLE_ROWS: SegOption<number>[] = [
   { value: 0, title: "Never", detail: "The session stays open until you stop it" },
 ];
 
-const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; title: string; detail: string }[] }[] = [
+const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; title: string; detail: string; live?: "ptt" | "dictate" }[] }[] = [
   {
     title: "App-wide",
     subtitle: "Works even when an agent card is active",
@@ -153,8 +153,8 @@ const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; t
       { key: "⌥ SPACE", title: "Command search", detail: "Search agents and actions" },
       { key: "⌘ ,", title: "Settings", detail: "Open this panel" },
       { key: "⌥⌘ V", title: "Toggle voice", detail: "Start or stop a Realtime session" },
-      { key: "F6", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, configurable on the Voice page" },
-      { key: "F7", title: "Dictate", detail: "Hold to dictate a prompt, release to send it — transcribed, no spoken reply — configurable on the Voice page" },
+      { key: "", live: "ptt", title: "Push-to-talk", detail: "Hold to talk, release to stop — global, set on the Voice page" },
+      { key: "", live: "dictate", title: "Dictate", detail: "Hold to dictate a prompt, release to send it — transcribed, no spoken reply — set on the Voice page" },
       { key: "CTRL TAB", title: "Next card", detail: "Cycle agent, browser, and editor cards — works even while a terminal is focused; Shift reverses" },
       { key: "⌘ T", title: "New terminal", detail: "Open a plain shell card" },
       { key: "⌘ B", title: "New browser", detail: "Open a research card" },
@@ -179,6 +179,13 @@ const SHORTCUT_GROUPS: { title: string; subtitle: string; rows: { key: string; t
     ],
   },
 ];
+
+/// Voice hold keys render their configured binding, not a hard-coded default.
+function liveShortcutKey(row: { key: string; live?: "ptt" | "dictate" }, config: Config): string {
+  if (row.live === "ptt") return config.voicePttEnabled ? formatShortcut(config.voicePttKey).toUpperCase() : "OFF";
+  if (row.live === "dictate") return config.voiceDictateEnabled ? formatShortcut(config.voiceDictateKey).toUpperCase() : "OFF";
+  return row.key;
+}
 
 // Discoverable dock commands — the parser ships no help surface of its own,
 // so the settings panel is the one place that teaches the grammar.
@@ -213,58 +220,92 @@ function idleTitle(seconds: number): string {
   return IDLE_ROWS.find((row) => row.value === seconds)?.title ?? `${Math.round(seconds)} s`;
 }
 
-/// Click-to-capture shortcut field: press the combo, the accelerator string
-/// is written for you — no hotkey grammar to guess. Esc cancels. Rejected
-/// presses say why, so a bare letter does not look like a dead field.
-function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerator: string) => void }) {
+/// Click-to-capture hold-key field: press a combo — or tap a right-hand
+/// modifier alone — and the stored value is written for you. Esc cancels.
+/// Every hold key is suspended while recording so the pressed key reaches
+/// the field instead of firing its own global hotkey, and rejected presses
+/// say why instead of leaving a dead-looking "Press a key…".
+function ShortcutCapture({ value, taken, takenBy, onPick }: { value: string; taken: string | null; takenBy: string; onPick: (shortcut: string) => void }) {
   const [capturing, setCapturing] = useState(false);
   const [hint, setHint] = useState<string | null>(null);
-  const finish = () => { setCapturing(false); setHint(null); };
+  // The modifier that started the current chord, while nothing else joined it.
+  const loneModifier = useRef<string | null>(null);
+  const finish = () => { setCapturing(false); setHint(null); loneModifier.current = null; };
+
+  useEffect(() => {
+    if (!capturing) return;
+    void voiceHotkeysSuspend(true).catch(() => undefined);
+    return () => { void voiceHotkeysSuspend(false).catch(() => undefined); };
+  }, [capturing]);
+
+  const pick = (shortcut: string) => {
+    if (taken && shortcut === taken) {
+      setHint(`${formatShortcut(shortcut)} is already the ${takenBy} key.`);
+      return;
+    }
+    onPick(shortcut);
+    finish();
+  };
+
   return (
-    <button
-      type="button"
-      className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
-      aria-label={capturing ? "Press a key combination — Escape cancels. Letters and editing keys need Ctrl, Alt or Command; bare F-keys work." : `Shortcut key, currently ${value}. Activate to record a new one.`}
-      aria-live="polite"
-      onClick={() => { setCapturing(true); setHint(null); }}
-      onBlur={finish}
-      onKeyDown={(event) => {
-        if (!capturing) return;
-        event.preventDefault();
-        event.stopPropagation();
-        // Escape always cancels — it has no accelerator token, so a
-        // modified Escape could never bind and would otherwise dead-end.
-        if (event.key === "Escape") {
-          finish();
-          return;
-        }
-        const verdict = captureKeyVerdict(event);
-        if (verdict.kind === "bind") {
-          onPick(verdict.accelerator);
-          finish();
-          return;
-        }
-        if (verdict.kind === "needs-modifier") {
-          setHint("Needs Control, Alt or Command — a bare key would swallow normal typing.");
-        } else if (verdict.kind === "unmappable") {
-          setHint("That key cannot be a global shortcut.");
-        } else {
-          // First half of a combo — keep listening silently.
-          setHint(null);
-        }
-      }}
-      onKeyUp={(event) => {
-        // A modifier released with no partner key means the user tried to
-        // bind e.g. Control alone — the shortcut parser cannot register
-        // modifier-only hotkeys, so say so instead of looking dead.
-        if (capturing && MODIFIER_CODES.has(event.code)) {
-          setHint("A modifier alone cannot be bound — hold it and press a key.");
-        }
-      }}
-    >
-      {capturing ? (hint ?? "Press a key…") : value}
-    </button>
+    <span className="settings-shortcut">
+      <button
+        type="button"
+        className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
+        aria-label={capturing ? "Press a key combination, or tap a right-hand modifier alone. Escape cancels." : `Hold key, currently ${formatShortcut(value)}. Activate to record a new one.`}
+        onClick={() => { setCapturing(true); setHint(null); }}
+        onBlur={finish}
+        onKeyDown={(event) => {
+          if (!capturing) return;
+          event.preventDefault();
+          event.stopPropagation();
+          // Escape always cancels — it has no accelerator token, so a
+          // modified Escape could never bind and would otherwise dead-end.
+          if (event.key === "Escape") {
+            finish();
+            return;
+          }
+          if (MODIFIER_CODES.has(event.code)) {
+            // Only the first modifier of a chord can become a lone hold key.
+            const othersHeld = [event.ctrlKey && !event.code.startsWith("Control"), event.altKey && !event.code.startsWith("Alt"), event.metaKey && !/^(Meta|OS)/.test(event.code), event.shiftKey && !event.code.startsWith("Shift")].some(Boolean);
+            loneModifier.current = othersHeld ? null : event.code;
+            setHint(null);
+            return;
+          }
+          loneModifier.current = null;
+          const verdict = captureKeyVerdict(event);
+          if (verdict.kind === "bind") pick(verdict.accelerator);
+          else if (verdict.kind === "needs-modifier") setHint("Add Ctrl, ⌥ or ⌘ — or tap a right-hand modifier alone.");
+          else setHint("That key cannot be a global shortcut.");
+        }}
+        onKeyUp={(event) => {
+          if (!capturing || !MODIFIER_CODES.has(event.code)) return;
+          const lone = loneModifier.current === event.code && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+          loneModifier.current = null;
+          if (!lone) return;
+          const verdict = holdKeyVerdict(event.code);
+          if (verdict.kind === "bind") pick(verdict.token);
+          else if (verdict.kind === "left-hand") setHint("Use the right-hand key — the left one is busy with everyday shortcuts.");
+          else setHint("That modifier cannot be a hold key on this system.");
+        }}
+      >
+        {capturing ? "Press a key…" : formatShortcut(value)}
+      </button>
+      {hint ? <small className="settings-shortcut-hint" role="status">{hint}</small> : null}
+    </span>
   );
+}
+
+/// Row copy for a hold key: how to record one, plus the one trap that makes
+/// a bound key look dead — bare F-keys on a Mac keyboard are media keys.
+function holdKeyDesc(value: string): string {
+  const base = PLATFORM === "linux"
+    ? "Click, then press a combo — bare F-keys bind directly, letters need Ctrl or Alt. Works anywhere, even outside the app."
+    : "Click, then tap a right-hand modifier alone (Right ⌘, Right ⌥ …) or press a combo. Works anywhere, even outside the app.";
+  if (PLATFORM === "mac" && isBareFunctionKey(value)) {
+    return `${base} ${value} is a media key on Mac keyboards — hold fn with it, or pick a right-hand modifier.`;
+  }
+  return base;
 }
 
 function oauthBadge(status: VoiceStatus | null): string {
@@ -635,10 +676,12 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                         <Toggle on={config.voicePttEnabled} onChange={(value) => update("voicePttEnabled", value)} label="Push-to-talk" />
                       </Row>
                       {config.voicePttEnabled ? (
-                        <Row title="Talk key" desc="Click, then press the combo you want — e.g. Ctrl+Alt+V. Bare keys only bind F-keys (F6); letters and editing keys need a modifier so the global hotkey cannot swallow typing. Esc cancels; a taken key reports an error in the feedback strip.">
+                        <Row title="Talk key" desc={holdKeyDesc(config.voicePttKey)}>
                           <ShortcutCapture
                             value={config.voicePttKey}
-                            onPick={(accelerator) => { if (accelerator !== config.voicePttKey) update("voicePttKey", accelerator); }}
+                            taken={config.voiceDictateEnabled ? config.voiceDictateKey : null}
+                            takenBy="dictation"
+                            onPick={(shortcut) => { if (shortcut !== config.voicePttKey) update("voicePttKey", shortcut); }}
                           />
                         </Row>
                       ) : null}
@@ -646,10 +689,12 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                         <Toggle on={config.voiceDictateEnabled} onChange={(value) => update("voiceDictateEnabled", value)} label="Dictate key" />
                       </Row>
                       {config.voiceDictateEnabled ? (
-                        <Row title="Dictation shortcut" desc="Same rules as the talk key — bare F-keys bind directly (F7), letters need a modifier. Cannot share the push-to-talk key.">
+                        <Row title="Dictation shortcut" desc={holdKeyDesc(config.voiceDictateKey)}>
                           <ShortcutCapture
                             value={config.voiceDictateKey}
-                            onPick={(accelerator) => { if (accelerator !== config.voiceDictateKey) update("voiceDictateKey", accelerator); }}
+                            taken={config.voicePttEnabled ? config.voicePttKey : null}
+                            takenBy="push-to-talk"
+                            onPick={(shortcut) => { if (shortcut !== config.voiceDictateKey) update("voiceDictateKey", shortcut); }}
                           />
                         </Row>
                       ) : null}
@@ -762,8 +807,8 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                       <SectionLabel title={group.title} subtitle={group.subtitle} />
                       <Rows>
                         {group.rows.map((row) => (
-                          <div className="settings-row" key={row.key}>
-                            <kbd className="settings-key">{row.key}</kbd>
+                          <div className="settings-row" key={row.title}>
+                            <kbd className="settings-key">{liveShortcutKey(row, config)}</kbd>
                             <span className="settings-row-text"><strong>{row.title}</strong><small>{row.detail}</small></span>
                           </div>
                         ))}

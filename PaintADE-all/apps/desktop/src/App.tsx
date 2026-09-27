@@ -25,6 +25,7 @@ import { resolveBrowserInput } from "./browserNav";
 import { focusFrames, railGroups } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
 import { cardIds, mergeCardOrder } from "./cardOrder";
+import { DEFAULT_DICTATE_KEY, DEFAULT_PTT_KEY } from "./accelerator";
 import "./App.css";
 
 const EMPTY_SNAPSHOT: WorkspaceSnapshot = { agents: [], browsers: [], editors: [], projects: [], current_project: null, current_project_path: null, focused_agent: null, focused_browser: null, persistence_ok: true, pty_supported: false };
@@ -422,10 +423,15 @@ function App() {
       if (typeof config.completionSoundEnabled === "boolean") setCompletionSoundEnabled(config.completionSoundEnabled);
       if (typeof config.agendaEnabled === "boolean") setAgendaEnabled(config.agendaEnabled);
       if (typeof config.voiceInterfaceEnabled === "boolean") setVoiceEnabled(config.voiceInterfaceEnabled);
-      const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : "F6";
-      void voicePttBind(config.voicePttEnabled === true, pttKey).catch(() => undefined);
-      const dictateKey = typeof config.voiceDictateKey === "string" && config.voiceDictateKey.trim() ? config.voiceDictateKey : "F7";
-      void voiceDictateBind(config.voiceDictateEnabled === true, dictateKey).catch(() => undefined);
+      // Bind sequentially: the host refuses a key already held by the other
+      // slot, so racing the two binds could reject a valid swap.
+      const pttKey = typeof config.voicePttKey === "string" && config.voicePttKey.trim() ? config.voicePttKey : DEFAULT_PTT_KEY;
+      const dictateKey = typeof config.voiceDictateKey === "string" && config.voiceDictateKey.trim() ? config.voiceDictateKey : DEFAULT_DICTATE_KEY;
+      const reportBind = (label: string) => (error: unknown) => pushFeedback("error", `${label}: ${String(error)}`, { source: "VOICE" });
+      void voicePttBind(config.voicePttEnabled === true, pttKey)
+        .catch(reportBind("Push-to-talk"))
+        .then(() => voiceDictateBind(config.voiceDictateEnabled === true, dictateKey))
+        .catch(reportBind("Dictate key"));
     }).catch(() => undefined);
     void workspaceSnapshot().then((value) => {
       if (disposed) return;

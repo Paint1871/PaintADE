@@ -503,6 +503,8 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .settings-text-input:focus { border-color: rgba(151, 224, 236, 0.55); }
 /* Shortcut capture looks like a key chip; while listening it breathes so
    the armed state is unmistakable. */
+.settings-shortcut { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 5px; max-width: 220px; }
+.settings-shortcut-hint { color: rgba(214, 180, 116, 0.92); font-size: 10.5px; line-height: 1.35; text-align: right; }
 .settings-shortcut-capture { min-width: 96px; font-family: var(--pa-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }
 .settings-shortcut-capture.is-capturing { color: rgba(151, 224, 236, 0.95); border-color: rgba(151, 224, 236, 0.6); animation: pa-ptt-capture 1.1s ease-in-out infinite; }
 @keyframes pa-ptt-capture { 0%, 100% { background: rgba(111, 179, 199, 0.12); } 50% { background: rgba(111, 179, 199, 0.3); } }

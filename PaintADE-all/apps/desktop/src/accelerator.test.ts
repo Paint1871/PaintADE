@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ACCELERATOR_KEYS, acceleratorFromKeyEvent, captureKeyVerdict, MODIFIER_CODES } from "./accelerator";
+import { ACCELERATOR_KEYS, acceleratorFromKeyEvent, captureKeyVerdict, formatShortcut, holdKeyVerdict, isBareFunctionKey, isHoldKeyToken, MODIFIER_CODES } from "./accelerator";
 
 const event = (code: string, mods: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }> = {}) => ({
   code,
@@ -87,5 +87,50 @@ describe("captureKeyVerdict", () => {
     expect(captureKeyVerdict(event("IntlBackslash"))).toEqual({ kind: "unmappable" });
     expect(captureKeyVerdict(event("NumpadComma"))).toEqual({ kind: "unmappable" });
     expect(captureKeyVerdict(event("MediaPlayPause"))).toEqual({ kind: "unmappable" });
+  });
+});
+
+describe("holdKeyVerdict", () => {
+  it("binds right-hand modifiers as hold tokens", () => {
+    expect(holdKeyVerdict("MetaRight", "mac")).toEqual({ kind: "bind", token: "RightCommand" });
+    expect(holdKeyVerdict("AltRight", "mac")).toEqual({ kind: "bind", token: "RightOption" });
+    expect(holdKeyVerdict("ControlRight", "windows")).toEqual({ kind: "bind", token: "RightControl" });
+    expect(holdKeyVerdict("ShiftRight", "windows")).toEqual({ kind: "bind", token: "RightShift" });
+  });
+
+  it("refuses left-hand modifiers — they carry everyday shortcuts", () => {
+    for (const code of ["MetaLeft", "AltLeft", "ControlLeft", "ShiftLeft"]) {
+      expect(holdKeyVerdict(code, "mac")).toEqual({ kind: "left-hand" });
+    }
+  });
+
+  it("gates by what the host can watch", () => {
+    expect(holdKeyVerdict("MetaRight", "windows")).toEqual({ kind: "unsupported" });
+    expect(holdKeyVerdict("ControlRight", "linux")).toEqual({ kind: "unsupported" });
+  });
+
+  it("recognizes stored hold tokens", () => {
+    expect(isHoldKeyToken("RightCommand")).toBe(true);
+    expect(isHoldKeyToken("F7")).toBe(false);
+  });
+});
+
+describe("formatShortcut", () => {
+  it("labels hold tokens per platform", () => {
+    expect(formatShortcut("RightCommand", "mac")).toBe("Right ⌘");
+    expect(formatShortcut("RightOption", "mac")).toBe("Right ⌥");
+    expect(formatShortcut("RightOption", "windows")).toBe("Right Alt");
+  });
+
+  it("renders accelerators with platform glyphs", () => {
+    expect(formatShortcut("CommandOrControl+Alt+V", "mac")).toBe("⌘⌥V");
+    expect(formatShortcut("Control+Shift+F9", "windows")).toBe("Ctrl+Shift+F9");
+    expect(formatShortcut("F6", "mac")).toBe("F6");
+  });
+
+  it("flags bare F-keys for the Mac media-key warning", () => {
+    expect(isBareFunctionKey("F7")).toBe(true);
+    expect(isBareFunctionKey("Control+F7")).toBe(false);
+    expect(isBareFunctionKey("RightCommand")).toBe(false);
   });
 });

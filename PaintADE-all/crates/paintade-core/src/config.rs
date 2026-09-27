@@ -71,7 +71,14 @@ impl Default for AppConfig {
             voice_ptt_enabled: false,
             voice_ptt_key: "F6".into(),
             voice_dictate_enabled: false,
-            voice_dictate_key: "F7".into(),
+            // Mac laptop F-keys are media keys without fn; a lone right ⌘
+            // is the permission-free hold key that works out of the box.
+            voice_dictate_key: if cfg!(target_os = "macos") {
+                "RightCommand"
+            } else {
+                "F7"
+            }
+            .into(),
             screen_reader_enabled: false,
             completion_sound_enabled: true,
             agenda_enabled: false,
