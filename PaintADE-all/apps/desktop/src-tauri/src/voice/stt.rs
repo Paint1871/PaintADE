@@ -30,7 +30,7 @@ pub const MIN_DICTATION_SAMPLES: usize = WIRE_RATE as usize / 4;
 pub enum SttError {
     Auth(OAuthError),
     Network,
-    Http(u16),
+    Http(u16, Option<String>),
     NoText,
 }
 
@@ -39,7 +39,8 @@ impl std::fmt::Display for SttError {
         match self {
             SttError::Auth(error) => write!(f, "Grok sign-in unavailable: {error}"),
             SttError::Network => write!(f, "Transcription request failed"),
-            SttError::Http(status) => write!(f, "Grok STT HTTP {status}"),
+            SttError::Http(status, Some(reason)) => write!(f, "Grok STT HTTP {status}: {reason}"),
+            SttError::Http(status, None) => write!(f, "Grok STT HTTP {status}"),
             SttError::NoText => write!(f, "No speech detected"),
         }
     }
@@ -224,6 +225,34 @@ fn replace_case_insensitive(text: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// Text fields of the upload, in order (the file part follows last).
+///
+/// `language` is deliberately omitted: the endpoint auto-detects the spoken
+/// language, and pinning it would force German dictation into English
+/// number formatting or back. `format=true` is omitted with it — xAI
+/// rejects `format` without `language` (HTTP 400 on every dictation).
+fn form_fields(key_terms: &[String]) -> Vec<(&'static str, String)> {
+    key_terms
+        .iter()
+        .filter_map(|term| sanitized_key_term(term))
+        .take(KEY_TERM_LIMIT)
+        .map(|term| ("keyterm", term))
+        .collect()
+}
+
+/// The service's own error message (`{"error": "…"}` or
+/// `{"error": {"message": "…"}}`), bounded — it names the rejected field,
+/// which a bare status code never does. Never contains the user's audio.
+fn api_error_reason(body: &str) -> Option<String> {
+    let json: Value = serde_json::from_str(body).ok()?;
+    let error = json.get("error")?;
+    let message = error
+        .as_str()
+        .or_else(|| error.get("message").and_then(Value::as_str))?
+        .trim();
+    (!message.is_empty()).then(|| message.chars().take(160).collect())
+}
+
 pub struct GrokStt {
     oauth: Arc<GrokOAuthStore>,
     client: reqwest::Client,
@@ -248,16 +277,9 @@ impl GrokStt {
         let wav = wav_wrap(pcm, WIRE_RATE);
         let bearer = self.oauth.bearer_token().await.map_err(SttError::Auth)?;
 
-        // `language` is deliberately omitted: the endpoint auto-detects the
-        // spoken language and the field only steers number/unit formatting,
-        // which would pin German dictation to English formatting or back.
-        let mut form = reqwest::multipart::Form::new().text("format", "true");
-        for term in key_terms
-            .iter()
-            .filter_map(|term| sanitized_key_term(term))
-            .take(KEY_TERM_LIMIT)
-        {
-            form = form.text("keyterm", term);
+        let mut form = reqwest::multipart::Form::new();
+        for (name, value) in form_fields(key_terms) {
+            form = form.text(name, value);
         }
         // xAI requires the file to be the last multipart field.
         let file = reqwest::multipart::Part::bytes(wav)
@@ -276,7 +298,8 @@ impl GrokStt {
             .map_err(|_| SttError::Network)?;
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
-            return Err(SttError::Http(status));
+            let body = response.text().await.unwrap_or_default();
+            return Err(SttError::Http(status, api_error_reason(&body)));
         }
         let json: Value = response.json().await.map_err(|_| SttError::NoText)?;
         let text = json
@@ -325,6 +348,39 @@ mod tests {
         assert_eq!(sanitized_key_term(""), None);
         let long = sanitized_key_term(&"x".repeat(80)).unwrap();
         assert_eq!(long.chars().count(), KEY_TERM_MAX_CHARS);
+    }
+
+    /// xAI answers 400 to `format` without `language`; dictation auto-detects
+    /// the language, so neither field may be sent.
+    #[test]
+    fn upload_never_sends_format_without_language() {
+        let fields = form_fields(&["Keno".into(), "  ".into(), "codex".into()]);
+        assert_eq!(
+            fields,
+            vec![
+                ("keyterm", "Keno".to_string()),
+                ("keyterm", "codex".to_string())
+            ]
+        );
+        assert!(!fields.iter().any(|(name, _)| *name == "format"));
+        let many: Vec<String> = (0..50).map(|n| format!("term{n}")).collect();
+        assert_eq!(form_fields(&many).len(), KEY_TERM_LIMIT);
+    }
+
+    #[test]
+    fn api_error_reason_reads_both_shapes_and_bounds_length() {
+        assert_eq!(
+            api_error_reason(r#"{"error":"format requires language"}"#).as_deref(),
+            Some("format requires language")
+        );
+        assert_eq!(
+            api_error_reason(r#"{"error":{"message":"bad audio"}}"#).as_deref(),
+            Some("bad audio")
+        );
+        assert_eq!(api_error_reason("not json"), None);
+        assert_eq!(api_error_reason(r#"{"error":""}"#), None);
+        let long = format!(r#"{{"error":"{}"}}"#, "x".repeat(400));
+        assert_eq!(api_error_reason(&long).unwrap().chars().count(), 160);
     }
 
     #[test]
