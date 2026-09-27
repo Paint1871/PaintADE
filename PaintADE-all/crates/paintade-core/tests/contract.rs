@@ -118,6 +118,46 @@ async fn golden_v12_journal_mode_is_delete() {
 }
 
 #[tokio::test]
+async fn wal_mode_file_is_healed_back_to_delete() {
+    // Journal mode persists in the DB header (bytes 18-19: 0x02 = WAL). A
+    // file flipped to WAL by a foreign or experimental open must still open:
+    // the journal_mode=delete pragma on connect converts it back. A read-only
+    // validation connection would fail with SQLITE_IOERR_LOCK instead.
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir, "sessions.db");
+    let store = SessionStore::open(&path).await;
+    assert!(store.is_operational().await);
+    store.close().await;
+
+    let wal_options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Wal);
+    let conn = SqliteConnection::connect_with(&wal_options).await.unwrap();
+    conn.close().await.unwrap();
+    let header = fs::read(&path).unwrap();
+    assert_eq!(&header[18..20], &[2, 2], "file should be in WAL mode");
+
+    let store = SessionStore::open(&path).await;
+    assert!(store.is_operational().await);
+    assert_eq!(
+        store.schema_version().await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(store.load_windows().await.unwrap().len(), 0);
+    store.close().await;
+
+    assert_eq!(
+        pragma_text(&path, "PRAGMA journal_mode;")
+            .await
+            .to_lowercase(),
+        "delete"
+    );
+    assert!(!path.with_file_name("sessions.db-wal").exists());
+    assert!(!path.with_file_name("sessions.db-shm").exists());
+}
+
+#[tokio::test]
 async fn future_schema_writes_zero_bytes() {
     let dir = TempDir::new().unwrap();
     let path = db_path(&dir, "future.db");

@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,11 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 12;
 /// rollback-journal lock for seconds at a time; a write blocked past this
 /// window is treated as a real failure instead of riding out the stall.
 pub const BUSY_TIMEOUT_MS: u64 = 10_000;
+/// Pool permit wait ceiling: the pool has exactly one serialized
+/// connection, so a stalled checkout or reconnect must fail fast instead
+/// of riding the 30s default — callers surface the failure and the next
+/// op retries (or rebuilds the pool after consecutive timeouts).
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LAYOUT_SAVE_DEBOUNCE_MS: u64 = 400;
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
@@ -88,6 +94,11 @@ pub struct PeerCompleteOutcome {
 
 struct ReadyStore {
     pool: SqlitePool,
+    /// Kept for pool rebuilds: consecutive `acquire` timeouts mean the
+    /// single serialized connection is checked out forever (leaked
+    /// permit), and a fresh pool is the only recovery short of restart.
+    options: SqliteConnectOptions,
+    acquire_failures: u32,
     operational: bool,
     initialization_error: Option<StoreError>,
     /// Fires exactly once when a runtime error kills the store — the host
@@ -98,7 +109,7 @@ struct ReadyStore {
 
 enum StoreInner {
     Failed(StoreError),
-    Ready(ReadyStore),
+    Ready(Box<ReadyStore>),
 }
 
 impl ReadyStore {
@@ -118,6 +129,10 @@ impl ReadyStore {
 /// Serialized SQLite store. `max_connections = 1` plus a mutex.
 pub struct SessionStore {
     inner: Mutex<StoreInner>,
+    /// Mirrors `operational && no init error` so snapshot-style callers can
+    /// read store health without queueing behind the serialized connection —
+    /// a parked acquire must not stall the liveness check that reports it.
+    health: AtomicBool,
 }
 
 macro_rules! with_conn {
@@ -159,9 +174,31 @@ macro_rules! with_conn {
                             // must not kill the session. Killing here proved
                             // fatal for hours — one overnight acquire error
                             // left every later peer op dead.
+                            //
+                            // But a permit can also wedge permanently (the
+                            // conn checked out by a future that never
+                            // releases it): repeated timeouts get a fresh
+                            // pool so recovery does not need an app restart.
+                            ready.acquire_failures += 1;
+                            if ready.acquire_failures >= 2 {
+                                match SqlitePoolOptions::new()
+                                    .max_connections(1)
+                                    .acquire_timeout(ACQUIRE_TIMEOUT)
+                                    .connect_with(ready.options.clone())
+                                    .await
+                                {
+                                    Ok(pool) => {
+                                        eprintln!("[store] rebuilt pool after repeated acquire timeouts");
+                                        ready.pool = pool;
+                                        ready.acquire_failures = 0;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
                             Err(StoreError::Unavailable)
                         }
                         Ok(mut pool_conn) => {
+                            ready.acquire_failures = 0;
                             let __acq_wait = __t1.elapsed();
                             if __acq_wait > Duration::from_millis(500) {
                                 eprintln!(
@@ -183,6 +220,7 @@ macro_rules! with_conn {
                             // a transient SQLite failure must not kill the
                             // session permanently.
                             if let Err(error @ StoreError::Wedged) = result {
+                                $self.health.store(false, Ordering::SeqCst);
                                 ready.kill(error);
                             }
                             result
@@ -198,10 +236,12 @@ impl SessionStore {
     pub async fn open(path: impl AsRef<Path>) -> Self {
         match open_inner(path.as_ref()).await {
             Ok(ready) => Self {
-                inner: Mutex::new(StoreInner::Ready(ready)),
+                inner: Mutex::new(StoreInner::Ready(Box::new(ready))),
+                health: AtomicBool::new(true),
             },
             Err(error) => Self {
                 inner: Mutex::new(StoreInner::Failed(error)),
+                health: AtomicBool::new(false),
             },
         }
     }
@@ -221,12 +261,16 @@ impl SessionStore {
         }
     }
 
+    /// Synchronous health read: the `inner` mutex is held across a parked
+    /// `acquire` on the single connection, so a mutex-based check inherits
+    /// the very stall it exists to report. The atomic mirror is set at open
+    /// and cleared by `kill` — the only transition that matters to callers.
+    pub fn is_operational_now(&self) -> bool {
+        self.health.load(Ordering::SeqCst)
+    }
+
     pub async fn is_operational(&self) -> bool {
-        let inner = self.inner.lock().await;
-        match &*inner {
-            StoreInner::Ready(ready) => ready.operational && ready.initialization_error.is_none(),
-            StoreInner::Failed(_) => false,
-        }
+        self.is_operational_now()
     }
 
     pub async fn initialization_error(&self) -> Option<StoreError> {
@@ -593,7 +637,10 @@ async fn open_inner(path: &Path) -> Result<ReadyStore, StoreError> {
     let peeked = if exists {
         match peek_user_version(path) {
             Some(version) => Some(version),
-            None => return Err(StoreError::Unavailable),
+            None => {
+                eprintln!("[store] open_inner: peek_user_version -> None");
+                return Err(StoreError::Unavailable);
+            }
         }
     } else {
         None
@@ -603,37 +650,59 @@ async fn open_inner(path: &Path) -> Result<ReadyStore, StoreError> {
             return Err(StoreError::Migration);
         }
         if version == CURRENT_SCHEMA_VERSION {
-            let valid = validate_existing_current(path).await?;
-            if !valid {
-                return Err(StoreError::Migration);
+            match validate_existing_current(path).await {
+                Ok(true) => {}
+                Ok(false) => return Err(StoreError::Migration),
+                Err(e) => {
+                    eprintln!("[store] open_inner: validate_existing_current -> {:?}", e);
+                    return Err(e);
+                }
             }
         }
     }
 
     let options = sqlite_options(path, !exists);
+    // A single-connection pool either hands out its conn or reconnects —
+    // neither may wait minutes: a wedged checkout or a foreign writer would
+    // otherwise stall every serialized caller (and, via the shared mutex,
+    // the whole bridge) for the default 30s per attempt.
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .connect_with(options.clone())
         .await
-        .map_err(|_| StoreError::Unavailable)?;
+        .map_err(|e| {
+            eprintln!("[store] open_inner: connect_with -> {}", e);
+            StoreError::Unavailable
+        })?;
 
     if let Err(error) = restrict_file_mode(path) {
+        eprintln!("[store] open_inner: restrict_file_mode -> {:?}", error);
         pool.close().await;
         return Err(error);
     }
 
-    let mut conn = pool.acquire().await.map_err(|_| StoreError::Unavailable)?;
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!("[store] open_inner: acquire -> {}", e);
+            return Err(StoreError::Unavailable);
+        }
+    };
     match migrate(&mut conn).await {
         Ok(()) => {
             drop(conn);
             Ok(ReadyStore {
                 pool,
+                options,
+                acquire_failures: 0,
                 operational: true,
                 initialization_error: None,
                 on_fatal: None,
             })
         }
         Err(error) => {
+            eprintln!("[store] open_inner: migrate -> {:?}", error);
             drop(conn);
             pool.close().await;
             Err(error)
@@ -642,10 +711,18 @@ async fn open_inner(path: &Path) -> Result<ReadyStore, StoreError> {
 }
 
 async fn validate_existing_current(path: &Path) -> Result<bool, StoreError> {
-    let options = sqlite_options(path, false).read_only(true);
+    // Not read-only: `sqlite_options` applies `PRAGMA journal_mode=delete`
+    // on connect, and a read-only conn cannot open a file whose header says
+    // WAL (missing -shm recovery) nor apply the pragma — it fails with
+    // SQLITE_IOERR_LOCK and the store never reaches the pool that would
+    // self-heal the file back to rollback mode.
+    let options = sqlite_options(path, false);
     let mut conn = SqliteConnection::connect_with(&options)
         .await
-        .map_err(|_| StoreError::Unavailable)?;
+        .map_err(|e| {
+            eprintln!("[store] validate_existing_current: connect -> {}", e);
+            StoreError::Unavailable
+        })?;
     let version = pragma_user_version(&mut conn).await?;
     if version > CURRENT_SCHEMA_VERSION {
         let _ = conn.close().await;
