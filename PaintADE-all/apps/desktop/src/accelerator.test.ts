@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ACCELERATOR_KEYS, acceleratorFromKeyEvent } from "./accelerator";
+import { ACCELERATOR_KEYS, acceleratorFromKeyEvent, captureKeyVerdict, MODIFIER_CODES } from "./accelerator";
 
 const event = (code: string, mods: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }> = {}) => ({
   code,
@@ -58,5 +58,34 @@ describe("acceleratorFromKeyEvent", () => {
     for (const token of ["NumLock", "Numpad0", "Numpad9", "NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal", "NumpadEnter", "NumpadEqual"]) {
       expect(Object.values(ACCELERATOR_KEYS)).toContain(token);
     }
+  });
+});
+
+describe("captureKeyVerdict", () => {
+  it("binds mappable combos and bare F-keys", () => {
+    expect(captureKeyVerdict(event("F6"))).toEqual({ kind: "bind", accelerator: "F6" });
+    expect(captureKeyVerdict(event("KeyV", { ctrlKey: true }))).toEqual({ kind: "bind", accelerator: "Control+V" });
+  });
+
+  it("names bare non-function keys as needing a modifier", () => {
+    for (const code of ["KeyV", "Space", "Enter", "Digit3", "Numpad5"]) {
+      expect(captureKeyVerdict(event(code))).toEqual({ kind: "needs-modifier" });
+    }
+    // Shift alone does not qualify either — Shift+V still types a letter.
+    expect(captureKeyVerdict(event("KeyV", { shiftKey: true }))).toEqual({ kind: "needs-modifier" });
+  });
+
+  it("keeps bare modifier presses listening for the partner key", () => {
+    for (const code of MODIFIER_CODES) {
+      expect(captureKeyVerdict(event(code))).toEqual({ kind: "modifier" });
+    }
+    // A held modifier still reports "modifier" — the combo lands later.
+    expect(captureKeyVerdict(event("ControlLeft", { ctrlKey: true }))).toEqual({ kind: "modifier" });
+  });
+
+  it("flags keys with no accelerator token as unmappable", () => {
+    expect(captureKeyVerdict(event("IntlBackslash"))).toEqual({ kind: "unmappable" });
+    expect(captureKeyVerdict(event("NumpadComma"))).toEqual({ kind: "unmappable" });
+    expect(captureKeyVerdict(event("MediaPlayPause"))).toEqual({ kind: "unmappable" });
   });
 });

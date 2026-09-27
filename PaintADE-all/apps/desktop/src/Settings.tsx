@@ -6,7 +6,7 @@ import { getConfig, isTauri, providerProbe, setConfig, voiceSpeak, voiceStatus, 
 import type { ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
-import { acceleratorFromKeyEvent } from "./accelerator";
+import { captureKeyVerdict, MODIFIER_CODES } from "./accelerator";
 
 type Config = {
   confirmMode: string;
@@ -214,16 +214,20 @@ function idleTitle(seconds: number): string {
 }
 
 /// Click-to-capture shortcut field: press the combo, the accelerator string
-/// is written for you — no hotkey grammar to guess. Esc cancels.
+/// is written for you — no hotkey grammar to guess. Esc cancels. Rejected
+/// presses say why, so a bare letter does not look like a dead field.
 function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerator: string) => void }) {
   const [capturing, setCapturing] = useState(false);
+  const [hint, setHint] = useState<string | null>(null);
+  const finish = () => { setCapturing(false); setHint(null); };
   return (
     <button
       type="button"
       className={`settings-row-btn settings-shortcut-capture${capturing ? " is-capturing" : ""}`}
       aria-label={capturing ? "Press a key combination — Escape cancels. Letters and editing keys need Ctrl, Alt or Command; bare F-keys work." : `Shortcut key, currently ${value}. Activate to record a new one.`}
-      onClick={() => setCapturing(true)}
-      onBlur={() => setCapturing(false)}
+      aria-live="polite"
+      onClick={() => { setCapturing(true); setHint(null); }}
+      onBlur={finish}
       onKeyDown={(event) => {
         if (!capturing) return;
         event.preventDefault();
@@ -231,18 +235,34 @@ function ShortcutCapture({ value, onPick }: { value: string; onPick: (accelerato
         // Escape always cancels — it has no accelerator token, so a
         // modified Escape could never bind and would otherwise dead-end.
         if (event.key === "Escape") {
-          setCapturing(false);
+          finish();
           return;
         }
-        const accelerator = acceleratorFromKeyEvent(event);
-        // Bare modifier presses and unmappable keys keep listening — the
-        // combo completes when a mappable main key lands.
-        if (!accelerator) return;
-        onPick(accelerator);
-        setCapturing(false);
+        const verdict = captureKeyVerdict(event);
+        if (verdict.kind === "bind") {
+          onPick(verdict.accelerator);
+          finish();
+          return;
+        }
+        if (verdict.kind === "needs-modifier") {
+          setHint("Needs Control, Alt or Command — a bare key would swallow normal typing.");
+        } else if (verdict.kind === "unmappable") {
+          setHint("That key cannot be a global shortcut.");
+        } else {
+          // First half of a combo — keep listening silently.
+          setHint(null);
+        }
+      }}
+      onKeyUp={(event) => {
+        // A modifier released with no partner key means the user tried to
+        // bind e.g. Control alone — the shortcut parser cannot register
+        // modifier-only hotkeys, so say so instead of looking dead.
+        if (capturing && MODIFIER_CODES.has(event.code)) {
+          setHint("A modifier alone cannot be bound — hold it and press a key.");
+        }
       }}
     >
-      {capturing ? "Press a key…" : value}
+      {capturing ? (hint ?? "Press a key…") : value}
     </button>
   );
 }

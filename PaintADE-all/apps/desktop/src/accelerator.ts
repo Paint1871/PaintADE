@@ -56,3 +56,32 @@ export function acceleratorFromKeyEvent(event: AcceleratorKeyEvent): string | nu
   if (event.shiftKey) mods.push("Shift");
   return [...mods, key].join("+");
 }
+
+/// Modifier `code`s — only half a combo. A modifier keydown keeps the
+/// capture listening; a modifier *keyup* without a partner key means the
+/// user tried to bind a bare modifier, which the global-shortcut parser
+/// cannot register (it requires a non-modifier key).
+export const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight", "MetaLeft", "MetaRight", "OSLeft", "OSRight",
+]);
+
+export type CaptureVerdict =
+  | { kind: "bind"; accelerator: string }
+  /// A mappable key without Ctrl/Alt/Command — binding it bare would
+  /// swallow normal typing, so it needs a modifier.
+  | { kind: "needs-modifier" }
+  /// A key with no accelerator token (media keys, IntlBackslash, …).
+  | { kind: "unmappable" }
+  /// A bare modifier press — the first half of a valid combo.
+  | { kind: "modifier" };
+
+/// Classifies a captured keydown so the capture field can say *why* a
+/// press did not bind instead of silently keeping "Press a key…".
+export function captureKeyVerdict(event: AcceleratorKeyEvent): CaptureVerdict {
+  const accelerator = acceleratorFromKeyEvent(event);
+  if (accelerator) return { kind: "bind", accelerator };
+  if (MODIFIER_CODES.has(event.code)) return { kind: "modifier" };
+  if (ACCELERATOR_KEYS[event.code]) return { kind: "needs-modifier" };
+  return { kind: "unmappable" };
+}
