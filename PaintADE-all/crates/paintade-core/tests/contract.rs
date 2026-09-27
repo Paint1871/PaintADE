@@ -966,13 +966,11 @@ async fn query_error_is_not_an_empty_inbox() {
         })
         .await;
     assert!(loaded.is_err());
-    assert!(!store.is_operational().await);
-    assert_eq!(store.initialization_error().await, Some(StoreError::Query));
-    assert_eq!(
-        PeerStoreOutcome::load_miss(store.is_operational().await),
-        PeerError::Persistence
-    );
-    // A dead store fails fast and reports persistence — never `notFound`.
+    // A query failure is a per-call error, not a dead store — a transient
+    // or table-scoped SQL failure must not kill the session. The call still
+    // reports its real error instead of an empty inbox or `notFound`.
+    assert!(store.is_operational().await);
+    assert_eq!(store.initialization_error().await, None);
     assert_eq!(
         store.load_peer_message("m1").await.unwrap_err(),
         StoreError::Query
@@ -989,6 +987,8 @@ async fn query_error_is_not_an_empty_inbox() {
             .await,
         Err(PeerError::Persistence)
     ));
+    // Unaffected tables keep serving the same connection — self-healing.
+    assert!(store.get_meta("current_project").await.is_ok());
     store.close().await;
 }
 

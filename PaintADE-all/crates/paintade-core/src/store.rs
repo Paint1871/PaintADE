@@ -153,10 +153,12 @@ macro_rules! with_conn {
                                 ready.pool.size(),
                                 ready.pool.num_idle(),
                             );
-                            // The single serialized connection could not be
-                            // handed out — the pool is closed or broken, so
-                            // every later call would fail the same way.
-                            ready.kill(StoreError::Unavailable);
+                            // Transient by nature: the pool recreates the
+                            // serialized connection on the next call, so a
+                            // momentary foreign lock or a reaped idle conn
+                            // must not kill the session. Killing here proved
+                            // fatal for hours — one overnight acquire error
+                            // left every later peer op dead.
                             Err(StoreError::Unavailable)
                         }
                         Ok(mut pool_conn) => {
@@ -171,12 +173,16 @@ macro_rules! with_conn {
                             }
                             let $conn = &mut *pool_conn;
                             let result = async $body.await;
-                            // Unrecoverable states kill the store so
-                            // `persistence_ok` cannot stay true while every
-                            // write silently fails. `Transaction` stays
-                            // transient: a failed BEGIN/COMMIT whose rollback
-                            // succeeded left the connection clean.
-                            if let Err(error @ (StoreError::Query | StoreError::Wedged)) = result {
+                            // Only `Wedged` kills the store — a transaction
+                            // that can neither commit nor roll back leaves
+                            // the single shared connection unusable, so every
+                            // later call would silently inherit it. `Query`
+                            // and `Transaction` stay per-call errors: the
+                            // rollback succeeded or sqlx discards a dead
+                            // connection and the next acquire self-heals —
+                            // a transient SQLite failure must not kill the
+                            // session permanently.
+                            if let Err(error @ StoreError::Wedged) = result {
                                 ready.kill(error);
                             }
                             result
