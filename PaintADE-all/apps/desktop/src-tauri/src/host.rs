@@ -527,6 +527,7 @@ impl DesktopHost {
         // `tokio::spawn` would freeze as soon as the dispatch `block_on`
         // returns.
         let voice_runtime = runtime.handle().clone();
+        let voice_root = root.clone();
         let inner = Arc::new(HostInner {
             root,
             store,
@@ -554,7 +555,7 @@ impl DesktopHost {
             pending_browser_frames: Mutex::new(HashMap::new()),
             browser_views: Mutex::new(HashMap::new()),
             mcp_leases: crate::mcp::WorkspaceLeases::default(),
-            voice: crate::voice::manager::VoiceManager::new(voice_runtime),
+            voice: crate::voice::manager::VoiceManager::new(voice_runtime, voice_root),
             audit,
             layout_failure_reported: std::sync::atomic::AtomicBool::new(false),
         });
@@ -665,7 +666,7 @@ impl DesktopHost {
         });
     }
 
-    /// Short status phrase through standalone Grok TTS — the non-realtime
+    /// Short status phrase through standalone TTS — the non-realtime
     /// speech path (`SpeechFeedback` parity). No-op when TTS is off or a
     /// Realtime session owns the conversation; never blocks the caller.
     fn voice_notify(&self, phrase: String) {
@@ -675,9 +676,9 @@ impl DesktopHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if config.tts_engine != "grok" {
+        let Some(provider) = crate::voice::tts::TtsProvider::from_engine(&config.tts_engine) else {
             return;
-        }
+        };
         let Some(app) = self
             .inner
             .app
@@ -689,7 +690,7 @@ impl DesktopHost {
         };
         self.inner
             .voice
-            .speak(&app, phrase, config.grok_realtime_voice);
+            .speak(&app, phrase, provider, config.tts_voice().to_string());
     }
 
     /// Compact content-free audit line — who did what to whom, when, with
@@ -6338,11 +6339,41 @@ pub fn voice_status(host: State<'_, DesktopHost>) -> Value {
         ConnectionState::Expired => "expired",
         ConnectionState::Invalid => "invalid",
     };
+    // Key presence only — the key itself never leaves the host.
+    let keys = &host.inner.voice.keys;
     serde_json::json!({
         "oauth": kind,
         "detail": state.label(),
         "realtime": host.inner.voice.realtime_running(),
+        "keys": crate::voice::keys::KeyProvider::ALL
+            .iter()
+            .map(|provider| (provider.id().to_string(), Value::Bool(keys.has(*provider))))
+            .collect::<serde_json::Map<String, Value>>(),
     })
+}
+
+/// Store an API key for a key-based voice provider. Write-only: nothing
+/// ever returns the key to the webview, only `voice_status` presence flags.
+#[tauri::command]
+pub fn voice_key_set(
+    host: State<'_, DesktopHost>,
+    provider: String,
+    key: String,
+) -> Result<(), String> {
+    let provider = crate::voice::keys::KeyProvider::parse(&provider)
+        .ok_or_else(|| "Unknown voice provider.".to_string())?;
+    host.inner.voice.keys.set(provider, &key)?;
+    host.audit("voice.key_saved", "user", provider.id(), "ok", "");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn voice_key_clear(host: State<'_, DesktopHost>, provider: String) -> Result<(), String> {
+    let provider = crate::voice::keys::KeyProvider::parse(&provider)
+        .ok_or_else(|| "Unknown voice provider.".to_string())?;
+    host.inner.voice.keys.clear(provider)?;
+    host.audit("voice.key_removed", "user", provider.id(), "ok", "");
+    Ok(())
 }
 
 #[tauri::command]
@@ -6359,11 +6390,19 @@ pub async fn voice_start(app: AppHandle, host: State<'_, DesktopHost>) -> Result
     let owned = DesktopHost {
         inner: Arc::clone(&host.inner),
     };
+    use crate::voice::realtime::RealtimeProvider;
+    let provider =
+        RealtimeProvider::parse(&config.realtime_provider).unwrap_or(RealtimeProvider::Grok);
+    let (model, voice) = match provider {
+        RealtimeProvider::Grok => (config.grok_realtime_model, config.grok_realtime_voice),
+        RealtimeProvider::OpenAi => (config.openai_realtime_model, config.openai_voice),
+    };
     host.inner.voice.start_realtime(
         app,
         owned,
-        config.grok_realtime_model,
-        config.grok_realtime_voice,
+        provider,
+        model,
+        voice,
         config.grok_realtime_idle_timeout_sec,
     )
 }
@@ -6390,8 +6429,8 @@ pub fn voice_dictate_start(host: State<'_, DesktopHost>) -> Result<(), String> {
     host.inner.voice.start_dictation()
 }
 
-/// Dictation hold release — stops the mic, uploads the clip to xAI STT and
-/// returns the transcript for the webview to run through the dock intent
+/// Dictation hold release — stops the mic, uploads the clip to the chosen
+/// STT backend (`sttProvider`) and returns the transcript for the webview to run through the dock intent
 /// path. A release without a matching press is an empty string, not an
 /// error, so a stale `voice:dictate` event cannot fail loudly.
 #[tauri::command]
@@ -6419,9 +6458,16 @@ pub async fn voice_dictate_stop(host: State<'_, DesktopHost>) -> Result<String, 
     );
     let mut seen = std::collections::HashSet::new();
     terms.retain(|term| seen.insert(term.to_lowercase()));
+    let provider = host
+        .inner
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stt_provider
+        .clone();
     host.inner
         .voice
-        .transcribe_dictation(&pcm, &terms)
+        .transcribe_dictation(&provider, &pcm, &terms)
         .await
         .map_err(|error| error.to_string())
 }
@@ -6438,12 +6484,23 @@ pub async fn voice_speak(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if config.tts_engine != "grok" {
+    let Some(provider) = crate::voice::tts::TtsProvider::from_engine(&config.tts_engine) else {
         return Err("Text-to-speech is off — set a TTS engine in Settings → Voice.".into());
+    };
+    if provider == crate::voice::tts::TtsProvider::OpenAi
+        && !host
+            .inner
+            .voice
+            .keys
+            .has(crate::voice::keys::KeyProvider::OpenAi)
+    {
+        return Err(crate::voice::keys::missing_key_message(
+            crate::voice::keys::KeyProvider::OpenAi,
+        ));
     }
     host.inner
         .voice
-        .speak(&app, text, config.grok_realtime_voice);
+        .speak(&app, text, provider, config.tts_voice().to_string());
     Ok(())
 }
 
@@ -6704,10 +6761,14 @@ pub async fn config_set(
     }
     // Switching the voice surface off must not leave an invisible microphone
     // running; turning TTS off cancels an in-flight spoken line.
-    if !config.voice_interface_enabled && host.inner.voice.realtime_running() {
+    // A live session keeps its backend until it ends; switching the
+    // Realtime provider ends it so the next start really uses the new one.
+    if (!config.voice_interface_enabled || previous.realtime_provider != config.realtime_provider)
+        && host.inner.voice.realtime_running()
+    {
         host.inner.voice.stop_realtime(&app);
     }
-    if config.tts_engine != "grok" {
+    if previous.tts_engine != config.tts_engine {
         host.inner.voice.stop_speaking(&app);
     }
     // The menu carries wallpaper-dependent state (Remove wallpaper enabled).

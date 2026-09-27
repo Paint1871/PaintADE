@@ -16,9 +16,9 @@ use host::{
     onboarding_state, peer_broadcast, peer_send_user, preview_open, project_create, project_forget,
     project_list, project_open, project_select, provider_probe, pty_platform, pty_resize,
     pty_scrollback, pty_write, reveal_workspace, voice_dictate_bind, voice_dictate_start,
-    voice_dictate_stop, voice_hotkeys_suspend, voice_ptt_bind, voice_speak, voice_start,
-    voice_status, voice_stop, wallpaper_data, wallpaper_import, workspace_snapshot, worktree_merge,
-    worktree_prune, DesktopHost,
+    voice_dictate_stop, voice_hotkeys_suspend, voice_key_clear, voice_key_set, voice_ptt_bind,
+    voice_speak, voice_start, voice_status, voice_stop, wallpaper_data, wallpaper_import,
+    workspace_snapshot, worktree_merge, worktree_prune, DesktopHost,
 };
 use tauri::Manager;
 
@@ -108,6 +108,8 @@ pub fn run() {
             voice_ptt_bind,
             voice_dictate_bind,
             voice_hotkeys_suspend,
+            voice_key_set,
+            voice_key_clear,
             voice_dictate_start,
             voice_dictate_stop,
             voice_status,

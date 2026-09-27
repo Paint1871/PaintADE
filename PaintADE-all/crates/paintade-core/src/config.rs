@@ -4,6 +4,19 @@ use serde::{Deserialize, Serialize};
 /// (Swift `AppConfig.grokRealtimeVoices` parity).
 pub const GROK_REALTIME_VOICES: &[&str] = &["ara", "eve", "leo", "rex", "sal"];
 
+/// OpenAI voices valid for BOTH Realtime and `/audio/speech`, so one shared
+/// `openaiVoice` works for every OpenAI voice surface (the TTS-only voices
+/// `fable`/`onyx`/`nova` would be rejected by a Realtime session).
+pub const OPENAI_VOICES: &[&str] = &[
+    "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
+];
+
+/// Voice backends per capability. Grok runs over the Grok CLI OAuth
+/// session; OpenAI and Groq use API keys stored host-side (never in config).
+pub const REALTIME_PROVIDERS: &[&str] = &["grok", "openai"];
+pub const STT_PROVIDERS: &[&str] = &["grok", "openai", "groq"];
+pub const TTS_ENGINES: &[&str] = &["off", "grok", "openai"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppConfig {
@@ -43,7 +56,16 @@ pub struct AppConfig {
     /// macOS, `khal` on Linux). Off by default: enabling it asks macOS for
     /// Calendar access, which should only happen on explicit opt-in.
     pub agenda_enabled: bool,
+    /// Standalone speech output: `off`, `grok` or `openai`.
     pub tts_engine: String,
+    /// Backend for the conversational Realtime session: `grok` or `openai`.
+    pub realtime_provider: String,
+    /// Backend for hold-to-dictate transcription: `grok`, `openai`, `groq`.
+    pub stt_provider: String,
+    /// OpenAI voice shared by OpenAI Realtime and OpenAI TTS.
+    pub openai_voice: String,
+    /// OpenAI Realtime model for the websocket session.
+    pub openai_realtime_model: String,
     /// xAI voice id shared by Realtime Voice and standalone Grok TTS
     /// (Swift `grokRealtimeVoice` parity; `grokRealtimeVoices` allowlist).
     pub grok_realtime_voice: String,
@@ -83,6 +105,10 @@ impl Default for AppConfig {
             completion_sound_enabled: true,
             agenda_enabled: false,
             tts_engine: "off".into(),
+            realtime_provider: "grok".into(),
+            stt_provider: "grok".into(),
+            openai_voice: "marin".into(),
+            openai_realtime_model: "gpt-realtime".into(),
             grok_realtime_voice: "eve".into(),
             grok_realtime_model: "grok-voice-latest".into(),
             grok_realtime_idle_timeout_sec: 120.0,
@@ -100,7 +126,12 @@ impl AppConfig {
             && ["manual", "newCards", "automatic"].contains(&self.auto_arrange_mode.as_str())
             && self.scrim.is_finite()
             && (0.0..=1.0).contains(&self.scrim)
-            && ["off", "grok"].contains(&self.tts_engine.as_str())
+            && TTS_ENGINES.contains(&self.tts_engine.as_str())
+            && REALTIME_PROVIDERS.contains(&self.realtime_provider.as_str())
+            && STT_PROVIDERS.contains(&self.stt_provider.as_str())
+            && OPENAI_VOICES.contains(&self.openai_voice.as_str())
+            && !self.openai_realtime_model.trim().is_empty()
+            && self.openai_realtime_model.len() <= 200
             // The accelerator string never leaves the host's shortcut parser
             // — bound its shape anyway so a malformed config cannot smuggle
             // odd bytes through `config_set`.
@@ -147,6 +178,13 @@ impl AppConfig {
                 self.grok_realtime_idle_timeout_sec.clamp(0.0, 3600.0);
         }
         self
+    }
+    /// Voice id for the active TTS engine — each backend has its own set.
+    pub fn tts_voice(&self) -> &str {
+        match self.tts_engine.as_str() {
+            "openai" => &self.openai_voice,
+            _ => &self.grok_realtime_voice,
+        }
     }
     pub fn bypasses(&self) -> bool {
         ["yolo", "never"].contains(&self.confirm_mode.as_str())
@@ -252,6 +290,56 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(!empty_model.validate());
+    }
+    #[test]
+    fn voice_providers_are_validated_per_capability() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.realtime_provider, "grok");
+        assert_eq!(defaults.stt_provider, "grok");
+        let mixed = AppConfig {
+            realtime_provider: "openai".into(),
+            stt_provider: "groq".into(),
+            tts_engine: "openai".into(),
+            openai_voice: "cedar".into(),
+            ..AppConfig::default()
+        };
+        assert!(mixed.validate());
+        assert_eq!(mixed.tts_voice(), "cedar");
+        assert_eq!(AppConfig::default().tts_voice(), "eve");
+        for bad in [
+            AppConfig {
+                realtime_provider: "groq".into(),
+                ..AppConfig::default()
+            },
+            AppConfig {
+                stt_provider: "whisper".into(),
+                ..AppConfig::default()
+            },
+            AppConfig {
+                tts_engine: "groq".into(),
+                ..AppConfig::default()
+            },
+            // TTS-only voice: a Realtime session would reject it.
+            AppConfig {
+                openai_voice: "onyx".into(),
+                ..AppConfig::default()
+            },
+            AppConfig {
+                openai_realtime_model: " ".into(),
+                ..AppConfig::default()
+            },
+        ] {
+            assert!(!bad.validate());
+        }
+    }
+    #[test]
+    fn older_config_files_load_with_grok_defaults() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"ttsEngine":"grok","grokRealtimeVoice":"eve"}"#).unwrap();
+        assert_eq!(config.realtime_provider, "grok");
+        assert_eq!(config.stt_provider, "grok");
+        assert_eq!(config.openai_voice, "marin");
+        assert!(config.validate());
     }
     #[test]
     fn legacy_never_surfaces_as_yolo() {

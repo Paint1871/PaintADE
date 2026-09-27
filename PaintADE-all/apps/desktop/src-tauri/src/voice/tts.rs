@@ -1,9 +1,10 @@
-//! Standalone xAI Text-to-Speech for short PaintADE status phrases.
+//! Standalone Text-to-Speech for short PaintADE status phrases.
 //!
-//! Port of `GrokTTS.swift`: separate transport from Realtime Voice, sharing
-//! the same Grok CLI OAuth session. The MP3 response stays in memory and is
-//! forwarded to the webview as a `voice:tts` event — no speech file is ever
-//! persisted and the bearer token never leaves the host.
+//! Port of `GrokTTS.swift`: separate transport from Realtime Voice. The
+//! backend is xAI (shared Grok CLI OAuth session) or OpenAI `/audio/speech`
+//! (stored API key). The MP3 response stays in memory and is forwarded to
+//! the webview as a `voice:tts` event — no speech file is ever persisted and
+//! no token or key ever leaves the host.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,9 +14,12 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
+use super::keys::{ApiKeys, KeyProvider};
 use super::oauth::{GrokOAuthStore, OAuthError};
 
 const ENDPOINT: &str = "https://api.x.ai/v1/tts";
+const OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/audio/speech";
+const OPENAI_MODEL: &str = "gpt-4o-mini-tts";
 const TEXT_CAP: usize = 1_000;
 /// Content-free event names; audio is base64 MP3 in the payload.
 pub const TTS_EVENT: &str = "voice:tts";
@@ -24,6 +28,7 @@ pub const TTS_STOP_EVENT: &str = "voice:tts-stop";
 #[derive(Debug)]
 pub enum TtsError {
     Auth(OAuthError),
+    MissingKey(KeyProvider),
     HttpStatus(u16),
     InvalidAudio,
     Network,
@@ -33,9 +38,12 @@ impl std::fmt::Display for TtsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TtsError::Auth(error) => write!(f, "{error}"),
-            TtsError::HttpStatus(code) => write!(f, "Grok TTS HTTP {code}"),
-            TtsError::InvalidAudio => write!(f, "Grok TTS returned no playable audio"),
-            TtsError::Network => write!(f, "Grok TTS request failed"),
+            TtsError::MissingKey(provider) => {
+                f.write_str(&super::keys::missing_key_message(*provider))
+            }
+            TtsError::HttpStatus(code) => write!(f, "TTS HTTP {code}"),
+            TtsError::InvalidAudio => write!(f, "TTS returned no playable audio"),
+            TtsError::Network => write!(f, "TTS request failed"),
         }
     }
 }
@@ -59,6 +67,36 @@ fn request_payload(text: &str, voice: &str) -> Value {
     })
 }
 
+/// OpenAI `/audio/speech` body. Same text cap as the xAI path — these are
+/// short status phrases, and the cap bounds cost on both services.
+fn openai_payload(text: &str, voice: &str) -> Value {
+    let capped: String = text.chars().take(TEXT_CAP).collect();
+    json!({
+        "model": OPENAI_MODEL,
+        "input": capped,
+        "voice": voice,
+        "response_format": "mp3",
+    })
+}
+
+/// Which service synthesizes speech.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsProvider {
+    Grok,
+    OpenAi,
+}
+
+impl TtsProvider {
+    /// `ttsEngine` config value → backend; `off` (or anything else) is none.
+    pub fn from_engine(engine: &str) -> Option<Self> {
+        match engine {
+            "grok" => Some(Self::Grok),
+            "openai" => Some(Self::OpenAi),
+            _ => None,
+        }
+    }
+}
+
 /// Swift parity: 200 + an `audio/*` content type + more than a trivial header
 /// worth of bytes before the payload is treated as playable.
 fn validate_response(
@@ -78,8 +116,10 @@ fn validate_response(
     Ok(())
 }
 
-pub struct GrokTts {
+pub struct Tts {
+    provider: TtsProvider,
     oauth: Arc<GrokOAuthStore>,
+    keys: Arc<ApiKeys>,
     voice: String,
     client: reqwest::Client,
     /// Bumped on every speak/stop so a late response cannot play after a
@@ -87,14 +127,21 @@ pub struct GrokTts {
     generation: AtomicU64,
 }
 
-impl GrokTts {
-    pub fn new(oauth: Arc<GrokOAuthStore>, voice: String) -> Self {
+impl Tts {
+    pub fn new(
+        provider: TtsProvider,
+        oauth: Arc<GrokOAuthStore>,
+        keys: Arc<ApiKeys>,
+        voice: String,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
+            provider,
             oauth,
+            keys,
             voice,
             client,
             generation: AtomicU64::new(0),
@@ -103,6 +150,10 @@ impl GrokTts {
 
     pub fn voice(&self) -> &str {
         &self.voice
+    }
+
+    pub fn provider(&self) -> TtsProvider {
+        self.provider
     }
 
     /// Barge-in: bump the generation so an in-flight synthesis is discarded
@@ -155,12 +206,25 @@ impl GrokTts {
     }
 
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, TtsError> {
-        let bearer = self.oauth.bearer_token().await.map_err(TtsError::Auth)?;
+        let (endpoint, bearer, payload) = match self.provider {
+            TtsProvider::Grok => (
+                ENDPOINT,
+                self.oauth.bearer_token().await.map_err(TtsError::Auth)?,
+                request_payload(text, &self.voice),
+            ),
+            TtsProvider::OpenAi => (
+                OPENAI_ENDPOINT,
+                self.keys
+                    .get(KeyProvider::OpenAi)
+                    .ok_or(TtsError::MissingKey(KeyProvider::OpenAi))?,
+                openai_payload(text, &self.voice),
+            ),
+        };
         let response = self
             .client
-            .post(ENDPOINT)
+            .post(endpoint)
             .bearer_auth(bearer)
-            .json(&request_payload(text, &self.voice))
+            .json(&payload)
             .send()
             .await
             .map_err(|_| TtsError::Network)?;
@@ -204,13 +268,46 @@ mod tests {
         // stop's bump must retire every older utterance before it ever
         // reaches the network, so nothing stale can play over a Realtime
         // session or a newer line.
-        let tts = GrokTts::new(Arc::new(GrokOAuthStore::new()), "eve".into());
+        let tts = Tts::new(
+            TtsProvider::Grok,
+            Arc::new(GrokOAuthStore::new()),
+            Arc::new(ApiKeys::new(std::env::temp_dir())),
+            "eve".into(),
+        );
         let first = tts.next_generation();
         let second = tts.next_generation();
         assert!(tts.is_current(second));
         assert!(!tts.is_current(first));
         tts.generation.fetch_add(1, Ordering::SeqCst); // a stop's bump
         assert!(!tts.is_current(second));
+    }
+
+    #[test]
+    fn openai_payload_matches_speech_api() {
+        let payload = openai_payload("hello", "marin");
+        assert_eq!(payload["model"], OPENAI_MODEL);
+        assert_eq!(payload["input"], "hello");
+        assert_eq!(payload["voice"], "marin");
+        assert_eq!(payload["response_format"], "mp3");
+        let long = "x".repeat(1_500);
+        assert_eq!(
+            openai_payload(&long, "marin")["input"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            TEXT_CAP
+        );
+    }
+
+    #[test]
+    fn engine_values_map_to_backends() {
+        assert_eq!(TtsProvider::from_engine("grok"), Some(TtsProvider::Grok));
+        assert_eq!(
+            TtsProvider::from_engine("openai"),
+            Some(TtsProvider::OpenAi)
+        );
+        assert_eq!(TtsProvider::from_engine("off"), None);
     }
 
     #[test]

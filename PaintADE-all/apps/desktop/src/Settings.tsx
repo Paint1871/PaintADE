@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { getConfig, isTauri, providerProbe, setConfig, voiceHotkeysSuspend, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
-import type { ProviderProbeRow, VoiceStatus } from "./pty";
+import { getConfig, isTauri, providerProbe, setConfig, voiceHotkeysSuspend, voiceKeyClear, voiceKeySet, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
+import type { KeyProviderId, ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
 import { captureKeyVerdict, DEFAULT_DICTATE_KEY, DEFAULT_PTT_KEY, formatShortcut, holdKeyVerdict, isBareFunctionKey, MODIFIER_CODES, PLATFORM } from "./accelerator";
@@ -25,6 +25,10 @@ type Config = {
   completionSoundEnabled: boolean;
   agendaEnabled: boolean;
   ttsEngine: string;
+  realtimeProvider: string;
+  sttProvider: string;
+  openaiVoice: string;
+  openaiRealtimeModel: string;
   grokRealtimeVoice: string;
   grokRealtimeModel: string;
   grokRealtimeIdleTimeoutSec: number;
@@ -50,6 +54,10 @@ const DEFAULT_CONFIG: Config = {
   completionSoundEnabled: true,
   agendaEnabled: false,
   ttsEngine: "off",
+  realtimeProvider: "grok",
+  sttProvider: "grok",
+  openaiVoice: "marin",
+  openaiRealtimeModel: "gpt-realtime",
   grokRealtimeVoice: "eve",
   grokRealtimeModel: "grok-voice-latest",
   grokRealtimeIdleTimeoutSec: 120,
@@ -130,10 +138,50 @@ const GROK_VOICE_ROWS: SegOption<string>[] = [
   { value: "sal", title: "Sal", detail: "Soft neutral" },
 ];
 
+// OpenAI voices valid for both Realtime and TTS — the host validates the
+// same set (`OPENAI_VOICES`), so one choice serves every OpenAI surface.
+const OPENAI_VOICES: { value: string; title: string }[] = [
+  { value: "marin", title: "Marin" },
+  { value: "cedar", title: "Cedar" },
+  { value: "alloy", title: "Alloy" },
+  { value: "ash", title: "Ash" },
+  { value: "ballad", title: "Ballad" },
+  { value: "coral", title: "Coral" },
+  { value: "echo", title: "Echo" },
+  { value: "sage", title: "Sage" },
+  { value: "shimmer", title: "Shimmer" },
+  { value: "verse", title: "Verse" },
+];
+
 const TTS_ROWS: SegOption<string>[] = [
   { value: "off", title: "Off", detail: "No spoken status output" },
-  { value: "grok", title: "Grok TTS", detail: "xAI voices for status phrases" },
+  { value: "grok", title: "Grok", detail: "xAI voices for status phrases — uses your Grok sign-in" },
+  { value: "openai", title: "OpenAI", detail: "OpenAI voices for status phrases — uses your OpenAI API key" },
 ];
+
+const REALTIME_ROWS: SegOption<string>[] = [
+  { value: "grok", title: "Grok", detail: "Grok Realtime over your Grok CLI sign-in (SuperGrok)" },
+  { value: "openai", title: "OpenAI", detail: "OpenAI Realtime (gpt-realtime) billed to your OpenAI API key" },
+];
+
+const STT_ROWS: SegOption<string>[] = [
+  { value: "grok", title: "Grok", detail: "xAI speech-to-text over your Grok CLI sign-in" },
+  { value: "openai", title: "OpenAI", detail: "gpt-4o-mini-transcribe billed to your OpenAI API key" },
+  { value: "groq", title: "Groq Whisper", detail: "Whisper large-v3-turbo on Groq — very fast and cheap, needs a Groq API key" },
+];
+
+/// Which credential a backend needs, or null when it is ready to use.
+function backendNeeds(backend: string, voice: VoiceStatus | null): string | null {
+  if (backend === "off") return null;
+  if (backend === "grok") return voice && (voice.oauth === "missing" || voice.oauth === "invalid") ? "Needs a Grok CLI sign-in." : null;
+  if (backend === "openai") return voice?.keys?.openai ? null : "Needs an OpenAI API key — add it under Provider access.";
+  if (backend === "groq") return voice?.keys?.groq ? null : "Needs a Groq API key — add it under Provider access.";
+  return null;
+}
+
+function backendTitle(rows: SegOption<string>[], value: string): string {
+  return rows.find((row) => row.value === value)?.title ?? value;
+}
 
 // `grok_realtime_idle_timeout_sec`: mic silence before a Realtime session
 // ends itself — 0 disables the guard. The host clamps to 0…3600 s.
@@ -308,6 +356,54 @@ function holdKeyDesc(value: string): string {
   return base;
 }
 
+/// Write-only API key field: paste, save, or remove. The saved key is never
+/// shown again — the host only reports whether one is stored. Lives at
+/// module scope so the input keeps its state and focus across re-renders.
+function ApiKeyField({ provider, label, saved, onChanged, onFeedback }: { provider: KeyProviderId; label: string; saved: boolean; onChanged: () => void; onFeedback: (message: string) => void }) {
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const save = () => {
+    if (!draft.trim() || busy) return;
+    setBusy(true);
+    void voiceKeySet(provider, draft)
+      .then(() => { setDraft(""); onFeedback(`${label} API key saved.`); onChanged(); })
+      .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <span className="settings-key-field">
+      <input
+        type="password"
+        className="settings-key-input"
+        placeholder={saved ? "Saved — paste to replace" : "Paste API key"}
+        value={draft}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={`${label} API key`}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => { if (event.key === "Enter") save(); }}
+      />
+      <button type="button" className="settings-row-btn" disabled={!draft.trim() || busy} onClick={save}>Save</button>
+      {saved ? (
+        <button
+          type="button"
+          className="settings-row-btn"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void voiceKeyClear(provider)
+              .then(() => { onFeedback(`${label} API key removed.`); onChanged(); })
+              .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Remove
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 function oauthBadge(status: VoiceStatus | null): string {
   if (!status) return "Checking…";
   return { connected: "Connected", missing: "Missing", expired: "Expired", invalid: "Invalid" }[status.oauth] ?? status.oauth;
@@ -339,6 +435,8 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   const [probes, setProbes] = useState<ProviderProbeRow[]>([]);
   const [activity, setActivity] = useState<{ agents: AgentCard[]; browsers: number; persistenceOk: boolean } | null | undefined>(undefined);
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
+  // Re-read after a key is saved/removed so readiness hints update at once.
+  const refreshVoice = useCallback(() => { void voiceStatus().then(setVoice).catch(() => undefined); }, []);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [offset, setOffset] = useState<{ x: number; y: number } | null>(null);
   const cardRef = useRef<HTMLElement>(null);
@@ -363,7 +461,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   useEffect(() => {
     let alive = true;
     if (page === "Overview" || page === "Voice & connections") void providerProbe().then((list) => { if (alive) setProbes(list); }).catch(() => {});
-    if (page === "Overview" || page === "Voice & connections") void voiceStatus().then((status) => { if (alive) setVoice(status); }).catch(() => {});
+    if (page === "Overview" || page === "Voice & connections") refreshVoice();
     if (page === "Activity") {
       setActivity(undefined);
       void workspaceSnapshot()
@@ -371,7 +469,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
         .catch(() => { if (alive) setActivity(null); });
     }
     return () => { alive = false; };
-  }, [page]);
+  }, [page, refreshVoice]);
 
   // Esc dismisses like the Swift panel's keyDownMonitor.
   useEffect(() => {
@@ -438,15 +536,16 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
     switch (page) {
       case "Overview": {
         const mode = config.voiceInterfaceEnabled ? "Voice controls on" : "Text only";
-        const tts = config.ttsEngine === "grok" ? "Grok TTS" : "TTS off";
+        const tts = config.ttsEngine === "off" ? "TTS off" : `${backendTitle(TTS_ROWS, config.ttsEngine)} TTS`;
         const tone: Tone = voice?.realtime ? "mint" : config.confirmMode === "yolo" || config.agentPermissionMode === "yolo" ? "amber" : "cyan";
         return { icon: "▦", title: mode, detail: `${tts} · ${installedCount}/${probes.length || "…"} providers · ${confirmTitle(config.confirmMode)} confirmations`, tone };
       }
       case "Voice & connections": {
         const access = probes.length === 0 ? "Checking…" : `${installedCount}/${probes.length} provider CLIs`;
         const mode = voice?.realtime ? "Realtime live" : config.voiceInterfaceEnabled ? "Voice controls" : "Text only";
-        const tone: Tone = voice?.realtime ? "mint" : voice && voice.oauth !== "connected" ? "amber" : "cyan";
-        return { icon: "◖", title: mode, detail: `${access} · Grok ${oauthBadge(voice).toLowerCase()}`, tone };
+        const blocked = [config.realtimeProvider, config.sttProvider, config.ttsEngine].some((backend) => backendNeeds(backend, voice));
+        const tone: Tone = voice?.realtime ? "mint" : blocked ? "amber" : "cyan";
+        return { icon: "◖", title: mode, detail: `${access} · Realtime ${backendTitle(REALTIME_ROWS, config.realtimeProvider)} · Dictation ${backendTitle(STT_ROWS, config.sttProvider)}`, tone };
       }
       case "Workspace":
         return {
@@ -586,7 +685,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                     <SectionLabel title="Current setup" subtitle="A quick read of what PaintADE will use right now" />
                     <div className="settings-metric-grid">
                       <div className="settings-metric"><span className="settings-info-icon is-cyan">⌘</span><strong>Interaction</strong><small>{config.voiceInterfaceEnabled ? (voice?.realtime ? "Voice · session live" : "Voice controls in the dock") : "Text only"}</small></div>
-                      <div className="settings-metric"><span className={`settings-info-icon ${config.ttsEngine === "grok" ? "is-mint" : "is-cyan"}`}>◍</span><strong>Speech output</strong><small>{TTS_ROWS.find((row) => row.value === config.ttsEngine)?.title ?? config.ttsEngine}</small></div>
+                      <div className="settings-metric"><span className={`settings-info-icon ${config.ttsEngine !== "off" ? "is-mint" : "is-cyan"}`}>◍</span><strong>Speech output</strong><small>{TTS_ROWS.find((row) => row.value === config.ttsEngine)?.title ?? config.ttsEngine}</small></div>
                       <div className="settings-metric"><span className={`settings-info-icon ${installedCount > 0 ? "is-mint" : "is-amber"}`}>✓</span><strong>Provider CLIs</strong><small>{probes.length === 0 ? "Checking…" : `${installedCount}/${probes.length} on PATH`}</small></div>
                       <div className="settings-metric"><span className="settings-info-icon is-cyan">▱</span><strong>Layout</strong><small>{arrangeTitle} arrangement</small></div>
                       <div className="settings-metric"><span className={`settings-info-icon ${config.confirmMode === "yolo" ? "is-amber" : "is-mint"}`}>⬡</span><strong>Confirmations</strong><small>{confirmTitle(config.confirmMode)}</small></div>
@@ -648,17 +747,23 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                     </Rows>
                   </section>
 
-                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>About this port</strong><p>Realtime voice runs over the Grok CLI OAuth session — there is no generic API-key voice transport in this build.</p></div></div>
+                  <div className="settings-callout is-cyan"><span className="settings-callout-icon" aria-hidden="true">ⓘ</span><div><strong>Voice providers</strong><p>Realtime, dictation and speech output each pick their own backend — Grok over your Grok CLI sign-in, or OpenAI and Groq with an API key. Usage is billed by the provider you choose.</p></div></div>
                 </>
               ) : null}
 
               {page === "Voice & connections" ? (
                 <>
                   <section className="settings-section">
-                    <SectionLabel title="Provider access" subtitle="Sign-in and tokens stay in each provider's own setup" />
+                    <SectionLabel title="Provider access" subtitle="Grok uses its CLI sign-in; OpenAI and Groq use API keys that never leave this machine" />
                     <Rows>
                       <StatRow icon="✓" tone={installedCount > 0 ? "mint" : "amber"} title="Provider CLIs" detail={probes.length === 0 ? "Checking provider paths…" : "Verified again when a card starts"} badge={probes.length === 0 ? undefined : `${installedCount}/${probes.length} on PATH`} />
                       <StatRow icon="◍" tone={voice?.oauth === "connected" ? "mint" : voice ? "amber" : "violet"} title="Grok sign-in" detail={voice ? voice.detail : "Managed by the Grok CLI; PaintADE does not copy tokens."} badge={oauthBadge(voice)} />
+                      <Row title="OpenAI API key" desc={voice?.keys?.openai ? "Saved on this machine — Realtime, dictation and speech output can use OpenAI." : "Needed for OpenAI Realtime, dictation or speech output. Stored locally, owner-only."}>
+                        <ApiKeyField provider="openai" label="OpenAI" saved={voice?.keys?.openai === true} onChanged={refreshVoice} onFeedback={onFeedback} />
+                      </Row>
+                      <Row title="Groq API key" desc={voice?.keys?.groq ? "Saved on this machine — dictation can use Groq Whisper." : "Needed for Groq Whisper dictation. Stored locally, owner-only."}>
+                        <ApiKeyField provider="groq" label="Groq" saved={voice?.keys?.groq === true} onChanged={refreshVoice} onFeedback={onFeedback} />
+                      </Row>
                       <Row title="ACP adapter" desc="Provider-specific transport is still being verified — PTY cards and the peer bridge stay active."><span className="settings-badge">Later</span></Row>
                     </Rows>
                     {voice && voice.oauth !== "connected" ? (
@@ -667,9 +772,43 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                   </section>
 
                   <section className="settings-section">
-                    <SectionLabel title="Voice" subtitle="Realtime runs over the Grok OAuth session — no separate token is stored" />
+                    <SectionLabel title="Voice backends" subtitle="Pick a provider per capability — mix freely" />
                     <Rows>
-                      <Row title="Voice controls" desc="Mic button in the dock starts a Grok Realtime session that can assign tasks to agents.">
+                      <Row title="Realtime conversation" desc={backendNeeds(config.realtimeProvider, voice) ?? REALTIME_ROWS.find((row) => row.value === config.realtimeProvider)?.detail}>
+                        <Seg value={config.realtimeProvider} options={REALTIME_ROWS} onPick={(value) => update("realtimeProvider", String(value))} label="Realtime conversation" />
+                      </Row>
+                      <Row title="Dictation" desc={backendNeeds(config.sttProvider, voice) ?? STT_ROWS.find((row) => row.value === config.sttProvider)?.detail}>
+                        <Seg value={config.sttProvider} options={STT_ROWS} onPick={(value) => update("sttProvider", String(value))} label="Dictation" />
+                      </Row>
+                      <Row title="Speech output" desc={backendNeeds(config.ttsEngine, voice) ?? TTS_ROWS.find((row) => row.value === config.ttsEngine)?.detail}>
+                        <Seg value={config.ttsEngine} options={TTS_ROWS} onPick={(value) => update("ttsEngine", String(value))} label="Speech output" />
+                        <button
+                          type="button"
+                          className="settings-row-btn"
+                          disabled={config.ttsEngine === "off" || backendNeeds(config.ttsEngine, voice) !== null}
+                          title={config.ttsEngine === "off" ? "Pick a speech output first" : backendNeeds(config.ttsEngine, voice) ?? "Play a short sample"}
+                          onClick={() => { void voiceSpeak("PaintADE. The voice is ready.").catch((error: unknown) => onFeedback(String(error))); }}
+                        >
+                          Test
+                        </button>
+                      </Row>
+                      {config.realtimeProvider === "grok" || config.ttsEngine === "grok" ? (
+                        <SegRow title="Grok voice" desc={config.grokRealtimeModel} value={config.grokRealtimeVoice} options={GROK_VOICE_ROWS} onPick={(value) => update("grokRealtimeVoice", value)} />
+                      ) : null}
+                      {config.realtimeProvider === "openai" || config.ttsEngine === "openai" ? (
+                        <Row title="OpenAI voice" desc={`Shared by OpenAI Realtime (${config.openaiRealtimeModel}) and speech output — Marin and Cedar sound most natural.`}>
+                          <select className="settings-select" value={config.openaiVoice} aria-label="OpenAI voice" onChange={(event) => update("openaiVoice", event.target.value)}>
+                            {OPENAI_VOICES.map((option) => <option key={option.value} value={option.value}>{option.title}</option>)}
+                          </select>
+                        </Row>
+                      ) : null}
+                    </Rows>
+                  </section>
+
+                  <section className="settings-section">
+                    <SectionLabel title="Voice" subtitle="How you talk to PaintADE" />
+                    <Rows>
+                      <Row title="Voice controls" desc="Mic button in the dock starts a Realtime session that can assign tasks to agents.">
                         <Toggle on={config.voiceInterfaceEnabled} onChange={(value) => update("voiceInterfaceEnabled", value)} label="Voice controls" />
                       </Row>
                       <Row title="Push-to-talk" desc="Hold the key anywhere — even outside the app — to run a Realtime session; releasing stops it. Needs voice controls on.">
@@ -698,19 +837,6 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                           />
                         </Row>
                       ) : null}
-                      <Row title="Speech output" desc={TTS_ROWS.find((row) => row.value === config.ttsEngine)?.detail}>
-                        <Seg value={config.ttsEngine} options={TTS_ROWS} onPick={(value) => update("ttsEngine", value)} label="Speech output" />
-                        <button
-                          type="button"
-                          className="settings-row-btn"
-                          disabled={config.ttsEngine !== "grok" || voice?.oauth !== "connected"}
-                          title={config.ttsEngine !== "grok" ? "Pick the Grok TTS engine first" : voice?.oauth !== "connected" ? "Grok sign-in required" : "Play a short Grok TTS sample"}
-                          onClick={() => { void voiceSpeak("PaintADE. The voice is ready.").catch((error: unknown) => onFeedback(String(error))); }}
-                        >
-                          Test
-                        </button>
-                      </Row>
-                      <SegRow title="Grok voice" desc={config.grokRealtimeModel} value={config.grokRealtimeVoice} options={GROK_VOICE_ROWS} onPick={(value) => update("grokRealtimeVoice", value)} />
                       <SegRow title="Idle timeout" value={config.grokRealtimeIdleTimeoutSec} options={withCustom(IDLE_ROWS, config.grokRealtimeIdleTimeoutSec, idleTitle(config.grokRealtimeIdleTimeoutSec))} onPick={(value) => update("grokRealtimeIdleTimeoutSec", value)} />
                     </Rows>
                     <p className="settings-footnote">Realtime asks for microphone permission on first start. Gated actions still wait for your spoken or typed yes — the voice layer can never approve its own requests.</p>

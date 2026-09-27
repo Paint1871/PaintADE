@@ -71,8 +71,8 @@ the Swift `sessions.db` from Tauri by default.
 - Das Settings-Panel startet mit einer `Overview` und gruppiert seine Navigation
   in `Setup`, `Workspace` und `App`: `Connections`, `Voice`, `Agent rights`,
   `Workspace`, `Shortcuts`, `App safety` und `Activity`. Die Overview erklärt
-  aktuelle Betriebsart, TTS-/Providerkosten und die nicht verdrahtete
-  GPT-/API-Key-Realtime-Grenze. Jede Seite zeigt einen kompakten Live-Status;
+  aktuelle Betriebsart, TTS-/Providerkosten und die wählbaren Voice-Backends
+  (Grok-OAuth oder OpenAI-/Groq-API-Key). Jede Seite zeigt einen kompakten Live-Status;
   `App safety` und `Agent rights` bleiben ausdrücklich getrennte Scopes.
   Settings ist über den Dock, **View → Settings…** und `⌘,` erreichbar und
   öffnet beim erneuten Anzeigen wieder die Overview. Die read-only Activity-
@@ -170,11 +170,16 @@ the Swift `sessions.db` from Tauri by default.
 - Grok-Realtime-Transportfehler erscheinen zusätzlich als rote ERROR-Zeile im
   flüchtigen Command-Verlauf und mit konkreter Ursache am Voice-Dock; sie sind
   nicht nur im Terminal oder in versteckten Logs sichtbar.
-- Der native Realtime-Transport ist aktuell Grok-only und nutzt Grok-/SuperGrok-
-  OAuth. Es gibt noch keinen generischen Realtime-API-Key- oder OpenAI-
-  Transport; die Oberfläche benennt diese Grenze ausdrücklich. Fusion kann
-  Grok STT über denselben OAuth-Store, Groq Whisper oder ohne Cloud-Key über
-  lokale macOS-Spracherkennung verwenden.
+- Voice-Backends sind in der Tauri-App pro Fähigkeit wählbar
+  (`realtimeProvider`, `sttProvider`, `ttsEngine`): Realtime über Grok
+  (Grok-/SuperGrok-OAuth) oder OpenAI (`gpt-realtime`, GA-Interface), Diktat
+  über Grok STT, OpenAI (`gpt-4o-mini-transcribe`) oder Groq Whisper,
+  Sprachausgabe über Grok oder OpenAI. OpenAI-/Groq-API-Keys liegen host-seitig
+  in `voice-keys.json` (0600, getrennt von `config.json`) und werden nie an
+  das Webview zurückgegeben — `voice_status` meldet nur ihr Vorhandensein.
+  Grok bleibt Default. Die Swift-Referenz ist weiterhin Grok-only für Realtime;
+  Fusion dort kann Grok STT, Groq Whisper oder lokale macOS-Spracherkennung
+  verwenden.
 - Grok-Realtime-Audio darf nur aus der aktuellen Laufzeitgeneration in eine
   laufende AVAudio-Engine eingeplant werden; beim Stop werden Player-Puffer
   synchron verworfen. Function-Call-Ausgaben werden als Batch gesammelt und

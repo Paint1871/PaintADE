@@ -503,6 +503,10 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .settings-text-input:focus { border-color: rgba(151, 224, 236, 0.55); }
 /* Shortcut capture looks like a key chip; while listening it breathes so
    the armed state is unmistakable. */
+.settings-key-field { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.settings-key-input { width: 170px; padding: 7px 10px; color: rgba(223, 227, 233, 0.92); background: rgba(2, 7, 13, 0.55); border: 1px solid rgba(188, 221, 234, 0.14); border-radius: 8px; font-family: var(--pa-mono); font-size: 11px; outline: none; }
+.settings-key-input:focus { border-color: rgba(151, 224, 236, 0.55); }
+.settings-select { flex: 0 0 auto; padding: 7px 10px; color: rgba(223, 227, 233, 0.92); background: rgba(2, 7, 13, 0.55); border: 1px solid rgba(188, 221, 234, 0.14); border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .settings-shortcut { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 5px; max-width: 220px; }
 .settings-shortcut-hint { color: rgba(214, 180, 116, 0.92); font-size: 10.5px; line-height: 1.35; text-align: right; }
 .settings-shortcut-capture { min-width: 96px; font-family: var(--pa-mono); font-size: 11px; font-weight: 700; letter-spacing: 0.02em; }

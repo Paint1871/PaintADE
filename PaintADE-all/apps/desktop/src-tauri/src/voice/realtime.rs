@@ -1,10 +1,13 @@
-//! Grok Realtime transport — port of `GrokRealtimeVoiceController`.
+//! Realtime voice transport — port of `GrokRealtimeVoiceController`, with a
+//! selectable backend.
 //!
-//! Flow: OAuth bearer → ephemeral `client_secrets` → `wss://api.x.ai/v1/
-//! realtime?model=…` → `session.update` (PCM 24 kHz, server VAD, the
-//! `paintade_*` tool set) → mic append / audio-delta playback / batched
-//! tool dispatch through the shared host gates. Tokens and PCM never reach
-//! the webview; it only sees state, transcript and error events.
+//! Grok: OAuth bearer → ephemeral `client_secrets` → `wss://api.x.ai/v1/
+//! realtime?model=…`. OpenAI: stored API key → `wss://api.openai.com/v1/
+//! realtime?model=…` (GA interface). Both then run the same loop:
+//! `session.update` (PCM 24 kHz, server VAD, the `paintade_*` tool set) →
+//! mic append / audio-delta playback / batched tool dispatch through the
+//! shared host gates — the server event names are shared. Tokens, keys and
+//! PCM never reach the webview; it only sees state, transcript and errors.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +31,48 @@ use crate::host::DesktopHost;
 
 const CLIENT_SECRETS_URL: &str = "https://api.x.ai/v1/realtime/client_secrets";
 const SOCKET_BASE: &str = "wss://api.x.ai/v1/realtime";
+const OPENAI_SOCKET_BASE: &str = "wss://api.openai.com/v1/realtime";
+/// Input transcription for OpenAI sessions — it feeds the transcript lines
+/// and the spoken yes/no of the shared confirmation gate.
+const OPENAI_TRANSCRIBE_MODEL: &str = "gpt-4o-mini-transcribe";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealtimeProvider {
+    Grok,
+    OpenAi,
+}
+
+impl RealtimeProvider {
+    pub fn parse(id: &str) -> Option<Self> {
+        match id {
+            "grok" => Some(Self::Grok),
+            "openai" => Some(Self::OpenAi),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Grok => "Grok Realtime",
+            Self::OpenAi => "OpenAI Realtime",
+        }
+    }
+}
+
+/// Credentials for one session, resolved before the task starts.
+pub enum RealtimeAuth {
+    Grok(Arc<GrokOAuthStore>),
+    OpenAi { key: String },
+}
+
+impl RealtimeAuth {
+    fn provider(&self) -> RealtimeProvider {
+        match self {
+            Self::Grok(_) => RealtimeProvider::Grok,
+            Self::OpenAi { .. } => RealtimeProvider::OpenAi,
+        }
+    }
+}
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// PCM16 chunks per websocket append — ~50 ms of 24 kHz mono audio per
 /// message, matching the Swift producer's cadence.
@@ -48,23 +93,19 @@ pub enum VoiceError {
     Closed,
 }
 
-impl std::fmt::Display for VoiceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl VoiceError {
+    /// User-facing text naming the backend that failed.
+    fn message(&self, label: &str) -> String {
         match self {
-            VoiceError::Auth(m) => write!(f, "{m}"),
-            VoiceError::ClientSecret(m) => write!(f, "Grok Realtime session failed: {m}"),
-            VoiceError::Connect(m) => write!(f, "Grok Realtime could not connect: {m}"),
-            VoiceError::HandshakeTimeout => {
-                write!(f, "Grok Realtime handshake timed out.")
-            }
-            VoiceError::Audio(m) => write!(f, "{m}"),
-            VoiceError::Server(m) => write!(f, "Grok Realtime error: {m}"),
-            VoiceError::Closed => write!(f, "Grok Realtime connection closed."),
+            VoiceError::Auth(m) | VoiceError::Audio(m) => m.clone(),
+            VoiceError::ClientSecret(m) => format!("{label} session failed: {m}"),
+            VoiceError::Connect(m) => format!("{label} could not connect: {m}"),
+            VoiceError::HandshakeTimeout => format!("{label} handshake timed out."),
+            VoiceError::Server(m) => format!("{label} error: {m}"),
+            VoiceError::Closed => format!("{label} connection closed."),
         }
     }
 }
-
-impl std::error::Error for VoiceError {}
 
 /// Port of `GrokToolBatchTracker`: several function calls may belong to one
 /// provider response; exactly one `response.create` follows the last output.
@@ -224,8 +265,48 @@ async fn request_client_secret(bearer: &str) -> Result<String, VoiceError> {
     Ok(value.to_string())
 }
 
+fn session_update(provider: RealtimeProvider, voice: &str) -> Value {
+    match provider {
+        RealtimeProvider::Grok => grok_session_update(voice),
+        RealtimeProvider::OpenAi => openai_session_update(voice),
+    }
+}
+
+/// OpenAI GA `session.update`: `type: "realtime"` is required, and voice
+/// and turn detection live under `audio.output` / `audio.input` instead of
+/// the session root. Same PCM format, VAD tuning, instructions and tools
+/// as the Grok session so both backends behave alike.
+fn openai_session_update(voice: &str) -> Value {
+    json!({
+        "type": "session.update",
+        "session": {
+            "type": "realtime",
+            "instructions": SESSION_INSTRUCTIONS,
+            "output_modalities": ["audio"],
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24_000},
+                    "transcription": {"model": OPENAI_TRANSCRIBE_MODEL},
+                    "turn_detection": {
+                        "type": "server_vad",
+                        "threshold": 0.5,
+                        "prefix_padding_ms": 300,
+                        "silence_duration_ms": 600,
+                    },
+                },
+                "output": {
+                    "format": {"type": "audio/pcm", "rate": 24_000},
+                    "voice": voice,
+                },
+            },
+            "tools": super::tools::tool_schemas(),
+            "tool_choice": "auto",
+        }
+    })
+}
+
 /// `session.update` payload — field-for-field port of the Swift session dict.
-fn session_update(voice: &str) -> Value {
+fn grok_session_update(voice: &str) -> Value {
     json!({
         "type": "session.update",
         "session": {
@@ -464,7 +545,7 @@ pub fn start(
     runtime: &tokio::runtime::Handle,
     app: AppHandle,
     host: DesktopHost,
-    oauth: Arc<GrokOAuthStore>,
+    auth: RealtimeAuth,
     model: String,
     voice: String,
     active: Arc<AtomicBool>,
@@ -478,7 +559,7 @@ pub fn start(
     let task = runtime.spawn(run(
         app,
         host,
-        oauth,
+        auth,
         model,
         voice,
         cancel_rx,
@@ -495,18 +576,19 @@ pub fn start(
 async fn run(
     app: AppHandle,
     host: DesktopHost,
-    oauth: Arc<GrokOAuthStore>,
+    auth: RealtimeAuth,
     model: String,
     voice: String,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     active: Arc<AtomicBool>,
     idle_timeout_sec: f64,
 ) {
-    emit_state(&app, "Connecting to Grok Realtime …");
+    let label = auth.provider().label();
+    emit_state(&app, &format!("Connecting to {label} …"));
     if let Err(error) = run_inner(
         &app,
         host,
-        oauth,
+        auth,
         model,
         voice,
         &mut cancel,
@@ -515,7 +597,7 @@ async fn run(
     )
     .await
     {
-        emit_error(&app, &error.to_string());
+        emit_error(&app, &error.message(label));
     }
     active.store(false, Ordering::SeqCst);
     emit_state(&app, "Voice off");
@@ -525,21 +607,30 @@ async fn run(
 async fn run_inner(
     app: &AppHandle,
     host: DesktopHost,
-    oauth: Arc<GrokOAuthStore>,
+    auth: RealtimeAuth,
     model: String,
     voice: String,
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     active: &Arc<AtomicBool>,
     idle_timeout_sec: f64,
 ) -> Result<(), VoiceError> {
-    let bearer = oauth
-        .bearer_token()
-        .await
-        .map_err(|e| VoiceError::Auth(e.to_string()))?;
-    let secret = request_client_secret(&bearer).await?;
+    let provider = auth.provider();
+    // Grok mints an ephemeral client secret from the OAuth bearer; OpenAI
+    // accepts the API key directly — this is the host process, not a
+    // browser, so there is no client to hide the key from.
+    let (socket_base, secret) = match auth {
+        RealtimeAuth::Grok(oauth) => {
+            let bearer = oauth
+                .bearer_token()
+                .await
+                .map_err(|e| VoiceError::Auth(e.to_string()))?;
+            (SOCKET_BASE, request_client_secret(&bearer).await?)
+        }
+        RealtimeAuth::OpenAi { key } => (OPENAI_SOCKET_BASE, key),
+    };
 
     let url = format!(
-        "{SOCKET_BASE}?model={}",
+        "{socket_base}?model={}",
         url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>()
     );
     let mut request = url
@@ -564,7 +655,9 @@ async fn run_inner(
     .map_err(|e| VoiceError::Connect(e.to_string()))?;
 
     socket
-        .send(Message::Text(session_update(&voice).to_string().into()))
+        .send(Message::Text(
+            session_update(provider, &voice).to_string().into(),
+        ))
         .await
         .map_err(|e| VoiceError::Connect(e.to_string()))?;
 
@@ -930,8 +1023,50 @@ mod tests {
     }
 
     #[test]
+    fn openai_session_update_uses_ga_shape() {
+        let update = session_update(RealtimeProvider::OpenAi, "marin");
+        assert_eq!(update["type"], "session.update");
+        let session = &update["session"];
+        assert_eq!(session["type"], "realtime");
+        assert_eq!(session["audio"]["output"]["voice"], "marin");
+        assert_eq!(session["audio"]["input"]["format"]["rate"], 24_000);
+        assert_eq!(session["audio"]["output"]["format"]["type"], "audio/pcm");
+        assert_eq!(
+            session["audio"]["input"]["turn_detection"]["type"],
+            "server_vad"
+        );
+        assert_eq!(
+            session["audio"]["input"]["transcription"]["model"],
+            OPENAI_TRANSCRIBE_MODEL
+        );
+        // GA rejects the beta/xAI root-level fields.
+        assert!(session.get("voice").is_none());
+        assert!(session.get("turn_detection").is_none());
+        assert!(session.get("reasoning").is_none());
+        assert_eq!(session["tools"], super::super::tools::tool_schemas());
+    }
+
+    #[test]
+    fn providers_parse_and_label_errors() {
+        assert_eq!(
+            RealtimeProvider::parse("openai"),
+            Some(RealtimeProvider::OpenAi)
+        );
+        assert_eq!(RealtimeProvider::parse("groq"), None);
+        let label = RealtimeProvider::OpenAi.label();
+        assert_eq!(
+            VoiceError::Closed.message(label),
+            "OpenAI Realtime connection closed."
+        );
+        assert_eq!(
+            VoiceError::Auth("key missing".into()).message(label),
+            "key missing"
+        );
+    }
+
+    #[test]
     fn session_update_matches_swift_fields() {
-        let update = session_update("eve");
+        let update = session_update(RealtimeProvider::Grok, "eve");
         let session = &update["session"];
         assert_eq!(session["voice"], "eve");
         assert_eq!(session["audio"]["input"]["format"]["rate"], 24_000);

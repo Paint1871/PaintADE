@@ -1,10 +1,13 @@
-//! Owns the voice runtime for the host: one shared OAuth store, at most one
-//! Realtime session, and standalone TTS as the non-realtime speech path.
+//! Owns the voice runtime for the host: the shared Grok OAuth store, the
+//! API-key file for OpenAI/Groq, at most one Realtime session, dictation,
+//! and standalone TTS as the non-realtime speech path. Each capability picks
+//! its backend per call from config, so switching providers needs no restart.
 //!
 //! Gate rule ported from `SpeechFeedback`: standalone TTS never speaks while
 //! a Realtime session owns the conversation, and starting Realtime cancels
 //! any in-flight utterance first.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -12,10 +15,11 @@ use tauri::AppHandle;
 use tokio::runtime::Handle;
 
 use super::audio::MicCapture;
+use super::keys::{missing_key_message, ApiKeys, KeyProvider};
 use super::oauth::{ConnectionState, GrokOAuthStore};
-use super::realtime::{self, RealtimeSession};
-use super::stt::{GrokStt, MAX_DICTATION_SAMPLES};
-use super::tts::GrokTts;
+use super::realtime::{self, RealtimeAuth, RealtimeProvider, RealtimeSession};
+use super::stt::{Stt, SttBackend, SttError, MAX_DICTATION_SAMPLES};
+use super::tts::{Tts, TtsProvider};
 use crate::host::DesktopHost;
 
 /// One session generation. The `active` flag is per-session on purpose: a
@@ -37,6 +41,7 @@ struct DictationSlot {
 
 pub struct VoiceManager {
     pub oauth: Arc<GrokOAuthStore>,
+    pub keys: Arc<ApiKeys>,
     /// Host runtime for voice tasks. Spawning here instead of through
     /// `tokio::spawn` works from any calling thread: `speak` is reached by
     /// bridge dispatch, which runs inside a `block_on` on a current-thread
@@ -44,17 +49,19 @@ pub struct VoiceManager {
     /// moment dispatch returns, silently dropping the utterance.
     runtime: Handle,
     realtime: Mutex<Option<RealtimeSlot>>,
-    tts: Mutex<Option<Arc<GrokTts>>>,
+    tts: Mutex<Option<Arc<Tts>>>,
     dictation: Mutex<Option<DictationSlot>>,
-    stt: GrokStt,
+    stt: Stt,
 }
 
 impl VoiceManager {
-    pub fn new(runtime: Handle) -> Self {
-        let oauth = Arc::new(GrokOAuthStore::new());
+    /// `root` is the PaintADE data folder — the key file lives next to
+    /// `config.json`.
+    pub fn new(runtime: Handle, root: PathBuf) -> Self {
         Self {
-            stt: GrokStt::new(Arc::clone(&oauth)),
-            oauth,
+            stt: Stt::new(),
+            oauth: Arc::new(GrokOAuthStore::new()),
+            keys: Arc::new(ApiKeys::new(root)),
             runtime,
             realtime: Mutex::new(None),
             tts: Mutex::new(None),
@@ -76,7 +83,7 @@ impl VoiceManager {
 
     /// Standalone status speech — no-op while Realtime is active, matching
     /// the non-overlapping speech contract.
-    pub fn speak(&self, app: &AppHandle, text: String, voice: String) {
+    pub fn speak(&self, app: &AppHandle, text: String, provider: TtsProvider, voice: String) {
         if text.trim().is_empty() {
             return;
         }
@@ -95,9 +102,21 @@ impl VoiceManager {
         let tts = {
             let mut slot = self.tts.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_ref() {
-                Some(existing) if existing.voice() == voice => existing.clone(),
+                Some(existing) if existing.voice() == voice && existing.provider() == provider => {
+                    existing.clone()
+                }
                 _ => {
-                    let built = Arc::new(GrokTts::new(Arc::clone(&self.oauth), voice));
+                    // A superseded engine may still be mid-utterance; retire
+                    // it so a switch never lets two voices overlap.
+                    if let Some(old) = slot.as_ref() {
+                        old.stop(app);
+                    }
+                    let built = Arc::new(Tts::new(
+                        provider,
+                        Arc::clone(&self.oauth),
+                        Arc::clone(&self.keys),
+                        voice,
+                    ));
                     *slot = Some(built.clone());
                     built
                 }
@@ -121,12 +140,37 @@ impl VoiceManager {
         }
     }
 
-    /// Start a Realtime session. OAuth must be usable first — the Swift
-    /// gate refuses to open the socket without a session to refresh.
+    /// Resolve Realtime credentials up front: Grok needs a refreshable OAuth
+    /// session (the Swift gate refuses to open the socket without one),
+    /// OpenAI a stored API key. Failing here keeps a doomed start from ever
+    /// touching the microphone.
+    fn realtime_auth(&self, provider: RealtimeProvider) -> Result<RealtimeAuth, String> {
+        match provider {
+            RealtimeProvider::Grok => match self.oauth_state() {
+                ConnectionState::Missing => {
+                    Err("Grok OAuth is missing — connect the Grok CLI session first.".into())
+                }
+                ConnectionState::Invalid => Err("The Grok OAuth file could not be read.".into()),
+                // An expired access token can still be refreshed via refresh_token.
+                ConnectionState::Expired | ConnectionState::Connected { .. } => {
+                    Ok(RealtimeAuth::Grok(Arc::clone(&self.oauth)))
+                }
+            },
+            RealtimeProvider::OpenAi => self
+                .keys
+                .get(KeyProvider::OpenAi)
+                .map(|key| RealtimeAuth::OpenAi { key })
+                .ok_or_else(|| missing_key_message(KeyProvider::OpenAi)),
+        }
+    }
+
+    /// Start a Realtime session on the chosen backend.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_realtime(
         &self,
         app: AppHandle,
         host: DesktopHost,
+        provider: RealtimeProvider,
         model: String,
         voice: String,
         idle_timeout_sec: f64,
@@ -134,14 +178,7 @@ impl VoiceManager {
         if self.realtime_running() {
             return Ok(());
         }
-        match self.oauth_state() {
-            ConnectionState::Missing => {
-                return Err("Grok OAuth is missing — connect the Grok CLI session first.".into())
-            }
-            ConnectionState::Invalid => return Err("The Grok OAuth file could not be read.".into()),
-            // An expired access token can still be refreshed via refresh_token.
-            ConnectionState::Expired | ConnectionState::Connected { .. } => {}
-        }
+        let auth = self.realtime_auth(provider)?;
         // The slot lock covers liveness check and session install together:
         // a `stop_realtime` sneaking between them would take a handle the
         // new start then overwrites, and the dying session's epilogue can
@@ -168,7 +205,7 @@ impl VoiceManager {
             &self.runtime,
             app,
             host,
-            Arc::clone(&self.oauth),
+            auth,
             model,
             voice,
             Arc::clone(&active),
@@ -247,13 +284,21 @@ impl VoiceManager {
             .take();
     }
 
-    /// Transcribe a finished clip through xAI STT.
+    /// Transcribe a finished clip on the chosen backend (`sttProvider`).
     pub async fn transcribe_dictation(
         &self,
+        provider: &str,
         pcm: &[i16],
         key_terms: &[String],
-    ) -> Result<String, super::stt::SttError> {
-        self.stt.transcribe(pcm, key_terms).await
+    ) -> Result<String, SttError> {
+        let backend = match KeyProvider::parse(provider) {
+            Some(keyed) => SttBackend::Keyed {
+                provider: keyed,
+                key: self.keys.get(keyed).ok_or(SttError::MissingKey(keyed))?,
+            },
+            None => SttBackend::Grok(&self.oauth),
+        };
+        self.stt.transcribe(backend, pcm, key_terms).await
     }
 }
 
@@ -269,7 +314,29 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let manager = VoiceManager::new(runtime.handle().clone());
+        let manager = VoiceManager::new(runtime.handle().clone(), std::env::temp_dir());
         assert!(!manager.realtime_running());
+    }
+
+    #[test]
+    fn openai_realtime_without_key_fails_before_any_session() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("paintade-voice-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = VoiceManager::new(runtime.handle().clone(), root.clone());
+        let error = manager
+            .realtime_auth(RealtimeProvider::OpenAi)
+            .err()
+            .expect("no key stored");
+        assert!(error.contains("OpenAI API key missing"));
+        manager.keys.set(KeyProvider::OpenAi, "sk-test").unwrap();
+        assert!(matches!(
+            manager.realtime_auth(RealtimeProvider::OpenAi),
+            Ok(RealtimeAuth::OpenAi { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

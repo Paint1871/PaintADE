@@ -594,10 +594,13 @@ function App() {
     // Voice surface — session lifecycle, transcripts into the same feedback
     // channel as typed commands, and standalone-TTS playback. A webview
     // reload re-syncs the running flag via voiceStatus.
-    void voiceStatus().then((status) => {
+    void Promise.all([voiceStatus(), getConfig()]).then(([status, config]) => {
       if (disposed) return;
       setVoiceActive(status.realtime);
-      if (status.oauth === "missing") setVoiceLabel("Voice — Grok sign-in missing");
+      // Only the credential of the selected Realtime backend matters here.
+      if (config.realtimeProvider === "openai") {
+        setVoiceLabel(status.keys?.openai ? (status.realtime ? "Stop voice" : "Start voice") : "Voice — OpenAI API key missing");
+      } else if (status.oauth === "missing") setVoiceLabel("Voice — Grok sign-in missing");
       else if (status.oauth === "invalid") setVoiceLabel("Voice — Grok session unreadable");
       else setVoiceLabel(status.realtime ? "Stop voice" : "Start voice");
     }).catch(() => undefined);

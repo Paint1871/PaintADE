@@ -3,15 +3,17 @@
 //! that enters the dock intent path as if it were typed. It sits alongside
 //! Realtime, not as a replacement: no session, no tools, no reply speech.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 
 use super::audio::WIRE_RATE;
+use super::keys::KeyProvider;
 use super::oauth::{GrokOAuthStore, OAuthError};
 
 const ENDPOINT: &str = "https://api.x.ai/v1/stt";
+/// Upper bound for the OpenAI-compatible vocabulary prompt.
+const PROMPT_MAX_CHARS: usize = 600;
 
 /// `SpeechVocabulary.grokSTTKeytermLimit` parity — the keyterm bias list
 /// stays bounded even though the service allows 100.
@@ -29,6 +31,7 @@ pub const MIN_DICTATION_SAMPLES: usize = WIRE_RATE as usize / 4;
 #[derive(Debug)]
 pub enum SttError {
     Auth(OAuthError),
+    MissingKey(KeyProvider),
     Network,
     Http(u16, Option<String>),
     NoText,
@@ -38,9 +41,12 @@ impl std::fmt::Display for SttError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SttError::Auth(error) => write!(f, "Grok sign-in unavailable: {error}"),
+            SttError::MissingKey(provider) => {
+                f.write_str(&super::keys::missing_key_message(*provider))
+            }
             SttError::Network => write!(f, "Transcription request failed"),
-            SttError::Http(status, Some(reason)) => write!(f, "Grok STT HTTP {status}: {reason}"),
-            SttError::Http(status, None) => write!(f, "Grok STT HTTP {status}"),
+            SttError::Http(status, Some(reason)) => write!(f, "STT HTTP {status}: {reason}"),
+            SttError::Http(status, None) => write!(f, "STT HTTP {status}"),
             SttError::NoText => write!(f, "No speech detected"),
         }
     }
@@ -253,35 +259,117 @@ fn api_error_reason(body: &str) -> Option<String> {
     (!message.is_empty()).then(|| message.chars().take(160).collect())
 }
 
-pub struct GrokStt {
-    oauth: Arc<GrokOAuthStore>,
+/// `/audio/transcriptions` endpoint and model for the OpenAI-compatible
+/// services — OpenAI itself and Groq's hosted Whisper share one wire shape.
+fn compat_target(provider: KeyProvider) -> (&'static str, &'static str) {
+    match provider {
+        KeyProvider::OpenAi => (
+            "https://api.openai.com/v1/audio/transcriptions",
+            "gpt-4o-mini-transcribe",
+        ),
+        KeyProvider::Groq => (
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            "whisper-large-v3-turbo",
+        ),
+    }
+}
+
+/// Vocabulary bias for the OpenAI-compatible services: they take a free
+/// `prompt` instead of repeated keyterms. A comma-separated name list is
+/// the documented Whisper prompting style and plain enough for the GPT-4o
+/// transcribers; bounded so it stays well inside Whisper's 224-token window.
+fn vocabulary_prompt(key_terms: &[String]) -> String {
+    let mut prompt = String::new();
+    for term in key_terms
+        .iter()
+        .filter_map(|term| sanitized_key_term(term))
+        .take(KEY_TERM_LIMIT)
+    {
+        if prompt.len() + term.len() + 2 > PROMPT_MAX_CHARS {
+            break;
+        }
+        if !prompt.is_empty() {
+            prompt.push_str(", ");
+        }
+        prompt.push_str(&term);
+    }
+    prompt
+}
+
+/// Text fields for an OpenAI-compatible upload (the file part follows last).
+/// No `language`: every service auto-detects, so German and English
+/// dictation both work without a setting.
+fn compat_form_fields(provider: KeyProvider, key_terms: &[String]) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("model", compat_target(provider).1.to_string()),
+        ("response_format", "json".to_string()),
+    ];
+    let prompt = vocabulary_prompt(key_terms);
+    if !prompt.is_empty() {
+        fields.push(("prompt", prompt));
+    }
+    fields
+}
+
+/// Which service a dictation clip goes to.
+pub enum SttBackend<'a> {
+    /// xAI STT over the shared Grok CLI OAuth session.
+    Grok(&'a GrokOAuthStore),
+    /// OpenAI-compatible transcription with a stored API key.
+    Keyed { provider: KeyProvider, key: String },
+}
+
+pub struct Stt {
     client: reqwest::Client,
 }
 
-impl GrokStt {
-    pub fn new(oauth: Arc<GrokOAuthStore>) -> Self {
+impl Default for Stt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stt {
+    pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { oauth, client }
+        Self { client }
     }
 
     /// Transcribe a wire-format clip. `key_terms` biases the recognizer
     /// toward agent callsigns and provider labels — Whisper-class models
     /// mishear exactly those proper nouns.
-    pub async fn transcribe(&self, pcm: &[i16], key_terms: &[String]) -> Result<String, SttError> {
+    pub async fn transcribe(
+        &self,
+        backend: SttBackend<'_>,
+        pcm: &[i16],
+        key_terms: &[String],
+    ) -> Result<String, SttError> {
         if pcm.len() < MIN_DICTATION_SAMPLES {
             return Err(SttError::NoText);
         }
         let wav = wav_wrap(pcm, WIRE_RATE);
-        let bearer = self.oauth.bearer_token().await.map_err(SttError::Auth)?;
+        let (endpoint, bearer, fields) = match backend {
+            SttBackend::Grok(oauth) => (
+                ENDPOINT,
+                oauth.bearer_token().await.map_err(SttError::Auth)?,
+                form_fields(key_terms),
+            ),
+            SttBackend::Keyed { provider, key } => (
+                compat_target(provider).0,
+                key,
+                compat_form_fields(provider, key_terms),
+            ),
+        };
 
         let mut form = reqwest::multipart::Form::new();
-        for (name, value) in form_fields(key_terms) {
+        for (name, value) in fields {
             form = form.text(name, value);
         }
-        // xAI requires the file to be the last multipart field.
+        // xAI requires the file to be the last multipart field; the
+        // OpenAI-compatible services accept any order.
         let file = reqwest::multipart::Part::bytes(wav)
             .file_name("speech.wav")
             .mime_str("audio/wav")
@@ -290,7 +378,7 @@ impl GrokStt {
 
         let response = self
             .client
-            .post(ENDPOINT)
+            .post(endpoint)
             .bearer_auth(bearer)
             .multipart(form)
             .send()
@@ -412,14 +500,50 @@ mod tests {
 
     #[tokio::test]
     async fn short_clip_is_rejected_before_any_request() {
-        let oauth = Arc::new(GrokOAuthStore::with_path(
+        let oauth = GrokOAuthStore::with_path(
             std::env::temp_dir().join("paintade-stt-test-missing-auth.json"),
-        ));
-        let stt = GrokStt::new(oauth);
-        let outcome = stt.transcribe(&[0i16; 8], &[]).await;
+        );
+        let stt = Stt::new();
+        let outcome = stt
+            .transcribe(SttBackend::Grok(&oauth), &[0i16; 8], &[])
+            .await;
         assert!(
             matches!(outcome, Err(SttError::NoText)),
             "a sub-quarter-second clip must never reach the network: {outcome:?}"
         );
+        let keyed = SttBackend::Keyed {
+            provider: KeyProvider::Groq,
+            key: "gsk_test".into(),
+        };
+        assert!(matches!(
+            stt.transcribe(keyed, &[0i16; 8], &[]).await,
+            Err(SttError::NoText)
+        ));
+    }
+
+    #[test]
+    fn compat_upload_names_model_and_biases_vocabulary() {
+        let terms: Vec<String> = vec!["Keno".into(), " ".into(), "Codex".into()];
+        let openai = compat_form_fields(KeyProvider::OpenAi, &terms);
+        assert_eq!(openai[0], ("model", "gpt-4o-mini-transcribe".to_string()));
+        assert_eq!(openai[1], ("response_format", "json".to_string()));
+        assert_eq!(openai[2], ("prompt", "Keno, Codex".to_string()));
+        let groq = compat_form_fields(KeyProvider::Groq, &[]);
+        assert_eq!(groq[0], ("model", "whisper-large-v3-turbo".to_string()));
+        assert!(!groq
+            .iter()
+            .any(|(name, _)| *name == "prompt" || *name == "language"));
+        assert!(compat_target(KeyProvider::Groq)
+            .0
+            .starts_with("https://api.groq.com/openai/v1/"));
+    }
+
+    #[test]
+    fn vocabulary_prompt_is_bounded() {
+        let many: Vec<String> = (0..200).map(|n| format!("Callsign{n}")).collect();
+        let prompt = vocabulary_prompt(&many);
+        assert!(prompt.len() <= PROMPT_MAX_CHARS);
+        assert!(prompt.split(", ").count() <= KEY_TERM_LIMIT);
+        assert!(!prompt.ends_with(", "));
     }
 }

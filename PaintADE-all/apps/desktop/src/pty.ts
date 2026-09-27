@@ -427,7 +427,21 @@ export type VoiceStatus = {
   oauth: "connected" | "missing" | "expired" | "invalid";
   detail: string;
   realtime: boolean;
+  /// Which API keys are stored (e.g. `{ openai: true, groq: false }`) —
+  /// presence only; the host never returns a key.
+  keys?: Record<string, boolean>;
 };
+
+export type KeyProviderId = "openai" | "groq";
+
+/// Store an API key host-side. Write-only: nothing reads it back.
+export async function voiceKeySet(provider: KeyProviderId, key: string): Promise<void> {
+  return invoke("voice_key_set", { provider, key });
+}
+
+export async function voiceKeyClear(provider: KeyProviderId): Promise<void> {
+  return invoke("voice_key_clear", { provider });
+}
 
 export async function voiceStatus(): Promise<VoiceStatus> {
   return invoke<VoiceStatus>("voice_status");
