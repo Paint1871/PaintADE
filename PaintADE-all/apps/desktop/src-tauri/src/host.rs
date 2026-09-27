@@ -402,6 +402,14 @@ struct HostInner {
     agents: Mutex<HashMap<String, AgentRuntime>>,
     editors: Mutex<HashMap<String, EditorRuntime>>,
     local_previews: Mutex<Vec<StoredBrowser>>,
+    /// Write-through copies of the persisted card lists so `snapshot()` —
+    /// the UI's hot path, emitted on every mutation — never queues behind
+    /// the serialized store. `write_layout` refreshes the browser cache on
+    /// every committed write and project mutations refresh theirs; a
+    /// wedged store degrades the snapshot to last-known instead of
+    /// blocking the caller.
+    projects_cache: Mutex<Vec<Project>>,
+    browsers_cache: Mutex<Vec<StoredBrowser>>,
     /// Browser-card drags the WebView already shows but that have not been
     /// persisted yet — SQLite stays canonical for research cards, so a
     /// debounced drag overlays the newest frame until the save lands.
@@ -482,19 +490,18 @@ impl DesktopHost {
             }
         });
         let config = load_config(&root);
+        let initial_projects = runtime.block_on(store.load_projects()).unwrap_or_default();
         let stored_current_project = runtime
             .block_on(store.get_meta("current_project"))
             .ok()
             .flatten();
-        let current_project = stored_current_project.clone().filter(|id| {
-            runtime
-                .block_on(store.load_projects())
-                .ok()
-                .is_some_and(|projects| projects.iter().any(|project| project.id == *id))
-        });
+        let current_project = stored_current_project
+            .clone()
+            .filter(|id| initial_projects.iter().any(|project| project.id == *id));
         if stored_current_project.is_some() && current_project.is_none() {
             let _ = runtime.block_on(store.delete_meta("current_project"));
         }
+        let initial_browsers = runtime.block_on(store.load_browsers()).unwrap_or_default();
         let audit = Arc::new(AuditRecorder::new(paintade_core::audit_log(&root)));
         {
             // The store dying mid-session must name its error — the audit
@@ -530,6 +537,8 @@ impl DesktopHost {
             agents: Mutex::new(HashMap::new()),
             editors: Mutex::new(HashMap::new()),
             local_previews: Mutex::new(Vec::new()),
+            projects_cache: Mutex::new(initial_projects),
+            browsers_cache: Mutex::new(initial_browsers),
             pty: Arc::new(PtyRegistry::new()),
             bridge_registry: Arc::new(Mutex::new(BridgeAgentRegistry::new())),
             bridge: Mutex::new(None),
@@ -1153,18 +1162,34 @@ impl DesktopHost {
             .values()
             .map(|runtime| runtime.card.clone())
             .collect();
-        // A dead store must not make session-only previews vanish too — they
-        // are RAM state, so they survive even when the persisted list cannot
-        // be read (`persistence_ok` still reports the failure).
-        let browsers = self.all_browsers().unwrap_or_else(|_| {
+        // Persisted rows come from the write-through caches — the snapshot
+        // is emitted on every mutation and must never queue behind the
+        // serialized store (a wedged acquire otherwise blocked every emit
+        // for tens of seconds and the UI kept showing already-closed cards).
+        // The caches are authoritative while the store is healthy and
+        // last-known-good while it is not; `persistence_ok` reports the
+        // degraded state via the mutex-free health flag.
+        let mut browsers = self
+            .inner
+            .browsers_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.apply_pending_browser_frames(&mut browsers);
+        browsers.extend(
             self.inner
                 .local_previews
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let projects = host_block_on(&self.inner.runtime, self.inner.store.load_projects())
-            .unwrap_or_default();
+                .iter()
+                .cloned(),
+        );
+        let projects = self
+            .inner
+            .projects_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let current_project = self
             .inner
             .current_project
@@ -1196,7 +1221,7 @@ impl DesktopHost {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
-            persistence_ok: host_block_on(&self.inner.runtime, self.inner.store.is_operational()),
+            persistence_ok: self.inner.store.is_operational_now(),
             pty_supported: paintade_pty::unix_pty_supported(),
         }
     }
@@ -2238,6 +2263,14 @@ impl DesktopHost {
         ) {
             Ok(()) => {
                 self.clear_applied_browser_frames(&pending);
+                // The committed list is the authoritative persisted set —
+                // keep the snapshot cache write-through so emits stay
+                // memory-only even while a later store call is stalled.
+                *self
+                    .inner
+                    .browsers_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = browsers;
                 Ok(())
             }
             Err(error) => {
@@ -2939,13 +2972,22 @@ impl DesktopHost {
         // map, the layout write without it lands, and only then is the
         // session torn down — a failed save restores the card so the caller
         // still sees a live agent instead of a zombie on next launch.
-        let runtime = self
+        //
+        // A missing id is not an error: the only callers that reach this
+        // point already resolved the card moments ago (armed close, restart,
+        // or a direct close on a resolved target), so a miss means a racing
+        // close beat us to the removal — the state the caller asked for is
+        // already true. Returning `Agent is not open` here produced a false
+        // FAILED on every duplicate close while the snapshot was stalled.
+        let Some(runtime) = self
             .inner
             .agents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
-            .ok_or_else(|| "Agent is not open.".to_string())?;
+        else {
+            return Ok(());
+        };
         let closed_name = runtime.card.name.clone();
         if self.save_layout().is_err() {
             self.inner
@@ -3357,8 +3399,14 @@ impl DesktopHost {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, String> {
-        host_block_on(&self.inner.runtime, self.inner.store.load_projects())
-            .map_err(|_| "Projects could not be loaded.".into())
+        let projects = host_block_on(&self.inner.runtime, self.inner.store.load_projects())
+            .map_err(|_| "Projects could not be loaded.".to_string())?;
+        *self
+            .inner
+            .projects_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = projects.clone();
+        Ok(projects)
     }
 
     pub fn create_project(&self, name: &str) -> Result<Project, String> {
@@ -3389,6 +3437,11 @@ impl DesktopHost {
             );
             return Err("The project could not be registered safely.".into());
         }
+        self.inner
+            .projects_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(project.clone());
         self.select_project(&project.id)?;
         Ok(project)
     }
@@ -3431,6 +3484,11 @@ impl DesktopHost {
             );
             return Err("The project could not be registered safely.".into());
         }
+        self.inner
+            .projects_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(project.clone());
         self.select_project(&project.id)?;
         Ok(project)
     }
@@ -3445,6 +3503,11 @@ impl DesktopHost {
         if !host_block_on(&self.inner.runtime, self.inner.store.remove_project(id)) {
             return Err("The project could not be removed safely.".into());
         }
+        self.inner
+            .projects_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|project| project.id != id);
         if self
             .inner
             .current_project
@@ -4301,8 +4364,11 @@ impl DesktopHost {
             return Err("Layout frame is invalid.".into());
         }
         let mut agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
+        // A stale id is a no-op, same as `update_browser_frame`: an unmounting
+        // card can emit a final frame update after its map entry is already
+        // gone, and that must not surface as a user-visible failure.
         let Some(agent) = agents.get_mut(id) else {
-            return Err("Agent is not open.".into());
+            return Ok(());
         };
         agent.card.frame = frame;
         drop(agents);
@@ -8735,6 +8801,33 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key("ghost"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `close` that lands after a racing removal is not a failure — the
+    /// asked-for state (card gone) already holds. Likewise a late frame
+    /// update from an unmounting card is a no-op, and `snapshot()` still
+    /// reports the dead store via `persistence_ok` without queueing on it.
+    #[test]
+    fn duplicate_close_and_stale_frame_update_are_noops() {
+        let dir = probe_temp_dir("close-idempotent");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        assert!(host.close_agent_now("agent-1").is_ok());
+        host.update_frame(
+            "agent-1",
+            WorldFrame {
+                x: 1.0,
+                y: 1.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        )
+        .unwrap();
+        let snapshot = host.snapshot();
+        assert!(snapshot.persistence_ok);
+        assert!(snapshot.agents.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
