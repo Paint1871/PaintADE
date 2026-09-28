@@ -98,7 +98,43 @@ const SEND_TRIGGERS = new Set([
 
 const OPEN_TRIGGERS = new Set([
   "öffne", "offne", "open", "launch", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+  // "spawn" is what agents and the MCP tool call it — users say it too,
+  // in English and Germanized ("spawne einen Codex-Agent").
+  "spawn", "spawne", "spawnen", "spawnt",
 ]);
+/// Infinitives from questions and polite forms ("kannst du einen Codex-Agent
+/// starten?"). Weak: "den Server starten" is task prose, so these only open
+/// a card when the spec also names a provider, an agent noun or a name.
+const WEAK_OPEN_TRIGGERS = new Set([
+  "starten", "öffnen", "oeffnen", "offnen", "erstellen", "aufmachen", "launchen",
+]);
+const AGENT_NOUNS = new Set(["agent", "agenten", "agents", "subagent", "subagenten", "subagents"]);
+/// Where a spoken spawn request turns into its first task when there is no
+/// colon: "… und gib ihm (dann) die Aufgabe, X", "… mit der Aufgabe X",
+/// "…, der X" (relative clause), "… that/which/who X", "… to X". The task
+/// side goes through `cleanTask`, which drops the "die Aufgabe," scaffold.
+const SPAWN_TASK_MARKERS: RegExp[] = [
+  /\s*,?\s*\b(?:und|and)\s+(?:gib|gebe|give)\s+(?:ihm|ihr|it|him|her)\s+(?:dann\s+|then\s+)?/iu,
+  /\s*,?\s*\b(?:und|and)\s+(?:sag|sage|tell)\s+(?:ihm|ihr|it|him|her)\s+(?:dann\s+|then\s+)?/iu,
+  /\s*,?\s*\b(?:mit\s+der\s+aufgabe|mit\s+dem\s+auftrag|with\s+the\s+task)\b[\s,:]*/iu,
+  /\s*,\s*(?:der|die|das|welcher|welche|welches)\s+/iu,
+  /\s+(?:that|which|who)\s+/iu,
+  /\s+to\s+/iu,
+];
+
+/// Split a colon-less spawn utterance into spec and task at the first task
+/// marker. Returns null when no marker is present.
+function splitSpawnTask(original: string): { spec: string; task: string } | null {
+  let best: { index: number; end: number } | null = null;
+  for (const marker of SPAWN_TASK_MARKERS) {
+    const match = marker.exec(original);
+    if (match && (best === null || match.index < best.index)) {
+      best = { index: match.index, end: match.index + match[0].length };
+    }
+  }
+  if (!best) return null;
+  return { spec: original.slice(0, best.index), task: original.slice(best.end) };
+}
 /// Exact spoken/typed variants only — the browser is a canvas card, not a
 /// provider, so it must never fall through to the default-provider path.
 const BROWSER_WORDS = new Set(["browser", "webbrowser", "browzer", "brower"]);
@@ -162,6 +198,8 @@ const STOP_WORDS = new Set([
   "schließe", "schliesse", "close", "beende", "beenden", "stoppe", "stop", "kill",
   // open
   "öffne", "offne", "open", "launch", "starte", "start", "erstelle", "create", "neuer", "neue", "new",
+  "spawn", "spawne", "spawnen", "spawnt", "starten", "öffnen", "oeffnen", "offnen", "erstellen",
+  "aufmachen", "launchen", "subagent", "subagenten", "subagents",
   // send — all trigger forms
   "sag", "sage", "sagt", "sagen", "sagst", "sagte", "sagten", "gesagt",
   "schick", "schicke", "schickst", "schickt", "schicken", "schickte", "geschickt",
@@ -987,11 +1025,33 @@ function parseOpen(words: string[], knownNames: string[], original: string): Doc
   // Trigger, provider and name detection read only the spec side — a word
   // that exists solely inside the task is the task, not the spec.
   const colon = original.indexOf(":");
+  // Without a colon, a spoken "… und gib ihm die Aufgabe, X" / "…, der X"
+  // still carries the first task — only when the spec side before the
+  // marker is itself an open command.
+  const clause = colon === -1 ? splitSpawnTask(original) : null;
+  const clauseSpecWords = clause ? wordsOf(clause.spec.toLowerCase()) : null;
+  // The spec side must be an open command AND say what to open (provider,
+  // agent noun or explicit name) — "rename start to fox" is not a spawn
+  // whose task is "fox".
+  const clauseIsSpawn =
+    clauseSpecWords !== null &&
+    clauseSpecWords.some((w) => OPEN_TRIGGERS.has(w) || WEAK_OPEN_TRIGGERS.has(w) || w === "mach" || w === "mache") &&
+    clauseSpecWords.some(
+      (w) =>
+        AGENT_NOUNS.has(w) ||
+        ["namens", "named", "genannt", "called"].includes(w) ||
+        PROVIDERS.some((p) => p.id === w || p.label.toLowerCase() === w) ||
+        PROVIDER_WORD_ALIASES[w] !== undefined,
+    );
   const specWords =
-    colon === -1 ? words : wordsOf(original.slice(0, colon).toLowerCase());
+    colon !== -1 ? wordsOf(original.slice(0, colon).toLowerCase())
+      : clauseIsSpawn && clauseSpecWords ? clauseSpecWords
+        : words;
 
   const machTrigger = specWords.some((w) => w === "mach" || w === "mache");
-  const hasOpenTrigger = specWords.some((w) => OPEN_TRIGGERS.has(w));
+  const strongTrigger = specWords.some((w) => OPEN_TRIGGERS.has(w));
+  const weakTrigger = !strongTrigger && specWords.some((w) => WEAK_OPEN_TRIGGERS.has(w));
+  const hasOpenTrigger = strongTrigger || weakTrigger;
   if (!hasOpenTrigger && !machTrigger) return null;
 
   // Match provider ids/labels as whole words only, so an unrelated word
@@ -1023,8 +1083,7 @@ function parseOpen(words: string[], knownNames: string[], original: string): Doc
   // ("mach codex auf"), not a modifier. So "mach das IM Terminal"
   // (referential) and "mach Chase links groß" (layout) do not open stray
   // windows either.
-  if (machTrigger && !hasOpenTrigger) {
-    const agentNouns = ["agent", "agenten", "agents"];
+  if ((machTrigger && !hasOpenTrigger) || weakTrigger) {
     const terminalLaunch =
       terminalNoun && (specWords.includes("ein") || specWords.includes("neues") || specWords.includes("neuen") || specWords.includes("neuer"));
     const providerWordIndex = specWords.findIndex((w) =>
@@ -1035,11 +1094,18 @@ function parseOpen(words: string[], knownNames: string[], original: string): Doc
       providerIsTarget = !specWords.slice(providerWordIndex + 1).some((w) => !STOP_WORDS.has(w));
     }
     const allowed =
-      name !== null || specWords.some((w) => agentNouns.includes(w)) || terminalLaunch || providerIsTarget;
+      name !== null ||
+      specWords.some((w) => AGENT_NOUNS.has(w)) ||
+      terminalLaunch ||
+      providerIsTarget ||
+      (weakTrigger && realProviderId !== null);
     if (!allowed) return null;
   }
 
-  let task = colon === -1 ? null : cleanTask(original.slice(colon + 1)) || null;
+  let task =
+    colon !== -1 ? cleanTask(original.slice(colon + 1)) || null
+      : clauseIsSpawn && clause ? cleanTask(clause.task) || null
+        : null;
 
   // A lone spec-like body ("open: codex", "open: Skye") is the spec written
   // with a stray colon, not a task — fold it back so the provider/name is
@@ -1070,7 +1136,7 @@ function parseOpen(words: string[], knownNames: string[], original: string): Doc
   // task the card is already open, so the task delegates to it like a
   // send instead of being silently dropped.
   if (providerId === null && name === null) {
-    const reserved = new Set([...OPEN_TRIGGERS, "mach", "mache"]);
+    const reserved = new Set([...OPEN_TRIGGERS, ...WEAK_OPEN_TRIGGERS, "mach", "mache"]);
     for (const word of specWords) {
       if (STOP_WORDS.has(word) || reserved.has(word)) continue;
       const openName = knownNames.find((known) => known.toLowerCase() === word);
@@ -1389,7 +1455,16 @@ export function parseDockIntent(rawText: string, knownNames: string[] = []): Doc
     }
   }
 
+  // "Spawn einen Devin-Agent und gib ihm die Aufgabe, …" leads with the
+  // spawn verb; the trailing "gib ihm" hands the NEW card its first task,
+  // it is not a send to the focused card. Only that exact shape — open verb
+  // first, then "und gib/sag ihm" — runs the open grammar ahead of send.
+  const spawnWithTask =
+    colon === -1 &&
+    OPEN_TRIGGERS.has(words[0]) &&
+    /\b(?:und|and)\s+(?:gib|gebe|give|sag|sage|tell)\s+(?:ihm|ihr|it|him|her)\b/iu.test(original);
   const intent =
+    (spawnWithTask ? parseOpen(words, knownNames, original) : null) ??
     parseSendTask(original, words, specWords, knownNames) ??
     parseRemember(original, specWords) ??
     parseProviderTask(original, knownNames) ??

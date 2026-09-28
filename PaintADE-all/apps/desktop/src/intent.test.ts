@@ -751,3 +751,35 @@ describe("resolveProviderShortcut", () => {
     expect(resolveProviderShortcut("")).toBeNull();
   });
 });
+
+describe("parseDockIntent — spoken spawn requests", () => {
+  it("treats 'spawn' (English and Germanized) as an open verb", () => {
+    expect(parseDockIntent("Spawne einen Codex-Agent.", ["Piko"]))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null });
+    expect(parseDockIntent("spawn a codex agent", ["Piko"]))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null });
+  });
+
+  it("opens from polite infinitive questions only with a provider or agent noun", () => {
+    expect(parseDockIntent("Kannst du einen Codex-Agent starten?", ["Piko"]))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: null });
+    // Task prose with the same infinitive must not spawn a card.
+    expect(parseDockIntent("den Server starten", ["Piko"])).toBeNull();
+    expect(parseDockIntent("Piko soll den Build starten", ["Piko"])).toBeNull();
+    expect(parseDockIntent("sag Piko, er soll den Server starten", ["Piko"]))
+      .toEqual({ kind: "send", name: "Piko", text: "den Server starten" });
+  });
+
+  it("keeps the first task of a colon-less spawn sentence", () => {
+    expect(parseDockIntent("Spawn einen Devin Subagent und gib ihm dann die Aufgabe, über Deutschland zu recherchieren.", ["Piko"]))
+      .toEqual({ kind: "open", provider: "devin", name: null, task: "über Deutschland zu recherchieren" });
+    expect(parseDockIntent("Starte einen Codex-Agent mit der Aufgabe, die Tests zu fixen.", []))
+      .toEqual({ kind: "open", provider: "codex", name: null, task: "die Tests zu fixen" });
+    expect(parseDockIntent("Erstelle einen Devin Agent, der Deutschland recherchiert.", []))
+      .toEqual({ kind: "open", provider: "devin", name: null, task: "Deutschland recherchiert" });
+    expect(parseDockIntent("spawn a claude agent to review the diff", []))
+      .toEqual({ kind: "open", provider: "claude", name: null, task: "review the diff" });
+    expect(parseDockIntent("open codex named Rex with the task fix the tests", []))
+      .toEqual({ kind: "open", provider: "codex", name: "Rex", task: "fix the tests" });
+  });
+});
