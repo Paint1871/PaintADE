@@ -13,7 +13,11 @@ use crate::host::{DesktopHost, PreviewArgs, SendArgs};
 /// contract (never invent state, never self-approve, confirm gates), minus
 /// the image-tray sentences: image references are unsupported in this build
 /// and the schema no longer advertises them.
-pub const SESSION_INSTRUCTIONS: &str = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. Saved-image references are not supported in this build. Report peer messages as saved or delivered only when the tool confirms that status. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries.";
+pub const SESSION_INSTRUCTIONS: &str = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. Saved-image references are not supported in this build. Report peer messages as saved or delivered only when the tool confirms that status. If the user tells you to go to sleep, stop listening, or end the conversation, call paintade_sleep, then say one short goodbye; PaintADE disconnects after it. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries.";
+
+/// The one tool the Realtime loop acts on itself: it ends the session once
+/// the model's goodbye has played.
+pub const SLEEP_TOOL: &str = "paintade_sleep";
 
 /// The 18 function schemas, matching `Self.tools` field for field.
 pub fn tool_schemas() -> Value {
@@ -35,6 +39,7 @@ pub fn tool_schemas() -> Value {
         {"type": "function", "name": "paintade_memory_read", "description": "Read Shared Memory from PaintADE. Use query for a topical search.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_memory_write", "description": "Save an explicit user decision or fact in shared PaintADE Memory.", "parameters": {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}, "required": ["key", "value"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_send", "description": "Send a direct peer message to an open PaintADE agent only when the user assigned work. Opening an agent is not a reason to send. The recipient reads it through its current paintade_inbox; the message is durably stored with queued/delivered/processing/complete/failed status. Image attachments are not supported in this build. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "text": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}, "reply_to": {"type": "string", "maxLength": 160}}, "required": ["to", "text"], "additionalProperties": false}},
+        {"type": "function", "name": SLEEP_TOOL, "description": "End this voice session: PaintADE disconnects the microphone and the connection right after your short goodbye. Call only when the user explicitly tells you to go to sleep, stop listening, or end the conversation.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_send", "description": "May cancel a pending peer-send confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
     ])
 }
@@ -546,6 +551,11 @@ pub async fn handle_voice_tool(
                 None => error("approved must be false to cancel; approval is never allowed."),
             }
         }
+        // The Realtime loop saw this call and ends the session after the
+        // goodbye plays; the output only tells the model to say it.
+        SLEEP_TOOL => {
+            json!({"ok": true, "message": "Say one short goodbye. The voice session ends right after it."})
+        }
         _ => error(format!("Unknown tool {name}.")),
     }
 }
@@ -582,10 +592,11 @@ mod tests {
             "paintade_list_images",
             "paintade_memory_read",
             "paintade_memory_write",
+            SLEEP_TOOL,
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
     }
 
     #[test]

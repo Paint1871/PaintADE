@@ -608,6 +608,9 @@ function App() {
       if (state.speaking !== undefined) setVoiceSpeaking(state.speaking);
       if (!state.state) return;
       setVoiceLabel(state.state);
+      // "Go to sleep" closes the session for real — say so in the feedback
+      // history, since the dock label flips to "Start voice" right after.
+      if (state.state === "Voice asleep") pushFeedback("completed", "Voice asleep · microphone and connection closed", { source: "VOICE" });
       if (state.state === "Voice off") { setVoiceActive(false); setVoiceSpeaking(false); setVoiceLabel("Start voice"); voiceTranscriptEntry.current = null; }
       else if (state.state === "Connected · speak now") setVoiceActive(true);
     }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });

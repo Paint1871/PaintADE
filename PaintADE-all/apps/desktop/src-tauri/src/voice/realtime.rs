@@ -26,7 +26,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::audio::{MicCapture, PlaybackQueue, SpeakerPlayback};
 use super::oauth::GrokOAuthStore;
-use super::tools::{handle_voice_tool, SESSION_INSTRUCTIONS};
+use super::tools::{handle_voice_tool, SESSION_INSTRUCTIONS, SLEEP_TOOL};
 use crate::host::DesktopHost;
 
 const CLIENT_SECRETS_URL: &str = "https://api.x.ai/v1/realtime/client_secrets";
@@ -74,6 +74,10 @@ impl RealtimeAuth {
     }
 }
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// After "go to sleep" the goodbye gets this long to arrive and play before
+/// the session is closed regardless — a model that never answers must not
+/// keep the microphone open.
+const SLEEP_GRACE: Duration = Duration::from_secs(8);
 /// PCM16 chunks per websocket append — ~50 ms of 24 kHz mono audio per
 /// message, matching the Swift producer's cadence.
 const MIC_CHUNK_SAMPLES: usize = 1_200;
@@ -105,6 +109,55 @@ impl VoiceError {
             VoiceError::Closed => format!("{label} connection closed."),
         }
     }
+}
+
+/// Spoken "go to sleep" — the deterministic half of the sleep command. The
+/// model normally calls `paintade_sleep`, but a transcript match ends the
+/// session even when it only answers "good night". Short utterances only,
+/// and never one that hands a task to someone else ("sag Piko, er soll
+/// schlafen gehen" is a peer task, not a command to the voice layer).
+pub(crate) fn is_sleep_request(transcript: &str) -> bool {
+    let lower = transcript.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 8 {
+        return false;
+    }
+    const DELEGATING: &[&str] = &[
+        "sag", "sage", "sagt", "schick", "schicke", "tell", "ask", "send", "gib", "give", "soll",
+        "should",
+    ];
+    if words.iter().any(|w| DELEGATING.contains(w)) {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "geh schlafen",
+        "gehe schlafen",
+        "geh jetzt schlafen",
+        "schlafen gehen",
+        "schlaf jetzt",
+        "schlaf gut",
+        "leg dich schlafen",
+        "gute nacht",
+        "hör auf zuzuhören",
+        "hör auf zu zuhören",
+        "go to sleep",
+        "go sleep",
+        "sleep now",
+        "good night",
+        "goodnight",
+        "stop listening",
+    ];
+    let joined = words.join(" ");
+    PHRASES.iter().any(|phrase| {
+        joined == *phrase
+            || joined.starts_with(&format!("{phrase} "))
+            || joined.ends_with(&format!(" {phrase}"))
+            || joined.contains(&format!(" {phrase} "))
+    }) || words == ["schlaf"]
+        || words == ["sleep"]
 }
 
 /// Port of `GrokToolBatchTracker`: several function calls may belong to one
@@ -713,15 +766,23 @@ async fn run_inner(
     let idle_timeout = (idle_timeout_sec.is_finite() && idle_timeout_sec > 0.0)
         .then(|| Duration::from_secs_f64(idle_timeout_sec.min(3600.0)));
     let mut last_speech = Instant::now();
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    // Set once the user asked the voice layer to sleep: the session closes
+    // after the next spoken answer has played, or at the deadline.
+    let mut sleep_deadline: Option<Instant> = None;
+    let mut turn_had_audio = false;
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             biased;
             _ = cancel.changed() => break,
-            _ = idle_tick.tick(), if idle_timeout.is_some() => {
-                if last_speech.elapsed() >= idle_timeout.unwrap_or_default() {
+            _ = idle_tick.tick(), if idle_timeout.is_some() || sleep_deadline.is_some() => {
+                if sleep_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    emit_state(app, "Voice asleep");
+                    break;
+                }
+                if idle_timeout.is_some_and(|timeout| last_speech.elapsed() >= timeout) {
                     emit_state(app, "Voice ended · inactivity");
                     break;
                 }
@@ -737,6 +798,7 @@ async fn run_inner(
                         match event_type {
                             "response.output_audio.delta" | "response.audio.delta" => {
                                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                    turn_had_audio = true;
                                     gate.block();
                                     emit_speaking(app, true);
                                     if let Ok(pcm) = base64::engine::general_purpose::STANDARD
@@ -755,6 +817,11 @@ async fn run_inner(
                                     event.get("transcript").and_then(Value::as_str)
                                 {
                                     emit_transcript(app, "user", transcript);
+                                    if !host.voice_confirmation_pending()
+                                        && is_sleep_request(transcript)
+                                    {
+                                        sleep_deadline.get_or_insert(Instant::now() + SLEEP_GRACE);
+                                    }
                                     // GrokConfirmationGate parity: a completed
                                     // user utterance may resolve the pending
                                     // shared confirmation — but only the slot
@@ -783,6 +850,7 @@ async fn run_inner(
                             "response.created" => {
                                 batch.lock().unwrap_or_else(|e| e.into_inner()).reset();
                                 assistant_transcript.clear();
+                                turn_had_audio = false;
                             }
                             "response.done" => {
                                 emit_speaking(app, false);
@@ -809,11 +877,23 @@ async fn run_inner(
                                         epoch,
                                     );
                                 }
+                                // Asleep once the goodbye has been spoken: a
+                                // response that only carried the sleep tool
+                                // call has no audio, so its continuation is
+                                // the one that closes the session.
+                                if sleep_deadline.is_some() && turn_had_audio {
+                                    wait_for_playback(&queue, device_rate, active).await;
+                                    emit_state(app, "Voice asleep");
+                                    break;
+                                }
                             }
                             "response.function_call_arguments.done" => {
                                 let name = event.get("name").and_then(Value::as_str);
                                 let call_id = event.get("call_id").and_then(Value::as_str);
                                 if let (Some(name), Some(call_id)) = (name, call_id) {
+                                    if name == SLEEP_TOOL {
+                                        sleep_deadline.get_or_insert(Instant::now() + SLEEP_GRACE);
+                                    }
                                     let epoch = batch
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -967,6 +1047,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sleep_phrases_end_the_session_but_delegations_do_not() {
+        for phrase in [
+            "Geh schlafen.",
+            "Okay, geh jetzt schlafen",
+            "Du kannst schlafen gehen",
+            "Gute Nacht!",
+            "Schlaf.",
+            "Go to sleep",
+            "Thanks, good night",
+            "Stop listening.",
+            "Hör auf zuzuhören",
+        ] {
+            assert!(is_sleep_request(phrase), "{phrase}");
+        }
+        for phrase in [
+            "Sag Piko, er soll schlafen gehen",
+            "Tell Keno to go to sleep",
+            "Piko soll schlafen gehen",
+            "Mach eine Pause und schlaf dann bitte nicht ein, sondern prüfe noch den Build",
+            "Wie hast du geschlafen?",
+            "Schlafzimmer aufräumen",
+            "",
+        ] {
+            assert!(!is_sleep_request(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
     fn batch_waits_for_all_calls_before_one_response() {
         let mut batch = ToolBatch::default();
         batch.register_call("a");
@@ -1075,7 +1183,7 @@ mod tests {
             "grok-transcribe"
         );
         assert_eq!(session["turn_detection"]["type"], "server_vad");
-        assert!(session["tools"].as_array().unwrap().len() == 18);
+        assert!(session["tools"].as_array().unwrap().len() == 19);
         assert!(session["instructions"]
             .as_str()
             .unwrap()
