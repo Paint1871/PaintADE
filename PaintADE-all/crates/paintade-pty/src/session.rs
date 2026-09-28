@@ -190,12 +190,17 @@ const PROMPT_SETTLE_DELAY: Duration = Duration::from_millis(750);
 const MAX_PROGRAMMATIC_CHARS: usize = 32_000;
 /// Upper bound on the post-write message-id dedupe set.
 const DELIVERED_MESSAGE_ID_LIMIT: usize = 256;
-/// Delay between the task body and the Return keypress — Codex's TUI treats
-/// a text+CR burst as pasted composer text instead of a submit.
-const SUBMIT_SPLIT_DELAY: Duration = Duration::from_millis(80);
+/// Delay between the task body and the Return keypress. Codex's and
+/// Devin's TUIs treat a Return that follows a typed burst too closely as
+/// part of a paste and swallow it. Measured against Devin CLI 3000.11: a
+/// Return 80 ms or 100 ms after a 100-char body never submitted, 150 ms and
+/// later always did — so this keeps a wide margin over that window.
+const SUBMIT_SPLIT_DELAY: Duration = Duration::from_millis(350);
 /// After a programmatic Return, this long of output silence (no busy chrome,
 /// composer still on screen) means the keypress never landed — retry once.
 const SUBMIT_VERIFY_DELAY: Duration = Duration::from_millis(1200);
+/// Late second probe for a TUI that was still rendering at the first one.
+const SUBMIT_RECHECK_DELAY: Duration = Duration::from_millis(2500);
 
 /// The keypress a provider accepts as Submit depends on its keyboard mode:
 /// kitty-flagged TUIs (Devin's composer) only honour `CSI 13 u`; everyone
@@ -769,13 +774,50 @@ fn spawn_submit_verifier(
                         };
                         let _ = enqueue_write(&inner, job);
                     }
-                    if probe == SubmitProbe::Submitted && !echoed {
+                    let settled = probe == SubmitProbe::Submitted && !echoed;
+                    if settled {
                         if let Some(id) = message_id.as_deref() {
                             record_verified(&inner, id);
                         }
                     }
                     if let Some(notify) = done.take() {
                         notify(true);
+                    }
+                    // Second look for a TUI that was still rendering at the
+                    // first probe: its composer can surface the typed body a
+                    // few seconds later with the Return swallowed. Only the
+                    // echo — our own text sitting in the composer — may
+                    // trigger this late retry; anything weaker could inject
+                    // a stray Return into whatever the provider shows now.
+                    if attempt == 0 && !retry && !settled {
+                        thread::sleep(SUBMIT_RECHECK_DELAY);
+                        if inner.shutdown.load(Ordering::SeqCst)
+                            || inner.user_writes.load(Ordering::SeqCst) != baseline_user_writes
+                        {
+                            return;
+                        }
+                        let tail = inner
+                            .recorder
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tail_snapshot();
+                        let still_echoed = echo_probe
+                            .as_deref()
+                            .is_some_and(|p| crate::readiness::body_still_in_composer(&tail, p));
+                        if still_echoed
+                            && crate::readiness::probe_submission(&tail)
+                                != SubmitProbe::DialogBlocked
+                        {
+                            let _ = enqueue_write(
+                                &inner,
+                                WriteJob::Programmatic {
+                                    data: b"\r".to_vec(),
+                                    message_id: message_id.clone(),
+                                    attempt: attempt + 1,
+                                    done: None,
+                                },
+                            );
+                        }
                     }
                 }
             }

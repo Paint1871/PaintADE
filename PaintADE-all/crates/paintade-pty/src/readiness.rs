@@ -389,19 +389,31 @@ pub fn body_still_in_composer(tail: &str, probe: &str) -> bool {
     region.contains(probe)
 }
 
-/// Post-submit working indicators. Braille cells are the spinner frames both
-/// Codex and Devin animate with; the "to interrupt" phrasing is shared by
-/// Claude/Codex busy footers. Wordy markers stay narrow so task echo text
-/// like "check the working tree" cannot fake a submit.
+/// Post-submit working indicators. A lone braille cell is a spinner frame
+/// (Codex and Devin animate with them); the "to interrupt" phrasing is
+/// shared by Claude/Codex busy footers. Wordy markers stay narrow so task
+/// echo text like "check the working tree" cannot fake a submit.
 fn tail_shows_working(raw: &str) -> bool {
     let lower = visible_text(raw).to_lowercase();
     lower.contains("to interrupt")
         || lower.contains("guide devin")
         || lower.contains("thinking ·")
         || lower.contains("thinking·")
-        || lower
-            .chars()
-            .any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))
+        || has_braille_spinner(&lower)
+}
+
+/// A spinner frame is a single braille cell between non-braille text. Runs
+/// of braille are pixel art — Devin's startup logo stays in the tail for
+/// the whole session and used to read as "working", which hid every
+/// swallowed Return from the submit verifier.
+fn has_braille_spinner(text: &str) -> bool {
+    let is_braille = |c: char| ('\u{2800}'..='\u{28ff}').contains(&c);
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| {
+        is_braille(c)
+            && !i.checked_sub(1).is_some_and(|p| is_braille(chars[p]))
+            && !chars.get(i + 1).is_some_and(|&n| is_braille(n))
+    })
 }
 
 /// Kitty keyboard protocol tracking from the provider's own output stream.
@@ -807,6 +819,21 @@ mod tests {
         let queued_while_busy =
             "⡆ Thinking · 40s\n❭ PaintADE: New peer\n  message in the inbox.\nGuide Devin while it works";
         assert!(body_still_in_composer(queued_while_busy, &probe));
+    }
+
+    #[test]
+    fn devin_logo_is_not_a_working_spinner() {
+        // Live tail after a swallowed Return: the braille logo from startup
+        // is still in the buffer, the composer and footer below it.
+        let tail = "⠀⣴⣾⣶⡄⠀⠀⠀⠀\n⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI\n⠀⠻⢿⠿⠃⠀⠀⠀⠀\n────────\n❭ PaintADE: New peer message in the inbox.\n────────\nSWE-2 Max  Use Shift+Tab to cycle permission modes";
+        assert_eq!(probe_submission(tail), SubmitProbe::ComposerVisible);
+        // A real spinner frame still counts as working.
+        assert_eq!(
+            probe_submission("⡆ Working on it\n❭ "),
+            SubmitProbe::Submitted
+        );
+        assert!(has_braille_spinner("x ⠋ loading"));
+        assert!(!has_braille_spinner("⣴⣾⣶"));
     }
 
     #[test]
