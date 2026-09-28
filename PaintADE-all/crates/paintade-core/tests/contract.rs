@@ -117,6 +117,43 @@ async fn golden_v12_journal_mode_is_delete() {
     assert!(!path.with_file_name("sessions.db-shm").exists());
 }
 
+/// The host drives store calls through `block_on` while its runtime workers
+/// may be parked (`host_block_on` blocks them). A sqlx pool returned each
+/// connection via a task spawned on that runtime, so with no free worker the
+/// single connection stayed checked out and the next call waited out the
+/// acquire timeout — the bridge stalls and `unavailable` peer sends. The
+/// owned connection needs no runtime worker between calls.
+#[test]
+fn back_to_back_calls_do_not_need_a_free_runtime_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = db_path(&dir, "sessions.db");
+    let store = runtime.block_on(SessionStore::open(&path));
+    assert!(store.is_operational_now());
+    // Park the only worker with a blocking wait, like `host_block_on` does.
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    runtime.spawn(async move {
+        let _ = parked.recv_timeout(std::time::Duration::from_secs(20));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    for _ in 0..4 {
+        assert!(runtime.block_on(store.load_projects()).is_ok());
+        assert!(runtime.block_on(store.load_windows()).is_ok());
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "store calls queued behind a parked runtime worker: {:?}",
+        started.elapsed()
+    );
+    release.send(()).unwrap();
+    runtime.block_on(store.close());
+}
+
 #[tokio::test]
 async fn wal_mode_file_is_healed_back_to_delete() {
     // Journal mode persists in the DB header (bytes 18-19: 0x02 = WAL). A
