@@ -66,7 +66,12 @@ pub const HOST_COMPOSED_KEYS: &[&str] = &["PAINTADE_BRIDGE_DIR", "PAINTADE_DESKT
 /// internal `devin acp` agent believe a host will authenticate it, so it
 /// refuses the stored CLI credentials and the session fails with
 /// "ACP host has not authenticated". Scrub it like the identity keys.
-pub const AMBIENT_AGENT_KEYS: &[&str] = &["ACP_BACKEND"];
+///
+/// `WINDSURF_EXT_HOST_PID` is the same kind of leak: `devin`'s ACP child
+/// treats it as its host process and shuts down ("Parent process exited;
+/// shutting down ACP server") once that PID is gone, which surfaces as
+/// "Agent connection lost: agent child exited: exit status: 0".
+pub const AMBIENT_AGENT_KEYS: &[&str] = &["ACP_BACKEND", "WINDSURF_EXT_HOST_PID"];
 
 /// Build the environment map for a PTY spawn.
 ///
@@ -386,10 +391,12 @@ mod tests {
             [
                 ("PATH".to_string(), "/usr/bin".to_string()),
                 ("ACP_BACKEND".to_string(), "windsurf".to_string()),
+                ("WINDSURF_EXT_HOST_PID".to_string(), "43785".to_string()),
             ],
             &TerminalEnvRequest::default(),
         );
         assert!(!env.contains_key("ACP_BACKEND"));
+        assert!(!env.contains_key("WINDSURF_EXT_HOST_PID"));
 
         let env = terminal_environment(&TerminalEnvRequest {
             extra_env: vec![("ACP_BACKEND".to_string(), "windsurf".to_string())],
