@@ -1539,6 +1539,7 @@ fn read_loop(mut ctx: ReadArgs) {
 
     let mut buf = [0u8; 8192];
     let mut launch_output = String::new();
+    let mut fault_tail = String::new();
     let mut bg_rewriter = AnsiBackgroundRewriter::for_command(ctx.launch_command.as_deref());
     let exec_started = AtomicBool::new(false);
     loop {
@@ -1605,6 +1606,24 @@ fn read_loop(mut ctx: ReadArgs) {
                         &ctx.agent_id,
                     );
                 }
+            }
+        }
+        // Devin keeps its TUI alive after its internal agent dies; without
+        // this the card stays READY while every delivery vanishes.
+        if ctx.provider_label.eq_ignore_ascii_case("devin")
+            && ctx.inner.ready.load(Ordering::SeqCst)
+            && !ctx.inner.failed.load(Ordering::SeqCst)
+        {
+            fault_tail.push_str(&text);
+            crate::readiness::truncate_tail(&mut fault_tail, 1200);
+            if let Some(reason) = crate::readiness::provider_agent_lost_reason(&fault_tail) {
+                fail_session(
+                    &ctx.inner,
+                    &ctx.tx,
+                    FailureKind::ProcessExited,
+                    format!("Devin lost its agent process: {reason}. Close and reopen the card."),
+                    &ctx.agent_id,
+                );
             }
         }
         // A failed session is terminal — output that still arrives (the

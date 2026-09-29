@@ -323,6 +323,45 @@ exit 7
 }
 
 #[test]
+fn devin_agent_child_death_is_agent_error_while_tui_stays_alive() {
+    let dir = TempDir::new().unwrap();
+    let shell = fake_shell(dir.path());
+    let provider = dir.path().join("devin-like-provider");
+    write_exec(
+        &provider,
+        r#"#!/bin/sh
+printf 'Devin CLI\n----------\n❭ Ask Devin to build features, fix bugs, or work on your code\n----------\nSWE-2 Max  Use Shift+Tab to cycle permission modes\n'
+sleep 1
+printf '\033[31m✗ Agent connection lost: agent child exited: exit status: 0\033[0m\n'
+sleep 30
+"#,
+    );
+    let request = SpawnRequest {
+        agent_id: "agent-lost".into(),
+        command: Some(provider.display().to_string()),
+        provider_label: Some("devin".into()),
+        workspace: Some(dir.path().to_path_buf()),
+        shell: Some(shell),
+        exec_delay: Duration::from_millis(20),
+        launch_timeout: Duration::from_secs(15),
+        ..SpawnRequest::default()
+    };
+    let (session, rx) = spawn(request).unwrap();
+    let events = recv_until(&rx, Duration::from_secs(10), |event| {
+        matches!(event, PtyEvent::Status(status)
+            if status.launch_state == LaunchState::Failed)
+    });
+    let error = statuses(&events)
+        .into_iter()
+        .rev()
+        .find(|status| status.launch_state == LaunchState::Failed)
+        .expect("a lost agent child must surface as AGENT · ERROR");
+    assert_eq!(error.failure_kind, Some(FailureKind::ProcessExited));
+    assert!(error.detail.contains("Agent connection lost"));
+    session.close();
+}
+
+#[test]
 fn provider_identity_vars_are_injected_plain_shells_are_not() {
     let dir = TempDir::new().unwrap();
     let provider_shell = dir.path().join("env-shell");

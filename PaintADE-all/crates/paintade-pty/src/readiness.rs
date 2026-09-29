@@ -475,6 +475,21 @@ pub fn is_missing_provider_command_output(output: &str, command: &str) -> bool {
     lower.contains("no such file or directory") && lower.contains(&token)
 }
 
+/// The Devin TUI survives the death of its internal ACP agent child and
+/// paints `✗ Agent connection lost: agent child exited: exit status: N`, but
+/// no longer accepts work — the PTY process itself never exits, so the card
+/// would otherwise keep reading as healthy. Returns the provider's own reason
+/// line. Anchored on the error glyph so prose that merely quotes the phrase
+/// (an agent discussing this very bug) is not mistaken for the fault.
+pub fn provider_agent_lost_reason(output: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)[✗✘×]\s*(agent connection lost[^\r\n]*)").expect("agent lost regex")
+    });
+    re.captures(&visible_text(output))
+        .map(|captures| captures[1].trim().to_string())
+}
+
 /// Bounded prompt evidence across PTY chunks. The buffer is reset after
 /// every programmatic write so a stale prompt cannot re-arm the permit while
 /// the provider is still rendering — `promptEvidence.reset()` parity.
@@ -736,6 +751,21 @@ mod tests {
         assert_eq!(s.len(), 598);
         assert!(s.ends_with('x'));
         assert!(s.chars().all(|c| c == 'x' || c == '─'));
+    }
+
+    #[test]
+    fn devin_agent_lost_needs_the_error_glyph() {
+        let frame =
+            "\x1b[31m✗ Agent connection lost: agent child exited: exit status: 0\x1b[0m\r\n";
+        assert_eq!(
+            provider_agent_lost_reason(frame).as_deref(),
+            Some("Agent connection lost: agent child exited: exit status: 0")
+        );
+        assert_eq!(
+            provider_agent_lost_reason("the log said Agent connection lost: agent child exited"),
+            None
+        );
+        assert_eq!(provider_agent_lost_reason("✗ Some other error"), None);
     }
 
     #[test]
