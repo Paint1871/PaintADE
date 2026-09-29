@@ -433,16 +433,16 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 
 /* Settings — Swift SettingsPanel parity: floating panel, 188px sidebar,
    1px divider, detail pane with status strip + scrollable card stack. */
-.settings-card { position: relative; width: min(720px, calc(100vw - 40px)); height: min(500px, calc(100vh - 56px)); overflow: hidden; background-image: linear-gradient(135deg, rgba(9, 16, 27, 0.97), rgba(9, 16, 27, 0.95)), url("/images/paintade-settings-texture.png"); background-position: center; background-size: cover, 620px; border-radius: 16px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(206, 229, 239, 0.1); animation: pa-pop-in 220ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+.settings-card { position: relative; width: min(780px, calc(100vw - 40px)); height: min(500px, calc(100vh - 56px)); overflow: hidden; background-image: linear-gradient(135deg, rgba(9, 16, 27, 0.97), rgba(9, 16, 27, 0.95)), url("/images/paintade-settings-texture.png"); background-position: center; background-size: cover, 620px; border-radius: 16px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(206, 229, 239, 0.1); animation: pa-pop-in 220ms cubic-bezier(0.34, 1.56, 0.64, 1); }
 .settings-body { position: absolute; inset: 0; display: flex; padding: 14px; box-sizing: border-box; }
 
-.settings-side { display: flex; width: 156px; flex: 0 0 156px; flex-direction: column; min-height: 0; cursor: grab; user-select: none; }
+.settings-side { display: flex; width: 178px; flex: 0 0 178px; flex-direction: column; min-height: 0; cursor: grab; user-select: none; }
 .settings-side:active { cursor: grabbing; }
 .settings-side-scroll { display: flex; flex: 1; flex-direction: column; gap: 3px; min-height: 0; overflow-y: auto; scrollbar-width: none; }
 .settings-side-lockup { display: grid; gap: 3px; flex: 0 0 auto; margin: 4px 0 12px 10px; }
 .settings-side-lockup strong { color: rgba(111, 179, 199, 0.9); font-family: var(--pa-mono); font-size: 13px; font-weight: 700; letter-spacing: 0.04em; }
 .settings-side-lockup span { color: rgba(223, 227, 233, 0.46); font-family: var(--pa-mono); font-size: 8px; font-weight: 500; letter-spacing: 0.1em; }
-.settings-side-item { display: flex; align-items: center; gap: 8px; width: calc(100% - 6px); height: 32px; padding: 0 9px 0 10px; color: rgba(223, 227, 233, 0.62); text-align: left; background: transparent; border: 0; border-radius: 8px; font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.settings-side-item { display: flex; align-items: center; gap: 8px; width: calc(100% - 6px); height: 32px; padding: 0 9px 0 10px; color: rgba(223, 227, 233, 0.62); text-align: left; background: transparent; border: 0; border-radius: 8px; font-size: 12.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .settings-side-item:hover { background: rgba(255, 255, 255, 0.06); }
 .settings-side-item.is-selected { color: rgba(223, 227, 233, 0.95); background: rgba(111, 179, 199, 0.18); font-weight: 600; }
 .settings-side-icon { display: grid; width: 20px; flex: 0 0 20px; place-items: center; color: rgba(223, 227, 233, 0.55); font-size: 13px; }
@@ -478,15 +478,16 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .settings-scroll { min-height: 0; flex: 1; margin-top: 10px; overflow-y: auto; scrollbar-width: thin; display: flex; flex-direction: column; gap: 9px; }
 .settings-section { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(188, 221, 234, 0.1); border-radius: 11px; }
 .settings-section-label { display: grid; gap: 3px; padding: 2px 0 4px 2px; }
-.settings-section-label strong { color: rgba(223, 227, 233, 0.72); font-size: 12px; font-weight: 600; }
+.settings-section-label strong { color: rgba(223, 227, 233, 0.92); font-size: 12.5px; font-weight: 600; }
 .settings-section-label small { color: rgba(223, 227, 233, 0.52); font-size: 11.5px; }
 /* Compact rows — one line per setting, control on the right. */
-.settings-rows { display: grid; overflow: hidden; background: rgba(4, 10, 17, 0.4); border: 1px solid rgba(188, 221, 234, 0.08); border-radius: 10px; }
+.settings-rows { display: grid; overflow: hidden; }
 .settings-row { display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 7px 10px; box-sizing: border-box; }
-.settings-row + .settings-row { border-top: 1px solid rgba(188, 221, 234, 0.06); }
+.settings-row { padding-left: 2px; padding-right: 2px; }
+.settings-row + .settings-row { border-top: 1px solid rgba(188, 221, 234, 0.08); }
 .settings-row-text { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .settings-row-text strong { overflow: hidden; color: rgba(223, 227, 233, 0.9); font-size: 12.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.settings-row-text small { overflow: hidden; color: rgba(223, 227, 233, 0.52); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.settings-row-text small { color: rgba(223, 227, 233, 0.52); font-size: 10.5px; line-height: 1.35; }
 .settings-seg { display: inline-flex; flex: 0 0 auto; gap: 3px; padding: 3px; background: rgba(2, 7, 13, 0.55); border: 1px solid rgba(188, 221, 234, 0.1); border-radius: 9px; }
 .settings-seg-item { padding: 5px 10px; color: rgba(223, 227, 233, 0.6); background: transparent; border: 0; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .settings-seg-item:hover { color: rgba(223, 227, 233, 0.92); }
@@ -504,7 +505,7 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .settings-text-input:focus { border-color: rgba(151, 224, 236, 0.55); }
 /* Shortcut capture looks like a key chip; while listening it breathes so
    the armed state is unmistakable. */
-.settings-key-field { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.settings-key-field { display: flex; flex: 0 0 auto; align-items: center; justify-content: flex-end; gap: 6px; min-width: 310px; }
 .settings-key-input { width: 170px; padding: 7px 10px; color: rgba(223, 227, 233, 0.92); background: rgba(2, 7, 13, 0.55); border: 1px solid rgba(188, 221, 234, 0.14); border-radius: 8px; font-family: var(--pa-mono); font-size: 11px; outline: none; }
 .settings-key-input:focus { border-color: rgba(151, 224, 236, 0.55); }
 .settings-select { flex: 0 0 auto; padding: 7px 10px; color: rgba(223, 227, 233, 0.92); background: rgba(2, 7, 13, 0.55); border: 1px solid rgba(188, 221, 234, 0.14); border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
@@ -558,7 +559,7 @@ button.editor-card-title:hover { color: rgba(151, 224, 236, 0.9); }
 .settings-empty { margin: 3px 4px 0; color: rgba(223, 227, 233, 0.5); font-size: 11.5px; }
 
 .wallpaper-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.wallpaper-option { position: relative; display: flex; min-width: 0; height: 104px; align-items: flex-end; padding: 10px; overflow: hidden; color: #e9f3f6; text-align: left; background-position: center; background-size: cover; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; cursor: pointer; }
+.wallpaper-option { position: relative; display: flex; min-width: 0; height: auto; aspect-ratio: 16 / 9; align-items: flex-end; padding: 6px 8px; overflow: hidden; color: #e9f3f6; text-align: left; background-position: center; background-size: cover; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; cursor: pointer; }
 .wallpaper-option:hover { border-color: rgba(160, 224, 236, 0.42); }
 .wallpaper-option.is-selected { border-color: rgba(111, 179, 199, 0.72); box-shadow: 0 0 0 1px rgba(111, 179, 199, 0.28), 0 0 16px rgba(93, 191, 213, 0.17); }
 .wallpaper-option span { position: relative; overflow: hidden; font-size: 10.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }

@@ -673,10 +673,12 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
               <button type="button" className="settings-close" aria-label="Close settings" onClick={onClose}>×</button>
             </header>
 
-            <div className={`settings-summary is-${summary.tone}`}>
-              <span className="settings-summary-icon" aria-hidden="true">{summary.icon}</span>
-              <span className="settings-summary-text"><strong>{summary.title}</strong><small>{summary.detail}</small></span>
-            </div>
+            {page !== "Overview" && (
+              <div className={`settings-summary is-${summary.tone}`}>
+                <span className="settings-summary-icon" aria-hidden="true">{summary.icon}</span>
+                <span className="settings-summary-text"><strong>{summary.title}</strong><small>{summary.detail}</small></span>
+              </div>
+            )}
 
             <div className="settings-scroll" key={page}>
               {page === "Overview" ? (
@@ -854,7 +856,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
                           type="button"
                           key={wallpaper.id}
                           className={`wallpaper-option${config.wallpaper !== "none" && resolveWallpaper(config.wallpaper).id === wallpaper.id ? " is-selected" : ""}`}
-                          style={{ backgroundImage: `linear-gradient(180deg, transparent 20%, rgba(4, 9, 17, .9)), url("${wallpaper.src}")` }}
+                          style={{ backgroundImage: `linear-gradient(180deg, transparent 55%, rgba(4, 9, 17, .85)), url("${wallpaper.src}")` }}
                           aria-pressed={config.wallpaper !== "none" && resolveWallpaper(config.wallpaper).id === wallpaper.id}
                           onClick={() => update("wallpaper", wallpaper.id)}
                         >
