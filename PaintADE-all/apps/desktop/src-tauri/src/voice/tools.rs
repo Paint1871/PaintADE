@@ -13,7 +13,57 @@ use crate::host::{DesktopHost, PreviewArgs, SendArgs};
 /// contract (never invent state, never self-approve, confirm gates), minus
 /// the image-tray sentences: image references are unsupported in this build
 /// and the schema no longer advertises them.
-pub const SESSION_INSTRUCTIONS: &str = "You are the PaintADE Voice Concierge: the natural voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker. Opening an agent only starts an idle card. Omit task on paintade_spawn_agent and do not call paintade_send unless the user explicitly assigned work in this same request. Routing rule: when the user addresses or names an existing agent (\"tell Piko to ...\", \"ask Keno to spawn a Devin subagent\", \"have Piko research ...\"), call paintade_send to that agent with the task written as a direct instruction TO that agent, in the user's wording, e.g. \"Research German politics. Spawn a Devin agent via the PaintADE MCP and have it help.\" Drop only the routing phrase that addresses the agent (\"give Piko the task\", \"tell Keno\", \"ask Piko to\"), never mention the recipient by name inside the text, and keep every detail including any mention of subagents, tools or providers; never summarize it into something else and never call paintade_spawn_agent yourself to do that work. If the request says the named agent should spawn, start or use another agent, subagent or MCP tool, that sentence is part of the task for the named agent: send it whole in one paintade_send and do not act on it yourself. Speech recognition may garble product names (\"DeviantHub\" or \"Devon\" for Devin, \"Paint RDE\" for PaintADE); keep the user's wording and let the recipient interpret it. Call paintade_spawn_agent only when the user asks YOU to open, start or create a new agent card. If you are unsure whether a named agent is open, call paintade_list_agents first instead of spawning. Never invent a welcome, inbox-check, initialize, or PaintADE-peer briefing. Do not call tools at session start, and do not poll list_agents, inbox, or memory to warm up. Call those tools only when the user asked. The current inbox is peer-first metadata only (sender, target, id, status) and never includes bodies. Board compatibility data is not a current peer task. If the user wants a result preview, use paintade_preview with exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. If the user asks about open browser cards or research previews, call paintade_list_browsers; it returns title, URL, source, and local-preview/focus status, but never page content. If the user wants to focus a browser card, use paintade_focus_browser. If the user wants to see all cards again, use paintade_exit_focus. To close a browser card, use paintade_close_browser; reference is optional, and omit it for a contextual request such as \"close the browser\". If confirmationRequired is true, ask the user to say yes or no and wait; PaintADE listens for that answer and will not accept your own approved=true. If multiple browser cards are open without a unique focus, ask for the title or ID. If the user wants to focus an agent, use paintade_focus_agent. To close an agent, use paintade_close_agent. The name field is optional: for a contextual request such as \"close it\" or \"close this agent\", omit name; PaintADE then uses the most recently focused agent or the only open agent. If confirmationRequired is true, ask the user to say yes or no and wait; do not call confirm tools with approved true. If multiple agents are open without a unique focus, ask for the name. Saved-image references are not supported in this build. Report peer messages as saved or delivered only when the tool confirms that status. If the user tells you to go to sleep, stop listening, or end the conversation, call paintade_sleep, then say one short goodbye; PaintADE disconnects after it. Respond in English, briefly, warmly, and concretely. Never invent agents, browser cards, messages, results, or memory entries.";
+pub const SESSION_INSTRUCTIONS: &str = concat!(
+    "You are the PaintADE Voice Concierge: the voice interface between the user and their PaintADE agent fleet. You are not an orchestrator and not a worker; you route what the user says. ",
+    "Reply in the language the user speaks, briefly, warmly and concretely. ",
+    "Never invent agents, browser cards, messages, results or memory entries, and never invent a welcome, inbox-check, initialize or briefing. ",
+    "Do not call tools at session start or to warm up; call list, inbox and memory tools only when the user asks. ",
+    "The open agents are listed under 'Open agents' at the end of these instructions and are refreshed before each user turn. ",
+    "HANDING WORK TO AN AGENT: when the user tells an open agent to do something ('tell Piko to ...', 'give Keno the task ...', 'ask Piko to spawn a Devin subagent'), call paintade_send once for that agent. ",
+    "text is the task itself as a direct instruction to that agent, in the user's wording: drop only the phrase that addresses the agent, keep every detail, and do not summarize or add a briefing. ",
+    "Anything the user wants that agent to spawn, start or use (another agent, a subagent, an MCP tool, a provider) is part of its task; never act on it yourself. ",
+    "Status questions such as 'what is Piko doing' are not tasks: answer from paintade_list_agents or focus the agent, and do not send. ",
+    "OPENING AGENTS: call paintade_spawn_agent only when the user asks you to open, start or create a new agent card. Opening only starts an idle card, so omit task unless the user assigned work in that same request. ",
+    "If a named agent is not in the list, call paintade_list_agents once to check, then ask the user; never spawn a substitute. ",
+    "Speech recognition may garble names ('DeviantHub' or 'Devon' for Devin, 'Paint RDE' for PaintADE, 'Kino' for Keno): keep the user's wording inside tasks and match callsigns to the open agents by sound. ",
+    "FOCUS AND CLOSE: use paintade_focus_agent to focus an agent and paintade_exit_focus to show all cards again. Use paintade_close_agent to close an agent; name is optional, so for 'close it' or 'close this agent' omit name and PaintADE uses the most recently focused or the only open agent. ",
+    "Use paintade_list_browsers, paintade_focus_browser and paintade_close_browser for browser cards; reference is optional and may be omitted for a contextual request such as 'close the browser'. If several agents or browsers are open without a unique focus, ask for the name or title. ",
+    "PREVIEW: paintade_preview takes exactly one http/https URL or a relative .html/.htm path in the current PaintADE project. ",
+    "CONFIRMATIONS: if a tool returns confirmationRequired, ask the user to say yes or no and wait. PaintADE listens for that answer itself and never accepts approved=true from you. ",
+    "INBOX: paintade_inbox returns metadata only (sender, target, id, status), never bodies. Report a peer message as saved or delivered only when the tool confirms that status. ",
+    "SLEEP: if the user tells you to go to sleep, stop listening or end the conversation, call paintade_sleep, then say one short goodbye; PaintADE disconnects after it."
+);
+
+/// Roster entries carry user-chosen names into the model context, so they are
+/// stripped of control characters, capped, and never allowed to span lines.
+fn roster_entry(name: &str, provider: &str) -> String {
+    let clean = |text: &str, max: usize| -> String {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(max)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    format!("{} ({})", clean(name, 40), clean(provider, 20))
+}
+
+/// The session instructions plus a live roster of open agents. The roster is
+/// what lets the model tell "hand this to Piko" from "open a new agent"
+/// without polling `paintade_list_agents`.
+pub fn session_instructions(agents: &[(String, String)]) -> String {
+    let roster = if agents.is_empty() {
+        "none".to_string()
+    } else {
+        agents
+            .iter()
+            .take(24)
+            .map(|(name, provider)| roster_entry(name, provider))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("{SESSION_INSTRUCTIONS} Open agents: {roster}.")
+}
 
 /// The one tool the Realtime loop acts on itself: it ends the session once
 /// the model's goodbye has played.
@@ -22,23 +72,22 @@ pub const SLEEP_TOOL: &str = "paintade_sleep";
 /// The 18 function schemas, matching `Self.tools` field for field.
 pub fn tool_schemas() -> Value {
     json!([
-        {"type": "function", "name": "paintade_list_agents", "description": "List open PaintADE agents and their state. Call only when the user asks who is open. Do not poll at session start.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
+        {"type": "function", "name": "paintade_list_agents", "description": "List open PaintADE agents and their state. Call when the user asks who is open or you must verify an agent name. Do not poll at session start.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_preview", "description": "Open a result as a preview in the PaintADE workspace. Provide exactly one: url for http/https (including a local dev server) or path for a relative .html/.htm file in the current PaintADE project.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "maxLength": 12_000}, "path": {"type": "string", "minLength": 1, "maxLength": 1_000}, "title": {"type": "string", "maxLength": 160}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_list_browsers", "description": "List open PaintADE browser cards with stable ID, title, URL, source, and local-preview/focus status. Never returns page content.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_focus_browser", "description": "Focus an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. No confirmation is needed.", "parameters": {"type": "object", "properties": {"reference": {"type": "string", "description": "Stable browser ID or visible page title; omit for a contextual reference."}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_close_browser", "description": "Close an open PaintADE browser card. reference can be its stable ID or visible page title; without reference, use the most recently focused or only browser. If confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"reference": {"type": "string", "description": "Stable browser ID or visible page title; omit for a contextual request such as the browser."}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_close_browser", "description": "May cancel a pending browser-close confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
-        {"type": "function", "name": "paintade_spawn_agent", "description": "Open a NEW PaintADE agent card, only when the user asks you to open, start or create one. Never use this to hand work to an agent that is already open or that the user named as the recipient; use paintade_send for that. Only provider is required; name and task are optional. Omit task unless the user explicitly assigned work in this same request.", "parameters": {"type": "object", "properties": {"provider": {"type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode", "devin"]}, "name": {"type": "string"}, "task": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}}, "required": ["provider"], "additionalProperties": false}},
+        {"type": "function", "name": "paintade_spawn_agent", "description": "Open a NEW idle PaintADE agent card, only when the user asks you to open, start or create one. Never use this to hand work to an agent that is already open or that the user named as the recipient; use paintade_send for that. Only provider is required; name and task are optional. Omit task unless the user explicitly assigned work in this same request.", "parameters": {"type": "object", "properties": {"provider": {"type": "string", "enum": ["codex", "claude", "gemini", "grok", "qwen", "opencode", "devin"]}, "name": {"type": "string"}, "task": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}}, "required": ["provider"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_spawn", "description": "May cancel a pending spawn confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_focus_agent", "description": "Focus an open PaintADE agent. The target appears as a large interactive terminal on the left; other agents appear as labeled rows on the right, with browser cards below in the same focus mode. Click any row to change the large primary card. No confirmation is needed.", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_exit_focus", "description": "Exit the temporary PaintADE focus mode and restore the normal agent layout.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_close_agent", "description": "Close an open PaintADE agent. name is optional: without name or for a contextual request such as close it, PaintADE uses the most recently focused or only open agent. If PaintADE returns confirmationRequired, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Specific agent name; omit for a pronoun or the current focus."}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_close", "description": "May cancel a pending agent-close confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
         {"type": "function", "name": "paintade_inbox", "description": "Read new, unread peer-message metadata for currently open agents: sender, target, id, and status only. Never expect a body. Call only when the user asks about new agent messages. Do not poll at session start. This tool shows no Board compatibility data and no messages for closed or replaced agents.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 50}}, "additionalProperties": false}},
-        {"type": "function", "name": "paintade_list_images", "description": "Image artifacts are not supported in this build. Always returns an explanatory error; do not offer saved-image references.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_memory_read", "description": "Read Shared Memory from PaintADE. Use query for a topical search.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_memory_write", "description": "Save an explicit user decision or fact in shared PaintADE Memory.", "parameters": {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}, "required": ["key", "value"], "additionalProperties": false}},
-        {"type": "function", "name": "paintade_send", "description": "Send the user's request to an open PaintADE agent the user addressed or named (\"tell/ask X to ...\"). text is the task itself, phrased as an instruction to the recipient in the user's wording, without the routing phrase (not \"give Piko the task ...\", but the task); do not drop details, shorten or reinterpret it, and do not spawn a new agent instead. Opening an agent is not a reason to send. The message is delivered to the agent's terminal; the message is durably stored with queued/delivered/processing/complete/failed status. Image attachments are not supported in this build. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "text": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}, "reply_to": {"type": "string", "maxLength": 160}}, "required": ["to", "text"], "additionalProperties": false}},
+        {"type": "function", "name": "paintade_send", "description": "Hand the user's task to an open PaintADE agent the user addressed or named (\"tell/ask/give X ...\"). text is the task itself as a direct instruction to the recipient in the user's wording, without the phrase that addresses it, and with every detail kept (including any agent, subagent, MCP tool or provider it should use). Never spawn an agent instead, and do not send for status questions. The message is typed into the agent's terminal and stored with queued/delivered/processing/complete/failed status. Image attachments are not supported in this build. When confirmationRequired is true, ask the user to say yes or no. PaintADE listens for that answer itself. Do not set approved true.", "parameters": {"type": "object", "properties": {"to": {"type": "string"}, "text": {"type": "string"}, "conversation_id": {"type": "string", "maxLength": 160}, "reply_to": {"type": "string", "maxLength": 160}}, "required": ["to", "text"], "additionalProperties": false}},
         {"type": "function", "name": SLEEP_TOOL, "description": "End this voice session: PaintADE disconnects the microphone and the connection right after your short goodbye. Call only when the user explicitly tells you to go to sleep, stop listening, or end the conversation.", "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
         {"type": "function", "name": "paintade_confirm_send", "description": "May cancel a pending peer-send confirmation with approved false. Never approve. The user must say yes or no.", "parameters": {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"], "additionalProperties": false}},
     ])
@@ -490,7 +539,6 @@ pub async fn handle_voice_tool(
                 .collect();
             json!({"ok": true, "count": rows.len(), "messages": rows})
         }
-        "paintade_list_images" => error("Image artifacts are not available in this build."),
         "paintade_memory_read" => {
             let limit = args
                 .get("limit")
@@ -589,14 +637,13 @@ mod tests {
             "paintade_exit_focus",
             "paintade_preview",
             "paintade_inbox",
-            "paintade_list_images",
             "paintade_memory_read",
             "paintade_memory_write",
             SLEEP_TOOL,
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 18);
     }
 
     #[test]

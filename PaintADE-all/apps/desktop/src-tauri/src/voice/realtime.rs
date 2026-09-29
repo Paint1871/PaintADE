@@ -26,7 +26,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::audio::{MicCapture, PlaybackQueue, SpeakerPlayback};
 use super::oauth::GrokOAuthStore;
-use super::tools::{handle_voice_tool, SESSION_INSTRUCTIONS, SLEEP_TOOL};
+use super::tools::{handle_voice_tool, session_instructions, SLEEP_TOOL};
 use crate::host::DesktopHost;
 
 const CLIENT_SECRETS_URL: &str = "https://api.x.ai/v1/realtime/client_secrets";
@@ -318,23 +318,46 @@ async fn request_client_secret(bearer: &str) -> Result<String, VoiceError> {
     Ok(value.to_string())
 }
 
-fn session_update(provider: RealtimeProvider, voice: &str) -> Value {
+fn session_update(provider: RealtimeProvider, voice: &str, instructions: &str) -> Value {
     match provider {
-        RealtimeProvider::Grok => grok_session_update(voice),
-        RealtimeProvider::OpenAi => openai_session_update(voice),
+        RealtimeProvider::Grok => grok_session_update(voice, instructions),
+        RealtimeProvider::OpenAi => openai_session_update(voice, instructions),
     }
+}
+
+/// Instructions-only `session.update`: refreshes the live agent roster
+/// between turns without touching voice, audio or tools.
+fn instructions_update(provider: RealtimeProvider, instructions: &str) -> Value {
+    match provider {
+        RealtimeProvider::Grok => json!({
+            "type": "session.update",
+            "session": {"instructions": instructions},
+        }),
+        RealtimeProvider::OpenAi => json!({
+            "type": "session.update",
+            "session": {"type": "realtime", "instructions": instructions},
+        }),
+    }
+}
+
+fn open_agents(host: &DesktopHost) -> Vec<(String, String)> {
+    host.snapshot()
+        .agents
+        .iter()
+        .map(|card| (card.name.clone(), card.provider.clone()))
+        .collect()
 }
 
 /// OpenAI GA `session.update`: `type: "realtime"` is required, and voice
 /// and turn detection live under `audio.output` / `audio.input` instead of
 /// the session root. Same PCM format, VAD tuning, instructions and tools
 /// as the Grok session so both backends behave alike.
-fn openai_session_update(voice: &str) -> Value {
+fn openai_session_update(voice: &str, instructions: &str) -> Value {
     json!({
         "type": "session.update",
         "session": {
             "type": "realtime",
-            "instructions": SESSION_INSTRUCTIONS,
+            "instructions": instructions,
             "output_modalities": ["audio"],
             "audio": {
                 "input": {
@@ -359,19 +382,18 @@ fn openai_session_update(voice: &str) -> Value {
 }
 
 /// `session.update` payload — field-for-field port of the Swift session dict.
-fn grok_session_update(voice: &str) -> Value {
+fn grok_session_update(voice: &str, instructions: &str) -> Value {
     json!({
         "type": "session.update",
         "session": {
             "voice": voice,
-            "instructions": SESSION_INSTRUCTIONS,
+            "instructions": instructions,
             "reasoning": {"effort": "none"},
             "audio": {
                 "input": {
                     "format": {"type": "audio/pcm", "rate": 24_000},
                     "transcription": {
                         "model": "grok-transcribe",
-                        "language_hint": "en",
                     },
                 },
                 "output": {
@@ -707,9 +729,12 @@ async fn run_inner(
     .map_err(|_| VoiceError::HandshakeTimeout)?
     .map_err(|e| VoiceError::Connect(e.to_string()))?;
 
+    let mut roster = open_agents(&host);
     socket
         .send(Message::Text(
-            session_update(provider, &voice).to_string().into(),
+            session_update(provider, &voice, &session_instructions(&roster))
+                .to_string()
+                .into(),
         ))
         .await
         .map_err(|e| VoiceError::Connect(e.to_string()))?;
@@ -950,6 +975,22 @@ async fn run_inner(
                                 emit_speaking(app, false);
                                 queue.clear();
                                 gate.interrupt();
+                                // Refresh the roster before the model plans
+                                // this turn, so it knows who is open now.
+                                let current = open_agents(&host);
+                                if current != roster {
+                                    roster = current;
+                                    let _ = socket
+                                        .send(Message::Text(
+                                            instructions_update(
+                                                provider,
+                                                &session_instructions(&roster),
+                                            )
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                }
                             }
                             "response.cancelled" | "response.canceled" => {
                                 emit_speaking(app, false);
@@ -1132,7 +1173,7 @@ mod tests {
 
     #[test]
     fn openai_session_update_uses_ga_shape() {
-        let update = session_update(RealtimeProvider::OpenAi, "marin");
+        let update = session_update(RealtimeProvider::OpenAi, "marin", "test instructions");
         assert_eq!(update["type"], "session.update");
         let session = &update["session"];
         assert_eq!(session["type"], "realtime");
@@ -1174,7 +1215,11 @@ mod tests {
 
     #[test]
     fn session_update_matches_swift_fields() {
-        let update = session_update(RealtimeProvider::Grok, "eve");
+        let update = session_update(
+            RealtimeProvider::Grok,
+            "eve",
+            &super::super::tools::session_instructions(&[("Piko".into(), "codex".into())]),
+        );
         let session = &update["session"];
         assert_eq!(session["voice"], "eve");
         assert_eq!(session["audio"]["input"]["format"]["rate"], 24_000);
@@ -1183,10 +1228,17 @@ mod tests {
             "grok-transcribe"
         );
         assert_eq!(session["turn_detection"]["type"], "server_vad");
-        assert!(session["tools"].as_array().unwrap().len() == 19);
+        assert!(session["tools"].as_array().unwrap().len() == 18);
         assert!(session["instructions"]
             .as_str()
             .unwrap()
             .contains("Voice Concierge"));
+        assert!(session["instructions"]
+            .as_str()
+            .unwrap()
+            .ends_with("Open agents: Piko (codex)."));
+        assert!(session["audio"]["input"]["transcription"]
+            .get("language_hint")
+            .is_none());
     }
 }
