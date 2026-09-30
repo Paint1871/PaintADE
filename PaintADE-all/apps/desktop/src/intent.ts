@@ -353,15 +353,28 @@ export function fuzzyMatch(word: string, pool: string[]): string | null {
   if (w.length < 2) return null;
   const exact = pool.find((name) => name.toLowerCase() === w);
   if (exact) return exact;
-  let best: { name: string; distance: number } | null = null;
-  for (const name of pool) {
+  return uniqueClosest(pool, (name) => {
     const distance = levenshtein(w, name.toLowerCase());
-    const threshold = name.length >= 6 ? 2 : 1;
-    if (distance <= threshold && distance < (best?.distance ?? Number.MAX_SAFE_INTEGER)) {
+    return distance <= (name.length >= 6 ? 2 : 1) ? distance : null;
+  });
+}
+
+/// The pool entry with the strictly smallest score; a tie for the minimum
+/// is ambiguous and yields null so a task never goes to a guessed agent.
+function uniqueClosest(pool: string[], score: (name: string) => number | null): string | null {
+  let best: { name: string; distance: number } | null = null;
+  let tied = false;
+  for (const name of pool) {
+    const distance = score(name);
+    if (distance === null) continue;
+    if (!best || distance < best.distance) {
       best = { name, distance };
+      tied = false;
+    } else if (distance === best.distance && name.toLowerCase() !== best.name.toLowerCase()) {
+      tied = true;
     }
   }
-  return best?.name ?? null;
+  return best && !tied ? best.name : null;
 }
 
 function isSubsequence(short: string, long: string): boolean {
@@ -382,17 +395,12 @@ function bareFuzzyMatch(word: string, pool: string[]): string | null {
   if (w.length < 2) return null;
   const exact = pool.find((name) => name.toLowerCase() === w);
   if (exact) return exact;
-  let best: { name: string; distance: number } | null = null;
-  for (const name of pool) {
+  return uniqueClosest(pool, (name) => {
     const n = name.toLowerCase();
-    if (!isSubsequence(w, n) && !isSubsequence(n, w)) continue;
+    if (!isSubsequence(w, n) && !isSubsequence(n, w)) return null;
     const distance = levenshtein(w, n);
-    const threshold = name.length >= 6 ? 2 : 1;
-    if (distance <= threshold && distance < (best?.distance ?? Number.MAX_SAFE_INTEGER)) {
-      best = { name, distance };
-    }
-  }
-  return best?.name ?? null;
+    return distance <= (name.length >= 6 ? 2 : 1) ? distance : null;
+  });
 }
 
 /// Kölner Phonetik — maps a word to a digit code describing how it *sounds*

@@ -10,8 +10,38 @@ pub struct InstanceLock {
     path: PathBuf,
     #[cfg(unix)]
     fd: i32,
+    #[cfg(unix)]
+    identity: (u64, u64),
     #[cfg(windows)]
     handle: isize,
+}
+
+/// Cheap, cloneable check that `instance.lock` is still the file this
+/// process locked. `flock` protects an inode, not a path: if the path was
+/// unlinked and recreated, a second instance can lock the new inode and the
+/// first must stop touching shared state.
+#[derive(Debug, Clone)]
+pub struct LockProbe {
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl LockProbe {
+    pub fn is_current(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&self.path)
+                .map(|meta| meta.is_file() && (meta.dev(), meta.ino()) == self.identity)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +55,8 @@ impl InstanceLock {
         let path = path.as_ref().to_path_buf();
         #[cfg(unix)]
         {
-            let fd = unix_acquire(&path)?;
-            Ok(Self { path, fd })
+            let (fd, identity) = unix_acquire(&path)?;
+            Ok(Self { path, fd, identity })
         }
         #[cfg(windows)]
         {
@@ -42,6 +72,15 @@ impl InstanceLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn probe(&self) -> LockProbe {
+        LockProbe {
+            #[cfg(unix)]
+            path: self.path.clone(),
+            #[cfg(unix)]
+            identity: self.identity,
+        }
     }
 }
 
@@ -64,7 +103,7 @@ impl Drop for InstanceLock {
 }
 
 #[cfg(unix)]
-fn unix_acquire(path: &Path) -> Result<i32, LockError> {
+fn unix_acquire(path: &Path) -> Result<(i32, (u64, u64)), LockError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -94,6 +133,25 @@ fn unix_acquire(path: &Path) -> Result<i32, LockError> {
             libc::close(fd);
             return Err(LockError::Busy);
         }
-        Ok(fd)
+        Ok((fd, (info.st_dev as u64, info.st_ino as u64)))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_detects_replaced_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance.lock");
+        let lock = InstanceLock::acquire(&path).unwrap();
+        let probe = lock.probe();
+        assert!(probe.is_current());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!probe.is_current());
+        let second = InstanceLock::acquire(&path).unwrap();
+        assert!(!probe.is_current());
+        assert!(second.probe().is_current());
     }
 }

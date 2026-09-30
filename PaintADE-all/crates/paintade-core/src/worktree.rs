@@ -236,6 +236,7 @@ pub fn prepare(workspace: &Path, callsign: &str) -> Result<PathBuf, String> {
         "the repository has no commits yet — worktrees need a base commit".to_string()
     })?;
 
+    check_managed_root(&context.main_root, true)?;
     let worktrees_root = context.main_root.join(WORKTREE_DIR);
     let mut picked: Option<(String, PathBuf)> = None;
     for n in 0..MAX_SLOTS {
@@ -339,6 +340,40 @@ fn worktree_entries(list: &str) -> Vec<(PathBuf, Option<String>)> {
     entries
 }
 
+/// Verifies `.paintade` and `.paintade/worktrees` are real directories
+/// inside the repository (never symlinks or junctions), creating them when
+/// `create` is set. A symlinked root would let `git worktree add` place
+/// checkouts outside the repo, where `prune` could later delete them.
+fn check_managed_root(main_root: &Path, create: bool) -> Result<(), String> {
+    let mut current = main_root.to_path_buf();
+    for part in WORKTREE_DIR.split('/') {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err(format!("{} is not a plain directory", current.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                std::fs::create_dir(&current)
+                    .map_err(|_| format!("cannot create {}", current.display()))?;
+            }
+            Err(_) => return Err(format!("cannot inspect {}", current.display())),
+        }
+    }
+    let root = main_root
+        .canonicalize()
+        .map_err(|_| "cannot resolve the repository root".to_string())?;
+    let managed = current
+        .canonicalize()
+        .map_err(|_| "cannot resolve the worktree root".to_string())?;
+    if managed.starts_with(&root) {
+        Ok(())
+    } else {
+        Err("the managed worktree root resolves outside the repository".into())
+    }
+}
+
 /// Canonical managed-worktrees root for a resolved context.
 fn managed_root(context: &GitContext) -> PathBuf {
     context
@@ -402,6 +437,7 @@ fn ignored_files_keep_reason(path: &Path) -> Option<&'static str> {
 pub fn prune(workspace: &Path, live: &[PathBuf]) -> Result<PruneReport, String> {
     let _guard = worktree_op_guard();
     let context = detect(workspace)?;
+    check_managed_root(&context.main_root, false)?;
     let worktrees_root = managed_root(&context);
     let live: Vec<PathBuf> = live
         .iter()
@@ -523,6 +559,7 @@ pub fn merge(
 ) -> Result<MergeReport, String> {
     let _guard = worktree_op_guard();
     let context = detect(workspace)?;
+    check_managed_root(&context.main_root, false)?;
     let slug = match slug {
         Some(raw) => {
             let slug = slugify(raw);
@@ -757,6 +794,19 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["keno", "keno-2", "keno-3", "keno-4"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_rejects_symlinked_managed_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".paintade")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join(".paintade/worktrees")).unwrap();
+        assert!(prepare(tmp.path(), "Keno").is_err());
+        assert!(prune(tmp.path(), &[]).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -20,7 +20,8 @@ import { providerShowsActivity, showsWaiting } from "./activity";
 import { fuzzyRank } from "./search";
 import { parseDockIntent, phoneticsResolve, resolveProviderShortcut, PROVIDERS, PLAIN_TERMINAL_ID } from "./intent";
 import { resolveWallpaper } from "./wallpapers";
-import { agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenVoiceDictate, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setConfig, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voiceDictateBind, voiceDictateStart, voiceDictateStop, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
+import { quoteDroppedPath } from "./shellQuote";
+import { patchConfig, agentActivities, agentClose, agentDiffs, agentDiffText, agentRename, agentRestart, agentSpawn, arrangeNow, browserViewHistory, browserViewNavigate, browserViewReload, closeBrowser, confirmAnswer, confirmNo, confirmYes, createProject, exitFocus, exportTranscript, focusAgent, focusBrowser, forgetProject, getConfig, getOnboardingState, isTauri, agentProgress, listenAgentActivity, listenAgentDiff, listenAgentNotify, listenAgentProgress, listenConfirmation, listenConfirmationExpired, listenMenuAction, listenPeerMessage, listenVoiceError, listenVoiceState, listenVoiceTranscript, listenVoiceTts, listenVoiceTtsStop, listenVoicePtt, listenVoiceDictate, listenWorkspaceSnapshot, memoryWrite, openEditor, openPreview, openProject, peerBroadcast, ptyWrite, reportViewport, revealWorkspace, selectProject, sendPeer, setOnboardingState, updateBrowserLayout, updateEditorLayout, updateLayout, voiceDictateBind, voiceDictateStart, voiceDictateStop, voicePttBind, voiceStart, voiceStatus, voiceStop, wallpaperData, wallpaperImport, worktreeMerge, worktreePrune, workspaceSnapshot } from "./pty";
 import { resolveBrowserInput } from "./browserNav";
 import { focusFrames, railGroups } from "./focusLayout";
 import { agentVisibleInProject } from "./projectScope";
@@ -118,7 +119,6 @@ let chimeContext: AudioContext | null = null;
 
 /// POSIX single-quote a dropped path — safe to type into any shell without
 /// executing: the path lands as literal text, the user presses Enter.
-const shellQuote = (path: string) => `'${path.replace(/'/g, "'\\''")}'`;
 
 /// Short two-tone chime for terminal task transitions while the user is
 /// elsewhere — the audible half of `attentionNotify`. WebAudio-oscillator
@@ -306,8 +306,7 @@ function App() {
       // no Settings detour. `config_set` replaces the whole document, so
       // the current config is spread, not a partial patch.
       setVoiceLabel("Enabling …");
-      void getConfig()
-        .then((config) => setConfig({ ...config, voiceInterfaceEnabled: true }))
+      void patchConfig({ voiceInterfaceEnabled: true })
         .then(() => {
           setVoiceEnabled(true);
           startVoice();
@@ -408,6 +407,14 @@ function App() {
     }
     if (!isTauri()) return;
     let disposed = false;
+    // Snapshots carry a host revision; an older one never replaces a newer.
+    let appliedRevision = 0;
+    const acceptSnapshot = (value: WorkspaceSnapshot) => {
+      if (typeof value.revision !== "number") return true;
+      if (value.revision < appliedRevision) return false;
+      appliedRevision = value.revision;
+      return true;
+    };
     // The host lays out cards against the real canvas (Swift's
     // `workspaceVisibleFrame`), so keep it posted on viewport changes.
     const reportViewportSize = () => { void reportViewport(window.innerWidth, window.innerHeight).catch(() => undefined); };
@@ -435,6 +442,7 @@ function App() {
     }).catch(() => undefined);
     void workspaceSnapshot().then((value) => {
       if (disposed) return;
+      if (!acceptSnapshot(value)) return;
       setSnapshotLoaded(true);
       setSnapshot(value);
       setOrder(cardIds(value));
@@ -465,11 +473,22 @@ function App() {
     });
     const unlisteners: Array<() => void> = [];
     void listenWorkspaceSnapshot((value) => {
+      if (!acceptSnapshot(value)) return;
       setSnapshotLoaded(true);
       setSnapshot(value);
       setOrder((current) => mergeCardOrder(current, value));
       setActiveId((current) => current && value.agents.some((agent) => agent.id === current) ? current : value.agents[0]?.id ?? null);
-    }).then((unlisten) => { if (disposed) unlisten(); else unlisteners.push(unlisten); });
+    }).then((unlisten) => {
+      if (disposed) { unlisten(); return; }
+      unlisteners.push(unlisten);
+      // An event emitted before this listener existed is lost — re-read
+      // once so the view cannot stay on the older initial snapshot.
+      void workspaceSnapshot().then((value) => {
+        if (disposed || !acceptSnapshot(value)) return;
+        setSnapshot(value);
+        setOrder((current) => mergeCardOrder(current, value));
+      }).catch(() => undefined);
+    });
     // Agent activity transitions — `waiting` means a provider is silent at
     // a prompt. The badge shows on every provider card; the OS notification
     // fires only while a task is in flight, so an agent idling at its own
@@ -693,7 +712,12 @@ function App() {
         if (!hit || payload.paths.length === 0) return;
         activate(hit);
         focusTerminal(hit);
-        const typed = payload.paths.map(shellQuote).join(" ") + " ";
+        const quoted = payload.paths.map((path) => quoteDroppedPath(path));
+        if (quoted.some((path) => path === null)) {
+          setFeedback("ERROR  ·  a dropped path contains characters that cannot be typed safely into this shell.");
+          return;
+        }
+        const typed = quoted.join(" ") + " ";
         const name = snapshotRef.current.agents.find((agent) => agent.id === hit)?.name ?? "the agent";
         void ptyWrite(hit, typed)
           .then(() => setFeedback(`FILE  ·  path typed into ${name} — press Enter in the terminal to run.`))
@@ -1039,8 +1063,7 @@ function App() {
     // Unset (`null` in config) renders the bundled default; removal persists
     // the explicit "none" sentinel so off survives a restart.
     const stored = value ?? "none";
-    void getConfig()
-      .then((config) => setConfig({ ...config, wallpaper: stored }))
+    void patchConfig({ wallpaper: stored })
       .then(() => { setWallpaperValue(stored); setFeedback(value ? "Wallpaper updated." : "Wallpaper removed."); })
       .catch((error: unknown) => setFeedback(`ERROR  ·  ${String(error)}`));
   };
@@ -1216,8 +1239,8 @@ function App() {
           break;
         }
         case "sendFocused": {
-          const agent = snapshot.agents.find((a) => a.id === activeId)
-            ?? (snapshot.agents.length === 1 ? snapshot.agents[0] : undefined);
+          const agent = visibleAgents.find((a) => a.id === (focused?.id ?? activeId))
+            ?? (visibleAgents.length === 1 ? visibleAgents[0] : undefined);
           if (agent) deliverTask(agent.name, intent.text, entryId);
           else updateFeedback(entryId, "failed", "That did not name an agent, and no agent is focused.");
           break;
@@ -1382,8 +1405,8 @@ function App() {
       }
       // typedFallback (dispatch step 5): plain text goes to the focused
       // agent — or the only open one — as a task.
-      target = snapshot.agents.find((agent) => agent.id === activeId)?.name
-        ?? (snapshot.agents.length === 1 ? snapshot.agents[0].name : undefined);
+      target = visibleAgents.find((agent) => agent.id === (focused?.id ?? activeId))?.name
+        ?? (visibleAgents.length === 1 ? visibleAgents[0].name : undefined);
     }
     if (!target) { updateFeedback(entryId, "failed", "Choose an agent before sending a command."); return; }
     deliverTask(target, body, entryId);

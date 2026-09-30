@@ -1,16 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentCard, CommandResult, WorkspaceSnapshot } from "@paintade/protocol";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   agentSpawn,
   createProject,
-  getConfig,
   getOnboardingState,
   openProject,
   providerProbe,
   selectProject,
   sendPeer,
-  setConfig,
+  patchConfig,
   setOnboardingState,
   voiceStatus,
   type ProviderProbeRow,
@@ -128,10 +127,11 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
     return () => { disposed = true; };
   }, [step]);
 
+  const persistChain = useRef<Promise<unknown>>(Promise.resolve());
   const persist = (patch: { status?: string; step?: number; provider?: string | null; permission?: PermissionMode; voice?: VoiceChoice; agent?: string | null; sample?: string | null }) => {
     const nextStep = patch.step ?? step;
     const nextAgent = patch.agent !== undefined ? patch.agent : agentID;
-    void setOnboardingState({
+    const write = persistChain.current.then(() => setOnboardingState({
       version: 2,
       status: patch.status ?? "inProgress",
       step: STEP_KEYS[nextStep],
@@ -141,7 +141,8 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
       agentId: nextAgent,
       sampleMessageId: patch.sample !== undefined ? patch.sample : nextAgent ? sampleMessageID : null,
       updatedAt: Date.now() / 1000,
-    }).catch(() => undefined);
+    })).catch(() => undefined);
+    persistChain.current = write;
   };
 
   const selectedOption = useMemo(
@@ -199,7 +200,9 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
       return;
     }
     setBusy(true);
-    void withTimeout(agentSpawn(option.id), "agent_spawn")
+    // The chosen permission mode must be on disk before the card launches.
+    void persistChain.current
+      .then(() => withTimeout(agentSpawn(option.id), "agent_spawn"))
       .then((card) => {
         setAgentID(card.id);
         setPendingAgent({ id: card.id, name: card.name, provider: card.provider });
@@ -335,8 +338,7 @@ export function Onboarding({ snapshot, onFinished, onFeedback, onConfirm }: Prop
     setError(null);
     persist({ voice: choice });
     // The choice lands in AppConfig immediately — surviving a later Skip.
-    void getConfig()
-      .then((config) => setConfig({ ...config, voiceInterfaceEnabled: choice === "connect" }))
+    void patchConfig({ voiceInterfaceEnabled: choice === "connect" })
       .catch(() => undefined);
   };
 

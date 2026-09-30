@@ -387,6 +387,25 @@ impl PtySession {
             .pending_inputs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock that owns the push: `close` sets
+        // `shutdown` before draining, so either the entry lands before the
+        // drain (and is settled there) or shutdown is seen here; a parallel
+        // delivery of the same id that queued first wins the dedupe.
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            drop(queue);
+            if let Some(notify) = on_flush {
+                notify(false);
+            }
+            return Err(PtyError::Closed);
+        }
+        if let Some(id) = message_id {
+            if queue
+                .iter()
+                .any(|pending| pending.message_id.as_deref() == Some(id))
+            {
+                return Ok(ProgrammaticOutcome::Queued);
+            }
+        }
         if queue.len() < MAXIMUM_PENDING_INPUTS {
             queue.push_back(PendingInput {
                 data: data.to_vec(),
@@ -1641,7 +1660,9 @@ fn read_loop(mut ctx: ReadArgs) {
         match event {
             LaunchEvent::None => {}
             LaunchEvent::Ready => {
-                if !ctx.inner.ready.swap(true, Ordering::SeqCst) {
+                if !ctx.inner.failed.load(Ordering::SeqCst)
+                    && !ctx.inner.ready.swap(true, Ordering::SeqCst)
+                {
                     // The launch prompt is itself a usable prompt: arm the
                     // permit and flush the queue before the Ready status is
                     // emitted so a delivery that follows the event observes
@@ -1671,7 +1692,9 @@ fn read_loop(mut ctx: ReadArgs) {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .provider_command_did_send();
-                            if inner.shutdown.load(Ordering::SeqCst) {
+                            if inner.shutdown.load(Ordering::SeqCst)
+                                || inner.failed.load(Ordering::SeqCst)
+                            {
                                 return;
                             }
                             let payload = format!("{line}\n");

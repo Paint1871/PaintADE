@@ -177,10 +177,13 @@ pub fn set_binding(app: &AppHandle, slot: usize, binding: Option<(ModifierKey, &
     state.app = Some(app.clone());
     if state.bindings.iter().any(Option::is_some) && !state.thread_started {
         state.thread_started = true;
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("paintade-holdkey".into())
             .spawn(poll_loop)
-            .ok();
+        {
+            eprintln!("[holdkey] poller failed to start: {error}");
+            state.thread_started = false;
+        }
     }
 }
 

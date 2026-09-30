@@ -19,6 +19,10 @@ function codeLanguageFor(path: string) {
     : [];
 }
 
+/// Unsaved buffers survive an unmount (focus mode unmounts every editor
+/// view), keyed by card id and bound to the path they were edited under.
+const drafts = new Map<string, { path: string; doc: string }>();
+
 type Props = {
   editor: EditorCard;
   zIndex: number;
@@ -43,7 +47,17 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
   const drag = useRef<DragState | null>(null);
   const discardTimer = useRef<number | null>(null);
   const switchTimer = useRef<number | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const draft = drafts.get(editor.id);
+  const restored = draft !== undefined && draft.path === (editor.path ?? "") ? draft : undefined;
+  const [dirty, setDirtyState] = useState(restored !== undefined);
+  const dirtyRef = useRef(restored !== undefined);
+  const revision = useRef(0);
+  const pathRef = useRef(editor.path ?? "");
+  pathRef.current = editor.path ?? "";
+  const setDirty = (value: boolean) => {
+    dirtyRef.current = value;
+    setDirtyState(value);
+  };
   const [discardArmed, setDiscardArmed] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [pathEditing, setPathEditing] = useState(false);
@@ -66,7 +80,10 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         codeLanguageFor(path),
         CodeMirrorView.updateListener.of((update) => {
-          if (update.docChanged) setDirty(true);
+          if (update.docChanged) {
+            revision.current += 1;
+            setDirty(true);
+          }
         }),
       ],
     });
@@ -75,11 +92,16 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
     const host = hostRef.current;
     if (!host) return;
     const view = new CodeMirrorView({
-      state: createEditorState(editor.content, editor.path ?? ""),
+      state: createEditorState(restored?.doc ?? editor.content, editor.path ?? ""),
       parent: host,
     });
     viewRef.current = view;
     return () => {
+      if (dirtyRef.current) {
+        drafts.set(editor.id, { path: pathRef.current, doc: view.state.doc.toString() });
+      } else {
+        drafts.delete(editor.id);
+      }
       view.destroy();
       viewRef.current = null;
     };
@@ -132,8 +154,14 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
 
   const save = () => {
     const content = viewRef.current?.state.doc.toString() ?? "";
+    const savedRevision = revision.current;
     void writeEditor(editor.id, content)
-      .then(() => { setDirty(false); onFeedback("Editor saved."); })
+      .then(() => {
+        // Keystrokes that landed while the write was in flight are not on
+        // disk — the buffer stays dirty.
+        if (revision.current === savedRevision) setDirty(false);
+        onFeedback("Editor saved.");
+      })
       .catch((error: unknown) => onFeedback(`ERROR · ${String(error)}`));
   };
 
@@ -157,8 +185,13 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       return;
     }
     disarmSwitch();
+    const loadRevision = revision.current;
     void loadEditor(editor.id, path)
       .then((card) => {
+        if (revision.current !== loadRevision) {
+          onFeedback("Editor not switched — the buffer changed while the file was loading.");
+          return;
+        }
         // setState, not a doc-swap transaction: the swap would be an
         // undoable change, so the old file's undo history would bleed into
         // the buffer now bound to the new path.
@@ -180,6 +213,8 @@ export function EditorView({ editor, zIndex, onActivate, onClosed, onFeedback, o
       return;
     }
     if (discardTimer.current !== null) window.clearTimeout(discardTimer.current);
+    drafts.delete(editor.id);
+    dirtyRef.current = false;
     void closeEditor(editor.id).then(onClosed);
   };
 

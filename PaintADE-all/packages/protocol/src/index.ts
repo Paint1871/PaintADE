@@ -150,6 +150,7 @@ export type WorkspaceSnapshot = {
   focused_browser: string | null;
   persistence_ok: boolean;
   pty_supported: boolean;
+  revision?: number;
 };
 
 export type EditorCard = {

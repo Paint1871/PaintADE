@@ -19,7 +19,7 @@ use crate::fsutil::{
     is_non_symlink_directory, is_symlink, read_restricted,
 };
 use crate::identity::{resolve_authority, BridgeAgentRegistry, CallerAuthority};
-use crate::lock::{InstanceLock, LockError};
+use crate::lock::{InstanceLock, LockError, LockProbe};
 use crate::process::{ProcessIdentity, ProcessLiveness, SystemLiveness};
 
 pub const ARTIFACT_RETENTION: Duration = Duration::from_secs(120);
@@ -220,6 +220,7 @@ impl BridgeServer {
             on_rejected: self.on_rejected.clone(),
             on_permissions_failure: self.on_permissions_failure.clone(),
             on_slow: self.on_slow.clone(),
+            lock_probe: self.lock.as_ref().map(InstanceLock::probe),
         };
         let stop = Arc::clone(&self.stop);
         let sweep_guard = Arc::clone(&self.sweep_guard);
@@ -262,6 +263,7 @@ impl BridgeServer {
             on_rejected: self.on_rejected.clone(),
             on_permissions_failure: self.on_permissions_failure.clone(),
             on_slow: self.on_slow.clone(),
+            lock_probe: self.lock.as_ref().map(InstanceLock::probe),
         });
     }
 }
@@ -282,6 +284,7 @@ struct SweepContext {
     on_rejected: Option<RejectedHook>,
     on_permissions_failure: Option<PermissionsFailureHook>,
     on_slow: Option<SlowHook>,
+    lock_probe: Option<LockProbe>,
 }
 
 fn sweep_loop(
@@ -308,6 +311,16 @@ fn sweep_loop(
 }
 
 fn sweep_inbox(context: &SweepContext) {
+    if context
+        .lock_probe
+        .as_ref()
+        .is_some_and(|probe| !probe.is_current())
+    {
+        if let Some(hook) = &context.on_permissions_failure {
+            hook("instance.lock was replaced — this bridge no longer owns the directory");
+        }
+        return;
+    }
     let inbox = context.directory.join("inbox");
     let mut requests = Vec::new();
     if let Ok(entries) = fs::read_dir(&inbox) {

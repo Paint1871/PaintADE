@@ -92,6 +92,10 @@ pub struct WorkspaceSnapshot {
     pub focused_browser: Option<String>,
     pub persistence_ok: bool,
     pub pty_supported: bool,
+    /// Monotonic per host; the renderer drops a snapshot older than one it
+    /// already applied.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -967,8 +971,17 @@ impl DesktopHost {
     pub fn import_wallpaper(&self, path: &str) -> Result<String, String> {
         let source = Path::new(path.trim());
         let ext = validate_wallpaper_source(source)?;
-        let data = std::fs::read(source).map_err(|_| "The image could not be read.".to_string())?;
-        if data.is_empty() || data.len() > 24 * 1024 * 1024 {
+        const MAX_WALLPAPER_BYTES: u64 = 24 * 1024 * 1024;
+        let mut data = Vec::new();
+        std::fs::File::open(source)
+            .and_then(|file| {
+                std::io::Read::read_to_end(
+                    &mut std::io::Read::take(file, MAX_WALLPAPER_BYTES + 1),
+                    &mut data,
+                )
+            })
+            .map_err(|_| "The image could not be read.".to_string())?;
+        if data.is_empty() || data.len() as u64 > MAX_WALLPAPER_BYTES {
             return Err("The image is empty or too large.".into());
         }
         for old in ["png", "jpg", "jpeg", "webp", "gif"] {
@@ -1152,6 +1165,8 @@ impl DesktopHost {
     }
 
     pub fn snapshot(&self) -> WorkspaceSnapshot {
+        static SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(0);
+        let revision = SNAPSHOT_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
         self.expire_confirmation();
         let agents = self.inner.agents.lock().unwrap_or_else(|e| e.into_inner());
         let cards = agents.values().map(|agent| agent.card.clone()).collect();
@@ -1224,6 +1239,7 @@ impl DesktopHost {
                 .clone(),
             persistence_ok: self.inner.store.is_operational_now(),
             pty_supported: paintade_pty::unix_pty_supported(),
+            revision,
         }
     }
 
@@ -2747,24 +2763,17 @@ impl DesktopHost {
 
     pub fn confirm(&self, handle: &str, yes: bool) -> Result<CommandResult, String> {
         self.expire_confirmation();
-        let matches = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(value, _)| value == handle)
-            .unwrap_or(false);
-        if !matches {
+        let pending = {
+            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|(value, _)| value == handle) {
+                guard.take().map(|(_, action)| action)
+            } else {
+                None
+            }
+        };
+        if pending.is_none() {
             return Err("Confirmation is no longer pending.".into());
         }
-        let pending = self
-            .inner
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .map(|(_, action)| action);
         let uuid =
             Uuid::parse_str(handle).map_err(|_| "Invalid confirmation handle.".to_string())?;
         let _ = self
@@ -6673,8 +6682,28 @@ pub fn export_transcript(
         .decode(&snapshot.data)
         .map_err(|_| "The transcript could not be decoded.".to_string())?;
     let text = paintade_pty::strip_ansi(&String::from_utf8_lossy(&bytes));
-    std::fs::write(PathBuf::from(path.trim()), text)
-        .map_err(|_| "The transcript could not be written.".to_string())
+    write_transcript_file(Path::new(path.trim()), &text)
+}
+
+/// The renderer supplies the path, so only an absolute path to a new or
+/// existing regular file is accepted — never a symlink or device.
+fn write_transcript_file(path: &Path, text: &str) -> Result<(), String> {
+    let fail = || "The transcript could not be written.".to_string();
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(fail());
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(fail()),
+        Ok(_) | Err(_) => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let mut file = options.open(path).map_err(|_| fail())?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(fail());
+    }
+    file.set_len(0).map_err(|_| fail())?;
+    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|_| fail())
 }
 
 #[tauri::command]
@@ -6733,13 +6762,15 @@ pub async fn config_set(
     let data = serde_json::to_vec_pretty(&config)
         .map_err(|_| "Settings could not be encoded.".to_string())?;
     let path = host.inner.root.join(CONFIG_FILE);
-    if !atomic_write_restricted(&data, &path) {
-        return Err("Settings could not be saved.".to_string());
-    }
-    let previous = std::mem::replace(
-        &mut *host.inner.config.lock().unwrap_or_else(|e| e.into_inner()),
-        config.clone(),
-    );
+    // Disk write and in-memory swap share one critical section so two
+    // overlapping saves cannot leave the file and the live config apart.
+    let previous = {
+        let mut guard = host.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        if !atomic_write_restricted(&data, &path) {
+            return Err("Settings could not be saved.".to_string());
+        }
+        std::mem::replace(&mut *guard, config.clone())
+    };
     // Safety-scope changes are audited like `yolo.app`/`yolo.provider`.
     if previous.confirm_mode != config.confirm_mode {
         host.audit(
@@ -6833,19 +6864,17 @@ pub async fn onboarding_set(host: State<'_, DesktopHost>, state: Value) -> Resul
         "normal" | "auto" | "automatic" | "yolo"
     ) {
         let mode = state.selected_permission_mode.as_str();
-        let mut config = host
-            .inner
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // One critical section for read-modify-write, so a concurrent
+        // `config_set` is never overwritten by a stale clone.
+        let mut guard = host.inner.config.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config = guard.clone();
         config.agent_permission_mode = mode.to_string();
         let data = serde_json::to_vec_pretty(&config)
             .map_err(|_| "Settings could not be encoded.".to_string())?;
         if !atomic_write_restricted(&data, &host.inner.root.join(CONFIG_FILE)) {
             return Err("Settings could not be saved.".to_string());
         }
-        *host.inner.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
+        *guard = config;
     }
     Ok(())
 }
@@ -9497,6 +9526,31 @@ mod tests {
             assert_eq!(card.task_status, "TASK · IDLE");
             assert_eq!(card.task_detail, "No task assigned");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stale handle (expired, then a new action re-armed) must never
+    /// consume the newer pending action.
+    #[test]
+    fn confirm_with_stale_handle_leaves_newer_pending() {
+        let dir = probe_temp_dir("confirm-stale");
+        let _env_guard = APP_SUPPORT_ENV.lock().unwrap();
+        std::env::set_var("PAINTADE_APP_SUPPORT_DIR", &dir);
+        let host = DesktopHost::new().unwrap();
+        *host.inner.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            Uuid::new_v4().to_string(),
+            PendingAction::Close {
+                agent_id: "agent-1".into(),
+            },
+        ));
+        let stale = Uuid::new_v4().to_string();
+        assert!(host.confirm(&stale, true).is_err());
+        assert!(host
+            .inner
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

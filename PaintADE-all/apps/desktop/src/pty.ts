@@ -92,6 +92,20 @@ export async function getConfig(): Promise<Record<string, unknown>> {
   return invoke<Record<string, unknown>>("config_get");
 }
 
+let configQueue: Promise<unknown> = Promise.resolve();
+
+/// Read-modify-write of one or more config keys, serialized: overlapping
+/// patches each start from the config the previous one wrote, so a slow
+/// write can never resurrect stale values of unrelated keys.
+export function patchConfig(patch: Record<string, unknown>): Promise<void> {
+  const run = configQueue.then(async () => {
+    const current = await getConfig();
+    await setConfig({ ...current, ...patch });
+  });
+  configQueue = run.catch(() => undefined);
+  return run;
+}
+
 export async function setConfig(config: Record<string, unknown>): Promise<void> {
   await invoke("config_set", { config });
 }

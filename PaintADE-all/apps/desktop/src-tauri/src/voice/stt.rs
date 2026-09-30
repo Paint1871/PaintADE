@@ -218,17 +218,39 @@ fn normalize_transcript(raw: &str) -> String {
 /// regardless of case, splices `to` in verbatim.
 fn replace_case_insensitive(text: &str, from: &str, to: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let haystack = text.to_lowercase();
-    let needle = from.to_lowercase();
+    let needle: Vec<char> = from.chars().flat_map(char::to_lowercase).collect();
     let mut cursor = 0;
-    while let Some(at) = haystack[cursor..].find(&needle) {
-        let start = cursor + at;
-        out.push_str(&text[cursor..start]);
-        out.push_str(to);
-        cursor = start + from.len();
+    while cursor < text.len() {
+        match match_len_ci(&text[cursor..], &needle) {
+            Some(len) if !needle.is_empty() => {
+                out.push_str(to);
+                cursor += len;
+            }
+            _ => {
+                let ch = text[cursor..].chars().next().unwrap_or_default();
+                out.push(ch);
+                cursor += ch.len_utf8().max(1);
+            }
+        }
     }
-    out.push_str(&text[cursor..]);
     out
+}
+
+/// Byte length of the prefix of `text` whose lowercase form equals `needle`.
+fn match_len_ci(text: &str, needle: &[char]) -> Option<usize> {
+    let mut matched = 0;
+    for (index, ch) in text.char_indices() {
+        if matched == needle.len() {
+            return Some(index);
+        }
+        for lower in ch.to_lowercase() {
+            if needle.get(matched) != Some(&lower) {
+                return None;
+            }
+            matched += 1;
+        }
+    }
+    (matched == needle.len()).then_some(text.len())
 }
 
 /// Text fields of the upload, in order (the file part follows last).
@@ -389,7 +411,22 @@ impl Stt {
             let body = response.text().await.unwrap_or_default();
             return Err(SttError::Http(status, api_error_reason(&body)));
         }
-        let json: Value = response.json().await.map_err(|_| SttError::NoText)?;
+        const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(SttError::NoText);
+        }
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| SttError::Network)? {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(SttError::NoText);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let json: Value = serde_json::from_slice(&body).map_err(|_| SttError::NoText)?;
         let text = json
             .get("text")
             .and_then(Value::as_str)
@@ -405,6 +442,20 @@ impl Stt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_case_insensitive_handles_unicode_without_panicking() {
+        assert_eq!(
+            replace_case_insensitive("Öffne ÖFFNE x", "öffne", "open"),
+            "open open x"
+        );
+        assert_eq!(
+            replace_case_insensitive("İstanbul code X", "code x", "Codex"),
+            "İstanbul Codex"
+        );
+        assert_eq!(replace_case_insensitive("abc", "", "z"), "abc");
+        assert_eq!(replace_case_insensitive("ab", "abc", "z"), "ab");
+    }
 
     #[test]
     fn wav_header_describes_the_wire_format() {

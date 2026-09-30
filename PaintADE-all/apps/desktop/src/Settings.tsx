@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { getConfig, isTauri, providerProbe, setConfig, voiceHotkeysSuspend, voiceKeyClear, voiceKeySet, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
+import { getConfig, patchConfig, isTauri, providerProbe, voiceHotkeysSuspend, voiceKeyClear, voiceKeySet, voiceSpeak, voiceStatus, wallpaperImport, workspaceSnapshot } from "./pty";
 import type { KeyProviderId, ProviderProbeRow, VoiceStatus } from "./pty";
 import type { AgentCard } from "@paintade/protocol";
 import { WALLPAPERS, resolveWallpaper } from "./wallpapers";
@@ -481,7 +481,7 @@ export function Settings({ onClose, onFeedback, onWallpaperChange, onScrimChange
   const update = (key: keyof Config, value: string | boolean | number | null) => {
     const next = { ...config, [key]: value };
     setConfigState(next);
-    void setConfig(next as unknown as Record<string, unknown>)
+    void patchConfig({ [key]: value })
       .then(() => {
         if (key === "wallpaper") onWallpaperChange(typeof value === "string" ? value : null);
         if (key === "scrim" && typeof value === "number") onScrimChange(value);
