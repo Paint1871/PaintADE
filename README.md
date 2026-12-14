@@ -1,162 +1,140 @@
+<div align="center">
+
+<img src="./PaintADE-all/apps/desktop/src-tauri/icons/icon.png" width="84" alt="PaintADE icon" />
+
 # PaintADE
 
-PaintADE is a local Agent Desktop Environment for running and controlling
-cloud-based CLI agents from one desktop canvas on macOS, Linux, and Windows.
+**A local Agent Desktop Environment for running and orchestrating cloud CLI coding agents from one native desktop canvas.**
 
-The core idea: keep the LLMs in their existing cloud CLIs, but wrap them in a
-native desktop shell with named agent sessions, floating windows, an in-app
-dock, an in-app browser, and spoken feedback.
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9?style=flat-square)
+![Stack](https://img.shields.io/badge/desktop-Tauri%202%20%C2%B7%20Rust%20%C2%B7%20React%2019-f59e0b?style=flat-square)
+![Swift Reference](https://img.shields.io/badge/macOS%20reference-Swift%20%C2%B7%20AppKit-fa7343?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
+![Status](https://img.shields.io/badge/status-Open--Sourced%20%C2%B7%20As--Is-64748b?style=flat-square)
 
-## Repository layout
+<br />
 
-This repository holds two implementations of the same product:
+<img src="./PaintADE-mac/docs/images/8c937e41-Bildschirmfoto-2026-08-05-um-18-01-45.png" alt="PaintADE desktop canvas showing floating glass agent cards, bottom command dock, and Pixel-Buddy on the Pixel Observatory wallpaper" width="100%" />
 
-| Folder | What it is |
-| --- | --- |
-| [`PaintADE-all/`](./PaintADE-all) | The cross-platform desktop app (Tauri 2 + React 19 + Rust). Shipping path on macOS, Linux and Windows. |
-| [`PaintADE-mac/`](./PaintADE-mac) | The original native macOS implementation (Swift/AppKit). Kept as the behavioural reference for the port. |
+<sub>Floating glass agent cards, unified command dock, and Pixel-Buddy on the Pixel Observatory wallpaper.</sub>
 
-Branches: `main` carries both projects. The standalone Swift-only state is
-preserved on the `mac` branch.
+</div>
 
-## Product goal
+> [!NOTE]
+> **Project Status — Open-Sourced As-Is:** PaintADE started as an ambitious desktop and SaaS product. Since I have moved on to other projects and no longer actively maintain it, I am open-sourcing the full codebase under the [MIT License](./LICENSE) as-is. Feel free to explore, fork, learn from the architecture, or build something new on top of it.
 
-A PaintADE desktop where the user can type things like:
+---
+
+## What is PaintADE?
+
+Most AI coding tools force you to choose between juggling scattered terminal tabs or locking yourself into a single vendor's cloud IDE. **PaintADE** takes a different approach: keep your LLMs inside their existing cloud CLIs, and wrap them in a local-first, native desktop environment.
+
+Every agent runs in a real host-owned PTY inside a draggable, resizable glass card on a persistent workspace canvas. You can spawn named agents, assign tasks by typing or speaking, let agents collaborate as equal peers over MCP and SQLite, preview HTML or web research right next to your terminals, and keep everything organized per project.
+
+From the bottom command dock (or via voice), you can drive the workspace with natural commands in English or German:
 
 ```text
 Open a new Codex agent named Rumi.
+worktree: open claude
 Tell Rumi to plan the voice-control architecture.
 Focus Rumi.
 Show all running agents.
 ```
 
-PaintADE starts or controls the right terminal session, updates the layout,
-and reports every step in the command-feedback strip above the dock.
+PaintADE routes the intent, updates the layout, dispatches the task to the right session with a visual trail, and reports progress in the command-feedback strip above the dock.
 
-## Stack
+---
 
-**`PaintADE-all/`** — the shipping desktop:
+## Supported Agent Providers
 
-- Desktop shell: Tauri 2
-- UI: React 19 + TypeScript + Vite
-- Host: Rust control plane with SQLite, file-RPC bridge, and peer lifecycle
-- Terminal surface: xterm.js attached to host-owned Unix PTY / Windows ConPTY
-  sessions, with a per-card find bar (⌘F / Ctrl+F) over scrollback
-- Shared packages: `packages/protocol` and `packages/ui`
-- CI: `.github/workflows/desktop.yml` (fmt / clippy / tests on Ubuntu, Windows, macOS) plus a signed release job on `desktop-v*` tags (`tauri-action`, `TAURI_SIGNING_PRIVATE_KEY` secret) — the in-app updater checks GitHub Releases `latest.json`
+PaintADE supports **7 CLI agent providers** out of the box, alongside plain terminal shells and in-app research browser cards:
 
-**`PaintADE-mac/`** — the Swift/AppKit reference:
+| Provider | CLI | Notes |
+| --- | --- | --- |
+| **Claude Code** | `claude` | Per-card MCP session config + permission mode flags |
+| **OpenAI Codex** | `codex` | Native MCP integration + permission mode flags |
+| **Gemini CLI** | `gemini` | Project/workspace MCP support + permission flags |
+| **Grok CLI** | `grok` | CLI agent + shared OAuth session for Realtime voice/STT |
+| **Qwen Code** | `qwen` | Workspace MCP integration + permission flags |
+| **OpenCode** | `opencode` | Native MCP helper integration + auto mode |
+| **Devin CLI** | `devin` | Workspace MCP config + permission modes |
+| **Plain Terminal** | `terminal` | Standard interactive shell card on the canvas |
 
-- Native `NSGlassEffectView` surfaces, real PTYs, Grok Realtime voice, Fusion
-  push-to-talk, Buddy sprite, global hotkeys, macOS Spaces integration
-- CI: `.github/workflows/macos.yml`
+Each card tracks its own capability level (`native-mcp`, `cli-fallback`), lifecycle status, and startup permission mode (`normal`, `auto`, or `yolo`). Missing provider CLIs are surfaced quietly in the card header instead of crashing the canvas.
 
-The port design and parity tracking live in
-[`PaintADE-all/docs/cross-platform-tauri-port.md`](./PaintADE-all/docs/cross-platform-tauri-port.md)
-and [`PaintADE-all/docs/cross-platform-remaining-prs.md`](./PaintADE-all/docs/cross-platform-remaining-prs.md).
-Product language is English-only.
+---
 
-## Feature surface
+## Key Features
 
-- **Full-screen agent desktop** with custom wallpaper, scrim/gradient/vignette
-  and pixel-glass card chrome.
-- **Floating agent cards**: freely draggable and resizable, each running a real
-  PTY shell; closing asks for confirmation unless disabled in the safety
-  settings, and a missing provider CLI is shown quietly in the card title.
-  An amber **waiting** badge marks an agent that has gone quiet at a prompt —
-  with an OS notification while a task is in flight and the window is
-  unfocused. **Ctrl+Tab** cycles keyboard focus across cards (Shift reverses);
-  dropping a file onto a card types its quoted path into the terminal without
-  executing it.
-- **Command dock** at the bottom: the canonical typed-command field, project
-  picker, Spotlight-style search trigger, a **+** menu for the provider CLIs
-  plus plain terminals and the research browser, and access to safety settings.
-- **Command search** via the dock search button or **⌥Space**: fuzzy
-  suggestions grow upward from the dock, ↑↓ selects, Tab autocompletes, Return
-  opens, Esc closes, ⌘Return sends raw text.
-- **Typed + voice input** share one ingress: intent first ("focus Rumi"), then
-  provider shortcut, then the LLM router, then chat-fallback to the focused
-  agent; German and English phrasings are recognised; the SafetyGate covers
-  typed input too.
-- **Command feedback strip**: a session-only status line above the dock tracks
-  routing → confirmation → delivery → work → completion per command; the
-  history expands on click, closes on Esc or click-outside, and can be hidden
-  entirely in Settings.
-- **Grok voice**: Realtime speech through the Grok CLI's OAuth session —
-  spoken commands drive the same bridge dispatch as typed input (spawn,
-  assign, focus, previews, memory, peer messages) and share the single 20 s
-  confirmation slot; a standalone TTS engine speaks short status lines such
-  as "Rumi needs your attention" while Realtime is off. A configurable global
-  **push-to-talk** key (default F6, Settings → Voice — press-to-capture
-  field, no accelerator syntax to type) runs the same
-  start/stop path — hold anywhere to talk, release to stop. Microphone
-  capture and tokens stay in the native host; the webview only sees
-  transcripts and playback blobs.
-- **Now-playing mini-player**: an ambient pill in the canvas corner shows the
-  current track (Spotify/Music on macOS, any MPRIS player on Linux, GSMTC on
-  Windows) with album artwork — clicking it opens the player app; hover or
-  focus expands it into previous / play-pause / next plus a scrub-able seek
-  bar. The host pushes changes on an adaptive cadence — track switches appear
-  near-instantly. An opt-in **agenda chip** (Settings → Workspace) shows
-  the next calendar event — EventKit via `osascript` on macOS, `khal` on
-  Linux — at the same ambient cadence.
-- **Terminal find**: ⌘F (Ctrl+F on Linux/Windows) opens a per-card search bar
-  over the scrollback — incremental highlights, Enter/Shift+Enter or the
-  buttons cycle matches, Esc returns focus to the shell. HTTP/HTTPS URLs in
-  terminal output are clickable and open as research cards; an optional
-  screen-reader mode (Settings → Workspace → Accessibility) mirrors the
-  buffer for assistive tech.
-- **Editor cards** (optional, `editorCardsEnabled`): session-only CodeMirror
-  cards over workspace files — click the header title to switch files, a dot
-  marks unsaved changes, and switching or closing dirty asks first. They
-  intentionally do not persist across restarts.
-- **Signed auto-updates**: a quiet check runs ~30s after launch and manual
-  checks live in Settings → Overview → Updates — download and install in
-  place with a status line; release builds are signed in CI — the private
-  key never enters the repository. A subtle completion chime (Settings →
-  Workspace) sounds when a task finishes while the window is unfocused.
-- **Projects**: a project is a folder under `~/Documents/PaintADE-Projekte/<name>`;
-  switching keeps each project's live terminal cards on its own page.
-- **Focus mode**: one enlarged card with a right-side rail of the remaining
-  agents and browsers; the overview shows every card at once.
-- **Overview / arrange policies**: `Manual`, `New cards only`, or `Automatic`
-  reflow for agent and browser cards, plus the explicit arrange command.
-- **In-app research browser**: HTTP/HTTPS cards with address bar, search,
-  back/forward, reload; URL, title and geometry persist. Local `.html`/`.htm`
-  previews run in a sandboxed, token-gated loopback iframe.
-- **Multi-agent collaboration (peer product path)**: equal peers, no forced
-  orchestrator. Every provider card gets the `paintade` client in `PATH` over
-  the token-protected bridge. Peer messages persist as
-  `queued → delivered → processing → complete|failed`; `paintade_inbox` returns
-  unread messages once in a SQLite transaction with SQL-CAS. Shared,
-  thread-scoped and agent-scoped memory persist in SQLite.
-  - Peer CLI: `paintade peer_spawn <provider> [name] [--task "…"] [--thread <id>]`
-    · `paintade peer_send <name-or-id> "…"` · `paintade peer_inbox` ·
-    `paintade peer_get <id>` · `paintade peer_complete <id> <status>` ·
-    `paintade memory_write/read/search`
-  - MCP peer tools: `paintade_list_agents`, `paintade_spawn`, `paintade_send`,
-    `paintade_inbox`, `paintade_get_message`, `paintade_complete_message`,
-    `paintade_memory_write`, `paintade_memory_read`, `paintade_memory_search`.
-  - Board compatibility (`spawn`, `assign`, `result`, `collect`, `board`) is a
-    separate legacy path, not advertised by the MCP server.
-  - **Capability model:** cards authenticate with per-card tokens
-    (`PAINTADE_AGENT_TOKEN`); a claimed agent id is advisory only, an absent
-    identity grants nothing.
-- **Safety**: dangerous task text (`rm`, `git push`, `sudo`, …) and closing
-  cards share a single 20-second confirmation slot; a second gated action is
-  declined, expiry cancels. Two separate YOLO settings: *App YOLO* skips
-  PaintADE's own confirmations; *CLI YOLO* applies provider permission flags
-  to new sessions only.
-- **Persistence**: layout, peer state and memory live in SQLite; terminal peer
-  messages older than 90 days and memory older than 180 days follow the
-  documented retention policy; audit logging is content-free.
-- **Swift-only extras** (`PaintADE-mac`): Fusion push-to-talk (hold Control),
-  Pixel-Buddy with image inventory, macOS Spaces anchoring, Mission Control
-  overlay. (The Tauri port has its own configurable push-to-talk hotkey.)
+### Desktop Canvas & Floating Agent Cards
+- **Pixel-glass workspace**: Full-screen canvas with built-in pixel-art wallpapers (`Arcade City`, `Circuit Garden`, `Pixel Observatory`, `Terminal Forest`), configurable scrim/gradient/vignette, and floating cards.
+- **Real host-owned terminals**: `xterm.js` attached to Unix PTY / Windows ConPTY sessions with per-card scrollback search (`⌘F` / `Ctrl+F`), clickable HTTP/HTTPS links, file drag-and-drop path quoting, and optional screen-reader buffer mirroring.
+- **Focus & Overview modes**: Enlarge a single active card with a side rail of remaining agents and browsers, or switch to Overview with `Manual`, `New cards only`, or `Automatic` arrange policies. Cycle focus with `Ctrl+Tab` / `Ctrl+Shift+Tab`.
+- **Live attention & feedback signals**: Amber `waiting` badge when an agent settles at a prompt, OS notifications and an optional completion chime when tasks finish in the background, and a comet dispatch trail animating task hand-offs to target cards.
+- **Project pages & isolated git worktrees**: Projects map to folders under `~/Documents/PaintADE-Projekte/<name>` — switching projects preserves each project's live cards on its own page. Prefix commands with `worktree:` to spawn an agent in an isolated git worktree.
+- **Session editor cards**: Optional CodeMirror cards (`editorCardsEnabled`) for quick inline file edits with dirty-state tracking.
 
-## Run
+### Unified Command Dock & Search
+- **Single command ingress**: Typed input and voice transcripts pass through one unified routing pipeline: direct intent parsing (e.g. `focus Rumi`), provider shortcuts (`claude: review the diff`), LLM router, and chat fallback to the focused agent (English and German phrasings supported).
+- **Spotlight-style command search**: Triggered from the dock or `⌥Space` — fuzzy suggestions grow upward from the dock with `↑`/`↓` selection, `Tab` autocomplete, `Return` execute, `Esc` dismiss, and `⌘Return` raw send.
+- **Command feedback strip**: Session-only live strip above the dock tracking `routing → confirmation → delivery → work → completion`, expandable on click and toggleable in Settings.
 
-**Cross-platform app** (macOS / Linux / Windows):
+### Multi-Provider Voice & Dictation
+- **Configurable backends per capability**:
+  - **Realtime conversational voice**: `grok` or `openai`
+  - **Hold-to-dictate STT**: `grok`, `openai`, or `groq` (Groq Whisper)
+  - **Standalone status TTS**: `off`, `grok`, or `openai`
+- **Global push-to-talk / hold-key**: Configurable global hotkey (default `F6`, including lone right-hand modifier hold keys) with a press-to-capture settings field — hold anywhere to speak, release to dispatch.
+- **Host-isolated credentials & audio**: Microphone capture and OAuth/API tokens remain strictly in the native Rust host; the webview only receives transcripts and audio playback blobs.
+
+### Local-First Multi-Agent Peer Collaboration (MCP + CLI)
+- **Equal-peer model**: No forced central orchestrator. Every provider card receives the `paintade` CLI in `PATH` and communicates over a token-protected local bridge (`PAINTADE_AGENT_TOKEN` per-card capability model).
+- **Transactional SQLite inbox**: Peer messages follow `queued → delivered → processing → complete|failed`, with atomic unread reads (`SQL-CAS`) and shared, thread-scoped, or agent-scoped persistent memory.
+- **Peer CLI**:
+  `paintade peer_spawn <provider> [name] [--task "…"] [--thread <id>]` · `paintade peer_send <name-or-id> "…"` · `paintade peer_inbox` · `paintade peer_get <id>` · `paintade peer_complete <id> <status>` · `paintade memory_write` / `memory_read` / `memory_search`
+- **MCP tools** (`paintade-mcp`):
+  `paintade_list_agents`, `paintade_spawn`, `paintade_send`, `paintade_inbox`, `paintade_get_message`, `paintade_complete_message`, `paintade_memory_write`, `paintade_memory_read`, `paintade_memory_search`, `paintade_browser`
+
+### In-App Research Browser & Ambient Extras
+- **Research browser cards**: Persistent HTTP/HTTPS browser cards with address bar, search, back/forward, and reload; local `.html`/`.htm` previews run inside a sandboxed, token-gated loopback iframe.
+- **Now-playing mini-player**: Ambient canvas corner pill displaying the active track and album art (Spotify/Apple Music on macOS, MPRIS on Linux, GSMTC on Windows) with hover/focus transport controls and scrub bar.
+- **Agenda chip & auto-updater**: Opt-in next-calendar-event chip (`osascript`/EventKit on macOS, `khal` on Linux) and signed GitHub Releases auto-updater (`tauri-action` / `latest.json`).
+
+### Safety & Persistence
+- **Single 20-second confirmation slot**: Dangerous tasks (`rm`, `git push`, `sudo`, etc.) and card-close prompts share one guarded confirmation slot across typed and voice input.
+- **Split YOLO controls**: Separate *App YOLO* (skip PaintADE's confirmation prompts) and *CLI YOLO* (pass provider auto-approve flags to newly spawned sessions only).
+- **Durable SQLite state**: Layout, peer messages (90-day retention), and memory (180-day retention) persist in SQLite alongside content-free audit logs.
+
+### macOS Swift Reference Extras (`PaintADE-mac`)
+- Native `NSGlassEffectView` window surfaces, Fusion hold-Control push-to-talk, animated Pixel-Buddy sprite, macOS Spaces anchoring, and Mission Control overlay.
+
+---
+
+## Architecture & Repository Layout
+
+```mermaid
+flowchart LR
+    UI["Desktop UI<br/>(React 19 + xterm.js + CodeMirror)"] <-->|Tauri IPC & Events| Host["Native Host (Rust / Tauri 2)<br/>paintade-core · paintade-pty<br/>paintade-bridge · paintade-acp · Voice"]
+    Host <-->|Unix PTY / ConPTY| CLIs["Cloud Agent CLIs<br/>(claude · codex · gemini · grok · qwen · opencode · devin)"]
+    Host <-->|Transactions & Retention| DB[("SQLite<br/>Layout · Peer Inbox · Memory")]
+    CLIs <-->|MCP / Token-Gated CLI| Tools["paintade-mcp & paintade-cli"]
+    Tools <-->|File-RPC Bridge| Host
+```
+
+This repository holds two implementations of the product:
+
+| Path | Description |
+| --- | --- |
+| [`PaintADE-all/`](./PaintADE-all) | **Cross-platform desktop app** (macOS, Linux, Windows) — Tauri 2 + React 19 + TypeScript + Rust workspace (`apps/desktop`, 6 Rust crates: `paintade-core`, `paintade-pty`, `paintade-bridge`, `paintade-acp`, `paintade-cli`, `paintade-mcp`, plus shared packages `packages/protocol` and `packages/ui`). |
+| [`PaintADE-mac/`](./PaintADE-mac) | **Original native macOS implementation** (Swift / AppKit) — kept as the behavioral reference for the cross-platform port. The standalone Swift-only history is also preserved on the `mac` branch. |
+
+---
+
+## Getting Started
+
+### Cross-Platform App (`PaintADE-all/`)
+
+Requires Node.js, `pnpm` (`10.9.0`), and a Rust toolchain (`1.89+`, plus Tauri system dependencies for your OS).
 
 ```bash
 cd PaintADE-all
@@ -164,7 +142,7 @@ pnpm install
 pnpm --filter @paintade/desktop tauri dev
 ```
 
-Checks mirror CI:
+Verification & CI checks:
 
 ```bash
 cd PaintADE-all
@@ -176,18 +154,11 @@ pnpm --filter @paintade/desktop test
 pnpm --filter @paintade/desktop build
 ```
 
-A WebDriver end-to-end smoke drives the real binary (boots, dock renders,
-`terminal` spawns a card) — see
-[`PaintADE-all/docs/desktop-testing.md`](./PaintADE-all/docs/desktop-testing.md)
-for setup and the Windows hardware runbook.
+A WebDriver end-to-end smoke test drives the compiled binary — see [`PaintADE-all/docs/desktop-testing.md`](./PaintADE-all/docs/desktop-testing.md) for setup and platform notes.
 
-Voice (optional): sign in to the Grok CLI once (`grok` → OAuth), then pick
-**Settings → Voice → Voice controls**. PaintADE reuses `~/.grok/auth.json`
-read-only and refreshes it in place — see
-[`PaintADE-mac/VOICE-SETUP.md`](./PaintADE-mac/VOICE-SETUP.md) for the CLI
-sign-in. The mic button appears in the dock while voice controls are on.
+**Voice (optional):** Sign in to the Grok CLI once (`grok` → OAuth), or configure OpenAI / Groq keys in **Settings → Voice**. PaintADE reuses `~/.grok/auth.json` read-only and refreshes tokens in place — see [`PaintADE-mac/VOICE-SETUP.md`](./PaintADE-mac/VOICE-SETUP.md).
 
-**Swift reference** (macOS only):
+### macOS Swift Reference (`PaintADE-mac/`)
 
 ```bash
 cd PaintADE-mac
@@ -197,8 +168,7 @@ swift run PaintADE --selftest
 swift run PaintADEMCP --selftest
 ```
 
-For voice control (microphone + speech recognition permissions), launch the
-signed bundle instead — `swift run` cannot request those permissions:
+For voice control (microphone and speech recognition permissions), build and launch the signed app bundle instead (`swift run` cannot request macOS privacy permissions):
 
 ```bash
 cd PaintADE-mac
@@ -206,23 +176,28 @@ cd PaintADE-mac
 open PaintADE.app
 ```
 
-## Docs
+---
+
+## Documentation
 
 **Cross-platform (`PaintADE-all/docs/`)**
+- [Tauri Port Design](./PaintADE-all/docs/cross-platform-tauri-port.md) — accepted cross-platform architecture
+- [Remaining PRs / Parity Tracking](./PaintADE-all/docs/cross-platform-remaining-prs.md) — parity checklist against Swift reference
+- [Desktop Testing & Validation](./PaintADE-all/docs/desktop-testing.md) — E2E smoke test, Windows runbook, platform limits
 
-- [Tauri port design](./PaintADE-all/docs/cross-platform-tauri-port.md) — accepted architecture
-- [Remaining PRs / parity tracking](./PaintADE-all/docs/cross-platform-remaining-prs.md)
-- [Desktop testing & validation](./PaintADE-all/docs/desktop-testing.md) — E2E smoke, Windows hardware runbook, known platform limits
-
-**Swift reference (`PaintADE-mac/docs/`)**
-
+**Swift Reference (`PaintADE-mac/docs/`)**
 - [Current State](./PaintADE-mac/docs/current-state.md) — canonical product truth and agent handoff
-- [First session / happy path](./PaintADE-mac/docs/first-session.md)
-- [Test- und Privacy-Runbook](./PaintADE-mac/docs/testing.md) — XCTest, CI, Selftests, Retention
+- [First Session / Happy Path](./PaintADE-mac/docs/first-session.md)
+- [Test & Privacy Runbook](./PaintADE-mac/docs/testing.md) — XCTest, CI, selftests, retention
 - [Architecture Notes](./PaintADE-mac/docs/architecture.md)
-- [Voice Setup](./PaintADE-mac/VOICE-SETUP.md)
-- [Grok Realtime Voice](./PaintADE-mac/docs/grok-realtime-voice.md)
-- [Handoff](./PaintADE-mac/HANDOFF.md) — operational state (`READ FIRST` is current; later sections may be historical)
-- [Product Spec](./PaintADE-mac/local-agent-desktop-environment-spec.md) (historical sketch — not the running contract)
+- [Voice Setup](./PaintADE-mac/VOICE-SETUP.md) & [Grok Realtime Voice](./PaintADE-mac/docs/grok-realtime-voice.md)
+- [Handoff](./PaintADE-mac/HANDOFF.md) — operational notes
+- [Product Spec](./PaintADE-mac/local-agent-desktop-environment-spec.md) — original design sketch
 - [v1 Ship Bar](./PaintADE-mac/docs/v1-ship-bar.md)
-- [Historische Runs: Autorisierung, Grenzen, Isolation](./PaintADE-mac/docs/runs.md) (German)
+- [Historische Runs: Autorisierung, Grenzen, Isolation](./PaintADE-mac/docs/runs.md) *(German)*
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).
